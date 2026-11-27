@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+out/
+renders/
+*.mp4
+*.png
+!docs/**/*.png
