@@ -1,0 +1,13 @@
+{
+  "name": "video-render-qa",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Render helpers and QA tooling for code-generated video.",
+  "type": "module",
+  "bin": {
+    "leak-guard": "tools/leak-guard/leak-guard.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
