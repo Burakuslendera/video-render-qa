@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node "$(git rev-parse --show-toplevel)/tools/leak-guard/leak-guard.mjs" commit-msg "$1"

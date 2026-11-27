@@ -7,3 +7,4 @@ renders/
 *.mp4
 *.png
 !docs/**/*.png
+.leak-guard.local

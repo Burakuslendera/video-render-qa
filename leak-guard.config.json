@@ -1,0 +1,6 @@
+{
+  "maxFileBytes": 2097152,
+  "allowPaths": [],
+  "forbidNonAscii": false,
+  "extraPatterns": ["[çğıöşüÇĞİÖŞÜ]"]
+}
