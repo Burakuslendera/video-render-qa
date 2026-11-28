@@ -25,10 +25,13 @@ def leg(side: str, y: float) -> str:
       </body>"""
 
 
-def xml(shoulder_limit: float = 100.0, arm_quat: str = "0.9238795 0 0 0.3826834") -> str:
+def xml(shoulder_limit: float = 100.0, arm_quat: str = "0.9238795 0 0 0.3826834", shoulder_actuator: str | None = None,
+        shoulder_joint_attrs: str = "", spine_ref: float = 0.0) -> str:
     joints = ["hip_pitch_r", "hip_roll_r", "knee_r", "ankle_r", "hip_pitch_l", "hip_roll_l", "knee_l", "ankle_l",
               "spine"]
-    motors = "\n".join(f'    <motor name="m_{j}" joint="{j}" ctrlrange="-200 200" ctrllimited="true"/>' for j in joints)
+    shoulder = shoulder_actuator or (f'<motor name="m_shoulder" joint="shoulder" ctrlrange="-{shoulder_limit} '
+                                     f'{shoulder_limit}" ctrllimited="true"/>')
+    motors ="\n".join(f'    <motor name="m_{j}" joint="{j}" ctrlrange="-200 200" ctrllimited="true"/>' for j in joints)
     return f"""<mujoco model="toy_biped">
   <compiler angle="radian"/>
   <option timestep="0.002" gravity="0 0 -9.81"/>
@@ -39,11 +42,11 @@ def xml(shoulder_limit: float = 100.0, arm_quat: str = "0.9238795 0 0 0.3826834"
       <freejoint name="root"/>
       <geom name="pelvis_geom" type="capsule" fromto="0 -0.1 0 0 0.1 0" size="0.08" mass="10"/>
       <body name="torso" pos="0 0 0.1">
-        <joint name="spine" axis="0 1 0" range="-0.5 0.5"/>
+        <joint name="spine" axis="0 1 0" range="-0.5 0.5" ref="{spine_ref}"/>
         <geom name="torso_geom" type="capsule" fromto="0 0 0 0 0 0.4" size="0.08" mass="15"/>
         <geom name="badge" type="sphere" pos="0.09 0 0.2" size="0.02" contype="0" conaffinity="0" mass="0.01"/>
         <body name="arm" pos="0 0.15 0.35" quat="{arm_quat}">
-          <joint name="shoulder" axis="0 1 0" range="-3 3"/>
+          <joint name="shoulder" axis="0 1 0" range="-3 3" {shoulder_joint_attrs}/>
           <geom name="arm_geom" type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="2"/>
           <site name="tip" pos="0.42 0 0"/>
         </body>
@@ -52,7 +55,7 @@ def xml(shoulder_limit: float = 100.0, arm_quat: str = "0.9238795 0 0 0.3826834"
   </worldbody>
   <actuator>
 {motors}
-    <motor name="m_shoulder" joint="shoulder" ctrlrange="-{shoulder_limit} {shoulder_limit}" ctrllimited="true"/>
+    {shoulder}
   </actuator>
 </mujoco>"""
 

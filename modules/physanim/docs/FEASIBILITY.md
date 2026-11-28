@@ -28,10 +28,13 @@ model could do with its own joint torques while touching the floor only with its
 | `flag_floating` / `flag_floating_count` | key frames where a flagged foot's lowest point is more than `contact_dz` above the floor | 0 |
 | `penetration_mm` / `penetration_mm_max` | non-adjacent geom pairs of the character deeper than `min_depth_mm` at the keys | off |
 
-Torque limits come from the actuators on each hinge: `forcerange` if force-limited, else `ctrlrange` x
-gear if control-limited; hinges with unlimited actuators are listed in `torque_unlimited`. Because the
-whole ground wrench is assigned to the root, torques of the joints between the root and a stance foot are
-not meaningful here; list them in `torque_skip` (substrings of joint names).
+Torque limits are joint torques (gear x actuator force), summed over the actuators on each hinge:
+`|forcerange| x |gear|` if the actuator is force-limited; otherwise, only for a pure motor (fixed gain, no
+bias), `|ctrlrange| x |gain| x |gear|` if it is control-limited. Servo-like actuators (position, velocity:
+they have bias terms and a ctrlrange in joint units) without a forcerange count as unlimited. A joint's own
+`actuatorfrcrange` caps the sum. Hinges with an unlimited actuator are listed in `torque_unlimited`.
+Because the whole ground wrench is assigned to the root, torques of the joints between the root and a
+stance foot are not meaningful here; list them in `torque_skip` (substrings of joint names).
 
 Only limits that are set are judged. Residual, CoP and penetration limits depend on the model and the
 shot, so they are off until the user sets them. Report `result`: `FAIL` if any judged limit fails, else

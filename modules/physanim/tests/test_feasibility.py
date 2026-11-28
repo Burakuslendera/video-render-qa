@@ -39,6 +39,34 @@ def test_weak_motor_fails_torque_ratio():
     assert rep["torque_ratio_max"] == pytest.approx(3.92, rel=0.05)
 
 
+def test_torque_limit_uses_gear_and_gain():
+    """Joint torque limit = |ctrlrange| x gain x |gear| for a motor; forcerange x gear when force-limited."""
+    for act, limit in [('<motor joint="shoulder" gear="4" ctrlrange="-1 1" ctrllimited="true"/>', 4.0),
+                       ('<general joint="shoulder" gear="2" gainprm="3" ctrlrange="-1 1" ctrllimited="true"/>', 6.0),
+                       ('<motor joint="shoulder" gear="5" ctrlrange="-100 100" ctrllimited="true" '
+                        'forcerange="-2 2" forcelimited="true"/>', 10.0)]:
+        m = load_model(toy_model.xml(shoulder_actuator=act))
+        Q = grounded(m, pose_table(m, 10))
+        rep = check(m, clip(m, Q), cfg())
+        assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(2 * 9.81 * 0.2 / limit, rel=0.05), act
+    # the joint's own actuatorfrcrange caps the actuator limit
+    m = load_model(toy_model.xml(shoulder_actuator='<motor joint="shoulder" gear="4" ctrlrange="-100 100"/>',
+                                 shoulder_joint_attrs='actuatorfrcrange="-2 2"'))
+    rep = check(m, clip(m, grounded(m, pose_table(m, 10))), cfg())
+    assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(2 * 9.81 * 0.2 / 2, rel=0.05)
+
+
+def test_position_servo_counts_as_unlimited():
+    """A position actuator's ctrlrange is in radians, not N m: without forcerange it gives no torque limit."""
+    m = load_model(toy_model.xml(shoulder_actuator='<position joint="shoulder" kp="50" ctrlrange="-1 1" ctrllimited="true"/>'))
+    rep = check(m, clip(m, grounded(m, pose_table(m, 10))), cfg())
+    assert "shoulder" not in rep["torque_ratio"] and rep["torque_unlimited"] == ["shoulder"]
+    m = load_model(toy_model.xml(shoulder_actuator='<position joint="shoulder" kp="50" ctrlrange="-1 1" '
+                                                   'forcerange="-8 8" forcelimited="true"/>'))
+    rep = check(m, clip(m, grounded(m, pose_table(m, 10))), cfg())
+    assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(2 * 9.81 * 0.2 / 8, rel=0.05)
+
+
 def test_ballistic_flight_has_no_residual(model):
     fps, n = 30.0, 16
     t = np.arange(n) / fps
