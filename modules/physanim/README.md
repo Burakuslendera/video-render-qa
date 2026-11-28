@@ -11,7 +11,9 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
   self-penetration ([docs/FEASIBILITY.md](docs/FEASIBILITY.md)).
 
 The module is self-contained: it does not import anything from the rest of this repository and can be
-copied out on its own. It is scene-agnostic: any MJCF model with a free root joint and hinge joints works.
+copied out on its own. It is scene-agnostic: it works with MJCF models whose joints are one free root joint
+plus hinges (hinge `ref` values included, tested by the Blender round trip); ball and slide joints are not
+supported yet.
 
 ## Requirements
 
@@ -120,7 +122,8 @@ serializes GPU jobs; physanim itself does not depend on it.
 
 Generalized from in-house scripts written for one character model. Changes while generalizing:
 
-- any MJCF model with a free root and hinges (no built-in model, body or site names); the contact site and
+- any MJCF model with a free root and hinges, including hinges with a `ref` (no built-in model, body or
+  site names); the contact site and
   the feet are parameters;
 - mannequin materials come from the MuJoCo geom colours; cylinders are supported; world bodies are left out;
 - `apply_clip.py` also accepts a clip `.npz`, so a clip can go MuJoCo -> Blender -> MuJoCo;

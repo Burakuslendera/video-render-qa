@@ -113,7 +113,9 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
     """Rig description for the Blender scripts. Rest pose = qpos0 with the root at the origin and identity
     orientation, so every rest coordinate is root-local.
 
-    joints: name, body, type, qposadr, range (rad), local pos/axis, rest anchor/axis
+    joints: name, body, type, qposadr, qpos0 (hinges: the rest value; the rest frames below are at it),
+            range (rad, absolute joint value), local pos/axis, rest anchor/axis
+    qpos0 : the model's qpos0 (hinges with ``ref`` != 0 rest at that value, not at 0)
     bodies: name, parent (None for the root), rest pos/quat (wxyz), joint names in order
     geoms : name, body, type, size, rgba, rest pos/quat, local pos/quat
     Only the root body's subtree is dumped (world geoms and other world bodies are skipped).
@@ -141,6 +143,7 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
         free = int(m.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE)
         joints.append(dict(name=m.joint(j).name or "root", body=name("body", int(m.jnt_bodyid[j]), "body"),
                            type="free" if free else "hinge", qposadr=int(m.jnt_qposadr[j]),
+                           qpos0=None if free else float(m.qpos0[m.jnt_qposadr[j]]),
                            range=_f(m.jnt_range[j]) if (m.jnt_limited[j] and not free) else [-np.pi * 4, np.pi * 4],
                            pos=_f(m.jnt_pos[j]), axis=_f(m.jnt_axis[j]),
                            rest_anchor=_f(d.xanchor[j]), rest_axis=_f(d.xaxis[j])))
@@ -163,5 +166,6 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
         sites.append(dict(name=name("site", s, "site"), body=name("body", int(m.site_bodyid[s]), "body"),
                           pos=_f(d.site_xpos[s]), quat=_f(qq), local_pos=_f(m.site_pos[s]),
                           local_quat=_f(m.site_quat[s])))
-    return dict(format="physanim-rig", rev=1, source=source, nq=int(m.nq), root_body=name("body", lay.root_body, "body"),
+    return dict(format="physanim-rig", rev=1, source=source, nq=int(m.nq), qpos0=_f(m.qpos0),
+                root_body=name("body", lay.root_body, "body"),
                 root_z_qpos0=float(m.qpos0[2]), bodies=bodies, joints=joints, geoms=geoms, sites=sites)

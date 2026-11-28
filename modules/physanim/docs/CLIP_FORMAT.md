@@ -25,7 +25,7 @@ N = number of frames.
 | `t` | (N,) float64 | frame times in seconds; `t[i] = t[0] + i / fps` (writers use `t[0] = 0`) |
 | `root_pos` | (N, 3) float64 | root body origin, metres (free-joint `qpos[0:3]`) |
 | `root_quat` | (N, 4) float64 | root orientation, unit quaternion **w x y z** (free-joint `qpos[3:7]`) |
-| `q_<joint>` | (N,) float64 | one array per hinge, radians, named after the MuJoCo joint |
+| `q_<joint>` | (N,) float64 | one array per hinge, radians, named after the MuJoCo joint; the MuJoCo joint value (`qpos`), so a hinge with `ref` rests at its `qpos0`, not at 0 |
 | `contact_frame` | () int64 | the clip's key contact frame (e.g. a hit or a grab), `-1` for none |
 | `face_site_pos` | (3,) float64 | contact site position at `contact_frame`, in the root frame; NaN when there is none |
 | `foot_contact_left` | (N,) bool | the left foot is meant to carry load in this frame |
@@ -36,6 +36,8 @@ Rules:
 - `root_quat` may change sign between frames (q and -q are the same rotation); readers make it
   sign-continuous before interpolating.
 - Hinge values stay inside the MuJoCo joint range; the Blender exporter clamps and counts violations.
+- In Blender the bone angle is `q - qpos0` (the rig is built at `qpos0`); the scripts add and subtract the
+  rest value, so clips always hold MuJoCo joint values.
 - A clip may leave hinges out; readers then use the model's `qpos0` (or a default pose they are given) and
   report the missing joints. A `q_<joint>` that the model does not have is an error.
 - The *contact site* is a MuJoCo site chosen by the producer (a hand, a tool tip, a foot). Its name is

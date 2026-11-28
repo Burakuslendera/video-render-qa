@@ -6,8 +6,9 @@ Rig rules (a Blender pose maps 1:1 to MuJoCo joint angles):
 * bone ``root`` = the free root joint: rest at the origin with identity orientation, quaternion rotation;
   pose location = ``root_pos``, pose rotation = ``root_quat``; the armature object stays at identity.
 * one bone per hinge joint, named like the joint, head at the joint anchor (rest pose = qpos0), bone local X
-  = the hinge axis. Only ``rotation_euler.x`` is free (Y/Z and location locked); a Limit Rotation constraint
-  ``mujoco_range`` (local space) carries the MuJoCo range. A body with several hinges gets a chain of bones
+  = the hinge axis. The bone angle is the joint value minus its rest value: ``rotation_euler.x = q - qpos0``
+  (``qpos0`` differs from 0 for hinges with a ``ref``). Only ``rotation_euler.x`` is free (Y/Z and location
+  locked); a Limit Rotation constraint ``mujoco_range`` (local space) carries the MuJoCo range minus qpos0. A body with several hinges gets a chain of bones
   in MuJoCo order (each later axis is carried by the earlier rotations, as in ``mj_kinematics``).
 * mannequin = the MuJoCo geoms (sphere, capsule, ellipsoid, box, cylinder; others are skipped), parented to
   the last bone of their body, coloured by the geom's rgba.
@@ -136,7 +137,8 @@ def build(desc, name="mujoco_rig", collection=None):
         c.name = "mujoco_range"
         c.owner_space = "LOCAL"
         c.use_limit_x = True
-        c.min_x, c.max_x = j["range"]
+        q0 = float(j.get("qpos0") or 0.0)
+        c.min_x, c.max_x = j["range"][0] - q0, j["range"][1] - q0
         c.use_limit_y = True
         c.min_y = c.max_y = 0.0
         c.use_limit_z = True
@@ -185,6 +187,8 @@ def build(desc, name="mujoco_rig", collection=None):
     arm["mujoco_hinges"] = json.dumps(order)
     arm["mujoco_qposadr"] = json.dumps({j["name"]: j["qposadr"] for j in desc["joints"]})
     arm["mujoco_nq"] = desc["nq"]
+    arm["mujoco_qpos0"] = json.dumps({j["name"]: float(j.get("qpos0") or 0.0) for j in desc["joints"]
+                                      if j["type"] == "hinge"})
     arm["mujoco_source"] = desc.get("source", "")
     arm["rig_axis_check_m"] = worst
     arm.data.display_type = "STICK"

@@ -5,7 +5,8 @@ hinge bone, ``contact_frame`` (rig property, -1 if none), ``face_site_pos`` (con
 root-local; NaN if none), ``foot_contact_left/right`` (rig properties; all False if missing). Extras: ``qpos``
 (N x nq, MuJoCo order), ``face_world`` (N x 3, contact site per frame), ``joint_names``.
 
-Values are read from the pose at each frame of the scene range. A hinge value outside its MuJoCo range is
+Values are read from the pose at each frame of the scene range; a hinge value is the bone angle plus the
+joint's rest value (``qpos0``, stored on the rig by build_rig.py). A hinge value outside its MuJoCo range is
 clamped and counted in ``clamped_samples`` (the Limit Rotation constraint shows the clamped pose in Blender
 too). The contact site is the empty whose ``mujoco_site`` property equals ``--site`` (default: the rig's
 ``clip_meta.site``, else ``face``); without it, ``face_world`` is left out.
@@ -34,6 +35,7 @@ def export(out_dir, name=None, site=None):
     hinges = json.loads(arm["mujoco_hinges"])
     qa = json.loads(arm["mujoco_qposadr"])
     nq = int(arm["mujoco_nq"])
+    rest = json.loads(arm.get("mujoco_qpos0", "{}") or "{}")      # joint value = bone angle + qpos0
     name = name or arm.get("clip_name", "clip")
     f0, f1 = sc.frame_start, sc.frame_end
     N = f1 - f0 + 1
@@ -46,14 +48,15 @@ def export(out_dir, name=None, site=None):
     ranges = {}
     for jn in hinges:
         c = arm.pose.bones[jn].constraints["mujoco_range"]
-        ranges[jn] = (c.min_x, c.max_x)
+        r0 = float(rest.get(jn, 0.0))
+        ranges[jn] = (c.min_x + r0, c.max_x + r0)
     for i in range(N):
         sc.frame_set(f0 + i)
         pr = arm.pose.bones["root"]
         root_pos[i] = pr.location
         root_quat[i] = pr.rotation_quaternion.normalized()
         for jn in hinges:
-            v = arm.pose.bones[jn].rotation_euler.x
+            v = arm.pose.bones[jn].rotation_euler.x + float(rest.get(jn, 0.0))
             lo, hi = ranges[jn]
             if v < lo - 1e-6 or v > hi + 1e-6:
                 clamped[jn] = clamped.get(jn, 0) + 1

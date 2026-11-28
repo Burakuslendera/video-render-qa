@@ -43,9 +43,10 @@ def motion(m, n=24):
     return Q
 
 
-@pytest.mark.parametrize("source", ["npz", "keys"])
-def test_roundtrip(tmp_path, source):
-    m = load_model(toy_model.xml())
+@pytest.mark.parametrize("source, ref", [("npz", 0.0), ("keys", 0.0), ("npz", 0.5), ("keys", 0.5)])
+def test_roundtrip(tmp_path, source, ref):
+    """ref != 0: the shoulder rests at 0.5 rad and the spine at 0.3 rad (bone angle = q - qpos0)."""
+    m = load_model(toy_model.xml(shoulder_joint_attrs=f'ref="{ref}"', spine_ref=0.6 * ref))
     rig = tmp_path / "rig.json"
     rig.write_text(json.dumps(dump_rig(m, source="toy")), encoding="utf-8")
     Q = motion(m)
@@ -73,3 +74,21 @@ def test_roundtrip(tmp_path, source):
     assert rep["face_world_err_max_mm"] < 0.05       # Blender keys are float32
     np.testing.assert_array_equal(clip["foot_contact_left"], left)
     assert int(clip["contact_frame"]) == 9
+
+
+def test_missing_joint_keeps_its_rest_value(tmp_path):
+    m = load_model(toy_model.xml(shoulder_joint_attrs='ref="0.5"', spine_ref=0.3))
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m)), encoding="utf-8")
+    Q = motion(m)
+    c = clip_from_qpos(m, Q, 30.0, site="tip")
+    del c["q_spine"]
+    c.pop("qpos")
+    c.pop("face_world")
+    src, _ = save_clip(tmp_path / "in" / "probe.npz", c, {"site": "tip"})
+    blend = tmp_path / "probe.blend"
+    blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(src), str(blend))
+    blender("-P", str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe", blend=blend)
+    out = load_clip(tmp_path / "out" / "probe.npz")
+    np.testing.assert_allclose(out["q_spine"], 0.3, atol=1e-6)
+    np.testing.assert_allclose(out["q_shoulder"], Q[:, m.joint("shoulder").qposadr[0]], atol=1e-5)
