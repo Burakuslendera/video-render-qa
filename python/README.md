@@ -14,6 +14,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |
+| `gpu-run` | not a check: runs commands while holding the GPU lock (see below) |
 
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
@@ -35,6 +36,17 @@ Common flags (all tools except `summary`, `machine-idle` and `resource-sampler`)
 machine-idle record). `resource-sampler` writes several files and takes `-d/--output-dir DIR` instead of
 `-o` (`measurement.json`, `samples.csv`, `log.txt`, optional `memory.png`); it accepts `--group` and
 `--no-machine`. `machine-idle` takes `-o`; `summary` takes `-o` for the Markdown output.
+
+## gpu-run
+
+```sh
+uv run gpu-run --owner "blender preview" -- blender -b scene.blend -a --next-- ffmpeg -i ... out.mp4
+```
+
+Takes the shared GPU lock (path from [CONFIG.md](../docs/CONFIG.md)), runs every command in order as a
+tracked process tree, and releases the lock at the end, also on Ctrl+C or SIGTERM. Options: `--owner TEXT`
+(recorded in the lock), `--wait S` (retry interval, default 30), `--max-wait S` (default 6 h),
+`--stop-on-error`, `--no-job`. Exit code: the first non-zero exit code of the commands.
 
 ## Development
 
