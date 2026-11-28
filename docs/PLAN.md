@@ -18,6 +18,12 @@ This repository will turn them into a reusable, documented toolkit.
 5. **Audio sync** — cue list vs. mix onset detection, tolerance report.
 6. **CI-friendly CLI** — one command, JSON + Markdown output.
 
+Separate track:
+
+- **1b. physanim module** (`modules/physanim`) — standalone package for physics-based character
+  animation with MuJoCo and Blender: clip format rev 1, rig dump and Blender rig/apply/export scripts,
+  round-trip verifier, feasibility metrics, synthetic tests. Later: feasibility optimizer, tracker gate.
+
 ## Known bugs to fix while importing
 
 All fixed in milestone 1; details and verification in [IMPORT_NOTES.md](IMPORT_NOTES.md).
@@ -30,3 +36,7 @@ All fixed in milestone 1; details and verification in [IMPORT_NOTES.md](IMPORT_N
 ## Status
 
 - Milestone 1 (import): done. Python tools in `python/`, configuration in [CONFIG.md](CONFIG.md).
+  `gpu-run` (run any command under the GPU lock) added afterwards.
+- Milestone 1b (physanim module): first version in review (format, Blender scripts, verifier, metrics).
+  Feasibility optimizer and tracker gate are planned.
+- Milestones 2-6: not started.
