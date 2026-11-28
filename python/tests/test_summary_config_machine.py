@@ -158,6 +158,13 @@ def test_summary_strict_and_skipped_files(tmp_path, capsys):
     ("python.exe", ["python", "work/.venv/Scripts/pytest-script.py", "-q"], None),
     ("python.exe", ["python", "work/.venv/Scripts/seek-parity", "-c", "Comp"], None),
     ("ffmpeg.exe", ["ffmpeg", "-i", "a.mp4"], "ffmpeg.exe"),
+    # values of argument-taking interpreter flags are not the script name
+    ("python.exe", ["python", "-X", "utf8", "render_scene.py"], "python script (render_scene.py)"),
+    ("python.exe", ["python", "-W", "ignore", "-X", "dev", "bake_all.py"], "python script (bake_all.py)"),
+    ("python.exe", ["python", "-X", "utf8", "tool.py", "render"], "python (render subcommand)"),
+    ("python.exe", ["python", "-X", "render_cache", "tool.py"], None),
+    ("python.exe", ["python", "-W", "error::render", "check.py"], None),
+    ("python.exe", ["python", "-Xutf8", "render_scene.py"], "python script (render_scene.py)"),
 ])
 def test_process_classification(name, cmd, kind):
     assert machine.classify(name, cmd) == kind

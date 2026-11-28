@@ -30,6 +30,10 @@ OWN_ENTRY_POINTS = {"frame-hash", "seek-parity", "resource-sampler", "audio-sync
 _RENDER_SCRIPT = re.compile(r"(^|[_\-.])(render|bake|blender|bpy)([_\-.]|$)")
 
 
+# Interpreter flags that take their value as the next argument (attached forms like `-Xutf8` need no skip).
+_VALUE_FLAGS = frozenset({"-X", "-W", "-Q", "--check-hash-based-pycs"})
+
+
 def _base(token: str) -> str:
     b = re.split(r"[\\/]", token.strip("\"'"))[-1].lower()
     return b.removesuffix(".exe")
@@ -62,6 +66,9 @@ def classify_python(cmdline: list[str]) -> str | None:
             return "python (render subcommand)" if "render" in rest else None
         if t == "-c":
             return "python -c (bpy)" if i + 1 < len(args) and "import bpy" in args[i + 1] else None
+        if t in _VALUE_FLAGS:
+            i += 2  # the flag's value (e.g. `-X utf8`) is not the script
+            continue
         if t.startswith("-"):
             i += 1
             continue
