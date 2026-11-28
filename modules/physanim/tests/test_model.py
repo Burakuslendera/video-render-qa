@@ -59,3 +59,12 @@ def test_dump_rig(model):
     mujoco.mj_kinematics(model, d)
     np.testing.assert_allclose(site["pos"], d.site_xpos[model.site("tip").id])
     assert all(len(g["rgba"]) == 4 for g in rig["geoms"])
+    assert rig["qpos0"] == [float(x) for x in model.qpos0] and j["shoulder"]["qpos0"] == 0.0
+    assert j["root"]["qpos0"] is None
+
+
+def test_dump_rig_ref():
+    import toy_model
+    m = load_model(toy_model.xml(shoulder_joint_attrs='ref="0.5"'))
+    j = {x["name"]: x for x in dump_rig(m)["joints"]}
+    assert j["shoulder"]["qpos0"] == pytest.approx(0.5) and j["shoulder"]["range"] == [-3.0, 3.0]

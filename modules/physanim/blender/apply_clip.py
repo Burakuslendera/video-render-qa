@@ -7,7 +7,7 @@ Input is either
   "foot_contact_left", "foot_contact_right", "markers": [{"frame", "name"}], "meta": {...}}``.
 
 Every frame is keyed (frame index = clip frame, starting at 0): root location + quaternion and
-``rotation_euler.x`` of each hinge bone, LINEAR, in a Blender 5 layered action (slot -> layer -> keyframe
+``rotation_euler.x = q - qpos0`` of each hinge bone, LINEAR, in a Blender 5 layered action (slot -> layer -> keyframe
 strip -> channelbag). Markers become timeline markers (plus ``contact`` at the contact frame); foot contact
 flags, the contact frame and free-form metadata are custom properties of the rig object, so
 ``export_clip.py`` can write them back.
@@ -60,9 +60,15 @@ def keys_from_clip(desc, path):
         with open(js, encoding="utf-8") as f:
             meta = json.load(f)
     n = len(clip["t"])
-    q0 = np.zeros(desc["nq"])
-    q0[3] = 1.0
-    Q = np.tile(q0, (n, 1))
+    if desc.get("qpos0"):
+        q0 = np.array(desc["qpos0"], float)
+    else:
+        q0 = np.zeros(desc["nq"])
+        for j in desc["joints"]:
+            if j["type"] == "hinge":
+                q0[j["qposadr"]] = float(j.get("qpos0") or 0.0)
+    q0[3:7] = (1.0, 0.0, 0.0, 0.0)
+    Q = np.tile(q0, (n, 1))             # joints missing from the clip keep their rest value
     Q[:, 0:3] = clip["root_pos"]
     Q[:, 3:7] = clip["root_quat"]
     for j in desc["joints"]:
@@ -81,6 +87,7 @@ def apply(desc, keys, name=None):
     Q = np.asarray(keys["qpos"], float)
     N = len(Q)
     qa = {j["name"]: j["qposadr"] for j in desc["joints"]}
+    rest = json.loads(arm["mujoco_qpos0"])
     quat = Q[:, 3:7].copy()
     for i in range(1, N):                     # keep the quaternion on one hemisphere
         if quat[i] @ quat[i - 1] < 0:
@@ -88,7 +95,7 @@ def apply(desc, keys, name=None):
     curves = [('pose.bones["root"].location', k, Q[:, k]) for k in range(3)]
     curves += [('pose.bones["root"].rotation_quaternion', k, quat[:, k]) for k in range(4)]
     for jn in json.loads(arm["mujoco_hinges"]):
-        curves.append((f'pose.bones["{jn}"].rotation_euler', 0, Q[:, qa[jn]]))
+        curves.append((f'pose.bones["{jn}"].rotation_euler', 0, Q[:, qa[jn]] - rest[jn]))   # bone = q - qpos0
     clip_name = name or keys.get("name", "clip")
     keyed_action(arm, clip_name, curves)
     sc = bpy.context.scene
