@@ -1,40 +1,69 @@
 # video-render-qa
 
-Render engine helpers and quality-assurance tooling for code-generated video
-(Remotion + Three.js, Manim CE, Blender).
+Render engine helpers and quality-assurance tooling for code-generated video, plus a self-contained
+physics-animation module.
 
 It is the shared base layer: project repositories depend on it for rendering and checks,
 and keep their own scenes and style definitions.
 
+## Engines
+
+| Engine | Role | Covered here |
+| --- | --- | --- |
+| [Remotion](https://www.remotion.dev/) + [Three.js](https://threejs.org/) | 2D/3D compositions rendered in headless Chromium | seek/still parity, frame hashes, resource sampling, GPU flags |
+| [Manim CE](https://www.manim.community/) | mathematical animation | frame hashes, resource sampling, machine-idle render detection |
+| [Blender](https://www.blender.org/) (EEVEE / Cycles) | 3D rendering and character animation | resource sampling (Blender 5.3 log format), rig and clip scripts in `modules/physanim` |
+| [MuJoCo](https://github.com/google-deepmind/mujoco) (Google DeepMind, Apache-2.0) | rigid-body physics for character motion; not a renderer | `modules/physanim`: clip format, kinematics round trip, feasibility metrics |
+
 ## Scope
 
-- **Render wrapper** — one command that applies the correct GPU flags and records the
-  adapter that actually rendered.
-- **Pre-render checks** — GPU selection, browser executable, tone mapping, shadow-caster
-  whitelist, pixel snapping of UI overlays.
-- **Determinism** — render the same composition twice / the same frame three times and
-  compare (`framemd5` for Remotion and Manim; thresholded PSNR for Blender, since
-  EEVEE/Cycles are not always bit-exact).
-- **Golden-frame regression** — compare a new render against approved frames with
-  per-scene thresholds kept in a metadata file.
-- **Seek / still parity**, **audio sync**, **GPU parity**, **cut checks**.
-- **GPU lock** — one GPU job at a time across agents.
-- **Style library mechanism** — a schema, loader and validator for style definitions.
-  The styles themselves live in project repositories.
+Available now:
+
+- **Measurement tools** (`python/`, package `render-qa`): `frame-hash` (per-frame pixel md5, two-run
+  compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `head-angle-error`,
+  `summary`, `machine-idle`. See [python/README.md](python/README.md).
+- **GPU lock**: one GPU job at a time across agents and checkouts, with process-tree tracking; `gpu-run`
+  runs any command (for example a Blender or Remotion render) while holding it.
+- **Physics-based animation** ([modules/physanim](modules/physanim/README.md)): a clip format for MuJoCo
+  joint coordinates, Blender scripts that build a rig from a MuJoCo model and move clips in and out of
+  Blender, a round-trip verifier, and feasibility metrics (torque ratio, stance force, air residuals, centre
+  of pressure, floating feet, self-penetration). Standalone: its own `pyproject.toml`, no dependency on the
+  rest of this repository.
+- **leak-guard**: keeps private material out of the repository and its history (see below).
+
+Planned (see [docs/PLAN.md](docs/PLAN.md)):
+
+- **Render wrapper**: one command that applies the correct GPU flags and records the adapter that actually
+  rendered.
+- **Pre-render checks**: GPU selection, browser executable, tone mapping, shadow-caster whitelist, pixel
+  snapping of UI overlays.
+- **Determinism suite**: render the same composition twice / the same frame three times and compare
+  (`framemd5` for Remotion and Manim; thresholded PSNR for Blender, since EEVEE/Cycles are not always
+  bit-exact).
+- **Golden-frame regression**: compare a new render against approved frames with per-scene thresholds kept
+  in a metadata file.
+- **GPU parity**: hardware vs. software rendering comparison.
+- **Style library mechanism**: a schema, loader and validator for style definitions. The styles themselves
+  live in project repositories.
+- **physanim**: feasibility optimizer and tracker gate.
 
 ## Status
 
-Early. Milestone 1 (import of the measurement tools) is done; see [docs/PLAN.md](docs/PLAN.md),
+Milestone 1 (import of the measurement tools) is done; the physanim module (milestone 1b) holds the stable
+parts of the physics-animation work. Milestones 2-6 are not started. See [docs/PLAN.md](docs/PLAN.md),
 [docs/IMPORT_NOTES.md](docs/IMPORT_NOTES.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Setup
 
 ```sh
 git config core.hooksPath .githooks   # enables leak-guard
-cd python && uv sync                  # measurement tools (Python 3.13)
+(cd python && uv sync)                # measurement tools and gpu-run (Python 3.13)
+(cd modules/physanim && uv sync)      # physics-animation module (needs MuJoCo; Blender for blender/)
+npm test                              # leak-guard tests (Node >= 20)
 ```
 
-Measurement tools: [python/README.md](python/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md).
+Measurement tools: [python/README.md](python/README.md). Physics animation:
+[modules/physanim/README.md](modules/physanim/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md).
 
 ## leak-guard
 
@@ -73,7 +102,9 @@ Ideas (not code) are taken from:
 - [remotion-dev/remotion](https://github.com/remotion-dev/remotion) — color-space and
   frame-accuracy tests.
 
-Rendering stays in Remotion; HyperFrames is not used as an engine.
+Rendering stays in Remotion; HyperFrames is not used as an engine. The physics-animation module builds on
+published methods (bibliography in [modules/physanim/docs/REFERENCES.md](modules/physanim/docs/REFERENCES.md));
+no third-party code is vendored.
 
 ## License
 
