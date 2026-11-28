@@ -92,3 +92,64 @@ def test_missing_joint_keeps_its_rest_value(tmp_path):
     out = load_clip(tmp_path / "out" / "probe.npz")
     np.testing.assert_allclose(out["q_spine"], 0.3, atol=1e-6)
     np.testing.assert_allclose(out["q_shoulder"], Q[:, m.joint("shoulder").qposadr[0]], atol=1e-5)
+
+
+def _applied(tmp_path, n_left=12):
+    """A rig .blend keyed with the 24-frame motion (frames 0..23), left foot flagged on frames < n_left,
+    contact at frame 9 and a marker at frame 3."""
+    m = load_model(toy_model.xml())
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m)), encoding="utf-8")
+    Q = motion(m)
+    n = len(Q)
+    left = np.arange(n) < n_left
+    keys = tmp_path / "probe.keys.json"
+    keys.write_text(json.dumps(dict(name="probe", fps=30, qpos=Q.tolist(), contact_frame=9,
+                                    foot_contact_left=left.tolist(), foot_contact_right=(~left).tolist(),
+                                    markers=[{"frame": 3, "name": "k1"}], meta={"site": "tip"})), encoding="utf-8")
+    blend = tmp_path / "probe.blend"
+    blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(keys), str(blend))
+    return m, Q, left, blend
+
+
+def _export_range(tmp_path, blend, f0, f1, *extra):
+    expr = f"import bpy; s = bpy.context.scene; s.frame_start = {f0}; s.frame_end = {f1}"
+    blender("--python-expr", expr, "-P", str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe",
+            *extra, blend=blend)
+    return load_clip(tmp_path / "out" / "probe.npz")
+
+
+def test_export_offsets_frame_start_and_trimmed_end(tmp_path):
+    m, Q, left, blend = _applied(tmp_path)
+    clip = _export_range(tmp_path, blend, 2, 20)             # starts at 2, end trimmed from 23 to 20
+    assert len(clip["t"]) == 19 and clip["t"][0] == 0
+    np.testing.assert_array_equal(clip["foot_contact_left"], left[2:21])
+    np.testing.assert_array_equal(clip["foot_contact_right"], ~left[2:21])
+    assert int(clip["contact_frame"]) == 7
+    assert clip["_meta"]["markers"] == [{"frame": 1, "name": "k1"}, {"frame": 7, "name": "contact"}]
+    assert clip["_meta"]["foot_contact_padded"] == {} and clip["_meta"]["scene_frame_start"] == 2
+    np.testing.assert_allclose(clip["q_shoulder"], Q[2:21, m.joint("shoulder").qposadr[0]], atol=1e-5)
+    rep = verify(m, clip)
+    assert rep["result"] == "PASS", rep
+    clip = _export_range(tmp_path, blend, 10, 20)            # contact frame 9 is before the range
+    assert int(clip["contact_frame"]) == -1 and clip["_meta"]["contact_frame_outside_range"] is True
+    assert np.isnan(clip["site_pos"]).all()
+
+
+def test_export_pads_missing_flags(tmp_path):
+    _, _, left, blend = _applied(tmp_path)
+    clip = _export_range(tmp_path, blend, 0, 29)             # 6 frames past the stored flags
+    assert len(clip["t"]) == 30
+    np.testing.assert_array_equal(clip["foot_contact_left"][:24], left)
+    assert not clip["foot_contact_left"][24:].any() and not clip["foot_contact_right"][24:].any()
+    assert clip["_meta"]["foot_contact_padded"] == {"foot_contact_left": 6, "foot_contact_right": 6}
+
+
+def test_export_missing_site_fails(tmp_path):
+    _, _, _, blend = _applied(tmp_path)
+    cmd = [BLENDER, "-b", str(blend), "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P",
+           str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe", "--site", "no_such_site"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0
+    assert "no empty with mujoco_site = 'no_such_site'" in r.stdout + r.stderr
+    assert not (tmp_path / "out" / "probe.npz").exists()
