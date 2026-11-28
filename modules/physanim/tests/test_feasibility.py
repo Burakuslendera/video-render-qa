@@ -77,6 +77,7 @@ def test_ballistic_flight_has_no_residual(model):
     assert rep["air_time_s"] == pytest.approx(0.5, abs=0.01)
     assert rep["air_force_resid_bw"] < 1e-6 and rep["air_moment_resid_nm"] < 1e-6
     assert rep["stance_fz_min_bw"] is None and rep["checks"]["stance_fz_min_bw"]["pass"] is None
+    assert rep["cop_outside_mm_max"] is None and rep["cop_samples"] == 0
     # hovering in the air needs a force from nowhere: about 1 BW
     Q[:, 2] = 1.5
     rep = check(model, clip(model, Q, left=False, right=False), cfg(limits={"air_force_resid_bw": 0.05}))
@@ -137,6 +138,29 @@ def test_penetration_between_legs(model):
     assert rep2["penetration_mm"] == {}
     rep3 = check(model, clip(model, Q), cfg(limits={"penetration_mm_max": 10}))
     assert "penetration_mm_max" in rep3["failed"]
+
+
+def test_nothing_measurable_is_info(model):
+    """Flight-only clip judged only on stance force: nothing judged could be measured."""
+    t = np.arange(10) / 30.0
+    Q = pose_table(model, 10)
+    Q[:, 2] = 1.5 - 0.5 * 9.81 * t ** 2
+    rep = check(model, clip(model, Q, left=False, right=False),
+                cfg(limits={"torque_ratio_max": None, "flag_floating_count": None}))
+    assert rep["result"] == "INFO" and rep["checks"]["stance_fz_min_bw"]["pass"] is None
+
+
+def test_cop_fraction_ignores_flight_samples(model):
+    """Feet flagged only in the first half: the CoP fraction counts only the evaluated stance samples."""
+    n = 20
+    Q = grounded(model, pose_table(model, n, hip_pitch_r=-0.4, hip_pitch_l=-0.4, ankle_r=0.4, ankle_l=0.4))
+    flags = np.arange(n) < 10
+    c = clip(model, Q)
+    c["foot_contact_left"] = flags
+    c["foot_contact_right"] = flags
+    rep = check(model, c, cfg())
+    assert 0 < rep["cop_samples"] < 0.6 * (n - 1) / 30.0 / 0.002
+    assert rep["cop_outside_frac"] == pytest.approx(1.0)
 
 
 def test_config_and_judge():

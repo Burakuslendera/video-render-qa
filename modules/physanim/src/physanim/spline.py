@@ -7,10 +7,12 @@ the body frame, linear velocity of the body origin in the world frame).
 
 End conditions: ``"not-a-knot"`` (default) reproduces any cubic exactly, so a ballistic (parabolic) root
 keeps its acceleration up to the clip ends. ``"natural"`` (zero second derivative at both ends) is
-available for comparison; it forces zero acceleration at the first and last key.
+available for comparison; it forces zero acceleration at the first and last key. With 3 keys not-a-knot
+gives the parabola through them; with 2 keys the result is linear (a warning is issued).
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -28,7 +30,8 @@ def spline_second_derivatives(t, Y, end: str = "not-a-knot") -> np.ndarray:
     h = np.diff(t)
     if (h <= 0).any():
         raise ValueError("key times must increase")
-    if n < 4 and end == "not-a-knot":
+    if n == 2:
+        warnings.warn("2 keys: linear interpolation, zero acceleration", stacklevel=2)
         end = "natural"
     A = np.zeros((n, n))
     B = np.zeros((n, Y.shape[1]))
@@ -37,6 +40,10 @@ def spline_second_derivatives(t, Y, end: str = "not-a-knot") -> np.ndarray:
         B[i] = 6 * ((Y[i + 1] - Y[i]) / h[i] - (Y[i] - Y[i - 1]) / h[i - 1])
     if end == "natural":
         A[0, 0] = A[-1, -1] = 1.0
+    elif end == "not-a-knot" and n == 3:
+        # the unique parabola through 3 keys (constant second derivative), so a ballistic root stays exact
+        A[0, 0:2] = (1.0, -1.0)
+        A[-1, 1:3] = (1.0, -1.0)
     elif end == "not-a-knot":
         # third derivative continuous across the second and the second-to-last key
         A[0, 0:3] = (h[1], -(h[0] + h[1]), h[0])

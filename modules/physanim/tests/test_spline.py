@@ -25,6 +25,18 @@ def test_natural_has_zero_end_curvature():
     assert M[0, 0] == pytest.approx(0) and M[-1, 0] == pytest.approx(0)
 
 
+def test_three_keys_give_a_parabola_and_two_keys_warn():
+    tk = np.array([0.0, 0.1, 0.25])
+    y = 1.0 + 2.0 * tk - 4.905 * tk ** 2
+    tq = np.linspace(0, 0.25, 11)
+    _, dy, ddy = spline_eval(tk, y, spline_second_derivatives(tk, y), tq)
+    np.testing.assert_allclose(ddy[:, 0], -9.81, atol=1e-9)
+    np.testing.assert_allclose(dy[:, 0], 2.0 - 9.81 * tq, atol=1e-9)
+    with pytest.warns(UserWarning, match="2 keys"):
+        M = spline_second_derivatives([0.0, 1.0], np.array([0.0, 1.0]))
+    assert np.allclose(M, 0)
+
+
 def test_bad_input():
     with pytest.raises(ValueError):
         spline_second_derivatives([0, 1, 1, 2], np.zeros(4))
