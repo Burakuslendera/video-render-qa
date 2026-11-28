@@ -1,10 +1,8 @@
-import mujoco
 import numpy as np
 import pytest
 
-pytest.importorskip("mujoco")
+mujoco = pytest.importorskip("mujoco")
 
-import toy_model  # noqa: E402
 from helpers import pose_table  # noqa: E402
 from physanim.clip import ClipError  # noqa: E402
 from physanim.model import ModelError, clip_from_qpos, clip_qpos, dump_rig, layout, load_model  # noqa: E402
