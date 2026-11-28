@@ -34,10 +34,12 @@ def tree_records(root: psutil.Process) -> list[dict]:
     return out
 
 
-def run_tracked(cmd: list[str], cwd, stdout, lock=None, use_job: bool = True, poll_s: float = 0.25) -> int:
+def run_tracked(cmd: list[str], cwd, stdout, lock=None, use_job: bool = True, poll_s: float = 0.25,
+                stderr=subprocess.STDOUT) -> int:
     """Run `cmd` to completion inside a job (Windows) and keep `lock`'s tree record current.
+    `stderr` defaults to merging into `stdout`; pass None to inherit it.
     Returns the exit code. Whatever is left of the tree when the command returns is ended with the job."""
-    p, job, _mode = popen_in_job(cmd, use_job=use_job, cwd=cwd, stdout=stdout, stderr=subprocess.STDOUT)
+    p, job, _mode = popen_in_job(cmd, use_job=use_job, cwd=cwd, stdout=stdout, stderr=stderr)
     try:
         try:
             root = psutil.Process(p.pid)

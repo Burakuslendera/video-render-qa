@@ -46,7 +46,9 @@ uv run gpu-run --owner "blender preview" -- blender -b scene.blend -a --next-- f
 Takes the shared GPU lock (path from [CONFIG.md](../docs/CONFIG.md)), runs every command in order as a
 tracked process tree, and releases the lock at the end, also on Ctrl+C or SIGTERM. Options: `--owner TEXT`
 (recorded in the lock), `--wait S` (retry interval, default 30), `--max-wait S` (default 6 h),
-`--stop-on-error`, `--no-job`. Exit code: the first non-zero exit code of the commands.
+`--stop-on-error`, `--no-job`. The commands inherit stdout and stderr. Exit code: the first non-zero exit
+code of the commands; 127 if a command could not be started, 2 for a usage error, 75 if the lock was not
+acquired within `--max-wait`.
 
 ## Development
 
