@@ -6,12 +6,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 
+def json_safe(x):
+    """JSON-compatible copy: NumPy scalars and arrays become Python values, NaN and inf become null."""
+    if isinstance(x, dict):
+        return {str(k): json_safe(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [json_safe(v) for v in x]
+    if hasattr(x, "tolist"):
+        return json_safe(x.tolist())
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
+
+
 def _emit(rep: dict, out: str | None) -> None:
-    text = json.dumps(rep, indent=1, default=float)
+    text = json.dumps(json_safe(rep), indent=1, allow_nan=False)
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_text(text + "\n", encoding="utf-8", newline="\n")

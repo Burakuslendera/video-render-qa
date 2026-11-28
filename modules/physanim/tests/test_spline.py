@@ -42,6 +42,8 @@ def test_bad_input():
         spline_second_derivatives([0, 1, 1, 2], np.zeros(4))
     with pytest.raises(ValueError):
         spline_second_derivatives([0, 1, 2, 3], np.zeros(4), end="clamped")
+    with pytest.raises(ValueError):
+        spline_second_derivatives([0, 1], np.zeros(2), end="clamped")     # also before the 2-key fallback
 
 
 def test_free_root_angular_velocity():

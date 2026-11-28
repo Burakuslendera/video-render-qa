@@ -317,7 +317,7 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
                air_force_resid_bw=round(float(np.abs(W[air, :3]).max() / bw), 4) if air.any() else None,
                air_moment_resid_nm=round(float(np.abs(W[air, 3:]).max()), 3) if air.any() else None,
                cop_outside_mm_max=round(float(cop_out.max() * 1000), 1) if cop_eval.any() else None,
-               cop_outside_t=round(float(dense.ts[int(np.argmax(cop_out))]), 3) if cop_eval.any() else None,
+               cop_outside_t=round(float(dense.ts[int(np.argmax(cop_out))]), 3) if (cop_out > 0).any() else None,
                cop_outside_frac=round(float((cop_out > cfg.cop_tolerance_m).sum() / cop_eval.sum()), 4)
                if cop_eval.any() else None,
                cop_samples=int(cop_eval.sum()),

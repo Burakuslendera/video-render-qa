@@ -25,6 +25,7 @@ def test_valid_clip_has_no_problems():
     (lambda c: c.__setitem__("t", c["t"] ** 1.1), "uniformly spaced"),
     (lambda c: c.__setitem__("contact_frame", np.int64(99)), "contact_frame"),
     (lambda c: c.__setitem__("site_pos", np.array([0.1, np.nan, 0.0])), "site_pos must be all finite"),
+    (lambda c: c.__setitem__("site_pos", np.full(3, np.inf)), "site_pos must be all finite"),
     (lambda c: c.__setitem__("q_a", np.zeros(4)), "q_a has shape"),
     (lambda c: c.__setitem__("foot_contact_right", np.zeros(10)), "must be bool"),
     (lambda c: [c.pop(k) for k in ("q_a", "q_b")], "no q_<joint>"),

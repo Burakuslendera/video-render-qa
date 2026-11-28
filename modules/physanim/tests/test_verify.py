@@ -51,3 +51,12 @@ def test_site_from_metadata(model):
     c["_meta"] = {"site": "tip", "name": "probe"}
     rep = verify(model, c)
     assert rep["site"] == "tip" and rep["clip"] == "probe"
+
+
+def test_nan_site_pos_is_skipped_not_failed(model):
+    Q, _ = make(model)
+    c = clip_from_qpos(model, Q, 30.0, contact_frame=7)           # exported without a site: site_pos is NaN
+    assert np.isnan(c["site_pos"]).all()
+    rep = verify(model, c, site="tip")
+    assert rep["result"] == "PASS", rep
+    assert "site_pos_err_mm" not in rep and "not checked" in rep["site_pos_skipped"]

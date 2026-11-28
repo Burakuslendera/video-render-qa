@@ -37,3 +37,28 @@ def test_model_cli(tmp_path, capsys):
     assert json.loads((tmp_path / "v.json").read_text())["result"] == "PASS"
     assert main(["check", str(xml), str(tmp_path / "stand.npz"), "--config", str(tmp_path / "check.json")]) == 0
     assert main(["check", str(xml), str(tmp_path / "stand.npz"), "--config", str(tmp_path / "missing.json")]) == 2
+
+
+def test_json_output_has_no_nan(tmp_path, capsys):
+    pytest.importorskip("mujoco")
+    import toy_model
+    from helpers import grounded, pose_table
+
+    from physanim.model import clip_from_qpos, load_model
+    xml = tmp_path / "toy.xml"
+    xml.write_text(toy_model.xml(), encoding="utf-8")
+    m = load_model(xml)
+    Q = grounded(m, pose_table(m, 10))
+    save_clip(tmp_path / "c.npz", clip_from_qpos(m, Q, 30.0, contact_frame=3))     # site_pos NaN
+    capsys.readouterr()
+    assert main(["verify", str(xml), str(tmp_path / "c.npz"), "--site", "tip", "-o", str(tmp_path / "v.json")]) == 0
+    text = (tmp_path / "v.json").read_text()
+
+    def no_constants(name):
+        raise AssertionError(f"non-standard JSON constant {name}")
+    json.loads(text, parse_constant=no_constants)          # NaN / Infinity / -Infinity would raise here
+
+
+def test_json_safe():
+    from physanim.cli import json_safe
+    assert json_safe({"a": float("nan"), "b": [np.float64(np.inf), np.int64(3)], "c": np.array([1.0, np.nan])}) ==         {"a": None, "b": [None, 3], "c": [1.0, None]}

@@ -60,7 +60,10 @@ def verify(m: mujoco.MjModel, clip, *, site: str | None = None, keys=None, tol_m
             rep["site_world_err_mean_mm"] = round(float(err.mean()), 4)
             checks["site_world_err_max_mm"] = rep["site_world_err_max_mm"] <= tol_mm
         cf = int(np.asarray(clip["contact_frame"]))
-        if cf >= 0:
+        if cf >= 0 and np.isnan(np.asarray(clip["site_pos"], float)).all():
+            rep["site_pos_skipped"] = (f"site_pos is NaN in the clip (no site was exported), so the contact-frame "
+                                       f"position of site '{site}' is not checked")
+        elif cf >= 0:
             loc = root_local(Q[cf, 0:3], Q[cf, 3:7], fw[cf])
             e = float(np.linalg.norm(loc - np.asarray(clip["site_pos"], float))) * 1000
             rep["site_pos_err_mm"] = round(e, 4)

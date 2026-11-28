@@ -93,7 +93,7 @@ def validate(clip, *, quat_tol: float = 1e-3, time_tol: float = 1e-6) -> list[st
     if cf < -1 or cf >= n:
         problems.append(f"contact_frame {cf} is outside [-1, {n - 1}]")
     fsp = np.asarray(clip["site_pos"], float)
-    if fsp.shape == (3,) and np.isfinite(fsp).any() and not np.isfinite(fsp).all():
+    if fsp.shape == (3,) and not (np.isfinite(fsp).all() or np.isnan(fsp).all()):
         problems.append("site_pos must be all finite or all NaN (no site)")
     for k in ("foot_contact_left", "foot_contact_right"):
         if np.asarray(clip[k]).dtype != bool:
