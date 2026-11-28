@@ -123,14 +123,13 @@ serializes GPU jobs; physanim itself does not depend on it.
 Generalized from in-house scripts written for one character model. Changes while generalizing:
 
 - any MJCF model with a free root and hinges, including hinges with a `ref` (no built-in model, body or
-  site names); the contact site and
-  the feet are parameters;
+  site names); the contact site and the feet are parameters;
 - mannequin materials come from the MuJoCo geom colours; cylinders are supported; world bodies are left out;
 - `apply_clip.py` also accepts a clip `.npz`, so a clip can go MuJoCo -> Blender -> MuJoCo;
 - the checker runs `mj_inverse` with contacts **and joint limits** disabled, takes body weight from the
   root subtree only, measures floating feet by the lowest point of the foot geoms, and uses not-a-knot
   spline ends by default (natural ends made ballistic clip ends look infeasible);
-- scene-specific metrics (tool speed and head turn around the contact frame) were left out.
+- scene-specific metrics were left out.
 
 ## References and licensing notes
 

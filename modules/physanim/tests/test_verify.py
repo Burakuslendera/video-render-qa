@@ -20,14 +20,14 @@ def test_exact_clip_passes(model):
     Q, c = make(model)
     rep = verify(model, c, site="tip", keys={"qpos": Q.tolist()})
     assert rep["result"] == "PASS", rep
-    assert rep["face_world_err_max_mm"] < 1e-6 and rep["face_site_pos_err_mm"] < 1e-6
+    assert rep["site_world_err_max_mm"] < 1e-6 and rep["site_pos_err_mm"] < 1e-6
     assert rep["keys_vs_clip_qpos_max"] < 1e-12
 
 
 def test_float32_storage_passes(model):
     _, c = make(model)
     for k in list(c):
-        if k.startswith("q_") or k in ("root_pos", "root_quat", "face_world"):
+        if k.startswith("q_") or k in ("root_pos", "root_quat", "site_world"):
             c[k] = c[k].astype(np.float32).astype(float)
     c.pop("qpos")
     assert verify(model, c, site="tip")["result"] == "PASS"
@@ -35,9 +35,9 @@ def test_float32_storage_passes(model):
 
 def test_errors_are_caught(model):
     _, c = make(model)
-    c["face_world"][5] += [0, 0, 0.01]
+    c["site_world"][5] += [0, 0, 0.01]
     rep = verify(model, c, site="tip")
-    assert rep["result"] == "FAIL" and rep["face_world_err_max_mm"] == pytest.approx(10, abs=1e-6)
+    assert rep["result"] == "FAIL" and rep["site_world_err_max_mm"] == pytest.approx(10, abs=1e-6)
     _, c = make(model)
     c["q_spine"][3] = 0.9      # outside [-0.5, 0.5]
     rep = verify(model, c, site="tip")

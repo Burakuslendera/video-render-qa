@@ -16,12 +16,13 @@ key                       shape / dtype   meaning
 ``root_quat``             (N, 4) float64  root body orientation, unit quaternion, w x y z
 ``q_<joint>``             (N,) float64    one array per hinge joint, radians
 ``contact_frame``         () int64        frame of the clip's key contact, ``-1`` for none
-``face_site_pos``         (3,) float64    contact site position at ``contact_frame``, root-local; NaN if none
+``site_pos``              (3,) float64    contact site position at ``contact_frame``, root-local; NaN if no
+                                          contact frame or no site
 ``foot_contact_left``     (N,) bool       left foot is meant to be on the ground
 ``foot_contact_right``    (N,) bool       right foot is meant to be on the ground
 ========================  ==============  ====================================================
 
-Optional arrays: ``qpos`` (N, nq) in MuJoCo order, ``face_world`` (N, 3) contact site position in the
+Optional arrays: ``qpos`` (N, nq) in MuJoCo order, ``site_world`` (N, 3) contact site position in the
 clip frame, ``joint_names`` (J,) str. The contact site is a MuJoCo site chosen by the producer (for example
 a hand or tool tip); its name is stored in the metadata as ``site``. See ``docs/CLIP_FORMAT.md``.
 """
@@ -36,9 +37,9 @@ import numpy as np
 FORMAT = "physanim-clip"
 REVISION = 1
 
-REQUIRED = ("fps", "t", "root_pos", "root_quat", "contact_frame", "face_site_pos",
+REQUIRED = ("fps", "t", "root_pos", "root_quat", "contact_frame", "site_pos",
             "foot_contact_left", "foot_contact_right")
-OPTIONAL = ("qpos", "face_world", "joint_names")
+OPTIONAL = ("qpos", "site_world", "joint_names")
 JOINT_PREFIX = "q_"
 
 
@@ -70,7 +71,7 @@ def validate(clip, *, quat_tol: float = 1e-3, time_tol: float = 1e-6) -> list[st
     if fps > 0 and np.abs(np.diff(t) - 1.0 / fps).max() > time_tol:
         problems.append("t is not uniformly spaced at 1/fps")
     shapes = {"root_pos": (n, 3), "root_quat": (n, 4), "foot_contact_left": (n,), "foot_contact_right": (n,),
-              "face_site_pos": (3,)}
+              "site_pos": (3,)}
     for k, s in shapes.items():
         if np.asarray(clip[k]).shape != s:
             problems.append(f"{k} has shape {np.asarray(clip[k]).shape}, expected {s}")
@@ -91,16 +92,16 @@ def validate(clip, *, quat_tol: float = 1e-3, time_tol: float = 1e-6) -> list[st
     cf = int(np.asarray(clip["contact_frame"]))
     if cf < -1 or cf >= n:
         problems.append(f"contact_frame {cf} is outside [-1, {n - 1}]")
-    fsp = np.asarray(clip["face_site_pos"], float)
-    if fsp.shape == (3,) and cf >= 0 and not np.isfinite(fsp).all():
-        problems.append("face_site_pos must be finite when contact_frame >= 0")
+    fsp = np.asarray(clip["site_pos"], float)
+    if fsp.shape == (3,) and np.isfinite(fsp).any() and not np.isfinite(fsp).all():
+        problems.append("site_pos must be all finite or all NaN (no site)")
     for k in ("foot_contact_left", "foot_contact_right"):
         if np.asarray(clip[k]).dtype != bool:
             problems.append(f"{k} must be bool")
     if "qpos" in clip and np.asarray(clip["qpos"]).shape[:1] != (n,):
         problems.append("qpos must have one row per frame")
-    if "face_world" in clip and np.asarray(clip["face_world"]).shape != (n, 3):
-        problems.append(f"face_world must have shape {(n, 3)}")
+    if "site_world" in clip and np.asarray(clip["site_world"]).shape != (n, 3):
+        problems.append(f"site_world must have shape {(n, 3)}")
     return problems
 
 
@@ -174,13 +175,13 @@ def quat_to_mat(q) -> np.ndarray:
 
 
 def make_clip(fps: float, root_pos, root_quat, joints: dict, *, foot_contact_left=None, foot_contact_right=None,
-              contact_frame: int = -1, face_site_pos=None, **extra) -> dict:
+              contact_frame: int = -1, site_pos=None, **extra) -> dict:
     """Assemble a clip dict from plain arrays (no MuJoCo needed)."""
     root_pos = np.asarray(root_pos, float)
     n = len(root_pos)
     clip = {"fps": np.float64(fps), "t": np.arange(n) / float(fps), "root_pos": root_pos,
             "root_quat": np.asarray(root_quat, float), "contact_frame": np.int64(contact_frame),
-            "face_site_pos": np.full(3, np.nan) if face_site_pos is None else np.asarray(face_site_pos, float),
+            "site_pos": np.full(3, np.nan) if site_pos is None else np.asarray(site_pos, float),
             "foot_contact_left": np.zeros(n, bool) if foot_contact_left is None else np.asarray(foot_contact_left, bool),
             "foot_contact_right": np.zeros(n, bool) if foot_contact_right is None else np.asarray(foot_contact_right, bool)}
     for name, v in joints.items():

@@ -3,8 +3,8 @@
 For every frame the clip's root and ``q_<joint>`` values are put on the model and ``mj_kinematics`` is run.
 Compared with the clip:
 
-* ``face_world`` (if present): the contact site position per frame (as exported, e.g. by Blender);
-* ``face_site_pos`` at ``contact_frame``: the contact site in the root frame;
+* ``site_world`` (if present): the contact site position per frame (as exported, e.g. by Blender);
+* ``site_pos`` at ``contact_frame``: the contact site in the root frame;
 * ``qpos`` (if present): the stored qpos table against the named arrays;
 * joint ranges: samples outside a limited hinge's range are counted;
 * an optional key table (``{"qpos": [[...], ...]}``, the input the clip was made from).
@@ -28,7 +28,7 @@ def verify(m: mujoco.MjModel, clip, *, site: str | None = None, keys=None, tol_m
            range_tol: float = 1e-6) -> dict:
     problems = validate({k: v for k, v in clip.items() if not k.startswith("_")})
     meta = clip.get("_meta", {}) or {}
-    site = site or meta.get("site") or ("face" if any(m.site(i).name == "face" for i in range(m.nsite)) else None)
+    site = site or meta.get("site") or None          # no default: without a site only joints are checked
     lay = layout(m)
     Q, missing = clip_qpos(m, clip)
     n = len(Q)
@@ -54,17 +54,17 @@ def verify(m: mujoco.MjModel, clip, *, site: str | None = None, keys=None, tol_m
             d.qpos[:] = Q[i]
             mujoco.mj_kinematics(m, d)
             fw[i] = d.site_xpos[sid]
-        if "face_world" in clip:
-            err = np.linalg.norm(fw - np.asarray(clip["face_world"], float), axis=1) * 1000
-            rep["face_world_err_max_mm"] = round(float(err.max()), 4)
-            rep["face_world_err_mean_mm"] = round(float(err.mean()), 4)
-            checks["face_world_err_max_mm"] = rep["face_world_err_max_mm"] <= tol_mm
+        if "site_world" in clip:
+            err = np.linalg.norm(fw - np.asarray(clip["site_world"], float), axis=1) * 1000
+            rep["site_world_err_max_mm"] = round(float(err.max()), 4)
+            rep["site_world_err_mean_mm"] = round(float(err.mean()), 4)
+            checks["site_world_err_max_mm"] = rep["site_world_err_max_mm"] <= tol_mm
         cf = int(np.asarray(clip["contact_frame"]))
         if cf >= 0:
             loc = root_local(Q[cf, 0:3], Q[cf, 3:7], fw[cf])
-            e = float(np.linalg.norm(loc - np.asarray(clip["face_site_pos"], float))) * 1000
-            rep["face_site_pos_err_mm"] = round(e, 4)
-            checks["face_site_pos_err_mm"] = e <= tol_mm
+            e = float(np.linalg.norm(loc - np.asarray(clip["site_pos"], float))) * 1000
+            rep["site_pos_err_mm"] = round(e, 4)
+            checks["site_pos_err_mm"] = e <= tol_mm
     if "qpos" in clip:
         Z = np.array(clip["qpos"], float)
         if Z.shape == Q.shape:
