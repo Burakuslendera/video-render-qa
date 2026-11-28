@@ -5,8 +5,10 @@ contacts and joint limits disabled. The generalised force on the free root joint
 wrench the motion needs; on a character that may only touch the floor with its feet this wrench must come
 from the floor. The metrics compare it with what a floor can do:
 
-* ``torque_ratio``: peak |joint torque| / actuator limit per actuated hinge (``torque_skip`` excludes joints
-  whose torque is not meaningful here, e.g. leg joints, since the ground wrench is assigned to the root);
+* ``torque_ratio``: peak required joint torque / actuator bound in the same direction per actuated hinge
+  (``torque_skip`` excludes joints whose torque is not meaningful here, e.g. leg joints, since the ground
+  wrench is assigned to the root); ``torque_impossible``: hinges that need torque in a direction their
+  actuators cannot push at all (e.g. a one-way motor);
 * ``stance_fz_min_bw`` / ``stance_fz_max_bw``: vertical root force over stance samples, in body weights
   (must be >= 0: the floor cannot pull);
 * ``air_force_resid_bw`` / ``air_moment_resid_nm``: root force and moment in flight (no foot flagged);
@@ -36,11 +38,12 @@ from .model import clip_qpos, layout
 from .spline import resample_free_root
 
 # metric -> "max" (value must be <= limit) or "min" (value must be >= limit)
-LIMIT_KINDS = {"torque_ratio_max": "max", "stance_fz_min_bw": "min", "stance_fz_max_bw": "max",
+LIMIT_KINDS = {"torque_ratio_max": "max", "torque_impossible_count": "max", "stance_fz_min_bw": "min", "stance_fz_max_bw": "max",
                "air_force_resid_bw": "max", "air_moment_resid_nm": "max", "cop_outside_mm_max": "max",
                "cop_outside_frac": "max", "flag_floating_count": "max", "penetration_mm_max": "max"}
 # only the physically definite limits are on by default; residual and CoP limits depend on the model
-DEFAULT_LIMITS = {"torque_ratio_max": 1.0, "stance_fz_min_bw": 0.0, "flag_floating_count": 0}
+DEFAULT_LIMITS = {"torque_ratio_max": 1.0, "torque_impossible_count": 0, "stance_fz_min_bw": 0.0,
+                  "flag_floating_count": 0}
 
 
 @dataclass
@@ -108,25 +111,34 @@ def _windows(ts, mask):
     return out
 
 
-def _actuator_torque_limit(m, i):
-    """Largest |joint torque| actuator i can apply (gear x actuator force), or None if it is not bounded
-    in N m. ``forcerange`` bounds the actuator force; for a pure motor (fixed gain, no bias) the force is
-    gain x ctrl, so ``ctrlrange`` bounds it too. Servo-like actuators (bias terms, e.g. position or
-    velocity) have ctrlrange in joint units, not force, so without forcerange they count as unlimited."""
-    gear = abs(float(m.actuator_gear[i, 0]))
-    if m.actuator_forcelimited[i]:
-        return float(np.abs(m.actuator_forcerange[i]).max()) * gear
-    motor = (m.actuator_gaintype[i] == mujoco.mjtGain.mjGAIN_FIXED
+def _actuator_torque_range(m, i):
+    """Joint torque interval (lo, hi) actuator i can apply (gear x actuator force), or None if it is not
+    bounded in N m. ``forcerange`` clamps the actuator force for every actuator type. For a pure motor (no
+    activation dynamics, fixed gain, no bias) the force is gain x ctrl, so ``ctrlrange`` bounds it as well
+    (both bounds are intersected). Servo-like actuators (bias terms: position, velocity) and actuators with
+    activation dynamics have no force bound from ctrlrange, so without forcerange they count as unlimited."""
+    force = None
+    motor = (m.actuator_dyntype[i] == mujoco.mjtDyn.mjDYN_NONE
+             and m.actuator_gaintype[i] == mujoco.mjtGain.mjGAIN_FIXED
              and m.actuator_biastype[i] == mujoco.mjtBias.mjBIAS_NONE)
     if motor and m.actuator_ctrllimited[i]:
-        return float(np.abs(m.actuator_ctrlrange[i]).max()) * abs(float(m.actuator_gainprm[i, 0])) * gear
-    return None
+        g = float(m.actuator_gainprm[i, 0])
+        c0, c1 = (float(x) for x in m.actuator_ctrlrange[i])
+        force = (min(g * c0, g * c1), max(g * c0, g * c1))
+    if m.actuator_forcelimited[i]:
+        f0, f1 = (float(x) for x in m.actuator_forcerange[i])
+        force = (f0, f1) if force is None else (max(force[0], f0), min(force[1], f1))
+    if force is None:
+        return None
+    gear = float(m.actuator_gear[i, 0])
+    lo, hi = gear * force[0], gear * force[1]
+    return (min(lo, hi), max(lo, hi))
 
 
 def _actuator_limits(m):
-    """joint name -> torque limit of the actuators driving it: the sum over its actuators (None if any of
-    them is unbounded), capped by the joint's own ``actuatorfrcrange`` when that is set."""
-    lim: dict[str, float | None] = {}
+    """joint name -> (lo, hi) joint torque interval of the actuators driving it: the sum over its actuators
+    (None if any of them is unbounded), intersected with the joint's own ``actuatorfrcrange`` when set."""
+    lim: dict[str, tuple[float, float] | None] = {}
     for i in range(m.nu):
         if m.actuator_trntype[i] != mujoco.mjtTrn.mjTRN_JOINT:
             continue
@@ -134,17 +146,32 @@ def _actuator_limits(m):
         if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE:
             continue
         name = m.joint(j).name
-        v = _actuator_torque_limit(m, i)
-        if v is None or (name in lim and lim[name] is None):
+        r = _actuator_torque_range(m, i)
+        if r is None or (name in lim and lim[name] is None):
             lim[name] = None
         else:
-            lim[name] = lim.get(name, 0.0) + v
+            prev = lim.get(name, (0.0, 0.0))
+            lim[name] = (prev[0] + r[0], prev[1] + r[1])
     for name in lim:
         j = m.joint(name).id
         if m.jnt_actfrclimited[j]:
-            cap = float(np.abs(m.jnt_actfrcrange[j]).max())
-            lim[name] = cap if lim[name] is None else min(lim[name], cap)
+            c0, c1 = (float(x) for x in m.jnt_actfrcrange[j])
+            lim[name] = (c0, c1) if lim[name] is None else (max(lim[name][0], c0), min(lim[name][1], c1))
     return lim
+
+
+TORQUE_EPS = 1e-6     # N m; smaller required torques count as zero
+
+
+def torque_ratio(tau, lo: float, hi: float):
+    """Per-sample ratio of the required torque to the bound in its direction (tau >= 0: hi, tau < 0: lo).
+    Samples that need torque in a direction the actuators cannot push at all get NaN."""
+    tau = np.asarray(tau, float)
+    r = np.zeros_like(tau)
+    pos, neg = tau > TORQUE_EPS, tau < -TORQUE_EPS
+    r[pos] = tau[pos] / hi if hi > 0 else np.nan
+    r[neg] = tau[neg] / lo if lo < 0 else np.nan
+    return r
 
 
 def _foot_geoms(m, foot: Foot) -> list[int]:
@@ -209,15 +236,23 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
     finally:
         m.opt.disableflags = saved_flags
     bw = float(m.body_subtreemass[lay.root_body]) * float(np.linalg.norm(m.opt.gravity))   # the character only
-    torque, unlimited = {}, []
+    torque, unlimited, impossible, bounds = {}, [], {}, {}
     for i, j in enumerate(act):
         if any(s in j for s in cfg.torque_skip):
             continue
-        if lims[j] is None or lims[j] == 0:
+        if lims[j] is None:
             unlimited.append(j)
             continue
-        kk = int(np.argmax(np.abs(T[:, i])))
-        torque[j] = [round(float(abs(T[kk, i]) / lims[j]), 3), round(float(dense.ts[kk]), 3)]
+        lo, hi = lims[j]
+        bounds[j] = [round(lo, 6), round(hi, 6)]
+        r = torque_ratio(T[:, i], lo, hi)
+        bad = np.isnan(r)
+        if bad.any():                     # torque needed in a direction the actuators cannot give
+            kb = int(np.flatnonzero(bad)[np.argmax(np.abs(T[bad, i]))])
+            impossible[j] = [round(float(T[kb, i]), 3), round(float(dense.ts[kb]), 3)]
+        rr = np.where(bad, 0.0, r)
+        kk = int(np.argmax(rr))
+        torque[j] = [round(float(rr[kk]), 3), round(float(dense.ts[kk]), 3)]
     torque = dict(sorted(torque.items(), key=lambda kv: -kv[1][0]))
     air = ~(contact[:, 0] | contact[:, 1])
     st = ~air
@@ -273,7 +308,8 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
                fps=float(np.asarray(clip["fps"])), rate_hz=round(1.0 / dt, 6), spline_end=cfg.spline_end,
                missing_joints=missing, body_weight_n=round(bw, 3),
                torque_ratio=torque, torque_ratio_max=max((v[0] for v in torque.values()), default=None),
-               torque_unlimited=unlimited,
+               torque_unlimited=unlimited, torque_limits=bounds,
+               torque_impossible=impossible, torque_impossible_count=len(impossible) if bounds else None,
                stance_fz_min_bw=round(float(fz[st].min()), 3) if st.any() else None,
                stance_fz_min_t=round(float(dense.ts[st][np.argmin(fz[st])]), 3) if st.any() else None,
                stance_fz_max_bw=round(float(fz[st].max()), 3) if st.any() else None,
