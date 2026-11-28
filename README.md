@@ -36,6 +36,34 @@ cd python && uv sync                  # measurement tools (Python 3.13)
 
 Measurement tools: [python/README.md](python/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md).
 
+## leak-guard
+
+`tools/leak-guard/leak-guard.mjs` keeps private material out of the repository and its history. Enable the
+hooks once per clone (`git config core.hooksPath .githooks`):
+
+- `pre-commit` / `commit-msg`: staged files and the commit message.
+- `pre-push`: every commit about to be pushed (for a new branch: every commit not yet on a remote ref).
+  Blocks when the author or committer e-mail is not a noreply address, when the message or the added diff
+  lines break the text rules, or when the commit SHA is on the purged list.
+
+```sh
+node tools/leak-guard/leak-guard.mjs audit            # all local branches and tags
+node tools/leak-guard/leak-guard.mjs audit --remote   # plus: purged SHAs must return 404 on GitHub (needs gh)
+```
+
+`audit` applies the same per-commit checks to every commit reachable from any local branch or tag, and
+reports purged SHAs that are still reachable locally. Refs under `backup/` are not scanned and are listed
+separately as local-only. With `--remote`, each purged SHA of this repo is requested through the GitHub API
+and must not be served (404; an unknown abbreviated SHA gets a 422 "No commit found", also accepted). Output names the commit, file, line and rule, never the matched text.
+
+Private inputs live outside the repository:
+
+- `$LEAK_GUARD_PATTERNS` or `~/.config/leak-guard/patterns.txt`: one case-insensitive regex per line.
+- `$LEAK_GUARD_PURGED` or `~/.config/leak-guard/purged-shas.txt`: purged (rewritten-away) commits, one per
+  line, as `owner/name<TAB>sha`, or a bare `sha` for any repo; abbreviated SHAs work, `#` starts a comment.
+
+Tests: `npm test` (or `node --test tools/leak-guard/`).
+
 ## Prior art
 
 Ideas (not code) are taken from:

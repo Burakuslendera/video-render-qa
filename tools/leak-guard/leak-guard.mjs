@@ -7,14 +7,31 @@
 //   3. Added lines: e-mail addresses, absolute user/drive paths, repo config patterns,
 //      optional non-ASCII-language guard, and the maintainer's PRIVATE patterns.
 // Checks (commit-msg):  the commit message against the same text rules.
+// Checks (pre-push):    for every commit being pushed (new branches: commits not on any remote ref):
+//   author/committer e-mail is noreply, the message and the added diff lines pass the text rules,
+//   and the commit is not in the purged list.
+// Audit:                the same per-commit checks over every commit reachable from all local
+//   branches and tags (refs matching backup/* are reported separately as local-only), plus purged
+//   SHAs that are still reachable locally; with --remote, each purged SHA of this repo must
+//   return 404 on GitHub (checked with `gh api`).
 //
 // Private patterns never live in a repository. They are read from
 //   $LEAK_GUARD_PATTERNS  or  ~/.config/leak-guard/patterns.txt
 // one case-insensitive regular expression per line ('#' starts a comment).
 //
+// The purged list is read from
+//   $LEAK_GUARD_PURGED  or  ~/.config/leak-guard/purged-shas.txt
+// Lines are "<owner/name><TAB><sha>", or a bare "<sha>" meaning any repo; '#' starts a comment.
+// GitHub answers an unknown abbreviated SHA with 422 "No commit found"; that counts as not served as well.
+// $LEAK_GUARD_GH overrides the gh executable (a .js/.mjs file is run with node; used by the tests).
+//
+// Matched text is never printed: problems name the commit, file, line and rule only.
+//
 // Usage:
 //   node leak-guard.mjs pre-commit
 //   node leak-guard.mjs commit-msg <message-file>
+//   node leak-guard.mjs pre-push [<remote-name> <remote-url>]   (ref list on stdin, as git sends it)
+//   node leak-guard.mjs audit [--remote]
 //   node leak-guard.mjs scan <file...>      (manual check, e.g. on existing files)
 
 import { execFileSync } from "node:child_process";
@@ -49,7 +66,7 @@ function loadPrivatePatterns() {
   const p = process.env.LEAK_GUARD_PATTERNS || join(homedir(), ".config", "leak-guard", "patterns.txt");
   if (!existsSync(p)) {
     console.error(`leak-guard: private pattern file not found (${p}).`);
-    console.error("leak-guard: refusing to commit without it. Create it, or set LEAK_GUARD_PATTERNS.");
+    console.error("leak-guard: refusing to continue without it. Create it, or set LEAK_GUARD_PATTERNS.");
     process.exit(1);
   }
   return readFileSync(p, "utf8")
@@ -95,6 +112,24 @@ function allowed(path) {
   return config.allowPaths.some((p) => path.startsWith(p));
 }
 
+// Added lines of a unified diff, grouped by file: Map<file, [{n, text}]>.
+function addedLines(diff) {
+  let file = "?";
+  let n = 0;
+  const byFile = new Map();
+  for (const raw of diff.split("\n")) {
+    if (raw.startsWith("+++ ")) { file = raw.replace(/^\+\+\+ (b\/)?/, ""); continue; }
+    const h = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
+    if (h) { n = Number(h[1]); continue; }
+    if (raw.startsWith("+") && !raw.startsWith("+++")) {
+      if (!byFile.has(file)) byFile.set(file, []);
+      byFile.get(file).push({ n, text: raw.slice(1) });
+      n++;
+    }
+  }
+  return byFile;
+}
+
 function preCommit() {
   const problems = [];
   for (const v of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
@@ -118,21 +153,7 @@ function preCommit() {
   }
 
   const diff = git("diff", "--cached", "-U0", "--no-color", "--diff-filter=ACMR", "--", ".", ":(exclude)leak-guard.config.json");
-  let file = "?";
-  let n = 0;
-  const lines = [];
-  for (const raw of diff.split("\n")) {
-    if (raw.startsWith("+++ ")) { file = raw.replace(/^\+\+\+ (b\/)?/, ""); continue; }
-    const h = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
-    if (h) { n = Number(h[1]); continue; }
-    if (raw.startsWith("+") && !raw.startsWith("+++")) { lines.push({ file, n, text: raw.slice(1) }); n++; }
-  }
-  const byFile = new Map();
-  for (const l of lines) {
-    if (!byFile.has(l.file)) byFile.set(l.file, []);
-    byFile.get(l.file).push(l);
-  }
-  for (const [f, ls] of byFile) problems.push(...checkText(f, ls));
+  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(f, ls));
   return problems;
 }
 
@@ -153,17 +174,162 @@ function scan(files) {
   return problems;
 }
 
+// ---- history checks (pre-push, audit) ----
+
+const ZERO = /^0+$/;
+const LOCAL_ONLY = /^refs\/(heads|tags)\/backup\//;
+const short = (sha) => sha.slice(0, 10);
+
+function gitOk(...args) {
+  try { git(...args); return true; } catch { return false; }
+}
+
+function revList(args) {
+  return git("rev-list", ...args).split("\n").map((l) => l.trim()).filter(Boolean);
+}
+
+function parseOwnerRepo(url) {
+  const m = String(url || "").trim().match(/github\.com[:/]+([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i);
+  return m ? { owner: m[1], repo: m[2] } : null;
+}
+
+// owner/repo from a remote URL (if it is a GitHub one), else from the origin remote.
+function originRepo(urlHint) {
+  if (parseOwnerRepo(urlHint)) return parseOwnerRepo(urlHint);
+  try { return parseOwnerRepo(git("remote", "get-url", "origin")); } catch { return null; }
+}
+
+// Purged list: [{repo: "owner/name" (lower-case) | null for any repo, sha}]. A missing file means no list.
+function loadPurged() {
+  const p = process.env.LEAK_GUARD_PURGED || join(homedir(), ".config", "leak-guard", "purged-shas.txt");
+  if (!existsSync(p)) {
+    console.error("leak-guard: purged-SHA list not found; the purged-SHA checks are skipped.");
+    return [];
+  }
+  const out = [];
+  for (const raw of readFileSync(p, "utf8").split(/\r?\n/)) {
+    const line = raw.replace(/(^|\s)#.*$/, "").trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    const sha = parts[parts.length - 1].toLowerCase();
+    if (!/^[0-9a-f]{7,40}$/.test(sha)) continue;
+    out.push({ repo: parts.length > 1 ? parts[0].toLowerCase() : null, sha });
+  }
+  return out;
+}
+
+function purgedFor(purged, slug) {
+  const mine = slug ? `${slug.owner}/${slug.repo}`.toLowerCase() : null;
+  return purged.filter((e) => e.repo === null || e.repo === mine);
+}
+
+// Purged entries may be abbreviated; a commit matches when its SHA starts with the entry.
+const purgedHit = (entries, sha) => entries.some((e) => sha.toLowerCase().startsWith(e.sha));
+
+// Checks one commit against every rule; never echoes matched text.
+function checkCommit(sha, entries) {
+  const id = short(sha);
+  const problems = [];
+  const idents = git("show", "-s", "--format=%ae%n%ce", sha).split("\n");
+  [["author", idents[0]], ["committer", idents[1]]].forEach(([who, mail]) => {
+    if (!NOREPLY.test((mail || "").trim())) problems.push(`${id}: ${who} e-mail is not a GitHub noreply address`);
+  });
+  const msg = git("show", "-s", "--format=%B", sha).split(/\r?\n/).map((text, i) => ({ n: i + 1, text }));
+  problems.push(...checkText(`${id} message`, msg));
+  const diff = git("show", "--format=", "-m", "--first-parent", "-U0", "--no-color", "--diff-filter=ACMR",
+    sha, "--", ".", ":(exclude)leak-guard.config.json");
+  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(`${id} ${f}`, ls));
+  if (purgedHit(entries, sha)) problems.push(`${id}: commit is in the purged list`);
+  return problems;
+}
+
+function prePush(args) {
+  const input = readFileSync(0, "utf8");
+  const entries = purgedFor(loadPurged(), originRepo(args[1]));
+  const seen = new Set();
+  const problems = [];
+  for (const line of input.split(/\r?\n/)) {
+    const [, localSha, , remoteSha] = line.trim().split(/\s+/);
+    if (!localSha || ZERO.test(localSha)) continue; // deleting a ref
+    const known = remoteSha && !ZERO.test(remoteSha) && gitOk("cat-file", "-e", `${remoteSha}^{commit}`);
+    // new branch (or unknown remote sha): commits not already on any remote ref
+    const range = known ? [`${remoteSha}..${localSha}`] : [localSha, "--not", "--remotes"];
+    for (const sha of revList(range)) {
+      if (seen.has(sha)) continue;
+      seen.add(sha);
+      problems.push(...checkCommit(sha, entries));
+    }
+  }
+  return problems;
+}
+
+function runGh(args) {
+  const gh = process.env.LEAK_GUARD_GH || "gh";
+  const [cmd, argv] = /\.m?js$/.test(gh) ? [process.execPath, [gh, ...args]] : [gh, args];
+  try {
+    return { ok: true, text: execFileSync(cmd, argv, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) };
+  } catch (e) {
+    return { ok: false, text: `${e.stderr || ""}${e.stdout || ""}${e.code === "ENOENT" ? "gh not found" : ""}` };
+  }
+}
+
+function audit(args) {
+  const remote = args.includes("--remote");
+  const slug = originRepo();
+  const entries = purgedFor(loadPurged(), slug);
+  const refs = git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags")
+    .split("\n").map((r) => r.trim()).filter(Boolean);
+  const normal = refs.filter((r) => !LOCAL_ONLY.test(r));
+  const localOnly = refs.filter((r) => LOCAL_ONLY.test(r));
+  const problems = [];
+
+  const commits = normal.length ? revList(normal) : [];
+  for (const sha of commits) problems.push(...checkCommit(sha, entries));
+  for (const sha of commits) {
+    if (purgedHit(entries, sha)) problems.push(`${short(sha)}: purged commit is still reachable locally`);
+  }
+  console.log(`leak-guard audit: ${commits.length} commit(s) on ${normal.length} ref(s) checked.`);
+
+  if (localOnly.length) {
+    const onlyThere = revList(localOnly).filter((c) => !commits.includes(c));
+    const purgedThere = onlyThere.filter((c) => purgedHit(entries, c));
+    console.log(`leak-guard audit: local-only refs, not scanned and never to be pushed: ${localOnly.map((r) => r.replace(/^refs\//, "")).join(", ")}`);
+    console.log(`leak-guard audit: ${onlyThere.length} commit(s) are reachable only from them, ${purgedThere.length} of those purged.`);
+  }
+
+  if (remote) {
+    if (!slug) problems.push("remote check: could not derive owner/repo from the origin URL");
+    else {
+      const targets = [...new Set(entries.map((e) => e.sha))];
+      for (const sha of targets) {
+        const r = runGh(["api", `repos/${slug.owner}/${slug.repo}/commits/${sha}`]);
+        if (r.ok) problems.push(`${short(sha)}: purged commit is still reachable on GitHub`);
+        else if (/\b404\b|Not Found|No commit found/i.test(r.text)) console.log(`leak-guard audit: ${short(sha)} is not served by GitHub (404/422, ok).`);
+        else problems.push(`${short(sha)}: could not verify on GitHub (gh failed with something other than 404)`);
+      }
+      console.log(`leak-guard audit: ${targets.length} purged SHA(s) checked on GitHub.`);
+    }
+  }
+  return problems;
+}
+
 const [mode, ...rest] = process.argv.slice(2);
 privateRules = loadPrivatePatterns();
 let problems;
 if (mode === "pre-commit") problems = preCommit();
 else if (mode === "commit-msg") problems = commitMsg(rest[0]);
 else if (mode === "scan") problems = scan(rest);
-else { console.error("usage: leak-guard.mjs pre-commit | commit-msg <file> | scan <file...>"); process.exit(2); }
+else if (mode === "pre-push") problems = prePush(rest);
+else if (mode === "audit") problems = audit(rest);
+else { console.error("usage: leak-guard.mjs pre-commit | commit-msg <file> | pre-push | audit [--remote] | scan <file...>"); process.exit(2); }
 
 if (problems.length) {
-  console.error("leak-guard: commit blocked.");
+  console.error(mode === "audit" ? "leak-guard: audit found problems."
+    : mode === "pre-push" ? "leak-guard: push blocked." : "leak-guard: commit blocked.");
   for (const p of problems) console.error("  - " + p);
-  console.error("Move private material to the maintainer's notes, or adjust leak-guard.config.json (allowPaths) for legitimate files.");
+  if (mode !== "audit") {
+    console.error("Move private material to the maintainer's notes, or adjust leak-guard.config.json (allowPaths) for legitimate files.");
+  }
   process.exit(1);
 }
+if (mode === "audit") console.log("leak-guard audit: no problems found.");

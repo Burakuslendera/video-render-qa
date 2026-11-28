@@ -13,7 +13,7 @@ This repository is written as if it were public, even while it is private.
 
 ## leak-guard
 
-`tools/leak-guard/leak-guard.mjs` runs as `pre-commit` and `commit-msg` hooks:
+`tools/leak-guard/leak-guard.mjs` runs as `pre-commit`, `commit-msg` and `pre-push` hooks (and as an `audit` over the whole history, see the README):
 
 ```sh
 git config core.hooksPath .githooks
