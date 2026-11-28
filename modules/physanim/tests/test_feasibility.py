@@ -24,7 +24,7 @@ def test_standing_still_is_feasible(model):
     assert rep["stance_fz_min_bw"] == pytest.approx(1.0, abs=1e-3)
     assert rep["stance_fz_max_bw"] == pytest.approx(1.0, abs=1e-3)
     assert rep["air_time_s"] == 0 and rep["air_force_resid_bw"] is None
-    assert rep["cop_outside_mm_max"] == 0
+    assert rep["cop_outside_mm_max"] == 0 and rep["cop_outside_t"] is None
     assert rep["flag_floating"] == [] and rep["penetration_mm"] == {}
     assert set(rep["torque_ratio"]) == {"spine", "shoulder"}
     # the arm is held horizontally: 2 kg at 0.2 m against a 100 N m motor

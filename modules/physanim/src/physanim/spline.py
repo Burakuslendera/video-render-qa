@@ -30,6 +30,8 @@ def spline_second_derivatives(t, Y, end: str = "not-a-knot") -> np.ndarray:
     h = np.diff(t)
     if (h <= 0).any():
         raise ValueError("key times must increase")
+    if end not in ("natural", "not-a-knot"):
+        raise ValueError(f"unknown end condition '{end}'")
     if n == 2:
         warnings.warn("2 keys: linear interpolation, zero acceleration", stacklevel=2)
         end = "natural"
