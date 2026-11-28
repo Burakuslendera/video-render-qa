@@ -107,8 +107,24 @@ def _windows(ts, mask):
     return out
 
 
+def _actuator_torque_limit(m, i):
+    """Largest |joint torque| actuator i can apply (gear x actuator force), or None if it is not bounded
+    in N m. ``forcerange`` bounds the actuator force; for a pure motor (fixed gain, no bias) the force is
+    gain x ctrl, so ``ctrlrange`` bounds it too. Servo-like actuators (bias terms, e.g. position or
+    velocity) have ctrlrange in joint units, not force, so without forcerange they count as unlimited."""
+    gear = abs(float(m.actuator_gear[i, 0]))
+    if m.actuator_forcelimited[i]:
+        return float(np.abs(m.actuator_forcerange[i]).max()) * gear
+    motor = (m.actuator_gaintype[i] == mujoco.mjtGain.mjGAIN_FIXED
+             and m.actuator_biastype[i] == mujoco.mjtBias.mjBIAS_NONE)
+    if motor and m.actuator_ctrllimited[i]:
+        return float(np.abs(m.actuator_ctrlrange[i]).max()) * abs(float(m.actuator_gainprm[i, 0])) * gear
+    return None
+
+
 def _actuator_limits(m):
-    """joint name -> summed torque limit of the actuators driving it (None if unlimited)."""
+    """joint name -> torque limit of the actuators driving it: the sum over its actuators (None if any of
+    them is unbounded), capped by the joint's own ``actuatorfrcrange`` when that is set."""
     lim: dict[str, float | None] = {}
     for i in range(m.nu):
         if m.actuator_trntype[i] != mujoco.mjtTrn.mjTRN_JOINT:
@@ -117,16 +133,16 @@ def _actuator_limits(m):
         if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_HINGE:
             continue
         name = m.joint(j).name
-        if m.actuator_forcelimited[i]:
-            v = float(np.abs(m.actuator_forcerange[i]).max())
-        elif m.actuator_ctrllimited[i]:
-            v = float(np.abs(m.actuator_ctrlrange[i]).max() * abs(m.actuator_gear[i, 0]))
-        else:
-            v = None
-        if name in lim and (lim[name] is None or v is None):
+        v = _actuator_torque_limit(m, i)
+        if v is None or (name in lim and lim[name] is None):
             lim[name] = None
         else:
-            lim[name] = lim.get(name, 0.0) + v if v is not None else None
+            lim[name] = lim.get(name, 0.0) + v
+    for name in lim:
+        j = m.joint(name).id
+        if m.jnt_actfrclimited[j]:
+            cap = float(np.abs(m.jnt_actfrcrange[j]).max())
+            lim[name] = cap if lim[name] is None else min(lim[name], cap)
     return lim
 
 
