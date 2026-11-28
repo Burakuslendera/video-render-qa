@@ -72,8 +72,10 @@ report = check(m, clip, CheckConfig.from_dict({"feet": {"left": {"body": "foot_l
 
 `build_rig.py` makes a Blender pose map 1:1 to MuJoCo joint angles: bone `root` carries the free joint
 (location = `root_pos`, quaternion = `root_quat`), one bone per hinge sits at the joint anchor with its
-local X axis on the hinge axis (only X rotation is free, a Limit Rotation constraint holds the MuJoCo
-range), several hinges in one body become a bone chain in MuJoCo order, geoms become a mannequin parented
+local X axis on the hinge axis. The rig is built at the model's `qpos0`, so a hinge bone's angle is
+`q - qpos0` (only X rotation is free) and its Limit Rotation constraint holds `range - qpos0`;
+`apply_clip.py` subtracts and `export_clip.py` adds the rest value back. Several hinges in one body become
+a bone chain in MuJoCo order, geoms become a mannequin parented
 to their body's last bone, and every site becomes an empty `<site>_site`. Details in the script docstring.
 
 ## Layout
