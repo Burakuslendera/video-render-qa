@@ -8,3 +8,5 @@ renders/
 *.png
 !docs/**/*.png
 .leak-guard.local
+.pytest_cache/
+*.writing
