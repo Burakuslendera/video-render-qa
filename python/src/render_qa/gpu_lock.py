@@ -1,0 +1,370 @@
+"""GPU lock: one GPU job at a time across agents and checkouts.
+
+The lock is a directory created atomically with mkdir. It holds `owner.json`:
+  token        random id of this acquisition; only the holder of the token may update or release it
+  pid, create_time, name   the lock-holding process
+  tree         processes doing the GPU work (e.g. the render started by resource-sampler), kept up to date
+               by the holder; [{pid, create_time, name}]
+
+A lock is *stale* only when the holder AND every recorded tree process are gone. Every change of the owner
+file and of the lock directory (writing the owner, updating the tree, breaking a stale lock, releasing)
+happens under a short mutex and re-checks the token under it, so two waiters cannot both take over a stale
+lock and a slow holder can never delete a lock that someone else owns now. The mutex is an OS file lock on
+`<lock>.mutex` (msvcrt on Windows, flock on POSIX): the OS drops it when its holder dies, so a killed
+process can never leave it behind. The mutex file itself is never deleted.
+
+A missing owner file (lock just created) counts as held for STALE_NO_OWNER_S; an owner file that exists but
+cannot be read (e.g. briefly locked by a scanner) always counts as held.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import shutil
+import signal
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import config
+
+OWNER_FILE = "owner.json"
+STALE_NO_OWNER_S = 60.0
+UNREADABLE = object()  # sentinel: owner file exists but could not be read
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def gpu_lock_dir() -> Path:
+    return config.gpu_lock_dir()
+
+
+def process_record(pid: int | None = None) -> dict:
+    """Identity of a process for the owner file: pid, start time and name."""
+    import psutil
+    p = psutil.Process(pid) if pid is not None else psutil.Process()
+    rec = {"pid": p.pid}
+    try:
+        rec["create_time"] = p.create_time()
+    except psutil.Error:
+        pass
+    try:
+        rec["name"] = p.name()
+    except psutil.Error:
+        pass
+    return rec
+
+
+def read_lock_owner(lock: Path | None = None):
+    """None if the lock is free, {} if it has no owner file yet, UNREADABLE if the file cannot be read,
+    else the owner record."""
+    lock = Path(lock or gpu_lock_dir())
+    if not lock.exists():
+        return None
+    f = lock / OWNER_FILE
+    if not f.exists():
+        return None if not lock.exists() else {}
+    for _ in range(3):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else UNREADABLE
+        except FileNotFoundError:
+            return {} if lock.exists() else None
+        except (OSError, ValueError):
+            time.sleep(0.02)
+    return UNREADABLE
+
+
+def _record_alive(rec: dict) -> bool:
+    import psutil
+    try:
+        pid = int(rec["pid"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    try:
+        p = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+    try:
+        ct = p.create_time()
+        if rec.get("create_time") is not None and abs(ct - float(rec["create_time"])) > 1.0:
+            return False  # the pid now belongs to another process
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        # start time hidden (other user / system process): fall back to the process name
+        try:
+            name = p.name()
+            if rec.get("name") and name.lower() != str(rec["name"]).lower():
+                return False
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.AccessDenied:
+            pass
+    try:
+        return p.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+
+
+def alive_holders(owner: dict) -> list[str]:
+    """Descriptions of the owner process and recorded tree processes that are still running."""
+    out = []
+    if "pid" in owner and _record_alive(owner):
+        out.append(f"holder pid {owner['pid']}")
+    for rec in owner.get("tree") or []:
+        if isinstance(rec, dict) and _record_alive(rec):
+            out.append(f"{rec.get('name', 'process')} pid {rec.get('pid')}")
+    return out
+
+
+def lock_is_stale(lock: Path | None = None) -> tuple[bool, str]:
+    lock = Path(lock or gpu_lock_dir())
+    owner = read_lock_owner(lock)
+    if owner is None:
+        return False, "free"
+    if owner is UNREADABLE:
+        return False, "owner file unreadable; treated as held"
+    if "pid" not in owner:
+        try:
+            age = time.time() - lock.stat().st_mtime
+        except OSError:
+            return False, "free"
+        if age > STALE_NO_OWNER_S:
+            return True, f"no owner file for {age:.0f} s"
+        return False, "no owner file yet"
+    alive = alive_holders(owner)
+    if alive:
+        return False, "held: " + ", ".join(alive)
+    return True, f"holder pid {owner.get('pid')} and its recorded processes are gone"
+
+
+@contextmanager
+def _mutex(lock: Path, timeout_s: float = 10.0):
+    """Short critical section for writing, breaking, updating and releasing the lock (OS file lock)."""
+    m = lock.with_name(lock.name + ".mutex")
+    m.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(m, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        start = time.time()
+        while not _try_lock_fd(fd):
+            if time.time() - start > timeout_s:
+                raise TimeoutError(f"lock mutex busy: {m}")
+            time.sleep(0.005)
+        try:
+            yield
+        finally:
+            _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock_fd(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _unlock_fd(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock_fd(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # per open file: also excludes other threads
+            return True
+        except OSError:
+            return False
+
+    def _unlock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _remove_lock_dir(lock: Path) -> None:
+    grave = lock.with_name(f"{lock.name}.gone-{uuid.uuid4().hex[:8]}")
+    for i in range(40):
+        try:
+            os.rename(lock, grave)  # the lock disappears atomically
+            break
+        except PermissionError:
+            # Windows: a waiter is reading owner.json right now, which blocks renaming the directory
+            if i == 39:
+                raise
+            time.sleep(0.005 * (i + 1))
+    shutil.rmtree(grave, ignore_errors=True)
+
+
+def break_stale_lock(lock: Path, expected_token) -> bool:
+    """Break the lock only if, under the mutex, it is still stale and still carries `expected_token`
+    (the token the caller saw when it decided). False if anything changed in between."""
+    with _mutex(lock):
+        owner = read_lock_owner(lock)
+        if owner is None or owner is UNREADABLE:
+            return False
+        if owner.get("token") != expected_token:
+            return False
+        stale, _ = lock_is_stale(lock)
+        if not stale:
+            return False
+        try:
+            _remove_lock_dir(lock)
+        except OSError:
+            return False
+        return True
+
+
+def _write_owner(lock: Path, record: dict) -> None:
+    tmp = lock / f"{OWNER_FILE}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    for i in range(20):
+        try:
+            os.replace(tmp, lock / OWNER_FILE)
+            return
+        except PermissionError:  # a reader has the file open (Windows)
+            time.sleep(0.01 * (i + 1))
+    os.replace(tmp, lock / OWNER_FILE)
+
+
+def release_gpu_lock(lock: Path, token: str, ownerless_ok: bool = False) -> bool:
+    """Remove the lock if it is still ours. Never removes a lock that carries another token.
+    `ownerless_ok`: the caller created the directory itself and may not have written owner.json yet."""
+    lock = Path(lock)
+    try:
+        with _mutex(lock):
+            owner = read_lock_owner(lock)
+            if owner is None:
+                return False
+            if owner == {} and ownerless_ok:
+                _remove_lock_dir(lock)
+                return True
+            if owner is UNREADABLE or owner.get("token") != token:
+                print("[lock] not released: the lock now belongs to someone else", file=sys.stderr)
+                return False
+            _remove_lock_dir(lock)
+            return True
+    except (OSError, TimeoutError) as e:
+        print(f"[lock] could not release: {e}", file=sys.stderr)
+        return False
+
+
+class GpuLock:
+    """Handle of an acquired lock."""
+
+    def __init__(self, path: Path, token: str, record: dict, waited_s: float):
+        self.path, self.token, self.record, self.waited_s = path, token, record, waited_s
+
+    def set_tree(self, records: list[dict]) -> bool:
+        """Record the processes doing the GPU work, so the lock is not reclaimed while they run."""
+        try:
+            with _mutex(self.path):
+                owner = read_lock_owner(self.path)
+                if owner is UNREADABLE or not owner or owner.get("token") != self.token:
+                    return False
+                self.record = dict(self.record, tree=records)
+                _write_owner(self.path, self.record)
+                return True
+        except (OSError, TimeoutError):
+            return False
+
+
+class _TerminationSignal(SystemExit):
+    pass
+
+
+@contextmanager
+def _exit_on_termination_signals():
+    """Turn catchable termination signals into SystemExit so `finally` blocks (lock release) run:
+    SIGTERM and SIGHUP on POSIX, SIGBREAK (Ctrl+Break) on Windows. Not catchable anywhere: SIGKILL, and on
+    Windows TerminateProcess (`taskkill /F`, os.kill(pid, SIGTERM)); those leave a lock that is reclaimed
+    once its holder and recorded processes are gone. Only possible in the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {}
+
+    def handler(signum, _frame):
+        raise _TerminationSignal(128 + signum)
+
+    for n in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+        s = getattr(signal, n, None)
+        if s is None:
+            continue
+        try:
+            previous[s] = signal.signal(s, handler)
+        except (ValueError, OSError):
+            pass
+    try:
+        yield
+    finally:
+        for s, h in previous.items():
+            try:
+                signal.signal(s, h)
+            except (ValueError, OSError):
+                pass
+
+
+@contextmanager
+def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: bool = True,
+             lock: Path | None = None):
+    """Acquire the lock (waiting `wait_s` between attempts, at most `max_s`); yields a GpuLock, or None if
+    disabled. Always released on exit, but only if it is still ours."""
+    if not enabled:
+        yield None
+        return
+    lock = Path(lock or gpu_lock_dir())
+    start = time.time()
+    last_why = None
+    token = uuid.uuid4().hex
+    created = False
+    with _exit_on_termination_signals():
+        try:
+            while True:
+                try:
+                    lock.parent.mkdir(parents=True, exist_ok=True)
+                    os.mkdir(lock)
+                    created = True
+                    break
+                except FileExistsError:
+                    seen = read_lock_owner(lock)
+                    stale, why = lock_is_stale(lock)
+                    if seen is None or why == "free":
+                        continue  # released in the meantime: try again at once
+                    if stale and isinstance(seen, dict):
+                        try:
+                            if break_stale_lock(lock, seen.get("token")):
+                                print(f"[lock] reclaimed stale GPU lock ({why})", file=sys.stderr, flush=True)
+                            continue
+                        except (OSError, TimeoutError) as e:
+                            why = f"stale, but could not break it yet: {e}"
+                    if time.time() - start > max_s:
+                        raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}")
+                    if why != last_why:
+                        print(f"[lock] busy ({why}); retrying every {wait_s:g} s", file=sys.stderr, flush=True)
+                        last_why = why
+                    # a lock that was just created gets its owner file within moments: look again soon
+                    time.sleep(min(wait_s, 0.2) if seen == {} else wait_s)
+            record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
+            with _mutex(lock):
+                _write_owner(lock, record)
+            yield GpuLock(lock, token, record, time.time() - start)
+        finally:
+            if created:
+                # also removes our directory if an error or signal came before owner.json was written
+                release_gpu_lock(lock, token, ownerless_ok=True)
