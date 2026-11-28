@@ -51,8 +51,11 @@ stance foot are not meaningful here; list them in `torque_skip` (substrings of j
 
 Only limits that are set are judged. Residual, CoP and penetration limits depend on the model and the
 shot, so they are off until the user sets them. Report `result`: `FAIL` if any judged limit fails, else
-`PASS`; `INFO` when no judged metric could be measured (no limits set, or e.g. a flight-only clip). A limit whose metric was not measured (e.g. no stance samples)
-is reported with `"pass": null`.
+`PASS`; `INFO` when no judged metric could be measured: no limits set, or only limits whose metric is
+missing in this clip. A flight-only clip still measures the torque ratio and the floating-feet count, so
+with the default limits it gives PASS or FAIL; it gives INFO only when those limits are turned off (or no
+hinge has an actuator bound and no feet are configured). A limit whose metric was not measured (e.g. no
+stance samples) is reported with `"pass": null`.
 
 ## Configuration
 

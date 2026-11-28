@@ -59,9 +59,22 @@ MuJoCo forward kinematics and compares.
 ## Metadata (`<name>.json`)
 
 Written keys: `format` (`"physanim-clip"`), `rev` (1), `name`, `fps`, `frames`, `duration_s`,
-`contact_frame`, `site`, and, from the Blender exporter, `joints` (`qposadr`, `range_rad`), `markers`
-(`[{frame, name}]`), `foot_contact_frames`, `clamped_samples`, `rig_source`, `meta` (free-form, carried
-from the key table). Readers must ignore keys they do not know.
+`contact_frame`, `site`, and, from the Blender exporter:
+
+| key | meaning |
+| --- | --- |
+| `joints` | per hinge: `qposadr`, `range_rad` |
+| `markers` | `[{frame, name}]` in clip frames (markers outside the exported range are dropped) |
+| `site_pos_root_local` | `site_pos` as a list, or null without a contact frame or site |
+| `scene_frame_start` | Blender frame that became clip frame 0 |
+| `contact_frame_outside_range` | true if the rig's contact frame lies outside the exported range (then `contact_frame` is -1) |
+| `foot_contact_frames` | number of flagged frames per foot |
+| `foot_contact_padded` | per flag array, frames the rig had no flag for (written as False) |
+| `clamped_samples` | per hinge, samples clamped into the MuJoCo range |
+| `rig_source`, `exporter` | where the rig and the file came from |
+| `meta` | free-form, carried from the key table |
+
+Readers must ignore keys they do not know.
 
 ## Clip frame
 
