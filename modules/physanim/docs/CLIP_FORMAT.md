@@ -26,8 +26,8 @@ N = number of frames.
 | `root_pos` | (N, 3) float64 | root body origin, metres (free-joint `qpos[0:3]`) |
 | `root_quat` | (N, 4) float64 | root orientation, unit quaternion **w x y z** (free-joint `qpos[3:7]`) |
 | `q_<joint>` | (N,) float64 | one array per hinge, radians, named after the MuJoCo joint; the MuJoCo joint value (`qpos`), so a hinge with `ref` rests at its `qpos0`, not at 0 |
-| `contact_frame` | () int64 | the clip's key contact frame (e.g. a hit or a grab), `-1` for none |
-| `face_site_pos` | (3,) float64 | contact site position at `contact_frame`, in the root frame; NaN when there is none |
+| `contact_frame` | () int64 | the clip's key contact frame (e.g. a grab), `-1` for none |
+| `site_pos` | (3,) float64 | contact site position at `contact_frame`, in the root frame; all NaN when there is no contact frame or no site |
 | `foot_contact_left` | (N,) bool | the left foot is meant to carry load in this frame |
 | `foot_contact_right` | (N,) bool | the right foot is meant to carry load in this frame |
 
@@ -41,7 +41,7 @@ Rules:
 - A clip may leave hinges out; readers then use the model's `qpos0` (or a default pose they are given) and
   report the missing joints. A `q_<joint>` that the model does not have is an error.
 - The *contact site* is a MuJoCo site chosen by the producer (a hand, a tool tip, a foot). Its name is
-  stored in the metadata as `site`. The array names keep the historical prefix `face_`.
+  stored in the metadata as `site`.
 - Foot flags are the producer's stance plan. Which bodies are the left and right foot is decided by the
   consumer (see `feet` in [FEASIBILITY.md](FEASIBILITY.md)).
 
@@ -50,10 +50,10 @@ Rules:
 | key | shape | meaning |
 | --- | --- | --- |
 | `qpos` | (N, nq) | the full MuJoCo qpos per frame (must agree with the named arrays) |
-| `face_world` | (N, 3) | contact site position per frame in the clip frame, as computed by the producer |
+| `site_world` | (N, 3) | contact site position per frame in the clip frame, as computed by the producer |
 | `joint_names` | (J,) str | hinge names in MuJoCo order |
 
-`face_world` is what makes the Blender round trip checkable: `physanim verify` recomputes the site with
+`site_world` is what makes the Blender round trip checkable: `physanim verify` recomputes the site with
 MuJoCo forward kinematics and compares.
 
 ## Metadata (`<name>.json`)

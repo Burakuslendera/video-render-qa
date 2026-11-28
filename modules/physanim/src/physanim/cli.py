@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("verify", help="round-trip check of a clip against MuJoCo forward kinematics")
     s.add_argument("model")
     s.add_argument("clip")
-    s.add_argument("--site", help="contact site name (default: the clip's metadata, else 'face' if present)")
+    s.add_argument("--site", help="contact site name (default: the clip's metadata 'site'; none: joints only)")
     s.add_argument("--keys", help="key table JSON the clip was made from ({'qpos': [[...]]})")
     s.add_argument("--tol-mm", type=float, default=1.0)
     s.add_argument("-o", "--output")

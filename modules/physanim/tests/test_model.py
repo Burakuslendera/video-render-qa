@@ -30,7 +30,7 @@ def test_clip_qpos_roundtrip(model):
     Q2, missing = clip_qpos(model, c)
     np.testing.assert_allclose(Q2, Q)
     assert missing == []
-    assert c["face_world"].shape == (5, 3) and np.isfinite(c["face_site_pos"]).all()
+    assert c["site_world"].shape == (5, 3) and np.isfinite(c["site_pos"]).all()
     del c["q_knee_r"]
     Q3, missing = clip_qpos(model, c)
     assert missing == ["knee_r"] and np.allclose(Q3[:, model.joint("knee_r").qposadr[0]], 0)

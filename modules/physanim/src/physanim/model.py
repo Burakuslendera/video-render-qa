@@ -79,7 +79,7 @@ def clip_qpos(m: mujoco.MjModel, clip, q_default=None) -> tuple[np.ndarray, list
 
 def clip_from_qpos(m: mujoco.MjModel, qpos, fps: float, *, site: str | None = None, contact_frame: int = -1,
                    foot_contact_left=None, foot_contact_right=None, with_extras: bool = True) -> dict:
-    """Build a clip from a qpos table. With ``site``, ``face_world`` (per frame) and ``face_site_pos``
+    """Build a clip from a qpos table. With ``site``, ``site_world`` (per frame) and ``site_pos``
     (at ``contact_frame``) are computed by forward kinematics."""
     lay = layout(m)
     Q = np.asarray(qpos, float)
@@ -98,11 +98,11 @@ def clip_from_qpos(m: mujoco.MjModel, qpos, fps: float, *, site: str | None = No
             mujoco.mj_kinematics(m, d)
             fw[i] = d.site_xpos[sid]
         if with_extras:
-            extra["face_world"] = fw
+            extra["site_world"] = fw
         if contact_frame >= 0:
             fsp = root_local(Q[contact_frame, 0:3], Q[contact_frame, 3:7], fw[contact_frame])
     return make_clip(fps, Q[:, 0:3], Q[:, 3:7], joints, foot_contact_left=foot_contact_left,
-                     foot_contact_right=foot_contact_right, contact_frame=contact_frame, face_site_pos=fsp, **extra)
+                     foot_contact_right=foot_contact_right, contact_frame=contact_frame, site_pos=fsp, **extra)
 
 
 def _f(a):

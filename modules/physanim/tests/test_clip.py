@@ -11,7 +11,7 @@ from physanim.clip import (ClipError, arrays_of, check, continuous_quats, joint_
 def simple(n=10, fps=30.0):
     quat = np.tile([1.0, 0, 0, 0], (n, 1))
     return make_clip(fps, np.zeros((n, 3)), quat, {"a": np.linspace(0, 1, n), "b": np.zeros(n)},
-                     foot_contact_left=np.ones(n, bool), contact_frame=3, face_site_pos=[0.1, 0.2, 0.3])
+                     foot_contact_left=np.ones(n, bool), contact_frame=3, site_pos=[0.1, 0.2, 0.3])
 
 
 def test_valid_clip_has_no_problems():
@@ -24,7 +24,7 @@ def test_valid_clip_has_no_problems():
     (lambda c: c.__setitem__("root_quat", c["root_quat"] * 2), "unit quaternion"),
     (lambda c: c.__setitem__("t", c["t"] ** 1.1), "uniformly spaced"),
     (lambda c: c.__setitem__("contact_frame", np.int64(99)), "contact_frame"),
-    (lambda c: c.__setitem__("face_site_pos", np.full(3, np.nan)), "face_site_pos must be finite"),
+    (lambda c: c.__setitem__("site_pos", np.array([0.1, np.nan, 0.0])), "site_pos must be all finite"),
     (lambda c: c.__setitem__("q_a", np.zeros(4)), "q_a has shape"),
     (lambda c: c.__setitem__("foot_contact_right", np.zeros(10)), "must be bool"),
     (lambda c: [c.pop(k) for k in ("q_a", "q_b")], "no q_<joint>"),

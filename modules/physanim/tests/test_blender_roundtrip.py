@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set PHYS
 
 
 def blender(*args, blend=None):
-    cmd = [BLENDER, "-b"] + ([str(blend)] if blend else []) + ["--factory-startup", "-noaudio"] + list(args)
+    cmd = [BLENDER, "-b"] + ([str(blend)] if blend else []) + ["--factory-startup", "-noaudio", "--python-exit-code", "1"] + list(args)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return r.stdout
@@ -71,7 +71,7 @@ def test_roundtrip(tmp_path, source, ref):
     assert clip["_meta"]["site"] == "tip" and clip["_meta"]["clamped_samples"] == {}
     rep = verify(m, clip, keys={"qpos": Q.tolist()})
     assert rep["result"] == "PASS", rep
-    assert rep["face_world_err_max_mm"] < 0.05       # Blender keys are float32
+    assert rep["site_world_err_max_mm"] < 0.05       # Blender keys are float32
     np.testing.assert_array_equal(clip["foot_contact_left"], left)
     assert int(clip["contact_frame"]) == 9
 
@@ -84,7 +84,7 @@ def test_missing_joint_keeps_its_rest_value(tmp_path):
     c = clip_from_qpos(m, Q, 30.0, site="tip")
     del c["q_spine"]
     c.pop("qpos")
-    c.pop("face_world")
+    c.pop("site_world")
     src, _ = save_clip(tmp_path / "in" / "probe.npz", c, {"site": "tip"})
     blend = tmp_path / "probe.blend"
     blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(src), str(blend))
