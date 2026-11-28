@@ -5,7 +5,10 @@ hinge bone, ``contact_frame`` (rig property, -1 if none), ``site_pos`` (contact 
 root-local; NaN if none), ``foot_contact_left/right`` (rig properties; all False if missing). Extras: ``qpos``
 (N x nq, MuJoCo order), ``site_world`` (N x 3, contact site per frame), ``joint_names``.
 
-Values are read from the pose at each frame of the scene range; a hinge value is the bone angle plus the
+Values are read from the pose at each frame of the scene range ``frame_start..frame_end``; clip frame 0 is
+``frame_start``, and the contact frame, foot flags and markers (stored per Blender frame) are shifted to it.
+Flags the rig does not have for a frame are False (counted in ``foot_contact_padded``); a contact frame or a
+marker outside the range is dropped (``contact_frame_outside_range``). A hinge value is the bone angle plus the
 joint's rest value (``qpos0``, stored on the rig by build_rig.py). A hinge value outside its MuJoCo range is
 clamped and counted in ``clamped_samples`` (the Limit Rotation constraint shows the clamped pose in Blender
 too). The contact site is the empty whose ``mujoco_site`` property equals ``--site`` (default: the rig's
@@ -66,7 +69,9 @@ def export(out_dir, name=None, site=None):
             q[jn][i] = v
         if site_obj is not None:
             site_w[i] = site_obj.matrix_world.translation
-    cf = int(arm.get("contact_frame", -1))
+    # rig properties (contact frame, foot flags) and markers use Blender frame numbers; the clip starts at f0
+    cf_scene = int(arm.get("contact_frame", -1))
+    cf = cf_scene - f0 if cf_scene >= 0 and f0 <= cf_scene <= f1 else -1
     if cf >= 0 and site_obj is not None:
         R = Quaternion(root_quat[cf]).to_matrix()
         fsp = np.array(R.transposed() @ (Vector(site_w[cf]) - Vector(root_pos[cf])))
@@ -81,14 +86,16 @@ def export(out_dir, name=None, site=None):
     padded = {}
 
     def flags(key):
-        """Foot flags from the rig; frames past the stored list are False (counted), extra entries are an error."""
-        v = np.array(arm[key], bool) if key in arm else np.zeros(N, bool)
-        if len(v) > N:
-            raise RuntimeError(f"export_clip: {key} has {len(v)} entries for {N} frames")
-        if len(v) < N:
-            padded[key] = N - len(v)
-            v = np.concatenate([v, np.zeros(N - len(v), bool)])
-        return v
+        """Foot flags of the scene range [f0, f1] from the rig's per-Blender-frame list; frames the list does not
+        cover are False and counted in foot_contact_padded (entries outside the range are ignored)."""
+        v = np.array(arm[key], bool) if key in arm else np.zeros(0, bool)
+        out = np.zeros(N, bool)
+        frames = np.arange(f0, f0 + N)
+        have = (frames >= 0) & (frames < len(v))
+        out[have] = v[frames[have]]
+        if (~have).any():
+            padded[key] = int((~have).sum())
+        return out
     fl, fr = flags("foot_contact_left"), flags("foot_contact_right")
     arrays = dict(fps=np.float64(fps), t=np.arange(N) / fps, root_pos=root_pos, root_quat=root_quat,
                   contact_frame=np.int64(cf), site_pos=fsp, foot_contact_left=fl, foot_contact_right=fr,
@@ -99,9 +106,11 @@ def export(out_dir, name=None, site=None):
         arrays[f"q_{jn}"] = q[jn]
     os.makedirs(out_dir, exist_ok=True)
     np.savez(os.path.join(out_dir, f"{name}.npz"), **dict(sorted(arrays.items())))
-    markers = sorted(((m.frame, m.name) for m in sc.timeline_markers))
+    markers = sorted(((m.frame - f0, m.name) for m in sc.timeline_markers if f0 <= m.frame <= f1))
     meta = dict(format="physanim-clip", rev=1, name=name, fps=fps, frames=N, duration_s=(N - 1) / fps,
-                contact_frame=cf, site=site if site_obj is not None else None,
+                contact_frame=cf, scene_frame_start=f0,
+                contact_frame_outside_range=bool(cf_scene >= 0 and cf < 0),
+                site=site if site_obj is not None else None,
                 site_pos_root_local=None if cf < 0 or site_obj is None else [round(float(x), 6) for x in fsp],
                 root="free root joint qpos: root_pos m, root_quat wxyz",
                 joints={jn: dict(qposadr=qa[jn], range_rad=[round(ranges[jn][0], 6), round(ranges[jn][1], 6)])
