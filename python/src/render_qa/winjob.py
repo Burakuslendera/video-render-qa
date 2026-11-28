@@ -84,7 +84,11 @@ def popen_in_job(cmd, use_job: bool = True, **kwargs) -> tuple[subprocess.Popen,
     except OSError as e:
         return subprocess.Popen(cmd, **kwargs), None, f"unavailable ({e})"
     flags = kwargs.pop("creationflags", 0) | CREATE_SUSPENDED
-    p = subprocess.Popen(cmd, creationflags=flags, **kwargs)
+    try:
+        p = subprocess.Popen(cmd, creationflags=flags, **kwargs)
+    except OSError:
+        job.close()                       # e.g. the program does not exist
+        raise
     try:
         job.assign(p._handle)
         mode = "kill-on-close job"
