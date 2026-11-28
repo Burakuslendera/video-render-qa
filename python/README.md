@@ -1,0 +1,48 @@
+# render-qa (Python tools)
+
+Measurement tools for code-generated video. Every tool writes the same JSON envelope and exits with
+`0` = PASS (or INFO) and `1` = FAIL.
+
+| Command | What it checks |
+| --- | --- |
+| `frame-hash` | per-frame pixel md5 (metadata excluded); `compare` two runs |
+| `seek-parity` | Remotion `still --frame=N` vs. frame N of a sequential render |
+| `resource-sampler` | process-tree memory, GPU memory, startup/render/shutdown phases of a command |
+| `audio-sync` | event frames vs. peak times in the mix WAV |
+| `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference) |
+| `cut-jump` | color and position jump at a cut |
+| `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
+| `summary` | collects envelopes into one Markdown table |
+| `machine-idle` | is the machine idle enough to measure? |
+
+All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
+Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
+
+## Envelope
+
+```json
+{
+  "tool": "frame-hash.compare", "version": "0.1.0", "measured_at": "2026-01-01T12:00:00+00:00",
+  "command": ["..."], "groups": ["determinism"], "result": "PASS | FAIL | INFO",
+  "summary": "one line", "criterion": "what PASS means",
+  "machine": { "machine-idle record" },
+  "data": { "tool specific" }
+}
+```
+
+Common flags (all tools except `summary`, `machine-idle` and `resource-sampler`): `-o/--output FILE`
+(stdout if omitted), `--group NAME` (repeatable; `summary` groups by it), `--no-machine` (skip the
+machine-idle record). `resource-sampler` writes several files and takes `-d/--output-dir DIR` instead of
+`-o` (`measurement.json`, `samples.csv`, `log.txt`, optional `memory.png`); it accepts `--group` and
+`--no-machine`. `machine-idle` takes `-o`; `summary` takes `-o` for the Markdown output.
+
+## Development
+
+```sh
+cd python
+uv sync --offline
+uv run --offline pytest      # pytest comes from the dev dependency group
+```
+
+Without uv, run `.venv/Scripts/python -m pytest` (Windows) or `.venv/bin/python -m pytest`.
+`ffmpeg`/`ffprobe` must be on `PATH` for video inputs. Tests only use synthetic data generated at run time.

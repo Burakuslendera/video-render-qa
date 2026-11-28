@@ -24,13 +24,17 @@ and keep their own scenes and style definitions.
 
 ## Status
 
-Early. See [docs/PLAN.md](docs/PLAN.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
+Early. Milestone 1 (import of the measurement tools) is done; see [docs/PLAN.md](docs/PLAN.md),
+[docs/IMPORT_NOTES.md](docs/IMPORT_NOTES.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Setup
 
 ```sh
 git config core.hooksPath .githooks   # enables leak-guard
+cd python && uv sync                  # measurement tools (Python 3.13)
 ```
+
+Measurement tools: [python/README.md](python/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Prior art
 

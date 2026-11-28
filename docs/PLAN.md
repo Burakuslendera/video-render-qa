@@ -20,6 +20,13 @@ This repository will turn them into a reusable, documented toolkit.
 
 ## Known bugs to fix while importing
 
-- Head-angle tool misreads extra-bounce samples as the trajectory.
-- Seek test does not forward Chromium flags (GPU selection).
-- Memory sampler does not release the GPU lock when the measured process is killed.
+All fixed in milestone 1; details and verification in [IMPORT_NOTES.md](IMPORT_NOTES.md).
+
+- [x] Head-angle tool misreads event samples as the trajectory.
+- [x] Seek test does not forward Chromium flags (GPU selection).
+- [x] Memory sampler does not release the GPU lock when the measured process is killed.
+- [x] Memory sampler's Blender profile misses Blender 5.3 log lines (`00:19.7 render | Saved:`).
+
+## Status
+
+- Milestone 1 (import): done. Python tools in `python/`, configuration in [CONFIG.md](CONFIG.md).
