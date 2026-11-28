@@ -272,3 +272,57 @@ def test_failed_resume_leaves_no_suspended_child(monkeypatch):
     with pytest.raises(OSError):
         winjob.popen_in_job([sys.executable, "-c", "import time; time.sleep(60)"])
     assert made and made[0].poll() is not None
+
+
+def test_transient_stat_error_does_not_spin_and_respects_max_s(monkeypatch):
+    """lock_is_stale reports "free" when lock.stat() fails transiently; the wait loop must sleep and give up
+    after max_s instead of spinning forever."""
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)  # exists, no owner file: read_lock_owner() -> {}
+    monkeypatch.setattr(gl, "lock_is_stale", lambda _l=None: (False, "free"))
+    calls = {"n": 0}
+    real_sleep = time.sleep
+
+    def counting_sleep(s):
+        calls["n"] += 1
+        real_sleep(s)
+
+    monkeypatch.setattr(gl.time, "sleep", counting_sleep)
+    t0 = time.time()
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("waiter", wait_s=0.01, max_s=0.3):
+            pass
+    assert 0.25 < time.time() - t0 < 5
+    assert 1 <= calls["n"] < 200  # slept, did not busy-loop
+
+
+def test_ownerless_cleanup_never_removes_a_directory_we_did_not_create(monkeypatch):
+    """We create the directory, fail to write owner.json, and meanwhile another process replaces the
+    directory with its own (still ownerless) one. The cleanup must leave that one alone."""
+    lock = gl.gpu_lock_dir()
+
+    def boom(_lock, _record):
+        shutil_rmtree(lock)
+        os.mkdir(lock)  # someone else's fresh directory
+        raise OSError("owner write failed")
+
+    import shutil as _sh
+    shutil_rmtree = _sh.rmtree
+    monkeypatch.setattr(gl, "_write_owner", boom)
+    with pytest.raises(OSError):
+        with gl.gpu_lock("us"):
+            pass
+    assert lock.is_dir()  # not deleted
+
+
+def test_ownerless_cleanup_removes_our_own_directory(monkeypatch):
+    lock = gl.gpu_lock_dir()
+
+    def boom(_lock, _record):
+        raise OSError("owner write failed")
+
+    monkeypatch.setattr(gl, "_write_owner", boom)
+    with pytest.raises(OSError):
+        with gl.gpu_lock("us"):
+            pass
+    assert not lock.exists()

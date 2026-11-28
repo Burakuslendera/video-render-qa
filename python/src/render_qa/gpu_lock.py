@@ -242,9 +242,21 @@ def _write_owner(lock: Path, record: dict) -> None:
     os.replace(tmp, lock / OWNER_FILE)
 
 
-def release_gpu_lock(lock: Path, token: str, ownerless_ok: bool = False) -> bool:
+def _dir_identity(path: Path):
+    """Identity of a directory instance: (device, inode, creation time where the platform reports one).
+    A directory that was deleted and created again by someone else has a different identity."""
+    st = os.stat(path)
+    born = getattr(st, "st_birthtime_ns", None)
+    if born is None and sys.platform == "win32":
+        born = st.st_ctime_ns  # creation time on Windows
+    return (st.st_dev, st.st_ino, born)
+
+
+def release_gpu_lock(lock: Path, token: str, ownerless_ok: bool = False, created_id=None) -> bool:
     """Remove the lock if it is still ours. Never removes a lock that carries another token.
-    `ownerless_ok`: the caller created the directory itself and may not have written owner.json yet."""
+    `ownerless_ok`: the caller created the directory itself and may not have written owner.json yet. An
+    ownerless directory is removed only if it is that very directory: `created_id` (from `_dir_identity`
+    right after our mkdir) must match, so a directory another process created in the meantime is left alone."""
     lock = Path(lock)
     try:
         with _mutex(lock):
@@ -252,6 +264,14 @@ def release_gpu_lock(lock: Path, token: str, ownerless_ok: bool = False) -> bool
             if owner is None:
                 return False
             if owner == {} and ownerless_ok:
+                try:
+                    ours = created_id is not None and _dir_identity(lock) == created_id
+                except OSError:
+                    ours = False
+                if not ours:
+                    print("[lock] not released: the ownerless lock directory is not the one we created",
+                          file=sys.stderr)
+                    return False
                 _remove_lock_dir(lock)
                 return True
             if owner is UNREADABLE or owner.get("token") != token:
@@ -333,6 +353,7 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
     last_why = None
     token = uuid.uuid4().hex
     created = False
+    created_id = None
     with _exit_on_termination_signals():
         try:
             while True:
@@ -340,12 +361,22 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                     lock.parent.mkdir(parents=True, exist_ok=True)
                     os.mkdir(lock)
                     created = True
+                    try:
+                        created_id = _dir_identity(lock)
+                    except OSError:
+                        created_id = None
                     break
                 except FileExistsError:
                     seen = read_lock_owner(lock)
                     stale, why = lock_is_stale(lock)
-                    if seen is None or why == "free":
+                    if seen is None:
                         continue  # released in the meantime: try again at once
+                    if why == "free":
+                        # transient filesystem error while looking at the lock: do not spin, honour max_s
+                        if time.time() - start > max_s:
+                            raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}")
+                        time.sleep(min(wait_s, 0.05))
+                        continue
                     if stale and isinstance(seen, dict):
                         try:
                             if break_stale_lock(lock, seen.get("token")):
@@ -367,4 +398,4 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
         finally:
             if created:
                 # also removes our directory if an error or signal came before owner.json was written
-                release_gpu_lock(lock, token, ownerless_ok=True)
+                release_gpu_lock(lock, token, ownerless_ok=True, created_id=created_id)
