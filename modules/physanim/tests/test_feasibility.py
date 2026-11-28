@@ -1,0 +1,124 @@
+import numpy as np
+import pytest
+
+pytest.importorskip("mujoco")
+
+import toy_model  # noqa: E402
+from helpers import clip, grounded, lowest_sole, pose_table  # noqa: E402
+from physanim.feasibility import CheckConfig, check, judge  # noqa: E402
+from physanim.model import load_model  # noqa: E402
+
+CFG = dict(feet=toy_model.FEET, torque_skip=["hip", "knee", "ankle"])
+
+
+def cfg(**kw):
+    d = dict(CFG)
+    d.update(kw)
+    return CheckConfig.from_dict(d)
+
+
+def test_standing_still_is_feasible(model):
+    Q = grounded(model, pose_table(model, 30))
+    rep = check(model, clip(model, Q), cfg())
+    assert rep["result"] == "PASS", rep["checks"]
+    assert rep["stance_fz_min_bw"] == pytest.approx(1.0, abs=1e-3)
+    assert rep["stance_fz_max_bw"] == pytest.approx(1.0, abs=1e-3)
+    assert rep["air_time_s"] == 0 and rep["air_force_resid_bw"] is None
+    assert rep["cop_outside_mm_max"] == 0
+    assert rep["flag_floating"] == [] and rep["penetration_mm"] == {}
+    assert set(rep["torque_ratio"]) == {"spine", "shoulder"}
+    # the arm is held horizontally: 2 kg at 0.2 m against a 100 N m motor
+    assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(2 * 9.81 * 0.2 / 100, rel=0.05)
+
+
+def test_weak_motor_fails_torque_ratio():
+    m = load_model(toy_model.xml(shoulder_limit=1.0))
+    Q = grounded(m, pose_table(m, 10))
+    rep = check(m, clip(m, Q), cfg())
+    assert rep["result"] == "FAIL" and rep["failed"] == ["torque_ratio_max"]
+    assert rep["torque_ratio_max"] == pytest.approx(3.92, rel=0.05)
+
+
+def test_ballistic_flight_has_no_residual(model):
+    fps, n = 30.0, 16
+    t = np.arange(n) / fps
+    Q = pose_table(model, n)
+    Q[:, 2] = 1.5 + 2.0 * t - 0.5 * 9.81 * t ** 2
+    Q[:, 0] = 0.8 * t
+    rep = check(model, clip(model, Q, left=False, right=False), cfg())
+    assert rep["air_time_s"] == pytest.approx(0.5, abs=0.01)
+    assert rep["air_force_resid_bw"] < 1e-6 and rep["air_moment_resid_nm"] < 1e-6
+    assert rep["stance_fz_min_bw"] is None and rep["checks"]["stance_fz_min_bw"]["pass"] is None
+    # hovering in the air needs a force from nowhere: about 1 BW
+    Q[:, 2] = 1.5
+    rep = check(model, clip(model, Q, left=False, right=False), cfg(limits={"air_force_resid_bw": 0.05}))
+    assert rep["air_force_resid_bw"] == pytest.approx(1.0, abs=1e-3)
+    assert rep["result"] == "FAIL" and "air_force_resid_bw" in rep["failed"]
+
+
+def test_natural_spline_end_effect(model):
+    """The natural end condition forces zero acceleration at the ends: a ballistic clip looks infeasible."""
+    t = np.arange(16) / 30.0
+    Q = pose_table(model, 16)
+    Q[:, 2] = 1.5 + 2.0 * t - 0.5 * 9.81 * t ** 2
+    rep = check(model, clip(model, Q, left=False, right=False), cfg(spline_end="natural"))
+    assert rep["air_force_resid_bw"] > 0.5
+
+
+def test_floor_cannot_pull(model):
+    """Root falling at 2 g while both feet are flagged: the floor would have to pull (negative Fz)."""
+    n = 16
+    t = np.arange(n) / 30.0
+    Q = grounded(model, pose_table(model, n))
+    Q[:, 2] -= 9.81 * t ** 2
+    rep = check(model, clip(model, Q), cfg())
+    assert rep["stance_fz_min_bw"] == pytest.approx(-1.0, abs=1e-3)
+    assert "stance_fz_min_bw" in rep["failed"]
+
+
+def test_floating_flagged_feet(model):
+    Q = grounded(model, pose_table(model, 6))
+    Q[3:, 2] += 0.05
+    rep = check(model, clip(model, Q), cfg())
+    assert rep["flag_floating_count"] == 6
+    assert {(s, f) for s, f, _ in rep["flag_floating"]} == {(s, f) for s in ("right", "left") for f in (3, 4, 5)}
+    assert all(h == pytest.approx(0.05, abs=1e-4) for *_, h in rep["flag_floating"])
+    assert "flag_floating_count" in rep["failed"]
+    assert check(model, clip(model, Q), cfg(contact_dz=0.06))["flag_floating"] == []
+
+
+def test_cop_outside_support(model):
+    """Static pose with both feet 0.3 m in front of the centre of mass: the CoP cannot be under the feet."""
+    Q = pose_table(model, 10, hip_pitch_r=-0.4, hip_pitch_l=-0.4, ankle_r=0.4, ankle_l=0.4)
+    Q = grounded(model, Q)
+    rep = check(model, clip(model, Q), cfg(limits={"cop_outside_mm_max": 20}))
+    assert rep["cop_outside_mm_max"] > 100
+    assert rep["cop_outside_frac"] == pytest.approx(1.0)
+    assert rep["cop_outside_windows"] == [[0.0, 0.3]]
+    assert "cop_outside_mm_max" in rep["failed"]
+    assert lowest_sole(model, Q[0]) == pytest.approx(0, abs=1e-9)
+
+
+def test_penetration_between_legs(model):
+    Q = grounded(model, pose_table(model, 5, hip_roll_r=0.15, hip_roll_l=-0.15))
+    rep = check(model, clip(model, Q), cfg())
+    assert "thigh_r_geom|thigh_l_geom" in rep["penetration_mm"], rep["penetration_mm"]
+    assert rep["penetration_mm"]["thigh_r_geom|thigh_l_geom"][0] > 10
+    rep2 = check(model, clip(model, Q), cfg(penetration={"skip_body_groups": [["thigh_r", "thigh_l", "shin_r", "shin_l",
+                                                                                "foot_r", "foot_l"]]}))
+    assert rep2["penetration_mm"] == {}
+    rep3 = check(model, clip(model, Q), cfg(limits={"penetration_mm_max": 10}))
+    assert "penetration_mm_max" in rep3["failed"]
+
+
+def test_config_and_judge():
+    with pytest.raises(ValueError):
+        CheckConfig.from_dict({"limits": {"nope": 1}})
+    with pytest.raises(ValueError):
+        CheckConfig.from_dict({"feet_typo": {}})
+    with pytest.raises(ValueError):
+        CheckConfig.from_dict({"penetration": {"depth": 3}})
+    c = CheckConfig.from_dict({"feet": {"left": "foot_l"}, "limits": {"torque_ratio_max": None}})
+    assert c.feet["left"].body == "foot_l" and c.feet["left"].geoms is None
+    assert "torque_ratio_max" not in judge({"torque_ratio_max": 5}, c.limits)
+    assert judge({"stance_fz_min_bw": -0.1}, {"stance_fz_min_bw": 0.0})["stance_fz_min_bw"]["pass"] is False
