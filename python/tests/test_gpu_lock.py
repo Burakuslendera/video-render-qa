@@ -1,0 +1,274 @@
+"""GPU lock: ownership tokens, atomic stale-lock breaking, races between waiting agents, process-tree records."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import psutil
+import pytest
+
+from render_qa import gpu_lock as gl
+
+
+def _dead_record() -> dict:
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait(20)
+    # create_time 1.0 never matches a live process, even if the pid was reused meanwhile
+    return {"pid": p.pid, "create_time": 1.0, "name": "python.exe"}
+
+
+def _write_stale_lock(lock, token="old-token"):
+    lock.mkdir(parents=True)
+    (lock / gl.OWNER_FILE).write_text(json.dumps({"token": token, "owner": "killed agent", **_dead_record(),
+                                                  "tree": []}), encoding="utf-8")
+
+
+def _token(lock):
+    return json.loads((lock / gl.OWNER_FILE).read_text(encoding="utf-8"))["token"]
+
+
+def test_stale_break_fails_when_the_lock_changed_in_between():
+    """Two waiters both saw the same stale lock; only the first may break it. The second must not delete
+    the fresh lock the first one created meanwhile (old code: check-then-rmtree, it did)."""
+    lock = gl.gpu_lock_dir()
+    _write_stale_lock(lock)
+    seen_a = gl.read_lock_owner(lock)
+    seen_b = gl.read_lock_owner(lock)
+    assert gl.lock_is_stale(lock)[0]
+    assert gl.break_stale_lock(lock, seen_a["token"])  # waiter A breaks it
+    os.mkdir(lock)  # and takes the lock
+    gl._write_owner(lock, {"token": "token-a", "owner": "A", **gl.process_record(), "tree": []})
+    assert not gl.break_stale_lock(lock, seen_b["token"])  # waiter B acts on what it saw: refused
+    assert _token(lock) == "token-a"
+
+
+def test_break_refuses_a_live_lock_even_with_the_right_token():
+    lock = gl.gpu_lock_dir()
+    with gl.gpu_lock("holder") as h:
+        assert not gl.break_stale_lock(lock, h.token)
+        assert lock.is_dir()
+
+
+def test_release_never_deletes_someone_elses_lock():
+    lock = gl.gpu_lock_dir()
+    with gl.gpu_lock("first") as h:
+        # the lock was taken over meanwhile (e.g. wrongly reclaimed): another token is in the owner file
+        gl._write_owner(lock, dict(h.record, token="someone-else"))
+        assert not gl.release_gpu_lock(lock, h.token)
+    assert lock.is_dir() and _token(lock) == "someone-else"
+    assert gl.release_gpu_lock(lock, "someone-else") and not lock.exists()
+
+
+def test_threads_starting_from_a_stale_lock_never_overlap():
+    lock = gl.gpu_lock_dir()
+    _write_stale_lock(lock)
+    inside, max_inside, done = [0], [0], []
+    guard = threading.Lock()
+
+    def agent(name):
+        with gl.gpu_lock(name, wait_s=0.01, max_s=30):
+            with guard:
+                inside[0] += 1
+                max_inside[0] = max(max_inside[0], inside[0])
+            time.sleep(0.05)
+            with guard:
+                inside[0] -= 1
+        done.append(name)
+
+    threads = [threading.Thread(target=agent, args=(f"agent{i}",)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(done) == 6 and max_inside[0] == 1
+    assert not lock.exists()
+
+
+AGENT = r"""
+import json, sys, time
+from render_qa.gpu_lock import gpu_lock
+with gpu_lock(sys.argv[1], wait_s=0.02, max_s=60):
+    t0 = time.time()
+    time.sleep(0.4)
+    t1 = time.time()
+print(json.dumps([t0, t1]))
+"""
+
+
+def test_two_waiting_agent_processes_take_a_stale_lock_one_after_the_other():
+    lock = gl.gpu_lock_dir()
+    _write_stale_lock(lock)
+    env = dict(os.environ, RENDER_QA_GPU_LOCK=str(lock))
+    procs = [subprocess.Popen([sys.executable, "-c", AGENT, f"agent{i}"], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for i in range(2)]
+    spans = []
+    for p in procs:
+        out, err = p.communicate(timeout=60)
+        assert p.returncode == 0, err
+        spans.append(json.loads(out.strip().splitlines()[-1]))
+    (a0, a1), (b0, b1) = sorted(spans)
+    assert a1 <= b0, f"critical sections overlap: {spans}"
+    assert not lock.exists()
+
+
+def test_recorded_tree_keeps_the_lock_held_after_the_holder_died():
+    lock = gl.gpu_lock_dir()
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        rec = gl.process_record(worker.pid)
+        lock.mkdir(parents=True)
+        (lock / gl.OWNER_FILE).write_text(json.dumps({"token": "t", **_dead_record(), "tree": [rec]}),
+                                          encoding="utf-8")
+        stale, why = gl.lock_is_stale(lock)
+        assert not stale and f"pid {worker.pid}" in why
+    finally:
+        worker.kill()
+        worker.wait(20)
+    assert gl.lock_is_stale(lock)[0]
+
+
+def test_unreadable_owner_file_is_never_stale():
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / gl.OWNER_FILE).write_text("{not json", encoding="utf-8")
+    old = time.time() - gl.STALE_NO_OWNER_S - 100
+    os.utime(lock, (old, old))
+    assert gl.read_lock_owner(lock) is gl.UNREADABLE
+    stale, why = gl.lock_is_stale(lock)
+    assert not stale and "unreadable" in why
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("waiter", wait_s=0.05, max_s=0.2):
+            pass
+    assert lock.is_dir()
+
+
+def test_lock_without_owner_file_becomes_stale():
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    assert gl.lock_is_stale(lock)[0] is False
+    old = time.time() - gl.STALE_NO_OWNER_S - 5
+    os.utime(lock, (old, old))
+    assert gl.lock_is_stale(lock)[0] is True
+
+
+def test_reused_pid_is_not_a_live_holder():
+    me = gl.process_record()
+    assert gl._record_alive(me)
+    assert not gl._record_alive(dict(me, create_time=me["create_time"] - 1000))
+
+
+def test_access_denied_falls_back_to_the_process_name(monkeypatch):
+    class Hidden:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def create_time(self):
+            raise psutil.AccessDenied(self.pid)
+
+        def name(self):
+            return "service.exe"
+
+        def status(self):
+            return psutil.STATUS_RUNNING
+
+    monkeypatch.setattr(psutil, "Process", Hidden)
+    assert not gl._record_alive({"pid": 4, "create_time": 1.0, "name": "python.exe"})  # pid reused
+    assert gl._record_alive({"pid": 4, "create_time": 1.0, "name": "Service.exe"})
+
+
+MUTEX_HOLDER = r"""
+import sys, time
+from pathlib import Path
+from render_qa.gpu_lock import _mutex
+with _mutex(Path(sys.argv[1])):
+    print("held", flush=True)
+    time.sleep(60)
+"""
+
+
+def test_mutex_of_a_killed_process_is_free_at_once():
+    """The mutex is an OS file lock: a process killed inside the critical section cannot leave it behind."""
+    lock = gl.gpu_lock_dir()
+    p = subprocess.Popen([sys.executable, "-c", MUTEX_HOLDER, str(lock)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "held"
+        with pytest.raises(TimeoutError):
+            with gl._mutex(lock, timeout_s=0.2):
+                pass
+        for q in psutil.Process(p.pid).children(recursive=True) + [psutil.Process(p.pid)]:
+            q.kill()  # hard kill (on Windows also the interpreter behind a venv launcher)
+        p.wait(20)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    t0 = time.time()
+    with gl._mutex(lock, timeout_s=5):
+        pass
+    assert time.time() - t0 < 2
+
+
+def test_mutex_excludes_threads_of_the_same_process():
+    lock = gl.gpu_lock_dir()
+    order = []
+
+    def other():
+        with gl._mutex(lock, timeout_s=10):
+            order.append("other")
+
+    with gl._mutex(lock):
+        t = threading.Thread(target=other)
+        t.start()
+        time.sleep(0.2)
+        order.append("first")
+    t.join(10)
+    assert order == ["first", "other"]
+
+
+def test_a_lock_freed_during_the_wait_is_retried_at_once(monkeypatch):
+    real_mkdir = os.mkdir
+    calls = []
+
+    def mkdir_once_busy(path, *a, **k):
+        if str(path) == str(gl.gpu_lock_dir()) and not calls:
+            calls.append(1)
+            raise FileExistsError(path)  # looked busy, but is already gone when we read it
+        return real_mkdir(path, *a, **k)
+
+    monkeypatch.setattr(gl.os, "mkdir", mkdir_once_busy)
+    t0 = time.time()
+    with gl.gpu_lock("waiter", wait_s=30, max_s=60):
+        pass
+    assert calls and time.time() - t0 < 5
+
+
+def test_lock_directory_is_removed_when_writing_the_owner_fails(monkeypatch):
+    def broken_write(lock, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gl, "_write_owner", broken_write)
+    with pytest.raises(OSError):
+        with gl.gpu_lock("unlucky"):
+            pass
+    assert not gl.gpu_lock_dir().exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job object")
+def test_failed_resume_leaves_no_suspended_child(monkeypatch):
+    from render_qa import winjob
+    made = []
+
+    class RecordingPopen(subprocess.Popen):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+    def failing_resume(handle):
+        raise OSError(1, "resume failed")
+
+    monkeypatch.setattr(winjob.subprocess, "Popen", RecordingPopen)
+    monkeypatch.setattr(winjob, "_resume", failing_resume)
+    with pytest.raises(OSError):
+        winjob.popen_in_job([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert made and made[0].poll() is not None

@@ -1,0 +1,253 @@
+"""seek-parity without Remotion: the render runner is replaced by a fake that writes synthetic PNGs."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import psutil
+import pytest
+from PIL import Image
+
+from conftest import read_envelope, scene
+from render_qa import common, proctree, seek_parity
+
+DEFAULT_FLAGS = '{"force_high_performance_gpu":true}'
+
+
+def _fake_runner(calls, corrupt_frame=None):
+    def run(cmd, cwd, log, lock=None):
+        calls.append(cmd)
+        if cmd[2] == "render":
+            out = cmd[4]
+            last = int(re.search(r"--frames=0-(\d+)", " ".join(cmd)).group(1))
+            from pathlib import Path
+            Path(out).mkdir(parents=True, exist_ok=True)
+            for i in range(last + 1):
+                Image.fromarray(scene(seed=i)).save(Path(out) / f"element-{i}.png")
+        else:
+            n = int(re.search(r"--frame=(\d+)", " ".join(cmd)).group(1))
+            img = scene(seed=n)
+            if n == corrupt_frame:
+                img[5, 5] = (0, 255, 0)
+            Image.fromarray(img).save(cmd[4])
+        return 0, 0.01
+    return run
+
+
+@pytest.fixture
+def fake_npx(monkeypatch):
+    monkeypatch.setattr(seek_parity, "npx_path", lambda: "npx")
+
+
+def test_gpu_flags_are_forwarded_to_every_render(tmp_path, fake_npx):
+    calls = []
+    out = tmp_path / "o.json"
+    rc = seek_parity.main(["-c", "Comp", "--frames", "3,0,5", "--no-machine", "-o", str(out)],
+                          runner=_fake_runner(calls))
+    assert rc == 0
+    assert [c[2] for c in calls] == ["render", "still", "still", "still"]
+    for c in calls:
+        assert "--gl=angle" in c
+        assert f"--chromium-flags={DEFAULT_FLAGS}" in c
+    z = read_envelope(out)
+    assert z["result"] == "PASS" and z["data"]["gpu_args"] == ["--gl=angle", f"--chromium-flags={DEFAULT_FLAGS}"]
+    # default work dir is relative to the current directory, not a fixed machine path
+    assert (tmp_path / "out" / "render-qa" / "seek-parity" / "Comp" / "still_00005.png").is_file()
+
+
+def test_custom_flags_and_pass_through(tmp_path, fake_npx):
+    calls = []
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--gl", "vulkan", "--chromium-flags", '{"use-angle":"d3d11"}',
+                      "--remotion-arg=--browser-executable=chrome-test", "--props", "{}", "--no-machine",
+                      "-o", str(tmp_path / "o.json")], runner=_fake_runner(calls))
+    for c in calls:
+        assert "--gl=vulkan" in c and '--chromium-flags={"use-angle":"d3d11"}' in c
+        assert "--browser-executable=chrome-test" in c and "--props={}" in c
+
+
+def test_flags_can_be_disabled_and_configured(tmp_path, fake_npx, monkeypatch):
+    calls = []
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--gl", "", "--chromium-flags", "{}", "--no-machine",
+                      "-o", str(tmp_path / "o.json")], runner=_fake_runner(calls))
+    assert not any(a.startswith(("--gl", "--chromium-flags")) for c in calls for a in c)
+    (tmp_path / "render-qa.toml").write_text('[seek_parity]\ngl = "swangle"\n'
+                                             'chromium_flags = { "disable-gpu" = true }\n', encoding="utf-8")
+    from render_qa import config
+    config.load_file.cache_clear()
+    calls.clear()
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--no-machine", "-o", str(tmp_path / "o.json")],
+                     runner=_fake_runner(calls))
+    assert all("--gl=swangle" in c and '--chromium-flags={"disable-gpu":true}' in c for c in calls)
+
+
+def test_existing_sequence_and_mismatch(tmp_path, fake_npx):
+    seq = tmp_path / "seq"
+    seq.mkdir()
+    for i in range(4):
+        Image.fromarray(scene(seed=i)).save(seq / f"element-{i}.png")
+    calls = []
+    out = tmp_path / "o.json"
+    rc = seek_parity.main(["-c", "Comp", "--frames", "2,3", "--sequence-dir", str(seq), "--no-machine",
+                           "-o", str(out)], runner=_fake_runner(calls, corrupt_frame=3))
+    z = read_envelope(out)
+    assert rc == 1 and [c[2] for c in calls] == ["still", "still"]
+    by = {f["frame"]: f for f in z["data"]["frames"]}
+    assert by[2]["identical"] and not by[3]["identical"]
+    assert by[3]["diff"]["bbox_xywh"] == [5, 5, 1, 1]
+
+
+def test_takes_and_releases_gpu_lock(tmp_path, fake_npx):
+    from render_qa.common import gpu_lock_dir
+    seen = []
+
+    def runner(cmd, cwd, log, lock=None):
+        seen.append(gpu_lock_dir().is_dir())
+        return _fake_runner([])(cmd, cwd, log, lock)
+
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--no-machine", "-o", str(tmp_path / "o.json")], runner=runner)
+    assert seen and all(seen)
+    assert not gpu_lock_dir().exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or shutil.which("node") is None,
+                    reason="checks quoting through a Windows .cmd shim (like npx.cmd)")
+def test_chromium_flags_survive_cmd_shim_quoting(tmp_path):
+    shim = tmp_path / "fake-npx.cmd"
+    shim.write_text('@node -e "console.log(JSON.stringify(process.argv.slice(1)))" -- %*\r\n', encoding="ascii")
+    args = seek_parity.gpu_args("angle", DEFAULT_FLAGS, None)
+    r = subprocess.run([str(shim), *args], capture_output=True, text=True, check=True)
+    assert json.loads(r.stdout.strip().splitlines()[-1]) == ["--gl=angle", f"--chromium-flags={DEFAULT_FLAGS}"]
+
+
+def test_default_frames_seek_forward_back_and_middle(tmp_path, fake_npx):
+    calls = []
+    out = tmp_path / "o.json"
+    assert seek_parity.main(["-c", "Comp", "--no-machine", "-o", str(out)], runner=_fake_runner(calls)) == 0
+    assert "--frames=0-29" in calls[0]
+    assert [a for c in calls[1:] for a in c if a.startswith("--frame=")] == ["--frame=29", "--frame=1", "--frame=15"]
+    z = read_envelope(out)
+    assert z["data"]["warnings"] == [] and isinstance(z["data"]["lock_wait_s"], float)
+
+
+def test_frame_zero_only_and_sequence_dir_are_flagged(tmp_path, fake_npx, capsys):
+    out = tmp_path / "o.json"
+    seek_parity.main(["-c", "Comp", "--frames", "0", "--no-machine", "-o", str(out)], runner=_fake_runner([]))
+    assert any("frame 0" in w for w in read_envelope(out)["data"]["warnings"])
+    seq = tmp_path / "seq"
+    seq.mkdir()
+    Image.fromarray(scene(seed=1)).save(seq / "element-1.png")
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--sequence-dir", str(seq), "--no-machine", "-o", str(out)],
+                     runner=_fake_runner([]))
+    d = read_envelope(out)["data"]
+    assert d["sequence_source"] == "provided (flags unknown)"
+    assert any("--sequence-dir" in w for w in d["warnings"])
+    assert "--sequence-dir" in capsys.readouterr().err
+
+
+def test_bad_frame_list_is_an_error(tmp_path, fake_npx):
+    for bad in ("a,b", "", "-1"):
+        with pytest.raises(SystemExit):
+            seek_parity.main(["-c", "Comp", "--frames", bad, "--no-machine"], runner=_fake_runner([]))
+
+
+@pytest.mark.parametrize("arg", ["--props=50%done", "--props=%PATH%", "--remotion-arg=a&b", "--x=a^b", "--x=a|b"])
+def test_cmd_shim_rewrites_are_rejected(monkeypatch, arg):
+    monkeypatch.setattr(seek_parity.sys, "platform", "win32")
+    with pytest.raises(SystemExit, match="cmd.exe"):
+        seek_parity.check_cmd_shim_args("tools/npx.cmd", [arg])
+    seek_parity.check_cmd_shim_args("tools/npx.exe", [arg])  # not a batch file: nothing to rewrite
+    seek_parity.check_cmd_shim_args("tools/npx.cmd", ["--props=my props/p.json", DEFAULT_FLAGS])
+
+
+@pytest.mark.skipif(sys.platform != "win32" or shutil.which("node") is None,
+                    reason="checks quoting through a Windows .cmd shim (like npx.cmd)")
+def test_what_the_cmd_shim_keeps_and_what_it_would_rewrite(tmp_path):
+    shim = tmp_path / "fake-npx.cmd"
+    shim.write_text('@node -e "console.log(JSON.stringify(process.argv.slice(1)))" -- %*\r\n', encoding="ascii")
+
+    def through(*args):
+        r = subprocess.run([str(shim), *args], capture_output=True, text=True)
+        return json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else None
+
+    kept = ["--props=my props/p.json", f"--chromium-flags={DEFAULT_FLAGS}", "--x=a b"]
+    assert through(*kept) == kept
+    seek_parity.check_cmd_shim_args(str(shim), kept)
+    for arg in ("--x=a^b", "--x=a&b", "--x=%OS%"):
+        assert through(arg) != [arg]  # cmd.exe changes it ...
+        with pytest.raises(SystemExit):  # ... so seek-parity refuses it up front
+            seek_parity.check_cmd_shim_args(str(shim), [arg])
+
+
+FAKE_REMOTION = "import time\nprint('fake render started', flush=True)\ntime.sleep(60)\n"
+
+
+def test_hard_killed_seek_parity_does_not_leave_its_render_holding_the_gpu(tmp_path):
+    """seek-parity is killed hard while a render runs. The render's tree is recorded in the lock, so the lock
+    is not handed out while it runs; on Windows the kill-on-close job ends the render with seek-parity."""
+    lock = common.gpu_lock_dir()
+    project = tmp_path / "proj"
+    project.mkdir()
+    # npx = this python, so `npx remotion render ...` runs the script `remotion` in the project directory
+    (project / "remotion").write_text(FAKE_REMOTION, encoding="utf-8")
+    env = dict(os.environ, RENDER_QA_GPU_LOCK=str(lock), RENDER_QA_NPX=sys.executable)
+    p = subprocess.Popen([sys.executable, "-m", "render_qa.seek_parity", "-c", "Comp", "--frames", "1",
+                          "--project", str(project), "--no-machine", "-o", str(tmp_path / "o.json")],
+                         env=env, cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    owner = None
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        owner = common.read_lock_owner(lock)
+        if isinstance(owner, dict) and owner.get("tree"):
+            break
+        time.sleep(0.05)
+    else:
+        p.kill()
+        raise AssertionError("seek-parity did not record its render in the lock")
+    render = [psutil.Process(r["pid"]) for r in owner["tree"] if psutil.pid_exists(r["pid"])]
+    assert render
+    try:
+        holder = psutil.Process(owner["pid"])
+        holder.kill()  # TerminateProcess / SIGKILL: no finally block runs
+        holder.wait(10)
+        p.wait(10)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert lock.is_dir()
+    try:
+        if sys.platform == "win32":
+            _, alive = psutil.wait_procs(render, timeout=10)
+            assert not alive, f"render left running: {alive}"
+        else:
+            stale, why = common.lock_is_stale(lock)
+            assert not stale and "pid" in why
+            for q in render:
+                q.kill()
+            psutil.wait_procs(render, timeout=10)
+    finally:
+        for q in render:
+            try:
+                q.kill()
+            except psutil.NoSuchProcess:
+                pass
+    assert common.lock_is_stale(lock)[0]
+
+
+def test_run_tracked_records_the_tree_and_returns_the_exit_code(tmp_path):
+    calls = []
+
+    class FakeLock:
+        def set_tree(self, records):
+            calls.append(records)
+            return True
+
+    code = "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(0.6)']); sys.exit(3)"
+    with open(tmp_path / "log.txt", "wb") as f:
+        rc = proctree.run_tracked([sys.executable, "-c", code], cwd=str(tmp_path), stdout=f, lock=FakeLock(),
+                                  poll_s=0.05)
+    assert rc == 3
+    assert calls and max(len(c) for c in calls) >= 2  # the child's own child was recorded too
+    assert all({"pid", "create_time", "name"} <= set(r) for c in calls for r in c)
