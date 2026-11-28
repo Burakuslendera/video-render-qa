@@ -236,11 +236,13 @@ test("audit reports a purged SHA that is still reachable locally", () => {
 });
 
 // A stand-in for `gh`, run with node through $LEAK_GUARD_GH; logs its arguments.
-function fakeGh(dir, behaviour) {
+// The repository-level access check (`--jq .full_name`) succeeds unless repoOk is false.
+function fakeGh(dir, behaviour, { repoOk = true } = {}) {
   const p = join(dir, "fake-gh.mjs");
   writeFileSync(p, [
     'import { appendFileSync } from "node:fs";',
     `appendFileSync(${JSON.stringify(join(dir, "gh-calls.txt"))}, process.argv.slice(2).join(" ") + "\\n");`,
+    repoOk ? 'if (process.argv.includes("--jq")) { console.log("Owner/Repo"); process.exit(0); }' : "",
     behaviour,
   ].join("\n"));
   return p;
@@ -294,5 +296,17 @@ test("audit --remote accepts GitHub's 422 answer for an unknown abbreviated SHA"
     s.env.LEAK_GUARD_GH = fakeGh(s.dir, 'console.error("gh: No commit found for SHA: 1111111 (HTTP 422)"); process.exit(1);');
     const r = s.run(["audit", "--remote"]);
     assert.equal(r.status, 0, out(r));
+  } finally { s.done(); }
+});
+
+test("audit --remote fails when the repository itself is not accessible (no false ok)", () => {
+  const s = sandbox();
+  try {
+    s.commit("a");
+    s.setPurged("Owner/Repo\t1111111\n");
+    s.env.LEAK_GUARD_GH = fakeGh(s.dir, 'console.error("gh: Not Found (HTTP 404)"); process.exit(1);', { repoOk: false });
+    const r = s.run(["audit", "--remote"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /repository itself is not accessible/);
   } finally { s.done(); }
 });

@@ -299,7 +299,11 @@ function audit(args) {
 
   if (remote) {
     if (!slug) problems.push("remote check: could not derive owner/repo from the origin URL");
-    else {
+    else if (!runGh(["api", `repos/${slug.owner}/${slug.repo}`, "--jq", ".full_name"]).ok) {
+      // A repo-level 404 (no access, wrong account, renamed repo) would make every
+      // purged SHA look "not served", so the remote check must fail instead.
+      problems.push("remote check: the repository itself is not accessible with the current gh login; purged SHAs were not verified");
+    } else {
       const targets = [...new Set(entries.map((e) => e.sha))];
       for (const sha of targets) {
         const r = runGh(["api", `repos/${slug.owner}/${slug.repo}/commits/${sha}`]);
