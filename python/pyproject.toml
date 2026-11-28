@@ -1,7 +1,7 @@
 [project]
 name = "render-qa"
 version = "0.1.0"
-description = "Measurement tools for code-generated video: frame hashes, seek parity, resource sampling, audio sync, color, cut jumps, crowd head angles."
+description = "Measurement tools for code-generated video: frame hashes, seek parity, resource sampling, audio sync, color, cut jumps, crowd head angles, and a GPU-lock runner."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -21,6 +21,7 @@ cut-jump = "render_qa.cut_jump:main"
 head-angle-error = "render_qa.head_angle:main"
 summary = "render_qa.summary:main"
 machine-idle = "render_qa.machine:main"
+gpu-run = "render_qa.gpu_run:main"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
