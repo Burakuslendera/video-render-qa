@@ -67,6 +67,49 @@ def test_position_servo_counts_as_unlimited():
     assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(2 * 9.81 * 0.2 / 8, rel=0.05)
 
 
+HOLD = 2 * 9.81 * 0.2          # N m the shoulder needs to hold the horizontal arm
+
+
+def _shoulder(act, joint_attrs=""):
+    m = load_model(toy_model.xml(shoulder_actuator=act, shoulder_joint_attrs=joint_attrs))
+    return check(m, clip(m, grounded(m, pose_table(m, 10))), cfg())
+
+
+def test_asymmetric_force_range():
+    """forcerange -1..10: the ratio uses the bound in the direction the torque is needed."""
+    a = _shoulder('<motor joint="shoulder" forcerange="-1 10" forcelimited="true"/>')
+    b = _shoulder('<motor joint="shoulder" forcerange="-10 1" forcelimited="true"/>')
+    ratios = sorted([a["torque_ratio"]["shoulder"][0], b["torque_ratio"]["shoulder"][0]])
+    assert ratios == [pytest.approx(HOLD / 10, rel=0.05), pytest.approx(HOLD / 1, rel=0.05)]
+    assert a["torque_limits"]["shoulder"] == [-1.0, 10.0]
+    # a negative gear flips the interval
+    c = _shoulder('<motor joint="shoulder" gear="-2" forcerange="-1 10" forcelimited="true"/>')
+    assert c["torque_limits"]["shoulder"] == [-20.0, 2.0]
+
+
+def test_one_way_motor():
+    """ctrlrange 0..1: the motor can push one way only; torque the other way is impossible."""
+    up = _shoulder('<motor joint="shoulder" gear="100" ctrlrange="0 1" ctrllimited="true"/>')
+    down = _shoulder('<motor joint="shoulder" gear="100" ctrlrange="-1 0" ctrllimited="true"/>')
+    ok, bad = (up, down) if not up["torque_impossible"] else (down, up)
+    assert ok["torque_impossible"] == {} and ok["torque_ratio"]["shoulder"][0] == pytest.approx(HOLD / 100, rel=0.05)
+    assert "shoulder" in bad["torque_impossible"]
+    assert abs(bad["torque_impossible"]["shoulder"][0]) == pytest.approx(HOLD, rel=0.05)
+    assert bad["result"] == "FAIL" and "torque_impossible_count" in bad["failed"]
+    # the joint's own actuatorfrcrange intersects the interval
+    capped = _shoulder('<motor joint="shoulder" gear="100" ctrlrange="-1 1" ctrllimited="true"/>',
+                       'actuatorfrcrange="-3 5"')
+    assert capped["torque_limits"]["shoulder"] == [-3.0, 5.0]
+
+
+def test_activation_dynamics_count_as_unlimited():
+    rep = _shoulder('<general joint="shoulder" dyntype="filter" dynprm="0.1" ctrlrange="-1 1" ctrllimited="true"/>')
+    assert rep["torque_unlimited"] == ["shoulder"]
+    rep = _shoulder('<general joint="shoulder" dyntype="filter" dynprm="0.1" ctrlrange="-1 1" ctrllimited="true" '
+                    'forcerange="-8 8" forcelimited="true"/>')
+    assert rep["torque_ratio"]["shoulder"][0] == pytest.approx(HOLD / 8, rel=0.05)
+
+
 def test_ballistic_flight_has_no_residual(model):
     fps, n = 30.0, 16
     t = np.arange(n) / fps
@@ -146,7 +189,7 @@ def test_nothing_measurable_is_info(model):
     Q = pose_table(model, 10)
     Q[:, 2] = 1.5 - 0.5 * 9.81 * t ** 2
     rep = check(model, clip(model, Q, left=False, right=False),
-                cfg(limits={"torque_ratio_max": None, "flag_floating_count": None}))
+                cfg(limits={"torque_ratio_max": None, "torque_impossible_count": None, "flag_floating_count": None}))
     assert rep["result"] == "INFO" and rep["checks"]["stance_fz_min_bw"]["pass"] is None
 
 

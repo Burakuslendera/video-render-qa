@@ -27,7 +27,8 @@ what this check is meant for.
 
 | metric | meaning | default limit |
 | --- | --- | --- |
-| `torque_ratio` / `torque_ratio_max` | peak \|joint torque\| / actuator limit per actuated hinge, with the time of the peak | <= 1.0 |
+| `torque_ratio` / `torque_ratio_max` | peak required joint torque / actuator bound in the same direction per actuated hinge, with the time of the peak | <= 1.0 |
+| `torque_impossible` / `torque_impossible_count` | hinges that need torque in a direction their actuators cannot push at all (one-way actuators), with the peak torque and its time | 0 |
 | `stance_fz_min_bw` | smallest vertical root force over stance samples, in body weights; the floor cannot pull | >= 0.0 |
 | `stance_fz_max_bw` | largest vertical root force over stance samples | off |
 | `air_force_resid_bw` | largest root force in flight (no foot flagged), in body weights; nothing pushes in the air | off |
@@ -36,11 +37,15 @@ what this check is meant for.
 | `flag_floating` / `flag_floating_count` | key frames where a flagged foot's lowest point is more than `contact_dz` above the floor | 0 |
 | `penetration_mm` / `penetration_mm_max` | non-adjacent geom pairs of the character deeper than `min_depth_mm` at the keys | off |
 
-Torque limits are joint torques (gear x actuator force), summed over the actuators on each hinge:
-`|forcerange| x |gear|` if the actuator is force-limited; otherwise, only for a pure motor (fixed gain, no
-bias), `|ctrlrange| x |gain| x |gear|` if it is control-limited. Servo-like actuators (position, velocity:
-they have bias terms and a ctrlrange in joint units) without a forcerange count as unlimited. A joint's own
-`actuatorfrcrange` caps the sum. Hinges with an unlimited actuator are listed in `torque_unlimited`.
+Torque limits are joint torque intervals `[lo, hi]` (gear x actuator force), summed over the actuators on
+each hinge, so asymmetric ranges (`forcerange="-1 10"`, a one-way motor with `ctrlrange="0 1"`) are kept:
+a required torque `tau >= 0` is compared with `hi`, `tau < 0` with `lo`. The actuator force is bounded by
+`forcerange` if force-limited (any actuator type) and, only for a pure motor (no activation dynamics,
+fixed gain, no bias), by `gain x ctrlrange` if control-limited; both bounds are intersected. Servo-like
+actuators (position, velocity: they have bias terms and a ctrlrange in joint units) and actuators with
+activation dynamics without a forcerange count as unlimited. A joint's own `actuatorfrcrange` is
+intersected with the sum. `torque_limits` lists the intervals; hinges with an unlimited actuator are listed
+in `torque_unlimited`.
 Because the whole ground wrench is assigned to the root, torques of the joints between the root and a
 stance foot are not meaningful here; list them in `torque_skip` (substrings of joint names).
 
