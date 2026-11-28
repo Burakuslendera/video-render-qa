@@ -1,0 +1,75 @@
+"""MuJoCo -> Blender -> MuJoCo round trip. Optional: needs Blender 5.x.
+
+Set PHYSANIM_BLENDER to the Blender executable (or put ``blender`` on PATH); otherwise the test is skipped.
+"""
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("mujoco")
+
+import toy_model  # noqa: E402
+from helpers import pose_table  # noqa: E402
+from physanim.clip import load_clip, save_clip, validate  # noqa: E402
+from physanim.model import clip_from_qpos, dump_rig, load_model  # noqa: E402
+from physanim.verify import verify  # noqa: E402
+
+BLENDER = os.environ.get("PHYSANIM_BLENDER") or shutil.which("blender")
+SCRIPTS = Path(__file__).resolve().parents[1] / "blender"
+pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set PHYSANIM_BLENDER)")
+
+
+def blender(*args, blend=None):
+    cmd = [BLENDER, "-b"] + ([str(blend)] if blend else []) + ["--factory-startup", "-noaudio"] + list(args)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    return r.stdout
+
+
+def motion(m, n=24):
+    t = np.arange(n) / 30.0
+    Q = pose_table(m, n, shoulder=np.linspace(-1.2, 1.4, n), spine=0.3 * np.sin(4 * t),
+                   hip_pitch_r=0.5 * np.sin(5 * t), hip_roll_r=0.2 * t, knee_r=0.8 * t, ankle_l=-0.3 * t)
+    Q[:, 0] = 0.4 * t
+    Q[:, 2] += 0.05 * np.sin(6 * t)
+    yaw = 1.5 * t
+    Q[:, 3], Q[:, 4], Q[:, 6] = np.cos(yaw / 2), 0.05 * np.sin(yaw), np.sin(yaw / 2)
+    Q[:, 3:7] /= np.linalg.norm(Q[:, 3:7], axis=1, keepdims=True)
+    return Q
+
+
+@pytest.mark.parametrize("source", ["npz", "keys"])
+def test_roundtrip(tmp_path, source):
+    m = load_model(toy_model.xml())
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m, source="toy")), encoding="utf-8")
+    Q = motion(m)
+    n = len(Q)
+    left = np.arange(n) < 12
+    if source == "npz":
+        src, _ = save_clip(tmp_path / "in" / "probe.npz",
+                           clip_from_qpos(m, Q, 30.0, site="tip", contact_frame=9, foot_contact_left=left,
+                                          foot_contact_right=~left), {"site": "tip"})
+    else:
+        src = tmp_path / "probe.keys.json"
+        src.write_text(json.dumps(dict(name="probe", fps=30, qpos=Q.tolist(), contact_frame=9,
+                                       foot_contact_left=left.tolist(), foot_contact_right=(~left).tolist(),
+                                       markers=[{"frame": 3, "name": "k1"}], meta={"site": "tip"})), encoding="utf-8")
+    blend = tmp_path / "probe.blend"
+    out = blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(src), str(blend))
+    assert "applied" in out
+    out = blender("-P", str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe", blend=blend)
+    assert "exported probe 24 frames" in out
+    clip = load_clip(tmp_path / "out" / "probe.npz")
+    assert validate({k: v for k, v in clip.items() if not k.startswith("_")}) == []
+    assert clip["_meta"]["site"] == "tip" and clip["_meta"]["clamped_samples"] == {}
+    rep = verify(m, clip, keys={"qpos": Q.tolist()})
+    assert rep["result"] == "PASS", rep
+    assert rep["face_world_err_max_mm"] < 0.05       # Blender keys are float32
+    np.testing.assert_array_equal(clip["foot_contact_left"], left)
+    assert int(clip["contact_frame"]) == 9
