@@ -15,6 +15,14 @@ model could do with its own joint torques while touching the floor only with its
    character that may only touch the floor, it must come from the floor through the flagged feet.
 3. Key-frame kinematics give foot heights and geom-pair distances.
 
+What the required torques include: with contacts and joint limits off, `mj_inverse` returns the force that
+realises the motion against inertia (armature included), gravity, Coriolis terms and the model's passive
+forces (joint damping, springs). Dof friction (`frictionloss`) and equality constraints stay enabled, so
+their constraint forces are part of the result too. For pure rigid-body torques remove them from the model
+(or disable `frictionloss`, `equality`, `damper`, `spring` in its `<option><flag>`). Equality constraints
+that tie the character to the world would also absorb part of the root wrench; such models are outside
+what this check is meant for.
+
 ## Metrics
 
 | metric | meaning | default limit |
@@ -24,7 +32,7 @@ model could do with its own joint torques while touching the floor only with its
 | `stance_fz_max_bw` | largest vertical root force over stance samples | off |
 | `air_force_resid_bw` | largest root force in flight (no foot flagged), in body weights; nothing pushes in the air | off |
 | `air_moment_resid_nm` | largest root moment in flight, N m (angular momentum must be conserved) | off |
-| `cop_outside_mm_max`, `cop_outside_frac`, `cop_outside_windows` | centre of pressure the floor would need vs. the convex hull of the flagged feet's geoms (samples with Fz >= `cop_min_fz_bw`) | off |
+| `cop_outside_mm_max`, `cop_outside_frac`, `cop_outside_windows` | centre of pressure the floor would need vs. the convex hull of the flagged feet's geoms, over the `cop_samples` stance samples with Fz >= `cop_min_fz_bw` (the fraction uses that count) | off |
 | `flag_floating` / `flag_floating_count` | key frames where a flagged foot's lowest point is more than `contact_dz` above the floor | 0 |
 | `penetration_mm` / `penetration_mm_max` | non-adjacent geom pairs of the character deeper than `min_depth_mm` at the keys | off |
 
@@ -38,7 +46,7 @@ stance foot are not meaningful here; list them in `torque_skip` (substrings of j
 
 Only limits that are set are judged. Residual, CoP and penetration limits depend on the model and the
 shot, so they are off until the user sets them. Report `result`: `FAIL` if any judged limit fails, else
-`PASS` (`INFO` when no limit is set). A limit whose metric was not measured (e.g. no stance samples)
+`PASS`; `INFO` when no judged metric could be measured (no limits set, or e.g. a flight-only clip). A limit whose metric was not measured (e.g. no stance samples)
 is reported with `"pass": null`.
 
 ## Configuration

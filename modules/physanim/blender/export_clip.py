@@ -78,9 +78,17 @@ def export(out_dir, name=None, site=None):
     for jn in hinges:
         qpos[:, qa[jn]] = q[jn]
 
+    padded = {}
+
     def flags(key):
+        """Foot flags from the rig; frames past the stored list are False (counted), extra entries are an error."""
         v = np.array(arm[key], bool) if key in arm else np.zeros(N, bool)
-        return np.resize(v, N) if len(v) != N else v
+        if len(v) > N:
+            raise RuntimeError(f"export_clip: {key} has {len(v)} entries for {N} frames")
+        if len(v) < N:
+            padded[key] = N - len(v)
+            v = np.concatenate([v, np.zeros(N - len(v), bool)])
+        return v
     fl, fr = flags("foot_contact_left"), flags("foot_contact_right")
     arrays = dict(fps=np.float64(fps), t=np.arange(N) / fps, root_pos=root_pos, root_quat=root_quat,
                   contact_frame=np.int64(cf), site_pos=fsp, foot_contact_left=fl, foot_contact_right=fr,
@@ -100,7 +108,7 @@ def export(out_dir, name=None, site=None):
                         for jn in hinges},
                 foot_contact_frames=dict(left=int(fl.sum()), right=int(fr.sum())),
                 markers=[dict(frame=int(f), name=n) for f, n in markers],
-                clamped_samples=clamped, rig_source=arm.get("mujoco_source", ""),
+                clamped_samples=clamped, foot_contact_padded=padded, rig_source=arm.get("mujoco_source", ""),
                 exporter="physanim blender/export_clip.py", meta=clip_meta)
     with open(os.path.join(out_dir, f"{name}.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(meta, f, indent=1, sort_keys=True)

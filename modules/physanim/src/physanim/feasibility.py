@@ -17,7 +17,8 @@ from the floor. The metrics compare it with what a floor can do:
   ``contact_dz`` above the floor;
 * ``penetration_mm``: non-adjacent geom pairs of the character deeper than ``min_depth_mm`` at the keys.
 
-Only limits that are set are judged; see :data:`DEFAULT_LIMITS`.
+Only limits that are set are judged; see :data:`DEFAULT_LIMITS`. The result is INFO when no judged
+metric could be measured.
 """
 from __future__ import annotations
 
@@ -224,6 +225,7 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
     # centre of pressure vs support polygon
     foot_geoms = {s: _foot_geoms(m, cfg.feet[s]) for s in sides}
     cop_out = np.zeros(n)
+    cop_eval = np.zeros(n, bool)          # samples where the CoP was evaluated (stance, Fz high enough)
     rb = lay.root_body
     for k in np.nonzero(st)[0]:
         F = W[k, :3]
@@ -242,6 +244,7 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
             continue
         hull = convex_hull(np.vstack(pts))
         cop_out[k] = max(0.0, point_poly_dist(p, hull))
+        cop_eval[k] = True
     # key-frame kinematics: floating flagged feet and penetrations
     floating = []
     pairs = penetration_pairs(m, cfg, rb)
@@ -277,16 +280,19 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
                air_time_s=round(float(air.sum() * dt), 3),
                air_force_resid_bw=round(float(np.abs(W[air, :3]).max() / bw), 4) if air.any() else None,
                air_moment_resid_nm=round(float(np.abs(W[air, 3:]).max()), 3) if air.any() else None,
-               cop_outside_mm_max=round(float(cop_out.max() * 1000), 1) if sides else None,
-               cop_outside_t=round(float(dense.ts[int(np.argmax(cop_out))]), 3) if sides else None,
-               cop_outside_frac=round(float((cop_out > cfg.cop_tolerance_m).sum() / max(1, st.sum())), 4) if sides else None,
+               cop_outside_mm_max=round(float(cop_out.max() * 1000), 1) if cop_eval.any() else None,
+               cop_outside_t=round(float(dense.ts[int(np.argmax(cop_out))]), 3) if cop_eval.any() else None,
+               cop_outside_frac=round(float((cop_out > cfg.cop_tolerance_m).sum() / cop_eval.sum()), 4)
+               if cop_eval.any() else None,
+               cop_samples=int(cop_eval.sum()),
                cop_outside_windows=_windows(dense.ts, cop_out > cfg.cop_tolerance_m),
                flag_floating=floating, flag_floating_count=len(floating) if sides else None,
                penetration_mm=dict(sorted(pens.items(), key=lambda kv: -kv[1][0])[:8]),
                penetration_mm_max=round(pen_max, 1))
     rep["checks"] = judge(rep, cfg.limits)
     failed = [k for k, v in rep["checks"].items() if v["pass"] is False]
-    rep["result"] = "FAIL" if failed else ("PASS" if rep["checks"] else "INFO")
+    measured = [v for v in rep["checks"].values() if v["pass"] is not None]
+    rep["result"] = "FAIL" if failed else ("PASS" if measured else "INFO")
     rep["failed"] = failed
     return rep
 
