@@ -333,16 +333,16 @@ def test_ownerless_cleanup_removes_our_own_directory(monkeypatch):
 def test_lock_with_only_sahip_is_never_broken_even_after_an_hour():
     lock = gl.gpu_lock_dir()
     lock.mkdir(parents=True)
-    (lock / gl.SAHIP_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
+    (lock / gl.HOLDER_NOTE_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
     old = time.time() - 3600
     os.utime(lock, (old, old))
-    os.utime(lock / gl.SAHIP_FILE, (old, old))
+    os.utime(lock / gl.HOLDER_NOTE_FILE, (old, old))
     stale, why = gl.lock_is_stale(lock)
-    assert not stale and gl.SAHIP_FILE in why
+    assert not stale and gl.HOLDER_NOTE_FILE in why
     with pytest.raises(SystemExit):
         with gl.gpu_lock("waiter", wait_s=0.05, max_s=0.3):
             pass
-    assert (lock / gl.SAHIP_FILE).read_text(encoding="utf-8") == "render.mjs pid 1234\n"
+    assert (lock / gl.HOLDER_NOTE_FILE).read_text(encoding="utf-8") == "render.mjs pid 1234\n"
     assert not gl.break_stale_lock(lock, None)
     assert lock.is_dir()
 
@@ -350,7 +350,7 @@ def test_lock_with_only_sahip_is_never_broken_even_after_an_hour():
 def test_release_does_not_remove_a_foreign_sahip_only_lock():
     lock = gl.gpu_lock_dir()
     lock.mkdir(parents=True)
-    (lock / gl.SAHIP_FILE).write_text("manual\n", encoding="utf-8")
+    (lock / gl.HOLDER_NOTE_FILE).write_text("manual\n", encoding="utf-8")
     assert not gl.release_gpu_lock(lock, "some-token")
     assert lock.is_dir()
 
@@ -360,7 +360,7 @@ def test_empty_lock_directory_still_becomes_stale_but_sahip_directory_does_not()
     empty.mkdir(parents=True)
     held = empty.with_name("held.lock")
     held.mkdir()
-    (held / gl.SAHIP_FILE).write_text("x\n", encoding="utf-8")
+    (held / gl.HOLDER_NOTE_FILE).write_text("x\n", encoding="utf-8")
     old = time.time() - gl.STALE_NO_OWNER_S - 5
     os.utime(empty, (old, old))
     os.utime(held, (old, old))
@@ -372,7 +372,7 @@ def test_gpu_lock_writes_both_owner_json_and_sahip_txt():
     lock = gl.gpu_lock_dir()
     with gl.gpu_lock("unit-test") as h:
         assert (lock / gl.OWNER_FILE).is_file()
-        sahip = (lock / gl.SAHIP_FILE).read_text(encoding="utf-8")
+        sahip = (lock / gl.HOLDER_NOTE_FILE).read_text(encoding="utf-8")
         assert "owner: unit-test" in sahip and f"pid: {os.getpid()}" in sahip and h.token in sahip
         assert json.loads((lock / gl.OWNER_FILE).read_text(encoding="utf-8"))["token"] == h.token
     assert not lock.exists()
@@ -383,11 +383,11 @@ def test_env_var_selects_the_lock_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(target))
     assert gl.gpu_lock_dir() == target
     with gl.gpu_lock("env"):
-        assert (target / gl.SAHIP_FILE).is_file()
+        assert (target / gl.HOLDER_NOTE_FILE).is_file()
     assert not target.exists()
 
 
-def _fail_sahip(lock, record):
+def _fail_holder_note(lock, record):
     raise OSError("injected: sahip write")
 
 
@@ -401,7 +401,7 @@ def test_directory_is_removed_after_an_injected_failure_10_of_10(run, monkeypatc
     lock = gl.gpu_lock_dir()
     stage = run % 5
     if stage == 0:
-        monkeypatch.setattr(gl, "_write_sahip", _fail_sahip)
+        monkeypatch.setattr(gl, "_write_holder_note", _fail_holder_note)
     elif stage == 1:
         monkeypatch.setattr(gl, "_write_owner", _fail_owner)
     exc = {0: OSError, 1: OSError, 2: RuntimeError, 3: KeyboardInterrupt, 4: SystemExit}[stage]
@@ -410,3 +410,58 @@ def test_directory_is_removed_after_an_injected_failure_10_of_10(run, monkeypatc
             if stage >= 2:
                 raise exc("injected: body")
     assert not lock.exists()
+
+
+def test_waiter_behind_a_holder_note_lock_polls_at_the_normal_interval(capsys, monkeypatch):
+    """Regression: a foreign sahip.txt-only lock is never broken, so the waiter must not poll at 0.2 s
+    nor print a log line every second."""
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / gl.HOLDER_NOTE_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
+    calls = []
+    real = gl.lock_is_stale
+    monkeypatch.setattr(gl, "lock_is_stale", lambda l=None: (calls.append(1), real(l))[1])
+    with pytest.raises(SystemExit) as e:
+        with gl.gpu_lock("waiter", wait_s=1.0, max_s=3.5):
+            pass
+    err = capsys.readouterr().err
+    assert len(calls) <= 6, len(calls)  # 0.2 s polling would give ~18
+    assert err.count("[lock] busy") == 1
+    assert "remove the directory by hand" in str(e.value)
+    assert lock.is_dir()
+
+
+def test_owner_is_written_before_the_holder_note(monkeypatch):
+    order = []
+    real_owner, real_note = gl._write_owner, gl._write_holder_note
+    monkeypatch.setattr(gl, "_write_owner", lambda l, r: (order.append("owner"), real_owner(l, r))[1])
+    monkeypatch.setattr(gl, "_write_holder_note", lambda l, r: (order.append("note"), real_note(l, r))[1])
+    with gl.gpu_lock("order"):
+        pass
+    assert order == ["owner", "note"]
+
+
+def test_creator_stalled_past_the_stale_limit_does_not_clobber_the_new_owner(monkeypatch, capsys):
+    """A creates the directory, stalls; B breaks the empty directory and takes the lock. A must notice
+    (directory identity) and neither write into nor later delete B's lock."""
+    lock = gl.gpu_lock_dir()
+    real_pr = gl.process_record
+    state = {"done": False}
+
+    def stalled_process_record(pid=None):
+        if not state["done"]:
+            state["done"] = True
+            old = time.time() - gl.STALE_NO_OWNER_S - 60
+            os.utime(lock, (old, old))  # the 60 s stall
+            assert gl.break_stale_lock(lock, None)  # B reclaims the empty directory ...
+            os.mkdir(lock)  # ... and takes the lock
+            gl._write_owner(lock, {"token": "token-b", "owner": "B", **real_pr(), "tree": []})
+        return real_pr(pid)
+
+    monkeypatch.setattr(gl, "process_record", stalled_process_record)
+    with pytest.raises(SystemExit):  # A starts over and, B being alive, gives up
+        with gl.gpu_lock("A", wait_s=0.05, max_s=0.5):
+            pytest.fail("A must not own the lock")
+    assert lock.is_dir() and _token(lock) == "token-b"
+    assert not (lock / gl.HOLDER_NOTE_FILE).exists()
+    assert "replaced" in capsys.readouterr().err

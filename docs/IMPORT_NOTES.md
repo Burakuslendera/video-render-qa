@@ -68,8 +68,11 @@ OS drops when its holder dies, so a killed process cannot leave it behind:
 - release removes the lock only if it still carries the holder's token;
 - a lock is stale only when the holder **and** every process in `tree` are gone (pid reuse is detected by
   start time; when the start time is hidden by access rights, by process name);
+- a directory holding only `sahip.txt` (written by the render script, the Blender runner or by hand) is held at any age and never broken automatically; remove it by hand if its writer is gone;
 - an owner file that exists but cannot be read is treated as held; a lock without an owner file counts as
-  held for 60 s.
+  held for 60 s. The creator checks, under the mutex, that the directory is still the one it created before
+  writing the owner, so a creator stalled for more than 60 s never writes into or deletes a lock another
+  waiter took meanwhile.
 
 **Process tree.** resource-sampler and seek-parity (`render_qa.proctree`) start every GPU command
 suspended inside a job object with kill-on-close (Windows) and keep the live process tree recorded in the
