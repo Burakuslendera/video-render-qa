@@ -19,6 +19,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
+Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md).
 
 ## Envelope
 
