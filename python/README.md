@@ -15,6 +15,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |
 | `gpu-run` | not a check: runs commands while holding the GPU lock (see below) |
+| `blender-run` | not a check: starts Blender headless with `-b --factory-startup -noaudio --python-exit-code 1`, records the Blender version, enforces a timeout (see below) |
 
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
@@ -50,6 +51,20 @@ tracked process tree, and releases the lock at the end, also on Ctrl+C or SIGTER
 `--stop-on-error`, `--no-job`. The commands inherit stdout and stderr. Exit code: the first non-zero exit
 code of the commands; 127 if a command could not be started, 2 for a usage error, 75 if the lock was not
 acquired within `--max-wait`.
+
+## blender-run
+
+```sh
+RENDER_QA_BLENDER=/path/to/blender uv run blender-run --timeout 300 -o run.json -- -P script.py -- script args
+```
+
+Starts Blender with `-b --factory-startup -noaudio --python-exit-code 1` on every call, so a script that
+raises makes the run fail. Options: `--blender EXE`, `--blend FILE`, `--timeout S` (default 600, 0 = none),
+`--gpu-lock` (hold the GPU lock), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
+real exit code and the output tails; the output of Blender itself goes to stderr. Executable lookup:
+`--blender`, `$RENDER_QA_BLENDER`, `[blender] exe` in `render-qa.toml`, `$PHYSANIM_BLENDER`, then `blender`
+on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage or configuration error, 3 Blender not found, 4 timeout (process tree
+killed), 75 GPU lock not acquired. From Python: `render_qa.blender_run.run_blender(args, blend=...)`.
 
 ## Development
 
