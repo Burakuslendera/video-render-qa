@@ -5,6 +5,8 @@ joints (welded) are fine. Ball and slide joints are rejected (clip rev 1 has no 
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -173,44 +175,128 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
 
 # --- model digest (C4) -------------------------------------------------------------------------------------
 # Lesson: ``MjSpec.compile()`` is not ``MjModel.from_xml_string(spec.to_xml())``. to_xml writes numbers with
-# limited precision (~1e-6 relative), which moved contact forces by 1-76 N. The digest captures everything that
-# decides the dynamics so two models can be compared field by field.
+# limited precision (~1e-6 relative): timestep, contact solref, mass, inertia, limits all move. The digest
+# collects the compiled arrays that decide the simulation so two models can be compared field by field.
+#
+# Covered: option (timestep, gravity, integrator, cone, disableflags), body tree + mass + inertia + frames,
+# joints/dofs (type, range, axis, stiffness, damping, armature, frictionloss, limit solref/solimp, margin,
+# spring reference), geoms (type, size, pose, friction, solref/solimp/solmix, margin, gap, condim, priority,
+# contype/conaffinity), actuators (transmission, gear, gain/bias, ctrl/force range and limits, count),
+# equality constraints (type, objects, data), site poses, qpos0, and the names of bodies/joints/geoms/
+# actuators/sites. NOT covered (add when a model needs them): tendons, sensors, cameras, lights, materials,
+# meshes' vertex data, keyframes, plugins, contact exclusions/pairs.
 
-DIGEST_TOL = 1e-9
+DIGEST_FORMAT = "physanim-model-digest"
+DIGEST_REV = 1
+DIGEST_ATOL = 1e-12
+DIGEST_RTOL = 1e-9
+DIGEST_TOL = 1e-9                        # old absolute tolerance name, kept for importers
 
+# model attribute -> digest key (same as the attribute, except opt scalars)
 _FLOAT_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat", "body_pos", "body_quat",
-                 "jnt_range", "jnt_pos", "jnt_axis", "geom_size", "geom_pos", "geom_quat", "geom_friction",
-                 "geom_rbound", "qpos0")
-_QUAT_FIELDS = ("body_iquat", "body_quat", "geom_quat")      # q and -q are the same rotation
+                 "jnt_range", "jnt_pos", "jnt_axis", "jnt_stiffness", "jnt_margin", "jnt_solref", "jnt_solimp",
+                 "dof_damping", "dof_armature", "dof_frictionloss", "qpos0", "qpos_spring",
+                 "geom_size", "geom_pos", "geom_quat", "geom_friction", "geom_rbound", "geom_solref",
+                 "geom_solimp", "geom_solmix", "geom_margin", "geom_gap",
+                 "actuator_gear", "actuator_gainprm", "actuator_biasprm", "actuator_dynprm",
+                 "actuator_ctrlrange", "actuator_forcerange",
+                 "eq_data", "site_pos", "site_quat")
+_OPT_FLOATS = ("timestep", "gravity")
+_QUAT_FIELDS = ("body_iquat", "body_quat", "geom_quat", "site_quat")      # q and -q are the same rotation
 _EXACT_FIELDS = ("body_parentid", "body_jntnum", "body_geomnum", "jnt_type", "jnt_limited", "jnt_bodyid",
-                 "geom_type", "geom_bodyid", "geom_contype", "geom_conaffinity")
+                 "geom_type", "geom_bodyid", "geom_contype", "geom_conaffinity", "geom_condim", "geom_priority",
+                 "actuator_trntype", "actuator_trnid", "actuator_dyntype", "actuator_gaintype",
+                 "actuator_biastype", "actuator_ctrllimited", "actuator_forcelimited",
+                 "eq_type", "eq_obj1id", "eq_obj2id", "site_bodyid")
+_OPT_EXACT = ("integrator", "cone", "disableflags")
+_SIZE_FIELDS = ("nq", "nv", "nu", "neq", "nbody", "njnt", "ngeom", "nsite")
+_NAME_KINDS = (("body", "nbody"), ("joint", "njnt"), ("geom", "ngeom"), ("actuator", "nu"), ("site", "nsite"))
 
 
-def _names(m: mujoco.MjModel, kind: str, n: int) -> list[str]:
-    return [getattr(m, kind)(i).name for i in range(n)]
+def canonical_quats(q) -> np.ndarray:
+    """Sign-canonical copy of an array of quaternions (last axis 4): the first nonzero component is positive."""
+    q = np.array(q, float)
+    flat = q.reshape(-1, 4)
+    for row in flat:
+        nz = np.flatnonzero(row)
+        if nz.size and row[nz[0]] < 0:
+            row *= -1.0
+    return flat.reshape(q.shape) + 0.0                           # + 0.0 turns -0.0 into 0.0
+
+
+def _canonical_qpos(m: mujoco.MjModel, q: np.ndarray) -> np.ndarray:
+    """qpos-shaped vector with the quaternion slots of free (3..6) and ball (0..3) joints sign-canonical."""
+    q = np.array(q, float)
+    for j in range(m.njnt):
+        t, a = int(m.jnt_type[j]), int(m.jnt_qposadr[j])
+        if t == int(mujoco.mjtJoint.mjJNT_FREE):
+            q[a + 3:a + 7] = canonical_quats(q[a + 3:a + 7])
+        elif t == int(mujoco.mjtJoint.mjJNT_BALL):
+            q[a:a + 4] = canonical_quats(q[a:a + 4])
+    return q
 
 
 def model_digest(m: mujoco.MjModel) -> dict:
-    """Everything dynamics-relevant, as plain arrays: mass, inertia (+ frame), joint limits, geoms, body tree.
+    """Dynamics-relevant compiled arrays (see the coverage list above) plus ``format``/``rev``/``mujoco``.
 
-    ``floats``: name -> float array; ``exact``: name -> int array; ``names``: body/joint/geom names.
+    ``floats``: key -> float array; ``exact``: key -> int array; ``names``: kind -> list of names.
+    Quaternion rows are sign-canonical, so q and -q give the same digest and the same hash.
     """
     floats = {f: np.array(getattr(m, f), float) for f in _FLOAT_FIELDS}
+    for f in _QUAT_FIELDS:
+        floats[f] = canonical_quats(floats[f])
+    floats["qpos0"] = _canonical_qpos(m, floats["qpos0"])
+    floats["qpos_spring"] = _canonical_qpos(m, floats["qpos_spring"])
+    for f in _OPT_FLOATS:
+        floats["opt_" + f] = np.array(getattr(m.opt, f), float)
     exact = {f: np.array(getattr(m, f), int) for f in _EXACT_FIELDS}
-    names = dict(body=_names(m, "body", m.nbody), joint=_names(m, "joint", m.njnt), geom=_names(m, "geom", m.ngeom))
-    return dict(floats=floats, exact=exact, names=names)
+    for f in _OPT_EXACT:
+        exact["opt_" + f] = np.array(int(getattr(m.opt, f)))
+    for f in _SIZE_FIELDS:
+        exact["size_" + f] = np.array(int(getattr(m, f)))
+    names = {kind: [getattr(m, kind)(i).name for i in range(int(getattr(m, n)))] for kind, n in _NAME_KINDS}
+    return dict(format=DIGEST_FORMAT, rev=DIGEST_REV, mujoco=str(mujoco.__version__),
+                floats=floats, exact=exact, names=names)
 
 
-def _quat_delta(a: np.ndarray, b: np.ndarray) -> float:
-    if a.size == 0:
-        return 0.0
-    sign = np.where(np.sum(a * b, axis=-1, keepdims=True) < 0, -1.0, 1.0)
-    return float(np.max(np.abs(a - sign * b)))
+def _arr_to_json(a) -> dict:
+    a = np.asarray(a)
+    return dict(shape=list(a.shape), data=a.reshape(-1).tolist())
 
 
-def compare_digests(a: dict, b: dict, tol: float = DIGEST_TOL) -> dict:
-    """Per-field comparison. Returns ``{ok, tol, fields: {name: max_abs_delta}, failures: [..]}``.
-    Structural differences (shape, names, integer fields) are failures with delta ``inf``. NaN is a failure."""
+def _arr_from_json(v, dtype):
+    if isinstance(v, dict) and "shape" in v and "data" in v:
+        return np.asarray(v["data"], dtype).reshape(v["shape"])
+    return np.asarray(v, dtype)
+
+
+def digest_to_json(dg: dict) -> str:
+    """JSON text of a digest (exact float round trip; NaN/inf are written as NaN/Infinity tokens)."""
+    return json.dumps(dict(format=dg["format"], rev=dg["rev"], mujoco=dg["mujoco"],
+                           floats={k: _arr_to_json(v) for k, v in dg["floats"].items()},
+                           exact={k: _arr_to_json(v) for k, v in dg["exact"].items()},
+                           names={k: list(v) for k, v in dg["names"].items()}), sort_keys=True)
+
+
+def digest_from_json(text_or_obj) -> dict:
+    """Digest dict from ``digest_to_json`` text (or the parsed object). Arrays come back as numpy arrays."""
+    o = json.loads(text_or_obj) if isinstance(text_or_obj, (str, bytes)) else text_or_obj
+    if not isinstance(o, dict) or o.get("format") != DIGEST_FORMAT:
+        raise ModelError(f"not a {DIGEST_FORMAT} document")
+    return dict(format=o["format"], rev=o.get("rev"), mujoco=o.get("mujoco", ""),
+                floats={k: _arr_from_json(v, float) for k, v in o.get("floats", {}).items()},
+                exact={k: _arr_from_json(v, int) for k, v in o.get("exact", {}).items()},
+                names={k: list(v) for k, v in o.get("names", {}).items()})
+
+
+def compare_digests(a: dict, b: dict, atol: float = DIGEST_ATOL, rtol: float = DIGEST_RTOL) -> dict:
+    """Per-field comparison. An element differs when ``|d| > atol + rtol * max(|x|, |y|)`` 
+    (atol = 1e-12, rtol = 1e-9).
+
+    Returns ``{ok, atol, rtol, fields: {key: max_abs_delta}, failures: [..], mujoco: (a, b)}``. Structural
+    problems (missing/extra field, shape, names, integer fields, rev, NaN/inf) are failures with delta inf; a
+    missing field never raises. Quaternions are compared up to sign.
+    """
     fields: dict[str, float] = {}
     failures: list[str] = []
 
@@ -218,51 +304,70 @@ def compare_digests(a: dict, b: dict, tol: float = DIGEST_TOL) -> dict:
         fields[key] = float("inf")
         failures.append(f"{key}: {why}")
 
-    for kind in ("body", "joint", "geom"):
-        if a["names"][kind] != b["names"][kind]:
+    if a.get("rev") != b.get("rev"):
+        fail("rev", f"digest rev {a.get('rev')} vs {b.get('rev')}")
+    for kind in sorted(set(a.get("names", {})) | set(b.get("names", {}))):
+        if kind not in a.get("names", {}) or kind not in b.get("names", {}):
+            fail(f"names_{kind}", "present in only one digest")
+        elif list(a["names"][kind]) != list(b["names"][kind]):
             fail(f"names_{kind}", "names or count differ")
-    for f in _EXACT_FIELDS:
-        x, y = a["exact"][f], b["exact"][f]
-        if x.shape != y.shape or not np.array_equal(x, y):
-            fail(f, "integer field differs")
-        else:
-            fields[f] = 0.0
-    for f in _FLOAT_FIELDS:
-        x, y = a["floats"][f], b["floats"][f]
-        if x.shape != y.shape:
-            fail(f, f"shape {x.shape} vs {y.shape}")
-            continue
-        if not (np.isfinite(x).all() and np.isfinite(y).all()):
-            fail(f, "non-finite values")
-            continue
-        d = _quat_delta(x, y) if f in _QUAT_FIELDS else (float(np.max(np.abs(x - y))) if x.size else 0.0)
-        fields[f] = d
-        if not d <= tol:
-            failures.append(f"{f}: max|delta|={d:.3e} > {tol:.0e}")
-    return dict(ok=not failures, tol=tol, fields=fields, failures=failures)
+    for group, dtype in (("exact", int), ("floats", float)):
+        ga, gb = a.get(group, {}), b.get(group, {})
+        for f in sorted(set(ga) | set(gb)):
+            if f not in ga or f not in gb:
+                fail(f, f"missing in {'first' if f not in ga else 'second'} digest")
+                continue
+            x, y = np.asarray(ga[f], dtype), np.asarray(gb[f], dtype)
+            if x.shape != y.shape:
+                fail(f, f"shape {x.shape} vs {y.shape}")
+            elif group == "exact":
+                if np.array_equal(x, y):
+                    fields[f] = 0.0
+                else:
+                    fail(f, "integer field differs")
+            elif not (np.isfinite(x).all() and np.isfinite(y).all()):
+                fail(f, "non-finite values")
+            else:
+                if f in _QUAT_FIELDS and x.size:
+                    sign = np.where(np.sum(x * y, axis=-1, keepdims=True) < 0, -1.0, 1.0)
+                    y = sign * y
+                diff = np.abs(x - y)
+                fields[f] = float(diff.max()) if diff.size else 0.0
+                bad = diff > atol + rtol * np.maximum(np.abs(x), np.abs(y))
+                if bad.any():
+                    failures.append(f"{f}: max|delta|={fields[f]:.3e} exceeds {atol:.0e} + {rtol:.0e}*|x|")
+    return dict(ok=not failures, atol=atol, rtol=rtol, fields=fields, failures=failures,
+                mujoco=(a.get("mujoco"), b.get("mujoco")))
 
 
-def digest_hash(m: mujoco.MjModel, decimals: int = 10) -> str:
-    """Stable sha256 of the digest (floats rounded to ``decimals``, -0.0 normalised). Same model, same hash."""
-    import hashlib
+def digest_hash(m_or_digest) -> str:
+    """sha256 of the digest, from a live model or a stored digest (same value for both of the same model).
+
+    The float bytes are hashed as they are (no rounding; -0.0 normalised, quaternion signs canonical), so the
+    hash is only comparable for the same MuJoCo build and platform: another build may differ in the last bit.
+    Use ``compare_digests`` (tolerance) across builds or machines, the hash for same-build identity checks.
+    """
+    dg = model_digest(m_or_digest) if isinstance(m_or_digest, mujoco.MjModel) else m_or_digest
     h = hashlib.sha256()
-    dg = model_digest(m)
-    for kind in ("body", "joint", "geom"):
-        h.update(("\x1f".join(dg["names"][kind]) + "\x1e").encode())
-    for f in _EXACT_FIELDS:
-        h.update(f.encode() + dg["exact"][f].astype("<i8").tobytes())
-    for f in _FLOAT_FIELDS:
-        h.update(f.encode() + (np.round(dg["floats"][f], decimals) + 0.0).astype("<f8").tobytes())
+    h.update(f"{dg['format']}/{dg['rev']}".encode())
+    for kind in sorted(dg["names"]):
+        h.update((kind + "\x1f" + "\x1f".join(dg["names"][kind]) + "\x1e").encode())
+    for f in sorted(dg["exact"]):
+        a = np.asarray(dg["exact"][f], int)
+        h.update(f.encode() + repr(a.shape).encode() + a.astype("<i8").tobytes())
+    for f in sorted(dg["floats"]):
+        a = np.asarray(dg["floats"][f], float)
+        h.update(f.encode() + repr(a.shape).encode() + (a + 0.0).astype("<f8").tobytes())
     return h.hexdigest()
 
 
-def check_to_xml_equals_compile(spec: mujoco.MjSpec, tol: float = DIGEST_TOL) -> dict:
+def check_to_xml_equals_compile(spec: mujoco.MjSpec, **tol) -> dict:
     """Compare ``spec.compile()`` with ``MjModel.from_xml_string(spec.to_xml())`` (the round trip through XML)."""
     direct = spec.compile()
     via_xml = mujoco.MjModel.from_xml_string(spec.to_xml())
-    return compare_digests(model_digest(direct), model_digest(via_xml), tol)
+    return compare_digests(model_digest(direct), model_digest(via_xml), **tol)
 
 
-def check_xml_matches_model(xml: str, reference: mujoco.MjModel, tol: float = DIGEST_TOL) -> dict:
+def check_xml_matches_model(xml: str, reference: mujoco.MjModel, **tol) -> dict:
     """Compare a compiled XML string against a reference model (e.g. the one the simulation actually used)."""
-    return compare_digests(model_digest(reference), model_digest(mujoco.MjModel.from_xml_string(xml)), tol)
+    return compare_digests(model_digest(reference), model_digest(mujoco.MjModel.from_xml_string(xml)), **tol)

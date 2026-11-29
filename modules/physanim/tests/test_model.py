@@ -3,9 +3,12 @@ import pytest
 
 mujoco = pytest.importorskip("mujoco")
 
+import toy_model  # noqa: E402
 from helpers import pose_table  # noqa: E402
 from physanim.clip import ClipError  # noqa: E402
-from physanim.model import ModelError, clip_from_qpos, clip_qpos, dump_rig, layout, load_model  # noqa: E402
+from physanim.model import (DIGEST_ATOL, ModelError, canonical_quats, check_to_xml_equals_compile,  # noqa: E402
+                            check_xml_matches_model, clip_from_qpos, clip_qpos, compare_digests, digest_from_json,
+                            digest_hash, digest_to_json, dump_rig, layout, load_model, model_digest)
 
 
 def test_layout(model):
@@ -71,13 +74,63 @@ def test_dump_rig_ref():
 
 
 # --- model_digest (C4) ---
-import toy_model  # noqa: E402
-from physanim.model import (DIGEST_TOL, check_to_xml_equals_compile, check_xml_matches_model,  # noqa: E402
-                            compare_digests, digest_hash, model_digest)
 
 # awkward decimals so that the limited precision of to_xml actually shows
 _XML = toy_model.xml().replace('mass="10"', 'mass="10.123456789012"').replace(
     'size="0.08" mass="15"', 'size="0.0812345678901" mass="15.987654321098"')
+_BASE = toy_model.xml()
+_FLOOR = '<geom name="floor" type="plane" size="5 5 0.1"/>'
+_SPINE = '<joint name="spine" axis="0 1 0"'
+
+
+def _floor(attrs):
+    return ('replace', _FLOOR, f'<geom name="floor" type="plane" size="5 5 0.1" {attrs}/>')
+
+
+# the 20 mutations from the independent audit of PR #26: every one must FAIL (before the fix 19 of 20 passed)
+_MUTATIONS = {
+    "floor solref": _floor('solref="0.005 1"'),
+    "floor solimp": _floor('solimp="0.8 0.9 0.01"'),
+    "floor margin": _floor('margin="0.01"'),
+    "floor gap": _floor('margin="0.01" gap="0.005"'),
+    "floor condim": _floor('condim="6"'),
+    "floor priority": _floor('priority="2"'),
+    "timestep": ('replace', 'timestep="0.002"', 'timestep="0.001"'),
+    "integrator": ('replace', 'timestep="0.002"', 'timestep="0.002" integrator="implicitfast"'),
+    "gravity": ('replace', 'gravity="0 0 -9.81"', 'gravity="0 0 -9.80665"'),
+    "ctrlrange": ('replace', 'ctrlrange="-200 200"', 'ctrlrange="-150 150"'),
+    "gear": ('replace', '<motor name="m_spine" joint="spine"', '<motor name="m_spine" joint="spine" gear="2"'),
+    "damping": ('replace', _SPINE, _SPINE + ' damping="5"'),
+    "armature": ('replace', _SPINE, _SPINE + ' armature="0.1"'),
+    "stiffness": ('replace', _SPINE, _SPINE + ' stiffness="50"'),
+    "joint solreflimit": ('replace', _SPINE, _SPINE + ' solreflimit="0.05 1"'),
+    "extra actuator": ('replace', "</actuator>", '<motor name="extra" joint="spine"/>\n</actuator>'),
+    "equality weld": ('replace', "</actuator>", '</actuator><equality><weld body1="prop"/></equality>'),
+    "site moved": ('replace', '<site name="tip" pos="0.42 0 0"/>', '<site name="tip" pos="0.5 0 0"/>'),
+    "default class friction": ('replace', '<compiler angle="radian"/>',
+                               '<compiler angle="radian"/><default><geom friction="0.5 0.01 0.001"/></default>'),
+    "default class solref": ('replace', '<compiler angle="radian"/>',
+                             '<compiler angle="radian"/><default><geom solref="0.01 1"/></default>'),
+}
+
+
+def _mutate(spec):
+    _, old, new = spec
+    assert old in _BASE, old
+    return _BASE.replace(old, new, 1)
+
+
+def test_there_are_20_mutations():
+    assert len(_MUTATIONS) == 20
+
+
+@pytest.mark.parametrize("name", list(_MUTATIONS))
+def test_mutation_fails(name):
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    xml = _mutate(_MUTATIONS[name])
+    r = check_xml_matches_model(xml, ref)
+    assert not r["ok"], f"{name}: silent PASS"
+    assert digest_hash(ref) != digest_hash(mujoco.MjModel.from_xml_string(xml))
 
 
 def test_digest_self_equal_and_stable():
@@ -98,19 +151,30 @@ def test_to_xml_roundtrip_is_not_compile():
     assert r["fields"]["body_parentid"] == 0.0
 
 
+def test_to_xml_loses_timestep_and_solref():
+    """What the audit measured on the studio player: DT = 1/600 and FOOT_SOLREF lose digits in to_xml."""
+    xml = _BASE.replace('timestep="0.002"', f'timestep="{1.0 / 600.0!r}"').replace(
+        _FLOOR, f'<geom name="floor" type="plane" size="5 5 0.1" solref="{0.00512345678901!r} 1" priority="1"/>')
+    r = check_to_xml_equals_compile(mujoco.MjSpec.from_string(xml))
+    assert not r["ok"]
+    assert r["fields"]["opt_timestep"] > 0 and r["fields"]["geom_solref"] > 0
+    assert any(f.startswith("opt_timestep") for f in r["failures"])
+    assert any(f.startswith("geom_solref") for f in r["failures"])
+
+
 def test_to_xml_roundtrip_exact_values_pass():
     # the default arm quaternion is a rounded (non-unit) one that to_xml normalises: a real 5e-7 difference,
     # so the exact-value case uses the identity rotation
     r = check_to_xml_equals_compile(mujoco.MjSpec.from_string(toy_model.xml(arm_quat="1 0 0 0")))
     assert r["ok"], r["failures"]
-    assert max(r["fields"].values()) <= DIGEST_TOL
+    assert max(r["fields"].values()) <= 1e-9
 
 
 def test_mass_perturbation_1e6_fails():
-    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
-    ok = check_xml_matches_model(toy_model.xml(), ref)
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    ok = check_xml_matches_model(_BASE, ref)
     assert ok["ok"] and ok["fields"]["body_mass"] == 0.0
-    bad = check_xml_matches_model(toy_model.xml().replace('mass="10"', 'mass="10.000001"'), ref)
+    bad = check_xml_matches_model(_BASE.replace('mass="10"', 'mass="10.000001"'), ref)
     assert not bad["ok"] and bad["fields"]["body_mass"] == pytest.approx(1e-6, rel=1e-3)
 
 
@@ -120,19 +184,84 @@ def test_mass_perturbation_1e6_fails():
     ('pos="0 0 0.1"', 'pos="0 0 0.1000001"', "body_pos"),
 ])
 def test_other_fields_detected(old, new, field):
-    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
-    r = check_xml_matches_model(toy_model.xml().replace(old, new, 1), ref)
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    r = check_xml_matches_model(_BASE.replace(old, new, 1), ref)
     assert not r["ok"] and r["fields"][field] > 1e-9
 
 
 def test_structure_change_fails():
-    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
-    r = check_xml_matches_model(toy_model.xml().replace('<geom name="badge"', '<geom name="badge2"'), ref)
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    r = check_xml_matches_model(_BASE.replace('<geom name="badge"', '<geom name="badge2"'), ref)
     assert not r["ok"] and r["fields"]["names_geom"] == float("inf")
 
 
+def test_relative_tolerance_catches_small_magnitudes():
+    """diaginertia ~1e-4 changed by 1e-6 relative is ~1e-10 absolute: invisible to a pure absolute 1e-9."""
+    x = ('<mujoco><worldbody><body name="b"><freejoint/><inertial pos="0 0 0" mass="1" '
+         'diaginertia="{d} {d} {d}"/><geom size="0.1"/></body></worldbody></mujoco>')
+    ref = mujoco.MjModel.from_xml_string(x.format(d="0.000123"))
+    r = check_xml_matches_model(x.format(d=repr(0.000123 * (1 + 1e-6))), ref)
+    assert r["fields"]["body_inertia"] < 1e-9 and not r["ok"]
+    assert check_xml_matches_model(x.format(d=repr(0.000123 * (1 + 1e-10))), ref)["ok"]
+
+
 def test_quaternion_sign_is_not_a_difference():
-    m = mujoco.MjModel.from_xml_string(toy_model.xml())
+    m = mujoco.MjModel.from_xml_string(_BASE)
+    xq = _BASE.replace('quat="0.9238795 0 0 0.3826834"', 'quat="-0.9238795 0 0 -0.3826834"')
+    m2 = mujoco.MjModel.from_xml_string(xq)
+    assert compare_digests(model_digest(m), model_digest(m2))["ok"]
+    assert digest_hash(m) == digest_hash(m2)
     a, b = model_digest(m), model_digest(m)
     b["floats"]["body_quat"] = -b["floats"]["body_quat"]
     assert compare_digests(a, b)["ok"]
+
+
+def test_free_joint_qpos0_quaternion_sign():
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    xml = _BASE.replace('<body name="pelvis" pos="0 0 0.86">', '<body name="pelvis" pos="0 0 0.86" quat="-1 0 0 0">')
+    assert xml != _BASE
+    m = mujoco.MjModel.from_xml_string(xml)
+    assert m.qpos0[3] == -1.0 or m.qpos0[3] == 1.0
+    assert canonical_quats(m.qpos0[3:7])[0] == 1.0
+    r = compare_digests(model_digest(ref), model_digest(m))
+    assert r["ok"], r["failures"]
+    assert digest_hash(ref) == digest_hash(m)
+
+
+def test_json_round_trip_and_stored_hash():
+    m = mujoco.MjModel.from_xml_string(_XML)
+    dg = model_digest(m)
+    assert dg["format"] == "physanim-model-digest" and dg["rev"] == 1 and dg["mujoco"] == mujoco.__version__
+    text = digest_to_json(dg)
+    back = digest_from_json(text)
+    assert compare_digests(dg, back)["ok"] and all(v == 0.0 for v in compare_digests(dg, back)["fields"].values())
+    assert digest_hash(back) == digest_hash(m)
+    with pytest.raises(ModelError):
+        digest_from_json('{"format": "other"}')
+
+
+def test_missing_and_extra_fields_are_failures_not_errors():
+    dg = model_digest(mujoco.MjModel.from_xml_string(_BASE))
+    back = digest_from_json(digest_to_json(dg))
+    del back["floats"]["body_mass"]
+    back["exact"]["bogus"] = np.array([1])
+    back["names"].pop("site")
+    r = compare_digests(dg, back)
+    assert not r["ok"]
+    assert r["fields"]["body_mass"] == float("inf") and r["fields"]["bogus"] == float("inf")
+    assert r["fields"]["names_site"] == float("inf")
+    r2 = compare_digests(dg, {})                      # empty document: failures, no exception
+    assert not r2["ok"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_non_finite_values_fail(bad):
+    dg = model_digest(mujoco.MjModel.from_xml_string(_BASE))
+    other = digest_from_json(digest_to_json(dg))
+    other["floats"]["body_mass"][1] = bad
+    r = compare_digests(dg, other)
+    assert not r["ok"] and r["fields"]["body_mass"] == float("inf")
+    r = compare_digests(other, other)                 # identical non-finite on both sides is still a FAIL
+    assert not r["ok"]
+    again = digest_from_json(digest_to_json(other))   # NaN/inf survive the JSON text
+    assert not np.isfinite(again["floats"]["body_mass"][1])
