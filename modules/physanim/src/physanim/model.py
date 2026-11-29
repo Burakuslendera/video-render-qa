@@ -169,3 +169,100 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
     return dict(format="physanim-rig", rev=1, source=source, nq=int(m.nq), qpos0=_f(m.qpos0),
                 root_body=name("body", lay.root_body, "body"),
                 root_z_qpos0=float(m.qpos0[2]), bodies=bodies, joints=joints, geoms=geoms, sites=sites)
+
+
+# --- model digest (C4) -------------------------------------------------------------------------------------
+# Lesson: ``MjSpec.compile()`` is not ``MjModel.from_xml_string(spec.to_xml())``. to_xml writes numbers with
+# limited precision (~1e-6 relative), which moved contact forces by 1-76 N. The digest captures everything that
+# decides the dynamics so two models can be compared field by field.
+
+DIGEST_TOL = 1e-9
+
+_FLOAT_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat", "body_pos", "body_quat",
+                 "jnt_range", "jnt_pos", "jnt_axis", "geom_size", "geom_pos", "geom_quat", "geom_friction",
+                 "geom_rbound", "qpos0")
+_QUAT_FIELDS = ("body_iquat", "body_quat", "geom_quat")      # q and -q are the same rotation
+_EXACT_FIELDS = ("body_parentid", "body_jntnum", "body_geomnum", "jnt_type", "jnt_limited", "jnt_bodyid",
+                 "geom_type", "geom_bodyid", "geom_contype", "geom_conaffinity")
+
+
+def _names(m: mujoco.MjModel, kind: str, n: int) -> list[str]:
+    return [getattr(m, kind)(i).name for i in range(n)]
+
+
+def model_digest(m: mujoco.MjModel) -> dict:
+    """Everything dynamics-relevant, as plain arrays: mass, inertia (+ frame), joint limits, geoms, body tree.
+
+    ``floats``: name -> float array; ``exact``: name -> int array; ``names``: body/joint/geom names.
+    """
+    floats = {f: np.array(getattr(m, f), float) for f in _FLOAT_FIELDS}
+    exact = {f: np.array(getattr(m, f), int) for f in _EXACT_FIELDS}
+    names = dict(body=_names(m, "body", m.nbody), joint=_names(m, "joint", m.njnt), geom=_names(m, "geom", m.ngeom))
+    return dict(floats=floats, exact=exact, names=names)
+
+
+def _quat_delta(a: np.ndarray, b: np.ndarray) -> float:
+    if a.size == 0:
+        return 0.0
+    sign = np.where(np.sum(a * b, axis=-1, keepdims=True) < 0, -1.0, 1.0)
+    return float(np.max(np.abs(a - sign * b)))
+
+
+def compare_digests(a: dict, b: dict, tol: float = DIGEST_TOL) -> dict:
+    """Per-field comparison. Returns ``{ok, tol, fields: {name: max_abs_delta}, failures: [..]}``.
+    Structural differences (shape, names, integer fields) are failures with delta ``inf``. NaN is a failure."""
+    fields: dict[str, float] = {}
+    failures: list[str] = []
+
+    def fail(key, why):
+        fields[key] = float("inf")
+        failures.append(f"{key}: {why}")
+
+    for kind in ("body", "joint", "geom"):
+        if a["names"][kind] != b["names"][kind]:
+            fail(f"names_{kind}", "names or count differ")
+    for f in _EXACT_FIELDS:
+        x, y = a["exact"][f], b["exact"][f]
+        if x.shape != y.shape or not np.array_equal(x, y):
+            fail(f, "integer field differs")
+        else:
+            fields[f] = 0.0
+    for f in _FLOAT_FIELDS:
+        x, y = a["floats"][f], b["floats"][f]
+        if x.shape != y.shape:
+            fail(f, f"shape {x.shape} vs {y.shape}")
+            continue
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            fail(f, "non-finite values")
+            continue
+        d = _quat_delta(x, y) if f in _QUAT_FIELDS else (float(np.max(np.abs(x - y))) if x.size else 0.0)
+        fields[f] = d
+        if not d <= tol:
+            failures.append(f"{f}: max|delta|={d:.3e} > {tol:.0e}")
+    return dict(ok=not failures, tol=tol, fields=fields, failures=failures)
+
+
+def digest_hash(m: mujoco.MjModel, decimals: int = 10) -> str:
+    """Stable sha256 of the digest (floats rounded to ``decimals``, -0.0 normalised). Same model, same hash."""
+    import hashlib
+    h = hashlib.sha256()
+    dg = model_digest(m)
+    for kind in ("body", "joint", "geom"):
+        h.update(("\x1f".join(dg["names"][kind]) + "\x1e").encode())
+    for f in _EXACT_FIELDS:
+        h.update(f.encode() + dg["exact"][f].astype("<i8").tobytes())
+    for f in _FLOAT_FIELDS:
+        h.update(f.encode() + (np.round(dg["floats"][f], decimals) + 0.0).astype("<f8").tobytes())
+    return h.hexdigest()
+
+
+def check_to_xml_equals_compile(spec: mujoco.MjSpec, tol: float = DIGEST_TOL) -> dict:
+    """Compare ``spec.compile()`` with ``MjModel.from_xml_string(spec.to_xml())`` (the round trip through XML)."""
+    direct = spec.compile()
+    via_xml = mujoco.MjModel.from_xml_string(spec.to_xml())
+    return compare_digests(model_digest(direct), model_digest(via_xml), tol)
+
+
+def check_xml_matches_model(xml: str, reference: mujoco.MjModel, tol: float = DIGEST_TOL) -> dict:
+    """Compare a compiled XML string against a reference model (e.g. the one the simulation actually used)."""
+    return compare_digests(model_digest(reference), model_digest(mujoco.MjModel.from_xml_string(xml)), tol)

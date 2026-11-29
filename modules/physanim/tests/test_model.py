@@ -68,3 +68,71 @@ def test_dump_rig_ref():
     m = load_model(toy_model.xml(shoulder_joint_attrs='ref="0.5"'))
     j = {x["name"]: x for x in dump_rig(m)["joints"]}
     assert j["shoulder"]["qpos0"] == pytest.approx(0.5) and j["shoulder"]["range"] == [-3.0, 3.0]
+
+
+# --- model_digest (C4) ---
+import toy_model  # noqa: E402
+from physanim.model import (DIGEST_TOL, check_to_xml_equals_compile, check_xml_matches_model,  # noqa: E402
+                            compare_digests, digest_hash, model_digest)
+
+# awkward decimals so that the limited precision of to_xml actually shows
+_XML = toy_model.xml().replace('mass="10"', 'mass="10.123456789012"').replace(
+    'size="0.08" mass="15"', 'size="0.0812345678901" mass="15.987654321098"')
+
+
+def test_digest_self_equal_and_stable():
+    m = mujoco.MjModel.from_xml_string(_XML)
+    r = compare_digests(model_digest(m), model_digest(mujoco.MjModel.from_xml_string(_XML)))
+    assert r["ok"] and all(v == 0.0 for v in r["fields"].values())
+    assert digest_hash(m) == digest_hash(mujoco.MjModel.from_xml_string(_XML))
+    other = mujoco.MjModel.from_xml_string(_XML.replace('range="0 2.5"', 'range="0 2.4"'))
+    assert digest_hash(m) != digest_hash(other)
+
+
+def test_to_xml_roundtrip_is_not_compile():
+    """The lesson: to_xml then compile differs from a direct compile by far more than 1e-9; reported per field."""
+    r = check_to_xml_equals_compile(mujoco.MjSpec.from_string(_XML))
+    assert not r["ok"]
+    assert 1e-9 < r["fields"]["body_mass"] < 1e-3
+    assert any(f.startswith("body_mass") for f in r["failures"])
+    assert r["fields"]["body_parentid"] == 0.0
+
+
+def test_to_xml_roundtrip_exact_values_pass():
+    # the default arm quaternion is a rounded (non-unit) one that to_xml normalises: a real 5e-7 difference,
+    # so the exact-value case uses the identity rotation
+    r = check_to_xml_equals_compile(mujoco.MjSpec.from_string(toy_model.xml(arm_quat="1 0 0 0")))
+    assert r["ok"], r["failures"]
+    assert max(r["fields"].values()) <= DIGEST_TOL
+
+
+def test_mass_perturbation_1e6_fails():
+    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
+    ok = check_xml_matches_model(toy_model.xml(), ref)
+    assert ok["ok"] and ok["fields"]["body_mass"] == 0.0
+    bad = check_xml_matches_model(toy_model.xml().replace('mass="10"', 'mass="10.000001"'), ref)
+    assert not bad["ok"] and bad["fields"]["body_mass"] == pytest.approx(1e-6, rel=1e-3)
+
+
+@pytest.mark.parametrize("old,new,field", [
+    ('range="0 2.5"', 'range="0 2.5000001"', "jnt_range"),
+    ('size="0.05" mass="5"', 'size="0.0500001" mass="5"', "geom_size"),
+    ('pos="0 0 0.1"', 'pos="0 0 0.1000001"', "body_pos"),
+])
+def test_other_fields_detected(old, new, field):
+    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
+    r = check_xml_matches_model(toy_model.xml().replace(old, new, 1), ref)
+    assert not r["ok"] and r["fields"][field] > 1e-9
+
+
+def test_structure_change_fails():
+    ref = mujoco.MjModel.from_xml_string(toy_model.xml())
+    r = check_xml_matches_model(toy_model.xml().replace('<geom name="badge"', '<geom name="badge2"'), ref)
+    assert not r["ok"] and r["fields"]["names_geom"] == float("inf")
+
+
+def test_quaternion_sign_is_not_a_difference():
+    m = mujoco.MjModel.from_xml_string(toy_model.xml())
+    a, b = model_digest(m), model_digest(m)
+    b["floats"]["body_quat"] = -b["floats"]["body_quat"]
+    assert compare_digests(a, b)["ok"]
