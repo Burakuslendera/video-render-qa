@@ -79,7 +79,9 @@ path handles imports.
 - ffmpeg and ffprobe on `PATH`: tests marked `needs_ffmpeg` are skipped
   without them.
 - Blender: `modules/physanim/tests/test_blender_roundtrip.py` is skipped unless
-  `PHYSANIM_BLENDER` points at a Blender executable (or `blender` is on
-  `PATH`). It runs Blender in the background and needs no GPU.
+  `RENDER_QA_BLENDER` (or the older `PHYSANIM_BLENDER`) points at a Blender
+  executable, or `blender` is on `PATH`. A variable that is set but wrong, or a
+  missing `render_qa` launcher while one is set, makes the tests fail, not skip.
+  Blender is started through `blender-run` and needs no GPU.
 - No test touches a real GPU lock: the render-qa fixtures redirect lock and
   config paths into a temporary directory.

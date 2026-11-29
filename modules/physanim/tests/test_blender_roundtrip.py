@@ -3,16 +3,24 @@
 Blender is started through ``render_qa.blender_run`` (``blender-run``), which always passes
 ``-b --factory-startup -noaudio --python-exit-code 1`` and applies a timeout. Set RENDER_QA_BLENDER (or the older
 PHYSANIM_BLENDER) to the Blender executable, or put ``blender`` on PATH; with no Blender, or without the
-render-qa package (python/ in this repository), the tests are skipped.
+render-qa package (python/ in this repository), the tests are skipped; a configured but unusable Blender fails them.
 """
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 pytest.importorskip("mujoco")
-blender_run = pytest.importorskip("render_qa.blender_run", reason="render-qa package not importable")
+_CONFIGURED = os.environ.get("RENDER_QA_BLENDER") or os.environ.get("PHYSANIM_BLENDER")
+try:
+    from render_qa import blender_run
+except ImportError as e:
+    if _CONFIGURED:      # a Blender was asked for: never skip the round trip silently
+        pytest.fail(f"a Blender is configured but render_qa.blender_run cannot be imported ({e}); "
+                    "install the dev group (it provides psutil)", pytrace=False)
+    pytest.skip("render-qa package not importable", allow_module_level=True)
 
 import toy_model  # noqa: E402
 from helpers import pose_table  # noqa: E402
@@ -20,10 +28,7 @@ from physanim.clip import load_clip, save_clip, validate  # noqa: E402
 from physanim.model import clip_from_qpos, dump_rig, load_model  # noqa: E402
 from physanim.verify import verify  # noqa: E402
 
-try:
-    BLENDER = blender_run.resolve_blender()
-except blender_run.BlenderNotFound:
-    BLENDER = None
+BLENDER = blender_run.resolve_blender()      # raises BlenderNotFound if a configured path is wrong: the tests fail
 SCRIPTS = Path(__file__).resolve().parents[1] / "blender"
 pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set RENDER_QA_BLENDER)")
 

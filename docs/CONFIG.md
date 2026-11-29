@@ -23,7 +23,7 @@ Relative paths from environment variables and the defaults are resolved against 
 | Font file names | - | `fonts.regular`, `fonts.bold` | `JetBrainsMono-Regular.ttf`, `JetBrainsMono-Bold.ttf` |
 | Remotion project for seek-parity | `RENDER_QA_REMOTION_PROJECT` | `seek_parity.project` | `.` |
 | npx program for seek-parity | `RENDER_QA_NPX` | - | `npx.cmd` / `npx` on `PATH` |
-| Blender executable (blender-run) | `RENDER_QA_BLENDER` (`PHYSANIM_BLENDER` is also read) | `blender.exe` | `blender` on `PATH` |
+| Blender executable (blender-run) | `RENDER_QA_BLENDER` (`PHYSANIM_BLENDER` is also read) | `[blender] exe` | `blender` on `PATH` |
 | Remotion `--gl` | - | `seek_parity.gl` | `angle` |
 | Remotion `--chromium-flags` (JSON object) | `RENDER_QA_CHROMIUM_FLAGS` | `seek_parity.chromium_flags` (string or table) | `{"force_high_performance_gpu":true}` |
 | Frames seek-parity checks | - | `seek_parity.frames` (comma-separated) | `29,1,15`: seek forward, back, then into the middle |

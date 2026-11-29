@@ -63,7 +63,7 @@ raises makes the run fail. Options: `--blender EXE`, `--blend FILE`, `--timeout 
 `--gpu-lock` (hold the GPU lock), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
 real exit code and the output tails; the output of Blender itself goes to stderr. Executable lookup:
 `--blender`, `$RENDER_QA_BLENDER`, `[blender] exe` in `render-qa.toml`, `$PHYSANIM_BLENDER`, then `blender`
-on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage, 3 Blender not found, 4 timeout (process tree
+on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage or configuration error, 3 Blender not found, 4 timeout (process tree
 killed), 75 GPU lock not acquired. From Python: `render_qa.blender_run.run_blender(args, blend=...)`.
 
 ## Development

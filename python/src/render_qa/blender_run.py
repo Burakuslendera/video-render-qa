@@ -13,7 +13,12 @@ Usage: blender-run [--blender EXE] [--blend FILE] [--timeout S] [--gpu-lock] [-o
 The output of Blender goes to stderr (unless --quiet); the JSON envelope goes to stdout or -o.
 
 Exit codes: 0 Blender succeeded; 1 Blender failed (the real code is in the JSON); 2 usage error;
-3 Blender not found or not startable; 4 timeout (process tree killed); 75 GPU lock not acquired in time.
+3 Blender not found, not startable or I/O error; 4 timeout (process tree killed); 75 GPU lock not acquired
+in time (only that). A configuration error is 2. With -o a FAIL envelope is written for every non-zero exit
+after argument parsing.
+Blender output is shown when the run ends, not live. Killing blender-run (even hard) ends Blender too: kill-on-close
+job on Windows; own session plus a parent-death signal on Linux. With --gpu-lock the live process tree is
+recorded in the lock, so the lock is not reclaimed while Blender runs.
 """
 from __future__ import annotations
 
@@ -21,8 +26,10 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +38,8 @@ import psutil
 
 from . import config
 from .common import RESULT_FAIL, RESULT_PASS, envelope, utf8_stdout, write_json
+from .proctree import tree_records
+from .winjob import popen_in_job
 
 ENV_VAR = "RENDER_QA_BLENDER"
 LEGACY_ENV_VAR = "PHYSANIM_BLENDER"
@@ -41,6 +50,10 @@ TAIL_CHARS = 4000
 
 
 class BlenderNotFound(FileNotFoundError):
+    pass
+
+
+class BlenderStartError(OSError):
     pass
 
 
@@ -88,18 +101,36 @@ def blender_version(exe, timeout: float = 60.0) -> dict:
             "error": None if m else f"could not parse version (exit {r.returncode})"}
 
 
-def _kill_tree(p: subprocess.Popen) -> None:
+def _kill_tree(p: subprocess.Popen, job=None) -> None:
+    """End Blender and everything it started: the kill-on-close job (Windows), the process group (POSIX,
+    where Blender runs in its own session), and a psutil sweep of whatever is left."""
     try:
         root = psutil.Process(p.pid)
         procs = root.children(recursive=True) + [root]
     except psutil.NoSuchProcess:
-        return
+        procs = []
+    if job is not None:
+        job.close()
+    elif sys.platform != "win32":
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     for q in procs:
         try:
             q.kill()
         except psutil.Error:
             pass
     psutil.wait_procs(procs, timeout=10)
+
+
+def _die_with_parent() -> None:        # pragma: no cover  (runs in the child between fork and exec)
+    """Linux: Blender gets SIGKILL when blender-run dies (even by SIGKILL), so it is never orphaned."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)       # PR_SET_PDEATHSIG
+    except Exception:
+        pass
 
 
 @dataclass
@@ -119,28 +150,77 @@ class BlenderResult:
 
 
 def run_blender(args=(), *, blend=None, blender=None, timeout: float | None = DEFAULT_TIMEOUT_S,
-                env=None, cwd=None, check_version: bool = True) -> BlenderResult:
-    """Run Blender headless with the fixed flags. Raises BlenderNotFound if there is no executable.
-    On timeout the process tree is killed and the result has timed_out=True (no exception)."""
+                env=None, cwd=None, check_version: bool = True, lock=None, poll_s: float = 0.25,
+                kill_wait_s: float = 15.0) -> BlenderResult:
+    """Run Blender headless with the fixed flags. Raises BlenderNotFound if there is no executable and
+    BlenderStartError if it cannot be started. On timeout the process tree is killed and the result has
+    timed_out=True (no exception).
+
+    Blender runs as a tracked tree like gpu-run's commands: in a kill-on-close job (Windows) or its own
+    session with a parent-death signal (POSIX), so killing blender-run, even hard, ends Blender too. With a
+    GPU `lock` (a GpuLock) the live processes of the tree are recorded in it, so the lock is not reclaimed
+    while Blender still runs."""
     exe = resolve_blender(blender)
     if not exe:
         raise BlenderNotFound(f"Blender not found: pass --blender, set ${ENV_VAR}, or put blender on PATH")
     info = {"path": exe, **(blender_version(exe) if check_version else {})}
     cmd = build_command(exe, args, blend)
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                         errors="replace", env=env, cwd=cwd)
-    timed_out = False
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+              env=env, cwd=cwd)
+    if sys.platform != "win32":
+        kw.update(start_new_session=True, preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None)
     try:
-        out, err = p.communicate(timeout=timeout or None)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(p)
-        out, err = p.communicate()
+        p, job, _mode = popen_in_job(cmd, **kw)
+    except OSError as e:
+        raise BlenderStartError(f"could not start {exe}: {e}") from e
+    box: dict = {}
+
+    def pump():
+        try:
+            box["out"], box["err"] = p.communicate()
+        except Exception as e:           # pragma: no cover
+            box["error"] = e
+
+    th = threading.Thread(target=pump, daemon=True)
+    th.start()
+    deadline = time.monotonic() + timeout if timeout else None
+    timed_out = False
+    recorded: set[int] = set()
+    try:
+        root = psutil.Process(p.pid)
+    except psutil.NoSuchProcess:
+        root = None
+    try:
+        while th.is_alive():
+            if lock is not None and root is not None:
+                recs = tree_records(root)
+                pids = {r["pid"] for r in recs}
+                if pids and pids != recorded:
+                    lock.set_tree(recs)
+                    recorded = pids
+            if deadline is not None and time.monotonic() > deadline:
+                timed_out = True
+                _kill_tree(p, job)
+                break
+            th.join(poll_s)
+        th.join(kill_wait_s if timed_out else None)        # bounded after a kill: a stray holder of the pipe
+        if th.is_alive():
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except Exception:
+                    pass
     except BaseException:
-        _kill_tree(p)
+        _kill_tree(p, job)
         raise
-    return BlenderResult(cmd, p.returncode, timed_out, out or "", err or "", time.monotonic() - t0, info)
+    finally:
+        if p.poll() is None:
+            _kill_tree(p, job)
+        if job is not None:
+            job.close()
+    return BlenderResult(cmd, p.returncode if p.returncode is not None else -1, timed_out,
+                         box.get("out") or "", box.get("err") or "", time.monotonic() - t0, info)
 
 
 # ---------------------------------------------------------------- CLI
@@ -149,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="blender-run", usage="blender-run [options] -- BLENDER_ARGS...",
                                  description="Run Blender headless with fail-loud defaults "
                                              "(-b --factory-startup -noaudio --python-exit-code 1).",
-                                 epilog="Exit codes: 0 ok; 1 Blender failed; 2 usage; 3 Blender not found; "
+                                 epilog="Exit codes: 0 ok; 1 Blender failed; 2 usage/config; 3 Blender not found; "
                                         "4 timeout; 75 GPU lock not acquired in time.")
     ap.add_argument("--blender", help=f"Blender executable (else ${ENV_VAR}, render-qa.toml, PATH)")
     ap.add_argument("--blend", help=".blend file to open")
@@ -165,6 +245,20 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _failure(a, rc: int, summary: str) -> int:
+    """Without a Blender run there is no result to report, but with -o a FAIL envelope is still written, so
+    the summary tool sees the attempt."""
+    print(f"blender-run: {summary}", file=sys.stderr, flush=True)
+    if a.output:
+        try:
+            write_json(envelope("blender-run", groups=a.group, result=RESULT_FAIL, summary=summary,
+                                criterion="Blender exits 0 within the timeout",
+                                data={"flags": FIXED_FLAGS, "exit_code": rc, "gpu_lock": a.gpu_lock}), a.output)
+        except OSError as e:
+            print(f"blender-run: could not write {a.output}: {e}", file=sys.stderr)
+    return rc
+
+
 def main(argv=None) -> int:
     utf8_stdout()
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -176,23 +270,37 @@ def main(argv=None) -> int:
         return int(e.code or 0)
     if a.timeout < 0:
         ap.print_usage(sys.stderr)
-        print("blender-run: --timeout must be >= 0", file=sys.stderr)
-        return RC_USAGE
-    from .gpu_lock import gpu_lock
+        return _failure(a, RC_USAGE, "--timeout must be >= 0")
+    if not rest and not a.blend:
+        ap.print_usage(sys.stderr)
+        return _failure(a, RC_USAGE, "nothing to run: give Blender arguments after -- (or --blend)")
+    from .gpu_lock import _exit_on_termination_signals, gpu_lock, gpu_lock_dir
+    # Resolve everything that reads the configuration first: a config error is a usage error (2) and must
+    # never be mistaken for a lock timeout (75).
     try:
-        with gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock):
-            res = run_blender(rest, blend=a.blend, blender=a.blender, timeout=a.timeout)
+        exe = resolve_blender(a.blender)
+        if a.gpu_lock:
+            gpu_lock_dir()
     except BlenderNotFound as e:
-        print(f"blender-run: {e}", file=sys.stderr)
-        return RC_NOT_FOUND
-    except OSError as e:
-        print(f"blender-run: could not start Blender: {e}", file=sys.stderr)
-        return RC_NOT_FOUND
+        return _failure(a, RC_NOT_FOUND, str(e))
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
-        print(f"blender-run: {e.code}", file=sys.stderr, flush=True)
-        return RC_LOCK_TIMEOUT
+        return _failure(a, RC_USAGE, f"configuration error: {e.code}")
+    if not exe:
+        return _failure(a, RC_NOT_FOUND, f"Blender not found: pass --blender, set ${ENV_VAR}, or put blender on PATH")
+    try:
+        with _exit_on_termination_signals():
+            with gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock) as lock:
+                res = run_blender(rest, blend=a.blend, blender=exe, timeout=a.timeout, lock=lock)
+    except BlenderStartError as e:
+        return _failure(a, RC_NOT_FOUND, str(e))
+    except OSError as e:
+        return _failure(a, RC_NOT_FOUND, f"I/O error: {e}")
+    except SystemExit as e:
+        if not isinstance(e.code, str):
+            raise
+        return _failure(a, RC_LOCK_TIMEOUT, f"GPU lock not acquired: {e.code}")      # the only 75
     if not a.quiet:
         sys.stderr.write(res.stdout + res.stderr)
         sys.stderr.flush()

@@ -4,7 +4,9 @@ Most tests use a fake Blender (a tiny wrapper around this Python); the last grou
 skipped when none is found (set RENDER_QA_BLENDER).
 """
 import json
+import os
 import pathlib
+import shutil
 import stat
 import sys
 import textwrap
@@ -26,6 +28,16 @@ FAKE = textwrap.dedent('''
     with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps(a) + "\\n")
     if "--hang" in a:
+        time.sleep(120)
+    if "--sleep" in a:
+        time.sleep(1.5)
+    if "--hang-pid" in a:
+        with open(os.environ["FAKE_PIDFILE"], "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        time.sleep(120)
+    if "--spawn-orphan" in a:
+        import subprocess
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(100)"])
         time.sleep(120)
     if "--fail" in a:
         print("Traceback: boom", file=sys.stderr)
@@ -175,20 +187,137 @@ def test_gpu_lock_is_held_while_blender_runs(fake, tmp_path, monkeypatch):
     assert seen["held"] is False                       # no lock without --gpu-lock
 
 
+# ---------------------------------------------------------------- exit codes, envelopes, process tree
+
+def test_config_error_is_usage_not_lock_timeout(fake, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("RENDER_QA_CONFIG", str(tmp_path / "nope.toml"))
+    for extra in ([], ["--gpu-lock"]):
+        assert main(["--blender", str(fake), "--quiet", *extra, "--", "-P", "a"]) == 2
+    assert "configuration error" in capsys.readouterr().err
+
+
+def test_75_only_when_the_lock_is_not_acquired(fake, tmp_path, monkeypatch):
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / "sahip.txt").write_text("someone else", encoding="utf-8")      # a held lock that is never broken
+    out = tmp_path / "o.json"
+    rc = main(["--blender", str(fake), "--gpu-lock", "--wait", "0.1", "--max-wait", "0.5", "--quiet",
+               "-o", str(out), "--", "-P", "a"])
+    assert rc == 75
+    assert json.loads(out.read_text(encoding="utf-8"))["data"]["exit_code"] == 75
+    assert fake.calls() == []
+
+
+def test_envelope_written_for_not_found_and_bad_path(monkeypatch, tmp_path):
+    for v in (br.ENV_VAR, br.LEGACY_ENV_VAR):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    out = tmp_path / "nf.json"
+    assert main(["-o", str(out), "--", "-P", "x.py"]) == 3
+    env = json.loads(out.read_text(encoding="utf-8"))
+    assert env["result"] == "FAIL" and env["data"]["exit_code"] == 3
+    out2 = tmp_path / "bad.json"
+    assert main(["--blender", str(tmp_path / "typo"), "-o", str(out2), "--", "-P", "x.py"]) == 3
+    assert json.loads(out2.read_text(encoding="utf-8"))["data"]["exit_code"] == 3
+
+
+def test_empty_invocation_is_a_usage_error(fake, capsys):
+    assert main(["--blender", str(fake), "--"]) == 2
+    assert main(["--blender", str(fake)]) == 2
+    assert fake.calls() == []
+    assert main(["--blender", str(fake), "--quiet", "--blend", "x.blend"]) in (0, 1)   # a .blend alone is something to run
+
+
+def test_lock_records_the_blender_process_tree(fake, tmp_path):
+    """While Blender runs under --gpu-lock the owner file lists its live processes."""
+    seen = {}
+    real = br.tree_records
+
+    def spy(root):
+        recs = real(root)
+        if recs:
+            seen["tree"] = recs
+            seen["owner"] = gl.read_lock_owner(gl.gpu_lock_dir())
+        return recs
+
+    br.tree_records = spy
+    try:
+        assert main(["--blender", str(fake), "--gpu-lock", "--quiet", "-o", str(tmp_path / "o.json"),
+                     "--", "--sleep"]) == 0
+    finally:
+        br.tree_records = real
+    assert seen["tree"]
+
+
+def test_hung_run_after_timeout_returns_even_if_a_grandchild_holds_the_pipe(fake, tmp_path):
+    t0 = time.monotonic()
+    r = run_blender(["--spawn-orphan"], blender=fake, timeout=2, kill_wait_s=5)
+    assert r.timed_out and r.exit_code == 4
+    assert time.monotonic() - t0 < 40
+
+
+def _alive(pid):
+    import psutil
+    try:
+        return psutil.Process(pid).is_running() and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.mark.parametrize("gpu_lock", [False, True])
+def test_killing_blender_run_kills_blender(fake, tmp_path, monkeypatch, gpu_lock):
+    """A hard kill of blender-run (TerminateProcess / SIGKILL) must not leave Blender running, and with the
+    GPU lock the lock must not look reclaimable while Blender still ran. Windows: kill-on-close job; Linux:
+    own session plus parent-death signal."""
+    import subprocess
+    import psutil
+    pidfile = tmp_path / "blender.pid"
+    monkeypatch.setenv("FAKE_PIDFILE", str(pidfile))
+    cmd = [sys.executable, "-m", "render_qa.blender_run", "--blender", str(fake), "--quiet", "-o", str(tmp_path / "o.json")]
+    if gpu_lock:
+        cmd.append("--gpu-lock")
+    p = subprocess.Popen(cmd + ["--", "--hang-pid"])
+    try:
+        t0 = time.monotonic()
+        while not pidfile.exists() and time.monotonic() - t0 < 30:
+            time.sleep(0.2)
+        assert pidfile.exists(), "fake Blender did not start"
+        pid = int(pidfile.read_text(encoding="utf-8"))
+        assert _alive(pid)
+        if gpu_lock:
+            time.sleep(1.0)                                      # let the tree be recorded
+            stale, why = gl.lock_is_stale(gl.gpu_lock_dir())
+            assert not stale, why
+            assert gl.read_lock_owner(gl.gpu_lock_dir()).get("tree")
+        psutil.Process(p.pid).kill()                              # hard kill: no handlers run
+        p.wait(10)
+        t0 = time.monotonic()
+        while _alive(pid) and time.monotonic() - t0 < 15:
+            time.sleep(0.2)
+        assert not _alive(pid), "Blender was orphaned"
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
 # ---------------------------------------------------------------- real Blender (optional)
 
-def _real():
-    try:
-        return resolve_blender()
-    except BlenderNotFound:
-        return None
+def _configured():
+    """A Blender is wanted when an environment variable names one (even a wrong one: that must fail the
+    tests, not skip them) or `blender` is on PATH."""
+    return bool(os.environ.get(br.ENV_VAR) or os.environ.get(br.LEGACY_ENV_VAR) or shutil.which("blender"))
 
 
-needs_blender = pytest.mark.skipif(not _real(), reason="Blender not found (set RENDER_QA_BLENDER)")
+needs_blender = pytest.mark.skipif(not _configured(), reason="Blender not found (set RENDER_QA_BLENDER)")
+
+
+@pytest.fixture
+def real_blender():
+    return resolve_blender()          # raises BlenderNotFound when the configured path is wrong: the test fails
 
 
 @needs_blender
-def test_real_blender_raising_script_exits_nonzero(tmp_path):
+def test_real_blender_raising_script_exits_nonzero(tmp_path, real_blender):
     s = tmp_path / "boom.py"
     s.write_text("raise RuntimeError('deliberate failure')\n", encoding="utf-8")
     out = tmp_path / "run.json"
@@ -200,7 +329,7 @@ def test_real_blender_raising_script_exits_nonzero(tmp_path):
 
 
 @needs_blender
-def test_real_blender_ok_script_and_flags(tmp_path):
+def test_real_blender_ok_script_and_flags(tmp_path, real_blender):
     s = tmp_path / "ok.py"
     s.write_text("import bpy\nprint('FS', bpy.app.factory_startup, bpy.app.background)\n", encoding="utf-8")
     r = run_blender(["-P", str(s)], timeout=120)
@@ -210,7 +339,7 @@ def test_real_blender_ok_script_and_flags(tmp_path):
 
 
 @needs_blender
-def test_real_blender_hang_times_out_with_exit_4(tmp_path):
+def test_real_blender_hang_times_out_with_exit_4(tmp_path, real_blender):
     s = tmp_path / "hang.py"
     s.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
     t0 = time.monotonic()
