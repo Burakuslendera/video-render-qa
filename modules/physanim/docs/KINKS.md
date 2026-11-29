@@ -61,3 +61,19 @@ The threshold 5.0 sits between the spline's own take-off ringing (4.0) and a 1.5
 a 1.25 mm key error. It is provisional: real references that are fine for the tracker already sit near it (see the
 measurements in the package report), so it needs calibrating against more clean references before it is a hard
 production gate.
+
+## Measured on real 600 Hz references (tracker reference, athlete model)
+
+| reference | value (m/s^2) | peak frame (600 Hz) | raw | status |
+| --- | --- | --- | --- | --- |
+| side shuffle `keys46 r1`, hop flight (3 key frames) | 21.0 | 159 | 22.1 | FAIL (other 3 flights 3.6, 4.0, 1.2) |
+| same shuffle, ballistic re-authored variant | 6.2 | 133 | 6.2 | FAIL (other flights <= 1.0) |
+| transition clip `rf4 r2` (the "49-89" case) | 44.2 | 861 | 174.7 | FAIL |
+| serve, tennis range profile, 188 clamped samples | 4.94 | 836 | 37.2 at clamp edge 820 | PASS, margin 0.06 |
+| serve, default range profile, 1170 clamped samples | 14.0 | 939 | 101.3 | FAIL |
+
+The "49-89 m/s^2" quoted for flight edges is the x acceleration at 30 fps key frames next to landings of the
+`rf4 r2` clip, measured with two chained `numpy.gradient` calls (49.5, 89.0, -49.6, -60.9, -54.0 at five keys;
+reproduced exactly). `keys46 r1` gives 17.8 in the same form (one key, the hop), 18.3 with the 3-point difference.
+The serve sits 1.2 % under the threshold: its flight is not ballistic by 3-5 m/s^2 over the clamped stretch (the
+clamp release drops it to 0.65), so the threshold cannot be tightened without failing it.
