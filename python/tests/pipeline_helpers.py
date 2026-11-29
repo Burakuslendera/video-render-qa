@@ -7,6 +7,7 @@ file named by ``STAGE_COUNT`` (so a test can count how often a stage really ran)
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,18 @@ from pathlib import Path
 from render_qa.pipeline import cli
 
 PY = sys.executable
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+
+def start(proj, *args, env=None):
+    """pipeline-run in a child process (so a test can kill it); the sources are put on sys.path inside the child,
+    and PYTHONPATH is NOT set (it would be part of every stage's key and, outside the repository, uncacheable)."""
+    e = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    e.update(env or {})
+    code = f"import sys; sys.path.insert(0, {SRC!r}); from render_qa.pipeline.cli import main; sys.exit(main())"
+    return subprocess.Popen([PY, "-c", code, str(proj.manifest_path), *args], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=e,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
 STAGE_PY = r'''
 import argparse, json, os, sys, time

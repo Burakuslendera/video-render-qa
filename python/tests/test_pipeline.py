@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from pipeline_helpers import PY, Proj
+from pipeline_helpers import PY, Proj, start
 from render_qa import gates
 from render_qa import gpu_lock as gl
 
@@ -75,23 +75,10 @@ def test_no_cache_runs_everything(proj, capsys):
     assert [proj.runs(s) for s in ("s1", "s2")] == [2, 2]
 
 
-def test_second_run_is_much_faster_than_the_first(proj, capsys):
-    proj.write(proj.chain(3))
-    t0 = time.monotonic()
-    assert proj.run(capsys)[0] == 0
-    first = time.monotonic() - t0
-    t0 = time.monotonic()
-    assert proj.run(capsys)[0] == 0
-    second = time.monotonic() - t0
-    assert second < first        # a weak bound on purpose; the measured ratio is reported in the PR
-
-
 # ---------------------------------------------------------------- 2. resume
 
 def _start(proj, *args):
-    return subprocess.Popen([sys.executable, "-m", "render_qa.pipeline", str(proj.manifest_path), *args],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    return start(proj, *args)
 
 
 def _wait_for(pred, what, timeout=60):
@@ -124,23 +111,6 @@ def test_killed_run_resumes_with_only_the_remaining_stages(proj, capsys):
     assert proj.statuses() == {"s1": "CACHE", "s2": "PASS", "s3": "PASS"}
     assert [proj.runs(s) for s in ("s1", "s2", "s3")] == [1, 2, 1]       # s1 not repeated, s2 once more, s3 once
     assert proj.out("s3.txt").read_text() == "alpha[s1][s2][s3]"
-
-
-def test_resume_trusts_recorded_results_but_a_plain_run_rechecks_the_key(proj, capsys):
-    proj.write(proj.chain(3, pipeline_extra='env_allow = ["VARIANT"]'))
-    assert proj.run(capsys)[0] == 0
-    import os
-    os.environ["VARIANT"] = "v2"
-    try:
-        code, out, err = proj.run(capsys, "--resume")
-        assert code == 0, out + err
-        assert proj.statuses() == {"s1": "CACHE", "s2": "CACHE", "s3": "CACHE"}   # resumed, key not recomputed
-        assert [proj.runs(s) for s in ("s1", "s2", "s3")] == [1, 1, 1]
-        code, out, err = proj.run(capsys)                                          # plain run notices the variable
-        assert code == 0, out + err
-        assert proj.statuses() == {"s1": "PASS", "s2": "PASS", "s3": "PASS"}
-    finally:
-        del os.environ["VARIANT"]
 
 
 def test_resume_does_not_trust_a_changed_input(proj, capsys):
@@ -403,21 +373,6 @@ def test_ctrl_break_releases_the_lock_and_removes_partial_outputs(proj):
     assert not proj.out("s1.txt").exists()
     t = proj.table()
     assert t["interrupted"] is True and t["overall"] != "PASS"
-
-
-def _start(proj, *args):
-    return subprocess.Popen([PY, "-m", "render_qa.pipeline", str(proj.manifest_path), *args],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-
-
-def _wait_for(pred, what, timeout=60):
-    end = time.time() + timeout
-    while time.time() < end:
-        if pred():
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for {what}")
 
 
 # ---------------------------------------------------------------- 5. result table and label

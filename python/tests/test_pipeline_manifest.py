@@ -50,7 +50,7 @@ BAD_MANIFESTS = {
     "bad lock": ('[[stage]]\nname = "a"\ncommand = ["x"]\nlock = "tpu"\n', "lock must be"),
     "bad timeout": ('[[stage]]\nname = "a"\ncommand = ["x"]\ntimeout_s = -1\n', "timeout_s"),
     "bad env": ('[[stage]]\nname = "a"\ncommand = ["x"]\nenv = { A = 3 }\n', "env must be"),
-    "bad env_allow": ('[pipeline]\nenv_allow = ["a b"]\n[[stage]]\nname = "a"\ncommand = ["x"]\n', "not a variable name"),
+    "bad env_ignore": ('[pipeline]\nenv_ignore = ["a b"]\n[[stage]]\nname = "a"\ncommand = ["x"]\n', "not a variable name"),
     "same output twice": ('[[stage]]\nname = "a"\ncommand = ["x", "{out:o}"]\noutputs = ["o.txt"]\n'
                           '[[stage]]\nname = "b"\ncommand = ["x", "{out:o}"]\noutputs = ["o.txt"]\n',
                           "also an output of stage"),
@@ -141,7 +141,7 @@ def test_input_produced_by_a_stage_that_is_missing_at_run_time_is_notm(proj, cap
     assert proj.run(capsys)[0] == 0
     proj.out("s1.txt").unlink()
     code, out, err = proj.run(capsys, "--only", "s2")
-    assert code == 2 and "no good result" in err               # the recorded output no longer exists
+    assert code == 2 and "stale upstream" in err                # the recorded output no longer exists
 
 
 def test_corrupt_state_file_is_ignored_not_trusted(proj, capsys):

@@ -41,6 +41,7 @@ OWNER_FILE = "owner.json"
 HOLDER_NOTE_FILE = "sahip.txt"  # plain-text holder note written by every kind of lock holder (name kept for compatibility)
 STALE_NO_OWNER_S = 60.0
 UNREADABLE = object()  # sentinel: owner file exists but could not be read
+HELD_ENV = "STUDIO_GPU_LOCK_HELD"  # "<lock dir>|<nonce>": a parent holds this lock for the child (nested use)
 
 
 def _now_iso() -> str:
@@ -121,6 +122,27 @@ def _record_alive(rec: dict) -> bool:
         return False
     except psutil.AccessDenied:
         return True
+
+
+def held_by_ancestor(lock: Path | None = None) -> bool:
+    """True if ``HELD_ENV`` names this lock and the lock is held right now by the process that set it.
+    Contract shared with the studio scripts: the holder puts ``[nonce]`` in the owner text of the lock and
+    ``<abs lock dir>|<nonce>`` in the environment of its children, so a child does not wait for its parent."""
+    v = os.environ.get(HELD_ENV, "")
+    if "|" not in v:
+        return False
+    d, nonce = v.rsplit("|", 1)
+    lock = Path(lock or gpu_lock_dir())
+
+    def norm(x) -> str:
+        x = os.path.abspath(str(x))
+        return x.lower() if os.name == "nt" else x
+    if not nonce or norm(d) != norm(lock):
+        return False
+    owner = read_lock_owner(lock)
+    if not isinstance(owner, dict) or f"[{nonce}]" not in str(owner.get("owner", "")):
+        return False
+    return _record_alive(owner)
 
 
 def alive_holders(owner: dict) -> list[str]:

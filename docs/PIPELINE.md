@@ -17,8 +17,8 @@ outputs atomically and prints one table.
 name = "clip"
 repo = "."                  # a directory inside the git repository whose source tree is part of every key
 studio_repo = "../engine"   # optional second repository
-env_allow = ["STUDIO_*"]    # extra environment variables hashed into every key (NAME or PREFIX*)
-hash_undeclared = false     # default for the stages: hash undeclared files instead of giving up caching
+env_ignore = ["MY_SESSION_*"]  # variables left OUT of every key (NAME or PREFIX*); the rest of the environment is in
+hash_undeclared = false     # default for the stages: hash undeclared files and whole directories instead of giving up caching
 # python / blender / ffmpeg = "PATH": interpreters and tools whose versions are part of every key
 
 [[stage]]
@@ -45,9 +45,13 @@ env = { STUDIO_PROFILE = "final" }
 ```
 
 Stage keys: `name`, `command`, `inputs`, `outputs`, `gate`, `lock` (`none` | `gpu`), `timeout_s`, `env`,
-`env_allow`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
+`env_ignore`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
+A stage name must be a plain word (letters, digits, `_`, `-`), may not end in a dot or a space and may not be a
+Windows device name (`CON`, `NUL`, `COM1`, ...). `timeout_s` must be a finite number above 0.
 
 * All paths are relative to the manifest directory, which is also the working directory of every command.
+  Every declared output must be inside the manifest directory or the work directory; anything else is exit 2 and
+  nothing is touched. Nothing the pipeline did not create is ever deleted (see Atomic outputs).
 * `command` is an argument list. There is no shell. **`command` is also never the cache key by itself**: the key is
   computed from the verbatim argument list plus everything below.
 * `{in:NAME}` becomes the absolute path of a declared input. `{out:NAME}` becomes a temporary name next to the
@@ -71,10 +75,14 @@ Stage keys: `name`, `command`, `inputs`, `outputs`, `gate`, `lock` (`none` | `gp
 
 The overall exit code is `gates.exit_code` of the `gate-result/1` document the run writes: 0 only for PASS or WARN.
 Other exit codes: 2 bad command line or manifest, 3 missing or unreadable file, input or tool (also a second
-`pipeline-run` in the same work directory), 4 internal error, 130 Ctrl+C.
+`pipeline-run` on the same work directory, manifest or output files), 4 internal error, 130 Ctrl+C.
 
-A stage that FAILed leaves no file under its declared output names (old outputs belong to older inputs); the gate
-document is kept at `.pipeline/stages/NAME/gate.json`, the log at `.pipeline/logs/NAME.log`.
+A stage that did not pass leaves no file under its declared output names (old outputs belong to older inputs): an
+older output is **moved** to `.pipeline/stale/NAME/`, never deleted. The gate document is kept at
+`.pipeline/stages/NAME/gate.json`, the log at `.pipeline/logs/NAME.log`.
+
+A Python stage that dies with a traceback (exit code other than 0, `Traceback` at the end of its log) is NOTM, not
+FAIL: a crash is not a measurement. A plain `exit 1` stays FAIL.
 
 ## Cache
 
@@ -94,16 +102,29 @@ Cache safety (issue #46):
 
 * **A1 undeclared files.** Every path-like token of the command (absolute, `./` `../` `~`, drive prefixed, with a
   backslash, existing on disk; also `--opt=PATH`, `-iPATH`, `NAME=PATH`) must be a declared input or output, or a
-  file that git sees in `repo` / `studio_repo` (tracked, or untracked and not ignored: its content is in the source
-  tree hash). Otherwise the stage is **not cacheable**: it always runs and the table says `NOT CACHEABLE` and why.
-  With `hash_undeclared = true` an existing undeclared file is hashed into the key instead (`implicit`). A directory
-  or a path that does not exist is always not cacheable. The program itself (argv[0]) outside the repository is
-  fingerprinted: sha256, or size and mtime above 64 MiB.
-* **A2 environment.** The variables `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
-  `NUMEXPR_NUM_THREADS`, `MUJOCO_GL`, `PYTHONHASHSEED`, `AUDIT_TEST_RUNS`, `CUDA_VISIBLE_DEVICES`, `STUDIO_*`, the
-  pipeline's and stage's `env_allow`, and every variable of a stage's `env` table are hashed with their values into
-  `env_sha256` (unset differs from empty). Only the hash is stored. **A variable that is not on the list is not in
-  the key**: a stage that depends on one must declare it.
+  **file** that git sees in `repo` / `studio_repo` (tracked, or untracked and not ignored: its content is in the
+  source tree hash). Otherwise the stage is **not cacheable**: it always runs and the table says `NOT CACHEABLE`
+  and why. With `hash_undeclared = true` an existing undeclared file is hashed into the key instead (`implicit`).
+  **A directory token is never covered by the source-tree hash** (git-ignored files inside it would not be in it):
+  it makes the stage not cacheable unless `hash_undeclared = true`, which hashes the names and contents of every
+  file below it, ignored ones included. A path that does not exist is always not cacheable.
+* **Program and interpreter.** The program (argv[0]) is resolved with the PATH the stage will really run with,
+  from the stage's working directory, and the pipeline starts exactly that file (a bare `python` is not
+  resolved by Windows from the parent's own directory first). A program outside the repository is fingerprinted
+  (sha256, or size and mtime above 64 MiB). For a Python interpreter the version and every installed distribution
+  (`name==version`, asked with `python -I`) are part of the key, so `pip install -U` in the stage's venv is a miss.
+  If the query fails the stage is not cacheable.
+* **`PYTHONPATH`.** It is part of the environment key. An entry outside the repositories makes the stage not
+  cacheable (its module code is not keyed) unless `hash_undeclared = true`, which hashes the entry's tree.
+* **A2 environment.** The WHOLE environment of the command (the parent's plus the stage's `env` table) is hashed
+  with the values into `env_sha256` (unset differs from empty; only the hash is stored), minus a small deny-list of
+  variables that change on every run or session without changing what a command computes (`PWD`, `OLDPWD`,
+  `SHLVL`, `_`, `TMP`, `TEMP`, `TMPDIR`, `PROMPT`, `LINES`, `COLUMNS`, `PYTEST_CURRENT_TEST`,
+  `STUDIO_GPU_LOCK_HELD`, `WT_SESSION`, `WT_PROFILE_ID`, `TERM_SESSION_ID`, `SESSIONNAME`, `COMP_WORDBREAKS`,
+  `SSH_AUTH_SOCK`) and the pipeline's and stage's `env_ignore` patterns. **Why the whole environment**: an
+  allow-list silently hides every backend selector nobody thought of (`RENDER_BACKEND`, `MUJOCO_GL`, `CUDA_*`);
+  a spurious miss costs one re-run, a stale hit costs a wrong result. The price is a miss when an unrelated
+  variable changes: put such variables in `env_ignore`.
 * **A3 verbatim command.** `-o` / `--out` values are part of a stage command's key. The dropping of the run.json
   path applies only to provenance's own argv (`provenance record -o run.json`).
 * **A4 dirty tree.** Uncommitted changes are inside the key, so a dirty run is cacheable, but its result is labelled
@@ -114,12 +135,13 @@ Cache safety (issue #46):
 ## `--resume`, `--from`, `--only`, `--no-cache`, `--dry-run`
 
 * Plain run: every stage is evaluated by key, so a changed environment, tool or source re-runs it.
-* `--resume`: continue after the last good stage. Leading stages with a recorded PASS/WARN whose recorded input
-  and output hashes still match (and whose definition is unchanged) are shown as `CACHE` ("resumed") **without
-  recomputing the key**; the rest is evaluated normally. A changed input, output or manifest entry ends the trusted
-  part there. Use a plain run to re-check environment and tools.
-* `--from S` / `--only S`: other stages are SKIP. The stages a selected stage depends on must have a good recorded
-  result that still matches the disk, otherwise exit 2 (never run on stale files). The label is `partial`.
+* `--resume`: continue after the last good stage. It is a plain run: **every stage's key is recomputed**, so a
+  stage whose source, environment, tools or inputs changed since the interrupted run re-runs. It is never weaker
+  than a plain run (a stage that was killed is `RUNNING` in `state.json` and never trusted).
+* `--from S` / `--only S`: other stages are SKIP. The stages a selected stage depends on are verified by
+  **recomputing their keys now**: each must still be a cache hit (same key, same outputs on disk). A stale one
+  is exit 2 (`stale upstream: stage 'x': ...`) and nothing runs: run it first or run without `--from` / `--only`.
+  The label is `partial`.
 * `--no-cache` runs everything. `--dry-run` prints CACHE/RUN per stage and changes nothing.
 
 ## Atomic outputs
@@ -130,8 +152,11 @@ Cache safety (issue #46):
 * A crash or kill (also `taskkill /F`) leaves at most temp files named `*.<12 hex>.partial.*`, never a half output
   under a final name; the next start removes them. Catchable stops (Ctrl+C, Ctrl+Break, SIGTERM, SIGHUP) remove
   them at once, end the stage's process tree and release the GPU lock.
-* `atomic = false` lets a command write the final path itself. The old file is deleted before the run and removed
-  if the stage does not pass; the table notes it. Use it only for tools that cannot write elsewhere.
+* `atomic = false` lets a command write the final path itself. The old file is moved to `.pipeline/stale/NAME/`
+  before the run and again if the stage does not pass; the table notes it. Use it only for tools that cannot write
+  elsewhere.
+* The pipeline deletes only its own `*.<12 hex>.partial.*` files (and its own `.pipeline/stale/NAME` leftovers
+  when that stage runs again).
 * A stage that is killed is recorded as `RUNNING` in `state.json` and is never trusted.
 
 ## GPU lock
@@ -142,9 +167,22 @@ A `lock = "gpu"` stage takes the engine lock (`render_qa.gpu_lock`, the same dir
 The command runs as a tracked process tree, so the lock is not reclaimed while any of its processes runs. The lock
 is released after success, failure, timeout and catchable signals.
 
+**Nested use.** The stage command is told that the lock is already held: the owner text carries `[NONCE]` and the
+child environment has `STUDIO_GPU_LOCK_HELD=<absolute lock dir>|NONCE` (the contract of the studio's
+`gpu_lock_run.py` and `gpu_lock.mjs`). `gpu-run` (and so `gpu_lock_run.py`) inside a stage sees that the lock is
+held by its parent and does not wait for it. The variable is not part of the cache key.
+
 ## Files
 
 `.pipeline/` in the work directory (default: the manifest directory; add it to `.gitignore` or leave it: it is
 excluded from the source-tree hash): `state.json`, `stages/NAME/run.json`, `stages/NAME/gate.json` (failed
 stages), `logs/NAME.log`, `table.md`, `table.json` (`pipeline-table/1`), `gate-result.json` (`gate-result/1`, ids
-`PL01...`), `pipeline.lock` (one run per work directory).
+`PL01...`), `pipeline.lock` (one run per work directory), `stale/NAME/` (outputs moved aside).
+A second OS lock on the manifest and on every output path (under the engine's state directory) refuses two runs
+with different `--work` directories on the same files (exit 3).
+
+## Privacy of the table files
+
+`table.md`, `table.json` and `gate-result.json` are meant to be shared. Text taken from errors and details has the
+home directory replaced by `~`, any other absolute path reduced to its last part, and the user name replaced by
+`<user>`. Logs under `.pipeline/logs/` are the stage's own output and are not rewritten.

@@ -6,7 +6,7 @@ Example::
     [pipeline]
     name = "clip"
     repo = "."                      # directory inside the git repository whose source tree is part of every key
-    env_allow = ["STUDIO_*"]        # more environment variables hashed into every key
+    env_ignore = ["MY_SESSION_ID"]  # variables left out of every key (the rest of the environment is keyed)
 
     [[stage]]
     name = "track"
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
@@ -47,10 +48,11 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\*?")
 PLACEHOLDER_RE = re.compile(r"\{(in|out):([^{}]+)\}")
 
-PIPELINE_KEYS = {"name", "repo", "studio_repo", "python", "blender", "ffmpeg", "env_allow", "hash_undeclared"}
-STAGE_KEYS = {"name", "command", "inputs", "outputs", "gate", "lock", "timeout_s", "env", "env_allow",
+PIPELINE_KEYS = {"name", "repo", "studio_repo", "python", "blender", "ffmpeg", "env_ignore", "hash_undeclared"}
+STAGE_KEYS = {"name", "command", "inputs", "outputs", "gate", "lock", "timeout_s", "env", "env_ignore",
               "hash_undeclared", "atomic", "after"}
 LOCKS = ("none", "gpu")
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 
 class ManifestError(ValueError):
@@ -71,7 +73,7 @@ class Stage:
     lock: str
     timeout_s: float | None
     env: Mapping[str, str]
-    env_allow: tuple[str, ...]
+    env_ignore: tuple[str, ...]
     hash_undeclared: bool
     atomic: bool
     after: tuple[str, ...]
@@ -88,7 +90,7 @@ class Stage:
              "inputs": {k: rel(v) for k, v in sorted(self.inputs.items())},
              "outputs": {k: rel(v) for k, v in sorted(self.outputs.items())},
              "gate": self.gate, "lock": self.lock, "timeout_s": self.timeout_s, "env": dict(sorted(self.env.items())),
-             "env_allow": list(self.env_allow), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic}
+             "env_ignore": list(self.env_ignore), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic}
         return hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -102,7 +104,7 @@ class Manifest:
     python: str | None
     blender: str | None
     ffmpeg: str | None
-    env_allow: tuple[str, ...]
+    env_ignore: tuple[str, ...]
     hash_undeclared: bool
     stages: tuple[Stage, ...]           # in run order (dependencies first)
     sha256: str = ""
@@ -239,7 +241,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
 
     name = opt_str("name") or path.stem
     repo_s, studio_s = opt_str("repo"), opt_str("studio_repo")
-    pl_env = _env_patterns(errors, "[pipeline].env_allow", pl.get("env_allow"))
+    pl_env = _env_patterns(errors, "[pipeline].env_ignore", pl.get("env_ignore"))
     pl_hash = _bool(errors, "[pipeline].hash_undeclared", pl.get("hash_undeclared"), False)
 
     stages: list[Stage] = []
@@ -253,8 +255,11 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
         if "name" not in rs:
             errors.append(f"{where}: name is missing")
         if n is not None:
-            if not NAME_RE.fullmatch(n):
-                errors.append(f"{where}: name {n!r} must match {NAME_RE.pattern}")
+            if not NAME_RE.fullmatch(n) or n.endswith((".", " ")):
+                errors.append(f"{where}: name {n!r} must match {NAME_RE.pattern} and not end with a dot")
+                n = None
+            elif n.split(".")[0].upper() in WINDOWS_RESERVED:
+                errors.append(f"{where}: name {n!r} is a reserved Windows device name")
                 n = None
             elif n.lower() in names:
                 errors.append(f"duplicate stage name {n!r}")
@@ -275,8 +280,9 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
             errors.append(f"{where}: lock must be one of {', '.join(LOCKS)}, got {lock!r}")
             lock = "none"
         timeout = rs.get("timeout_s")
-        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0):
-            errors.append(f"{where}: timeout_s must be a positive number")
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                    or not math.isfinite(timeout) or timeout <= 0):
+            errors.append(f"{where}: timeout_s must be a finite positive number")
             timeout = None
         env = rs.get("env", {})
         if not isinstance(env, dict) or any(not isinstance(k, str) or not ENV_RE.fullmatch(k) or "*" in k
@@ -308,7 +314,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
         if n is None:
             continue
         stages.append(Stage(n, cmd, ins, outs, gate, lock, None if timeout is None else float(timeout),
-                            dict(env), _env_patterns(errors, f"{where}: env_allow", rs.get("env_allow")),
+                            dict(env), _env_patterns(errors, f"{where}: env_ignore", rs.get("env_ignore")),
                             _bool(errors, f"{where}: hash_undeclared", rs.get("hash_undeclared"), pl_hash),
                             atomic, tuple(after)))
 
@@ -352,7 +358,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
 
     return Manifest(path=path, base=base, name=name, repo=rel_repo(repo_s) or base, studio_repo=rel_repo(studio_s),
                     python=opt_str("python"), blender=opt_str("blender"), ffmpeg=opt_str("ffmpeg"),
-                    env_allow=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers)
+                    env_ignore=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers)
 
 
 def _toposort(stages: list[Stage], deps: Mapping[str, list[str]]) -> list[Stage]:

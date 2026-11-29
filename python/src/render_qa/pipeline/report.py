@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .. import __version__, gates
 from . import atomic
+from .mask import mask
 from .runner import RunResult
 
 TABLE_SCHEMA = "pipeline-table/1"
@@ -19,13 +20,19 @@ def _cell(s: object) -> str:
     return _ascii(str(s)).replace("|", "/").replace("\n", " ")
 
 
+def _mask_gates(g: dict | None) -> dict | None:
+    if g is None:
+        return None
+    return {**g, "worst": [mask(x) for x in g.get("worst", [])], "lessons": mask(g.get("lessons", ""))}
+
+
 def table_dict(res: RunResult) -> dict:
     label, why = res.label()
     stages = []
     for r in res.stages:
         stages.append({"stage": r.name, "status": r.status, "recorded_status": r.underlying,
-                       "duration_s": round(r.duration_s, 3), "exit_code": r.exit_code, "detail": r.detail,
-                       "notes": r.notes, "gates": r.gates, "log": r.log, "digest": r.digest,
+                       "duration_s": round(r.duration_s, 3), "exit_code": r.exit_code, "detail": mask(r.detail),
+                       "notes": [mask(n) for n in r.notes], "gates": _mask_gates(r.gates), "log": r.log, "digest": r.digest,
                        "cacheable": r.cacheable, "preliminary": r.preliminary})
     return {"schema": TABLE_SCHEMA, "tool": "pipeline-run", "tool_version": __version__, "pipeline": res.manifest.name,
             "manifest_sha256": res.manifest.sha256, "selection": res.selection, "started": res.started,

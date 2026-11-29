@@ -62,8 +62,8 @@ def test_old_records_keep_their_digest():
 
 # ---------------------------------------------------------------- A2: environment
 
-def test_allow_listed_variable_changes_the_key(proj, capsys, monkeypatch):
-    proj.write(proj.chain(2, pipeline_extra='env_allow = ["VARIANT"]'))
+def test_any_variable_changes_the_key_and_env_ignore_opts_out(proj, capsys, monkeypatch):
+    proj.write(proj.chain(2))
     assert proj.run(capsys)[0] == 0
     first = proj.out("s2.txt").read_text()
     monkeypatch.setenv("VARIANT", "v2")
@@ -75,24 +75,20 @@ def test_allow_listed_variable_changes_the_key(proj, capsys, monkeypatch):
     assert proj.run(capsys)[0] == 0 and proj.statuses()["s1"] == "PASS"
     monkeypatch.delenv("VARIANT")
     assert proj.run(capsys)[0] == 0 and proj.statuses()["s1"] == "PASS"
+    proj.write(proj.chain(2, pipeline_extra='env_ignore = ["VARIANT"]'))
+    assert proj.run(capsys)[0] == 0                                 # the manifest changed: one more run
+    monkeypatch.setenv("VARIANT", "v3")
+    assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE", "s2": "CACHE"}   # opted out
 
 
 @pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MUJOCO_GL", "PYTHONHASHSEED",
                                   "STUDIO_ASSETS_ROOT"])
-def test_default_allow_list_variables_change_the_key(proj, capsys, monkeypatch, name):
+def test_well_known_variables_change_the_key(proj, capsys, monkeypatch, name):
     proj.write(proj.chain(1))
     monkeypatch.delenv(name, raising=False)
     assert proj.run(capsys)[0] == 0
     monkeypatch.setenv(name, "7")
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "PASS"}
-    assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
-
-
-def test_variable_that_is_not_allow_listed_is_not_part_of_the_key(proj, capsys, monkeypatch):
-    # Documented limit: only the allow-list is hashed. A stage that depends on another variable must declare it.
-    proj.write(proj.chain(1))
-    assert proj.run(capsys)[0] == 0
-    monkeypatch.setenv("SOME_UNLISTED_VARIABLE", "x")
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
 
 
@@ -116,7 +112,7 @@ def test_two_stages_that_differ_only_in_an_env_var_have_different_digests(proj, 
     d = {r["stage"]: r["digest"] for r in proj.table()["stages"]}
     # the commands differ in their output file name too, so compare through the environment slice alone
     from render_qa.pipeline import keying
-    assert keying.env_slice({"VARIANT": "1"}, ["VARIANT"]) != keying.env_slice({"VARIANT": "2"}, ["VARIANT"])
+    assert keying.env_slice({"VARIANT": "1"}, []) != keying.env_slice({"VARIANT": "2"}, [])
     assert len(set(d.values())) == 3
 
 

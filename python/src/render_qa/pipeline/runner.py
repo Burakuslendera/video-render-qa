@@ -3,7 +3,7 @@
 For every stage, in dependency order:
 
 1. Build the stage's provenance record (``provenance.collect``) from its declared inputs, the verbatim command,
-   the allow-listed environment, the tools and the git state. Its ``digest`` is the cache key.
+   the environment, the tools, the program that really runs and the git state. Its ``digest`` is the cache key.
 2. The stage is CACHE (skipped) when ``.pipeline/state.json`` has a good entry with the same digest, the stage
    ``run.json`` is valid with the same digest, and the declared outputs on disk still hash to the recorded
    values. Anything else runs the stage. A stage that is not cacheable (see ``keying``) always runs.
@@ -11,14 +11,17 @@ For every stage, in dependency order:
    then ``run.json`` and ``state.json`` are written atomically. FAIL or NOTM stops every later stage.
 
 A stage never gets a better status than the evidence: exit code 0 without its declared gate file is NOTM, a
-gate document that is FAIL or NOTM overrides exit code 0, and an exit code other than 0 is never PASS.
+gate document that is FAIL or NOTM overrides exit code 0, and an exit code other than 0 is never PASS. A file
+that is not the pipeline's own temp file is never deleted: a stale output is moved to ``.pipeline/stale/``.
 """
 from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -27,15 +30,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .. import __version__, gates, provenance
-from ..gpu_lock import _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock
+from .. import __version__, config, gates, provenance
+from ..gpu_lock import HELD_ENV, _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock
 from ..proctree import run_tracked
 from . import atomic, keying
 from .manifest import Manifest, Stage, norm_path
+from .mask import mask
 
 STATE_SCHEMA = "pipeline-state/1"
 STATE_DIR = ".pipeline"
 GOOD = ("PASS", "WARN")
+TRACEBACK = b"Traceback (most recent call last)"
 
 
 class UsageProblem(Exception):
@@ -62,7 +67,7 @@ class Options:
 @dataclass
 class StageResult:
     name: str
-    status: str                         # PASS WARN FAIL NOTM CACHE BLOCKED SKIP (WOULD-CACHE / WOULD-RUN in a dry run)
+    status: str                         # PASS WARN FAIL NOTM CACHE BLOCKED SKIP (WOULD-CACHE/RUN/NOTM in a dry run)
     underlying: str | None = None       # for CACHE: the recorded PASS or WARN
     duration_s: float = 0.0
     detail: str = ""
@@ -97,8 +102,8 @@ class RunResult:
         for i, r in enumerate(self.stages, 1):
             st = r.effective if r.effective in gates.STATUSES else gates.NOTM
             rows.append(gates.make_gate(f"PL{i:02d}", r.name, st, round(r.duration_s, 3), None,
-                                        (r.gates or {}).get("lessons") or None,
-                                        {"status": r.status, "cached": r.status == "CACHE", "detail": r.detail}))
+                                        mask((r.gates or {}).get("lessons") or "") or None,
+                                        {"status": r.status, "cached": r.status == "CACHE", "detail": mask(r.detail)}))
         inputs = {"manifest": self.manifest.sha256} if self.manifest.sha256 else {}
         return gates.make_result("pipeline-run", __version__, rows, inputs)
 
@@ -157,19 +162,24 @@ class State:
 
 
 @contextlib.contextmanager
-def _pipeline_mutex(path: Path):
-    """Only one pipeline-run per work directory (OS file lock; the OS drops it when the process dies)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+def _file_locks(paths: list[Path], what: str):
+    """Hold OS file locks (dropped by the OS when the process dies) on every path, or raise IoProblem."""
+    fds: list[int] = []
     try:
-        if not _try_lock_fd(fd):
-            raise IoProblem(f"another pipeline-run is active in this work directory ({path.parent})")
-        try:
-            yield
-        finally:
-            _unlock_fd(fd)
+        for p in paths:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+            if not _try_lock_fd(fd):
+                os.close(fd)
+                raise IoProblem(f"another pipeline-run is active on the same {what}")
+            fds.append(fd)
+        yield
     finally:
-        os.close(fd)
+        for fd in fds:
+            try:
+                _unlock_fd(fd)
+            finally:
+                os.close(fd)
 
 
 def _now() -> str:
@@ -197,11 +207,13 @@ class Runner:
     def __init__(self, manifest: Manifest, opts: Options, log: Callable[[str], None] | None = None):
         self.m = manifest
         self.o = opts
-        self.say = log or (lambda s: print(s, file=sys.stderr, flush=True))
+        self.say = log or (lambda s: print(mask(s), file=sys.stderr, flush=True))
         self.work = Path(os.path.realpath(opts.work)) if opts.work else manifest.base
         self.sdir = self.work / STATE_DIR
         self.state = State(self.sdir / "state.json")
         self._tools: tuple[dict, dict] | None = None
+        self._dists: dict[str, str] = {}
+        self._exe: dict[str, str | None] = {}
         self.roots = [r for r in (provenance.git_root(manifest.repo),
                                   provenance.git_root(manifest.studio_repo) if manifest.studio_repo else None) if r]
         self.exclude: list[Path] = [self.sdir, *[p for s in manifest.stages for p in s.outputs.values()]]
@@ -234,6 +246,10 @@ class Runner:
     def preflight(self, selected: set[str]) -> None:
         problems: list[str] = []
         outputs = [(s.name, nm, p) for s in self.m.stages for nm, p in s.outputs.items()]
+        for sname, nm, p in outputs:      # nothing outside the manifest or work directory is ever written or moved
+            if not any(provenance._rel_posix(r, p) is not None for r in (self.m.base, self.work)):
+                raise UsageProblem(f"stage {sname}: output {nm!r} is outside the manifest and work directories; "
+                                   f"refusing to manage a file there")
         for root in self.roots:
             rels = {id(p): provenance._rel_posix(root, p) for _, _, p in outputs}
             specs = [f":(literal){r}" for r in rels.values() if r is not None]
@@ -279,12 +295,15 @@ class Runner:
             raise FileNotFoundError("input not available: " + ", ".join(missing))
         tools, notes = self.tools()
         with contextlib.chdir(self.m.base):
+            env = keying.child_env(stage)
+            exe = keying.resolve_program(stage.command[0], env, self.m.base)
+            self._exe[stage.name] = exe
             argv = keying.expand(stage, outputs=stage.outputs)
             declared = {norm_path(p) for p in (*stage.inputs.values(), *stage.outputs.values())}
-            implicit, reasons = keying.analyze(stage, argv, base=self.m.base, declared=declared, roots=self.roots,
-                                               hash_undeclared=stage.hash_undeclared)
-            env = keying.child_env(stage)
-            slice_ = keying.env_slice(env, keying.allow_patterns(self.m.env_allow, stage))
+            implicit, reasons = keying.analyze(stage, argv, exe=exe, env=env, base=self.m.base, declared=declared,
+                                               roots=self.roots, hash_undeclared=stage.hash_undeclared,
+                                               dist_cache=self._dists)
+            slice_ = keying.env_slice(env, keying.ignore_patterns(self.m.env_ignore, stage))
             repos = {"engine": provenance.git_state(self.m.repo, self.exclude)}
             if self.m.studio_repo:
                 repos["studio"] = provenance.git_state(self.m.studio_repo, self.exclude)
@@ -321,24 +340,11 @@ class Runner:
         if e is None or prev is None:
             return False, "no good result recorded"
         if e.get("digest") != rec["digest"] or prev.get("digest") != rec["digest"]:
-            return False, "key changed (inputs, command, environment, tools or source tree)"
+            return False, "key changed (inputs, command, environment, program, packages or source tree)"
         now = self._outputs_now(stage)
         if now is None or now != (prev.get("outputs") or {}):
             return False, "outputs on disk differ from the record"
         return True, ""
-
-    def is_good_without_key(self, stage: Stage) -> bool:
-        """For --resume/--from/--only: the recorded result is good, and its inputs and outputs still hash equal."""
-        e, prev = self._good_entry(stage)
-        if e is None or prev is None:
-            return False
-        try:
-            if provenance.hash_files(self._file_names("in", stage.inputs)) != prev.get("inputs"):
-                return False
-        except (OSError, provenance.ProvenanceError):
-            return False
-        now = self._outputs_now(stage)
-        return now is not None and now == (prev.get("outputs") or {})
 
     # ------------------------------------------------------------ running
 
@@ -350,21 +356,33 @@ class Runner:
         except (gates.GateError, OSError, ValueError) as e:
             return None, f"gate file {stage.gate!r} is not a valid gate-result/1 document: {str(e)[:200]}"
 
+    def _quarantine(self, stage: Stage, path: Path) -> None:
+        """Move a file that is about to be replaced or is no longer valid aside; nothing is deleted."""
+        if not path.exists():
+            return
+        dest = self.sdir / "stale" / stage.name
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(dest / f"{path.name}.{atomic.new_token()}"))
+
     def _execute(self, stage: Stage, rec: dict, log_path: Path) -> StageResult:
         res = StageResult(stage.name, "NOTM", digest=rec["digest"], log=log_path.relative_to(self.work).as_posix())
         finals = dict(stage.outputs)
         token = atomic.new_token()
         temps = {nm: (atomic.partial_path(p, token) if stage.atomic else p) for nm, p in finals.items()}
+        shutil.rmtree(self.sdir / "stale" / stage.name, ignore_errors=True)   # the pipeline's own leftovers
         for p in finals.values():
             p.parent.mkdir(parents=True, exist_ok=True)
             atomic.sweep_partials(p)
         if not stage.atomic:
             for p in finals.values():   # the command writes the final path itself: no old content may survive it
-                p.unlink(missing_ok=True)
+                self._quarantine(stage, p)
             res.notes.append("non-atomic outputs: the command writes the final paths itself")
         self.state.set(stage.name, {"status": "RUNNING", "digest": rec["digest"], "started": _now(),
                                     "definition": stage.definition(self.m.base)})
         argv = keying.expand(stage, outputs=temps)
+        exe = self._exe.get(stage.name)
+        if exe:
+            argv[0] = exe                      # run exactly the file that was measured
         env = keying.child_env(stage)
         t0 = time.monotonic()
         rc: int | None = None
@@ -374,8 +392,10 @@ class Runner:
             with open(log_path, "wb") as logf:
                 try:
                     if stage.lock == "gpu":
-                        with gpu_lock(f"pipeline-run:{stage.name}", wait_s=self.o.lock_wait_s,
+                        nonce = secrets.token_hex(6)
+                        with gpu_lock(f"pipeline-run:{stage.name} [{nonce}]", wait_s=self.o.lock_wait_s,
                                       max_s=self.o.lock_max_wait_s, lock=self.o.gpu_lock_path) as lk:
+                            env[HELD_ENV] = f"{os.path.abspath(lk.path)}|{nonce}"   # the stage must not wait for us
                             rc = run_tracked(argv, cwd=str(self.m.base), stdout=logf, lock=lk, env=env,
                                              timeout_s=stage.timeout_s)
                     else:
@@ -390,7 +410,7 @@ class Runner:
                     problem = f"could not start {stage.command[0]!r}: {e}"
             res.duration_s = time.monotonic() - t0
             res.exit_code = rc
-            status, detail, gdoc = self._judge(stage, rc, problem, temps)
+            status, detail, gdoc = self._judge(stage, rc, problem, temps, log_path)
             res.status, res.detail = status, detail
             if gdoc is not None:
                 res.gates = summarize_gates(gdoc)
@@ -403,8 +423,18 @@ class Runner:
             raise
         return res
 
-    def _judge(self, stage: Stage, rc: int | None, problem: str | None,
-               temps: Mapping[str, Path]) -> tuple[str, str, dict | None]:
+    @staticmethod
+    def _crashed(log_path: Path) -> bool:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 16384))
+                return TRACEBACK in f.read()
+        except OSError:
+            return False
+
+    def _judge(self, stage: Stage, rc: int | None, problem: str | None, temps: Mapping[str, Path],
+               log_path: Path) -> tuple[str, str, dict | None]:
         gdoc, gproblem = (None, None)
         if stage.gate and problem is None:
             gdoc, gproblem = self._gate_of(stage, temps[stage.gate])
@@ -412,8 +442,14 @@ class Runner:
             return "NOTM", problem, gdoc
         gstat = gates.overall(gdoc) if gdoc is not None else None
         if rc != 0:
-            if rc == 1 or gstat == gates.FAIL:
-                return "FAIL", f"exit code {rc}" + (f"; gate {gstat}" if gstat else ""), gdoc
+            if gstat == gates.FAIL:
+                return "FAIL", f"exit code {rc}; gate FAIL", gdoc
+            if stage.gate and gdoc is None:
+                return "NOTM", f"exit code {rc} without a valid gate document ({gproblem})", None
+            if self._crashed(log_path):
+                return "NOTM", f"crashed with exit code {rc} (traceback in the log); not a measured FAIL", gdoc
+            if rc == 1:
+                return "FAIL", "exit code 1" + (f"; gate {gstat}" if gstat else ""), gdoc
             return "NOTM", f"tool error: exit code {rc}", gdoc
         if stage.gate:
             if gdoc is None:
@@ -448,7 +484,8 @@ class Runner:
                                     "definition": stage.definition(self.m.base), "duration_s": round(res.duration_s, 3)})
 
     def _discard(self, stage: Stage, temps: Mapping[str, Path], status: str) -> None:
-        """A stage that did not pass leaves nothing under its final names, and no temp file."""
+        """A stage that did not pass leaves nothing under its final names. Its own temp files are deleted;
+        an older output that is now stale is moved to ``.pipeline/stale/``, never deleted."""
         if stage.gate and temps[stage.gate].is_file():   # keep the gate document for the person reading the table
             try:
                 keep = self.sdir / "stages" / stage.name / "gate.json"
@@ -457,8 +494,13 @@ class Runner:
             except OSError:
                 pass
         for nm, tmp in temps.items():
-            tmp.unlink(missing_ok=True)
-            stage.outputs[nm].unlink(missing_ok=True)
+            final = stage.outputs[nm]
+            if tmp != final:
+                tmp.unlink(missing_ok=True)              # our own .partial file
+            try:
+                self._quarantine(stage, final)
+            except OSError:
+                pass
         e = self.state.entry(stage.name)
         if e is not None and e.get("status") in ("RUNNING", *GOOD):
             self.state.set(stage.name, {**e, "status": status, "finished": _now()})
@@ -472,18 +514,24 @@ class Runner:
             raise UsageProblem("--only cannot be combined with --from")
         selected, selection = self.select()
         self.preflight(selected)
-        for s in self.m.stages:
-            for p in s.outputs.values():
-                atomic.sweep_partials(p)
-        if not self.o.dry_run:
-            self.sdir.mkdir(parents=True, exist_ok=True)
-            for f in ("state.json", "table.md", "table.json", "gate-result.json"):
-                atomic.sweep_partials(self.sdir / f)
         started, t0 = _now(), time.monotonic()
         results: list[StageResult] = []
         interrupted = False
-        mutex = contextlib.nullcontext() if self.o.dry_run else _pipeline_mutex(self.sdir / "pipeline.lock")
-        with mutex, _exit_on_termination_signals():
+        with contextlib.ExitStack() as locks, _exit_on_termination_signals():
+            if not self.o.dry_run:
+                ldir = config.gpu_lock_dir().parent / "pipeline-locks"
+                keys = {hashlib.sha256(norm_path(p).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+                        for p in (self.m.path, *[q for s in self.m.stages for q in s.outputs.values()])}
+                locks.enter_context(_file_locks([self.sdir / "pipeline.lock"], "work directory"))
+                locks.enter_context(_file_locks([ldir / f"{k}.lock" for k in sorted(keys)],
+                                                "manifest or output files"))
+                # only now: with the locks held no other run can own a temp file under these names
+                self.sdir.mkdir(parents=True, exist_ok=True)
+                for s in self.m.stages:
+                    for p in s.outputs.values():
+                        atomic.sweep_partials(p)
+                for f in ("state.json", "table.md", "table.json", "gate-result.json"):
+                    atomic.sweep_partials(self.sdir / f)
             if self.state.problem:
                 self.say(f"[pipeline] {self.state.problem}")
             try:
@@ -509,49 +557,48 @@ class Runner:
         except OSError as e:
             self.say(f"[pipeline] could not write the table files: {e}")
 
-    def _prior_good_count(self) -> int:
-        """--resume: how many leading stages already have a good result (trusted without recomputing keys)."""
-        n = 0
+    def _verify_upstream(self, selected: set[str]) -> dict[str, bool]:
+        """--from / --only: every stage a selected stage depends on must still be cached under its CURRENT key.
+        A stale or unverifiable upstream stage is a usage error, never a silent reuse of old files."""
+        need = self._closure(selected) - selected
+        prelim: dict[str, bool] = {}
         for s in self.m.stages:
-            if not self.is_good_without_key(s):
-                break
-            n += 1
-        return n
+            if s.name not in need:
+                continue
+            try:
+                rec, reasons = self.evaluate(s)
+            except FileNotFoundError as e:
+                raise UsageProblem(f"stale upstream: stage {s.name!r}: {e}; run it first") from None
+            except (OSError, provenance.ProvenanceError) as e:
+                raise UsageProblem(f"stale upstream: stage {s.name!r}: cannot compute its key ({e})") from None
+            if reasons:
+                raise UsageProblem(f"stale upstream: stage {s.name!r} is not cacheable ({reasons[0]}), so its "
+                                   f"recorded result cannot be verified; run it first (or run without --from/--only)")
+            hit, why = self.is_cached(s, rec)
+            if not hit:
+                raise UsageProblem(f"stale upstream: stage {s.name!r}: {why}; run it first "
+                                   f"(or run without --from/--only)")
+            prelim[s.name] = any(r.get("dirty") is not False for r in rec["repos"].values())
+        return prelim
 
     def _loop(self, selected: set[str], results: list[StageResult]) -> None:
         stages = self.m.stages
-        trusted = self._prior_good_count() if self.o.resume else 0
-        if selected != {s.name for s in stages}:
-            need = self._closure(selected) - selected
-            for n in sorted(need):
-                if not self.is_good_without_key(self.m.stage(n)):
-                    raise UsageProblem(f"stage {n!r} has no good result that this run depends on; run it first "
-                                       f"(or run without --from/--only)")
+        prelim = self._verify_upstream(selected) if selected != {s.name for s in stages} else {}
         blocked_by: str | None = None
         would_run: set[str] = set()
-        for idx, stage in enumerate(stages):
+        for stage in stages:
             if stage.name not in selected:
-                results.append(StageResult(stage.name, "SKIP", detail="not selected"))
+                r = StageResult(stage.name, "SKIP", detail="not selected")
+                r.preliminary = prelim.get(stage.name, False)
+                results.append(r)
                 continue
             if blocked_by:
                 results.append(StageResult(stage.name, "BLOCKED", detail=f"stage {blocked_by} did not pass"))
-                continue
-            if idx < trusted:
-                results.append(self._resumed(stage))
                 continue
             r = self._one(stage, would_run)
             results.append(r)
             if r.effective in (gates.FAIL, gates.NOTM) and not self.o.dry_run:
                 blocked_by = stage.name
-
-    def _resumed(self, stage: Stage) -> StageResult:
-        e, prev = self._good_entry(stage)
-        r = StageResult(stage.name, "CACHE", underlying=(e or {}).get("status", "PASS"), detail="resumed",
-                        digest=(prev or {}).get("digest"))
-        r.notes.append("resumed: recorded result trusted (inputs and outputs re-hashed, key not recomputed)")
-        r.preliminary = any(x.get("dirty") is not False for x in ((prev or {}).get("repos") or {}).values())
-        r.gates = self._gate_summary(stage)
-        return r
 
     def _gate_summary(self, stage: Stage) -> dict | None:
         if not stage.gate:
@@ -584,6 +631,9 @@ class Runner:
             why = "not cacheable"
         if self.o.dry_run:
             would_run.add(stage.name)
+            if self._exe.get(stage.name) is None:
+                return StageResult(stage.name, "WOULD-NOTM", detail=f"program {stage.command[0]!r} not found",
+                                   notes=notes, digest=rec["digest"], cacheable=cacheable, preliminary=preliminary)
             return StageResult(stage.name, "WOULD-RUN", detail=why, notes=notes, digest=rec["digest"],
                                cacheable=cacheable, preliminary=preliminary)
         self.say(f"[pipeline] {stage.name}: run ({why})")

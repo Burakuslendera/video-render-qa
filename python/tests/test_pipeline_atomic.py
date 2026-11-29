@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from pipeline_helpers import PY, Proj
+from pipeline_helpers import PY, Proj, start
 from render_qa.pipeline import atomic
 
 
@@ -19,9 +19,7 @@ def proj(tmp_path):
 
 
 def _start(proj, *args):
-    return subprocess.Popen([PY, "-m", "render_qa.pipeline", str(proj.manifest_path), *args],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    return start(proj, *args)
 
 
 def _wait_for(pred, what, timeout=60):

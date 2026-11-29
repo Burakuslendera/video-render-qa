@@ -18,6 +18,7 @@ from typing import Sequence
 from .. import gates, provenance
 from . import manifest as mf
 from . import report
+from .mask import mask
 from .runner import IoProblem, Options, Runner, UsageProblem
 
 EXIT_INTERRUPTED = 130
@@ -46,11 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _dry_run_text(res) -> str:
-    lines = [f"pipeline-run --dry-run: {res.manifest.name}", ""]
+    lines = [f"pipeline-run --dry-run: {res.manifest.name}", ""]  # made ASCII below: a cp1252 pipe must not crash
     for i, r in enumerate(res.stages, 1):
         extra = "; ".join(x for x in [r.detail, *r.notes] if x)
         lines.append(f"{i}. {r.name}: {r.status}" + (f" ({extra})" if extra else ""))
-    return "\n".join(lines) + "\n"
+    return report._ascii(mask("\n".join(lines))) + "\n"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -70,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = Runner(m, opts).run()
         if x.dry_run:
             sys.stdout.write(_dry_run_text(res))
-            return gates.EXIT_OK
+            return gates.EXIT_FAIL if any(r.status in ("NOTM", "WOULD-NOTM") for r in res.stages) else gates.EXIT_OK
         if x.format == "json":
             sys.stdout.write(json.dumps(report.table_dict(res), indent=2, ensure_ascii=True) + "\n")
         else:

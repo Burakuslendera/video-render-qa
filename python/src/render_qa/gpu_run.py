@@ -13,10 +13,11 @@ not be started; 2 for a usage error; 75 if the lock was not acquired within --ma
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 import time
 
-from .gpu_lock import gpu_lock
+from .gpu_lock import gpu_lock, held_by_ancestor
 from .proctree import run_tracked
 
 SEPARATOR = "--next--"
@@ -70,8 +71,12 @@ def main(argv=None) -> int:
         return RC_USAGE
     rc = 0
     try:
-        with gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait) as lock:
-            print(f"[gpu-run] lock acquired after {lock.waited_s:.1f} s: {lock.path}", file=sys.stderr, flush=True)
+        held = held_by_ancestor()  # a parent (pipeline-run, gpu_lock_run.py) holds this very lock for us
+        with (contextlib.nullcontext(None) if held else gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait)) as lock:
+            if lock is not None:
+                print(f"[gpu-run] lock acquired after {lock.waited_s:.1f} s: {lock.path}", file=sys.stderr, flush=True)
+            else:
+                print("[gpu-run] the lock is held by a parent process; not taking it again", file=sys.stderr, flush=True)
             for c in cmds:
                 t0 = time.time()
                 try:
