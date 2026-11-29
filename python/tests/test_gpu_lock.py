@@ -326,3 +326,87 @@ def test_ownerless_cleanup_removes_our_own_directory(monkeypatch):
         with gl.gpu_lock("us"):
             pass
     assert not lock.exists()
+
+
+# --- sahip.txt: locks written by other tools (render script, Blender runner, manual mkdir) -------------------
+
+def test_lock_with_only_sahip_is_never_broken_even_after_an_hour():
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / gl.SAHIP_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    os.utime(lock / gl.SAHIP_FILE, (old, old))
+    stale, why = gl.lock_is_stale(lock)
+    assert not stale and gl.SAHIP_FILE in why
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("waiter", wait_s=0.05, max_s=0.3):
+            pass
+    assert (lock / gl.SAHIP_FILE).read_text(encoding="utf-8") == "render.mjs pid 1234\n"
+    assert not gl.break_stale_lock(lock, None)
+    assert lock.is_dir()
+
+
+def test_release_does_not_remove_a_foreign_sahip_only_lock():
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / gl.SAHIP_FILE).write_text("manual\n", encoding="utf-8")
+    assert not gl.release_gpu_lock(lock, "some-token")
+    assert lock.is_dir()
+
+
+def test_empty_lock_directory_still_becomes_stale_but_sahip_directory_does_not():
+    empty = gl.gpu_lock_dir()
+    empty.mkdir(parents=True)
+    held = empty.with_name("held.lock")
+    held.mkdir()
+    (held / gl.SAHIP_FILE).write_text("x\n", encoding="utf-8")
+    old = time.time() - gl.STALE_NO_OWNER_S - 5
+    os.utime(empty, (old, old))
+    os.utime(held, (old, old))
+    assert gl.lock_is_stale(empty)[0] is True
+    assert gl.lock_is_stale(held)[0] is False
+
+
+def test_gpu_lock_writes_both_owner_json_and_sahip_txt():
+    lock = gl.gpu_lock_dir()
+    with gl.gpu_lock("unit-test") as h:
+        assert (lock / gl.OWNER_FILE).is_file()
+        sahip = (lock / gl.SAHIP_FILE).read_text(encoding="utf-8")
+        assert "owner: unit-test" in sahip and f"pid: {os.getpid()}" in sahip and h.token in sahip
+        assert json.loads((lock / gl.OWNER_FILE).read_text(encoding="utf-8"))["token"] == h.token
+    assert not lock.exists()
+
+
+def test_env_var_selects_the_lock_directory(tmp_path, monkeypatch):
+    target = tmp_path / "elsewhere" / "gpu"
+    monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(target))
+    assert gl.gpu_lock_dir() == target
+    with gl.gpu_lock("env"):
+        assert (target / gl.SAHIP_FILE).is_file()
+    assert not target.exists()
+
+
+def _fail_sahip(lock, record):
+    raise OSError("injected: sahip write")
+
+
+def _fail_owner(lock, record):
+    raise OSError("injected: owner write")
+
+
+@pytest.mark.parametrize("run", range(10))
+def test_directory_is_removed_after_an_injected_failure_10_of_10(run, monkeypatch):
+    """Fault injection at every stage a failure can happen: the lock directory must be gone each time."""
+    lock = gl.gpu_lock_dir()
+    stage = run % 5
+    if stage == 0:
+        monkeypatch.setattr(gl, "_write_sahip", _fail_sahip)
+    elif stage == 1:
+        monkeypatch.setattr(gl, "_write_owner", _fail_owner)
+    exc = {0: OSError, 1: OSError, 2: RuntimeError, 3: KeyboardInterrupt, 4: SystemExit}[stage]
+    with pytest.raises(exc):
+        with gl.gpu_lock("faulty"):
+            if stage >= 2:
+                raise exc("injected: body")
+    assert not lock.exists()

@@ -13,8 +13,13 @@ lock and a slow holder can never delete a lock that someone else owns now. The m
 `<lock>.mutex` (msvcrt on Windows, flock on POSIX): the OS drops it when its holder dies, so a killed
 process can never leave it behind. The mutex file itself is never deleted.
 
-A missing owner file (lock just created) counts as held for STALE_NO_OWNER_S; an owner file that exists but
-cannot be read (e.g. briefly locked by a scanner) always counts as held.
+Other writers of this lock (the studio render script, the Blender runner, a manual `mkdir` lock) only write
+`sahip.txt`, a human-readable note. A directory holding `sahip.txt` and no usable `owner.json` is *held*, at any
+age: it is reported (with its age) but never broken automatically, because without a process record there is
+no way to know that its writer is gone. We write both files ourselves.
+
+A directory with neither file (lock just created) counts as held for STALE_NO_OWNER_S; an owner file that
+exists but cannot be read (e.g. briefly locked by a scanner) always counts as held.
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ from pathlib import Path
 from . import config
 
 OWNER_FILE = "owner.json"
+SAHIP_FILE = "sahip.txt"  # plain-text holder note, written by every kind of lock holder
 STALE_NO_OWNER_S = 60.0
 UNREADABLE = object()  # sentinel: owner file exists but could not be read
 
@@ -140,6 +146,8 @@ def lock_is_stale(lock: Path | None = None) -> tuple[bool, str]:
             age = time.time() - lock.stat().st_mtime
         except OSError:
             return False, "free"
+        if (lock / SAHIP_FILE).exists():
+            return False, f"held by a lock with a {SAHIP_FILE} note and no {OWNER_FILE} (age {age:.0f} s); never broken automatically"
         if age > STALE_NO_OWNER_S:
             return True, f"no owner file for {age:.0f} s"
         return False, "no owner file yet"
@@ -240,6 +248,20 @@ def _write_owner(lock: Path, record: dict) -> None:
         except PermissionError:  # a reader has the file open (Windows)
             time.sleep(0.01 * (i + 1))
     os.replace(tmp, lock / OWNER_FILE)
+
+
+def _write_sahip(lock: Path, record: dict) -> None:
+    """Plain-text holder note, the format every other lock writer uses."""
+    text = "".join(f"{k}: {record.get(k, '')}" + chr(10) for k in ("owner", "pid", "acquired_at", "token"))
+    tmp = lock / f"{SAHIP_FILE}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    for i in range(20):
+        try:
+            os.replace(tmp, lock / SAHIP_FILE)
+            return
+        except PermissionError:  # a reader has the file open (Windows)
+            time.sleep(0.01 * (i + 1))
+    os.replace(tmp, lock / SAHIP_FILE)
 
 
 def _dir_identity(path: Path):
@@ -393,6 +415,7 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                     time.sleep(min(wait_s, 0.2) if seen == {} else wait_s)
             record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
             with _mutex(lock):
+                _write_sahip(lock, record)  # first: from here on the directory is never taken for abandoned
                 _write_owner(lock, record)
             yield GpuLock(lock, token, record, time.time() - start)
         finally:
