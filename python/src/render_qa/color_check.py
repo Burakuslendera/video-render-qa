@@ -9,6 +9,7 @@ Palette colors come from --palette or from [color_check.palette] in render-qa.to
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -90,9 +91,14 @@ def realized_dch(targets: list[str], matrix: str, range_: str, encode_filter: st
         r, k = divmod(i, cols)
         img[r * _PATCH:(r + 1) * _PATCH, k * _PATCH:(k + 1) * _PATCH] = hex_rgb(hx)
     size = f"{w}x{h}"
-    enc = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size,
-                          "-i", "-", "-vf", f"{encode_filter},format=yuv420p", "-f", "rawvideo", "-pix_fmt",
-                          "yuv420p", "-"], input=img.tobytes(), capture_output=True, check=True).stdout
+    try:
+        enc = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                              size, "-i", "-", "-vf", f"{encode_filter},format=yuv420p", "-f", "rawvideo",
+                              "-pix_fmt", "yuv420p", "-"], input=img.tobytes(), capture_output=True,
+                             check=True).stdout
+    except subprocess.CalledProcessError as e:
+        detail = e.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise SystemExit(f"color-check: ffmpeg rejected the encode filter {encode_filter!r}: " + " / ".join(detail))
     flt, _ = decode_filter({"pix_fmt": "yuv420p"}, matrix, range_)
     dec = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s",
                           size, "-i", "-", "-vf", flt, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
@@ -107,12 +113,31 @@ def realized_dch(targets: list[str], matrix: str, range_: str, encode_filter: st
     return res
 
 
-def channel_limit(arg, target_hex: str, decode: dict | None, realized: dict | None) -> tuple[int, dict]:
+MISMATCH_MARGIN = 2  # realized may exceed the floor by this much before the probe is not trusted
+
+
+def encode_decode_conflict(encode_filter: str, decode: dict) -> str | None:
+    """Reason when the encode filter's explicit matrix/range contradicts the decode settings, else None."""
+    m = re.search(r"out_color_matrix=(\w+)", encode_filter)
+    if m and m.group(1).lower() not in (decode["matrix"], {"bt601": "smpte170m"}.get(decode["matrix"], "")):
+        return f"out_color_matrix={m.group(1)} vs decode {decode['matrix']}"
+    r = re.search(r"out_range=(\w+)", encode_filter)
+    if r:
+        enc_range = {"limited": "tv", "mpeg": "tv", "full": "pc", "jpeg": "pc"}.get(r.group(1).lower(), r.group(1).lower())
+        if enc_range != decode["range"]:
+            return f"out_range={r.group(1)} vs decode {decode['range']}"
+    return None
+
+
+def channel_limit(arg, target_hex: str, decode: dict | None, realized: dict | None,
+                  encode_filter: str = DEFAULT_ENCODE_FILTER) -> tuple[int, dict]:
     """Channel-difference limit for one target. arg is an int (explicit, the old behavior) or 'auto'.
 
     auto, video: limit = max(1, realized), where realized is the error the encode chain itself produces for a
     flat patch of this colour. The floor (best any code can do) is reported next to it; when realized > floor
-    the chain loses codes to rounding and the info says so (`encoder_rounding_loss`). Lossless PNG: 1."""
+    the chain loses codes to rounding and the info says so (`encoder_rounding_loss`). When the encode filter
+    contradicts the decode settings (matrix/range) or realized is more than MISMATCH_MARGIN above the floor, the
+    probe measures the mismatch, not the encoder: limit 1 and `encode_decode_mismatch`. Lossless PNG: 1."""
     if arg != AUTO:
         return int(arg), {"mode": "explicit"}
     if decode is None:
@@ -122,8 +147,13 @@ def channel_limit(arg, target_hex: str, decode: dict | None, realized: dict | No
             "ideal_yuv": floor["ideal_yuv"]}
     if realized is None:  # chain not modelled (not 8-bit yuv420p): stay strict
         return 1, info | {"source": "not_modelled"}
-    info |= {"realized": realized["dch"], "realized_rgb": realized["rgb"],
-             "encoder_rounding_loss": realized["dch"] > floor["best_dch"]}
+    info |= {"realized": realized["dch"], "realized_rgb": realized["rgb"]}
+    conflict = encode_decode_conflict(encode_filter, decode)
+    if conflict is None and realized["dch"] > floor["best_dch"] + MISMATCH_MARGIN:
+        conflict = f"realized dch {realized['dch']} is more than {MISMATCH_MARGIN} above the floor {floor['best_dch']}"
+    if conflict:
+        return 1, info | {"encode_decode_mismatch": conflict, "encoder_rounding_loss": False}
+    info["encoder_rounding_loss"] = realized["dch"] > floor["best_dch"]
     return max(1, realized["dch"]), info
 
 
@@ -210,8 +240,8 @@ def main(argv=None):
                          "is a fixed limit (the old default was 1)")
     ap.add_argument("--encode-filter", default=None,
                     help="ffmpeg filter that converts RGB to the delivered YUV in your encode chain (used by "
-                         "--channel-threshold auto). Default: [color_check] encode_filter in render-qa.toml, "
-                         "$RENDER_QA_COLOR_ENCODE_FILTER, else '" + DEFAULT_ENCODE_FILTER + "'")
+                         "--channel-threshold auto). If not given: $RENDER_QA_COLOR_ENCODE_FILTER, then "
+                         "[color_check] encode_filter in render-qa.toml, else '" + DEFAULT_ENCODE_FILTER + "'")
     ap.add_argument("--radius", type=float, default=10.0, help="palette mode: dE00 radius around the target")
     ap.add_argument("--erode", type=int, default=2, help="palette mode: edge removal (pixels)")
     ap.add_argument("--matrix", default="auto", choices=["auto", "bt709", "bt601"])
@@ -278,7 +308,7 @@ def main(argv=None):
 
     def limit_for(hx: str):
         if hx not in limits:
-            limits[hx] = channel_limit(a.channel_threshold, hx, decode_meta, realized_map.get(hx))
+            limits[hx] = channel_limit(a.channel_threshold, hx, decode_meta, realized_map.get(hx), encode_filter)
         return limits[hx]
 
     for k, frame in frames.items():
@@ -329,7 +359,10 @@ def main(argv=None):
     limit_txt = ("max(1, realized dch of the encode chain)" if a.channel_threshold == AUTO
                  else str(a.channel_threshold))
     for hx, (lim, reach) in limits.items():
-        if reach.get("encoder_rounding_loss"):
+        if reach.get("encode_decode_mismatch"):
+            notes.append(f"encode_decode_mismatch {hx}: {reach['encode_decode_mismatch']}; encode filter and decode "
+                         f"settings disagree, so limit stays 1 (fix --encode-filter or --matrix/--range)")
+        elif reach.get("encoder_rounding_loss"):
             notes.append(f"encoder_rounding_loss {hx}: encode chain delivers dch {reach['realized']} but the best "
                          f"any 8-bit code reaches is {reach['floor']} (try flags=accurate_rnd+full_chroma_int "
                          f"in the scale filter)")

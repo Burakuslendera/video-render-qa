@@ -284,3 +284,58 @@ def test_two_code_single_channel_errors_are_caught_and_correct_renders_never_fai
           f"old fixed 1: correct-render FAIL {old_false}/50, caught {old_caught}/50")
     assert auto_false == 0 and auto_caught >= 32
     assert old_false > auto_false
+
+
+@needs_ffmpeg
+def test_decode_matrix_mismatch_keeps_limit_one_and_fails(tmp_path):
+    # bt709/tv video decoded as bt601: the probe would measure the mismatch itself; limit must stay 1
+    blue = (0x1E, 0x5A, 0xC8)  # saturated: bt601 vs bt709 decoding differs clearly (cream hardly does)
+    vid = _flat_video(tmp_path, blue)
+    out = tmp_path / "o601.json"
+    rc = color_check.main([str(vid), "--frames", "1", "--region", "c:8,8,16,16=#1E5AC8", "--matrix", "bt601",
+                           "--no-tag-check", "--no-machine", "-o", str(out)])
+    z = read_envelope(out)
+    m = z["data"]["measurements"][0]
+    assert rc == 1 and not m["passed"] and m["channel_limit"] == 1 and m["channel_diff_max"] > 1
+    assert m["reachable"]["encode_decode_mismatch"] and not m["reachable"]["encoder_rounding_loss"]
+    assert any(n.startswith("encode_decode_mismatch") for n in z["data"]["notes"])
+    assert not any("accurate_rnd" in n for n in z["data"]["notes"])
+
+
+@needs_ffmpeg
+def test_encode_filter_with_other_matrix_or_range_keeps_limit_one_and_fails(tmp_path):
+    vid = _flat_video(tmp_path, CREAM_RGB)
+    for flt in ("scale=out_color_matrix=bt601:out_range=pc", "scale=out_color_matrix=bt709:out_range=pc",
+                "scale=out_color_matrix=bt601:out_range=tv"):
+        rc, m, z = _check(tmp_path, vid, "--encode-filter", flt)
+        assert rc == 1 and not m["passed"] and m["channel_limit"] == 1, flt
+        assert "encode_decode_mismatch" in m["reachable"], flt
+        assert any(n.startswith("encode_decode_mismatch") for n in z["data"]["notes"]), flt
+
+
+def test_large_realized_over_floor_is_treated_as_mismatch():
+    decode = {"matrix": "bt709", "range": "tv"}
+    limit, info = color_check.channel_limit("auto", CREAM, decode, {"dch": 5, "rgb": [0, 0, 0]})
+    assert limit == 1 and info["encode_decode_mismatch"]
+    limit, info = color_check.channel_limit("auto", CREAM, decode, {"dch": 2, "rgb": [0, 0, 0]})
+    assert limit == 2 and info["encoder_rounding_loss"] and "encode_decode_mismatch" not in info
+
+
+def test_encode_decode_conflict_parser():
+    d = {"matrix": "bt709", "range": "tv"}
+    assert color_check.encode_decode_conflict("scale=out_color_matrix=bt709:out_range=tv", d) is None
+    assert color_check.encode_decode_conflict("scale=out_range=limited", d) is None
+    assert color_check.encode_decode_conflict("scale=out_range=full", d)
+    assert color_check.encode_decode_conflict("scale=out_color_matrix=bt601", d)
+    assert color_check.encode_decode_conflict("scale=out_color_matrix=smpte170m", {"matrix": "bt601", "range": "tv"}) is None
+
+
+@needs_ffmpeg
+def test_invalid_encode_filter_gives_a_friendly_error(tmp_path):
+    vid = _flat_video(tmp_path, CREAM_RGB)
+    try:
+        _check(tmp_path, vid, "--encode-filter", "nosuchfilter=1")
+    except SystemExit as e:
+        assert "rejected the encode filter" in str(e.code) and "nosuchfilter" in str(e.code)
+    else:
+        raise AssertionError("expected SystemExit")

@@ -52,6 +52,9 @@ object key in the loaded JSON; an existing key with the new name is never overwr
 - When `realized > floor`, the chain loses codes to rounding. The JSON (`data.notes`) and the summary then carry an
   `encoder_rounding_loss` note per color; adding `flags=accurate_rnd+full_chroma_int` to the `scale` filter usually brings
   the chain down to the floor. Set `encode_filter` to the filter your pipeline really uses; a looser filter loosens the gate.
+- If the encode filter's `out_color_matrix`/`out_range` contradicts the decode settings (`--matrix`, `--range`, tags),
+  or `realized` is more than 2 above the floor, the probe would only measure that mismatch. The limit then stays 1 and
+  an `encode_decode_mismatch` note is emitted. A filter ffmpeg rejects stops the run with a message instead of a traceback.
 - Videos that are not 8-bit yuv420p get limit 1 and a note (the probe does not model them).
 
 ## Example `render-qa.toml`
