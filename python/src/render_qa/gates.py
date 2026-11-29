@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -31,8 +32,8 @@ SCHEMA = "gate-result/1"
 PASS, FAIL, WARN, SKIP, NOTM, INFO = "PASS", "FAIL", "WARN", "SKIP", "NOTM", "INFO"
 STATUSES = (PASS, FAIL, WARN, SKIP, NOTM, INFO)
 
-EXIT_OK = 0        # every gate PASS / WARN / SKIP / NOTM / INFO
-EXIT_FAIL = 1      # at least one gate FAIL
+EXIT_OK = 0        # verdict PASS or WARN
+EXIT_FAIL = 1      # any gate FAIL or NOTM, or nothing measured (same as the studio audit: not measured != pass)
 EXIT_USAGE = 2     # bad command line
 EXIT_IO = 3        # unreadable / unwritable input or output
 EXIT_INTERNAL = 4  # internal error
@@ -49,8 +50,8 @@ LEGACY_STATUS: dict[str, str] = {
     "PASS (warnings)": WARN,                     # audit report verdict wording
 }
 
-# Identifier namespaces (BIRLESIK_PLAN 2.2). Informational: an id only has to match ID_RE.
-ID_RE = re.compile(r"^[A-Z]{1,3}[0-9]{2,3}$")
+# Identifier namespaces (see docs/GATE_RESULT.md). Informational: an id only has to match ID_RE.
+ID_RE = re.compile(r"[A-Z]{1,3}[0-9]{2,3}")  # used with fullmatch
 NAMESPACES = {
     "C": "studio audit (C01-C36)",
     "X": "mjbx check (X01-X10)",
@@ -107,13 +108,21 @@ def sha256_file(path: str | Path) -> str:
 
 
 def exit_code(doc: Mapping[str, Any]) -> int:
-    """EXIT_FAIL when any gate FAILs, else EXIT_OK. Expects a document that passed ``validate``."""
-    return EXIT_FAIL if any(g.get("status") == FAIL for g in doc.get("gates", [])) else EXIT_OK
+    """EXIT_OK only when ``overall(doc)`` is PASS or WARN. FAIL, NOTM and an empty or all-SKIP/INFO
+    gate list give EXIT_FAIL, so a gate that was not measured never passes a stage."""
+    return EXIT_OK if overall(doc) in (PASS, WARN) else EXIT_FAIL
+
+
+def _status_or_none(v: Any) -> str | None:
+    try:
+        return normalize_status(v)  # legacy words count too
+    except GateError:
+        return None
 
 
 def overall(doc: Mapping[str, Any]) -> str:
     """FAIL > NOTM > WARN > PASS (INFO and SKIP do not count). An empty gate list is NOTM."""
-    st = [g.get("status") for g in doc.get("gates", [])]
+    st = [_status_or_none(g.get("status")) for g in doc.get("gates", [])]
     if FAIL in st:
         return FAIL
     if not any(s in (PASS, WARN, NOTM) for s in st) or NOTM in st:
@@ -180,7 +189,7 @@ def validation_errors(doc: Any) -> list[str]:
                 errs.append(f"{p}: unknown key {k!r}")
         gid = g.get("id")
         if "id" in g:
-            if not isinstance(gid, str) or not ID_RE.match(gid):
+            if not isinstance(gid, str) or not ID_RE.fullmatch(gid):
                 errs.append(f"{p}: id {gid!r} does not match {ID_RE.pattern}")
             elif gid in seen:
                 errs.append(f"{p}: duplicate id {gid!r}")
@@ -221,9 +230,13 @@ def dumps(doc: Mapping[str, Any], *, indent: int | None = 2) -> str:
 def write(path: str | Path, doc: Mapping[str, Any]) -> None:
     text = dumps(doc) + "\n"
     p = Path(path)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(p)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:  # LF on every OS: equal hashes
+            f.write(text)
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- reading
@@ -263,7 +276,7 @@ def loads(text: str) -> dict:
 
 
 def read(path: str | Path) -> dict:
-    return loads(Path(path).read_text(encoding="utf-8"))
+    return loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 # ---------------------------------------------------------------- studio audit mapping
@@ -288,7 +301,15 @@ def from_audit_report(report: Any, *, tool: str = "audit", tool_version: str = "
                       inputs: Mapping[str, str] | None = None) -> dict:
     """Build a gate-result/1 document from an ``audit.Report`` (anything with ``.rows``) or a row list."""
     rows = getattr(report, "rows", report)
-    return validate(make_result(tool, tool_version, [from_audit_row(r) for r in rows], inputs))
+    if isinstance(rows, Mapping):  # an audit.json dict: rows live under "checks"
+        rows = rows.get("checks")
+    if not isinstance(rows, (list, tuple)):
+        raise GateError(["audit report has no row list (expected .rows, a list, or a dict with 'checks')"])
+    try:
+        gates_ = [from_audit_row(r) for r in rows]
+    except (KeyError, TypeError, AttributeError) as e:
+        raise GateError([f"bad audit row: {e!r}"]) from e
+    return validate(make_result(tool, tool_version, gates_, inputs))
 
 
 def _plain(v: Any) -> Any:

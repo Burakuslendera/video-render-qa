@@ -173,8 +173,13 @@ def test_overall_and_exit_codes():
     assert gates.overall(mk("PASS", "NOTM", "FAIL")) == "FAIL"
     assert gates.overall(mk()) == "NOTM"
     assert gates.overall(mk("SKIP", "INFO")) == "NOTM"
-    assert gates.exit_code(mk("PASS", "WARN", "NOTM")) == gates.EXIT_OK == 0
-    assert gates.exit_code(mk("FAIL")) == gates.EXIT_FAIL == 1
+    assert gates.exit_code(mk("PASS", "WARN")) == gates.EXIT_OK == 0
+    assert gates.exit_code(mk("PASS", "WARN", "NOTM")) == gates.EXIT_FAIL == 1   # not measured is never a pass
+    assert gates.exit_code(mk()) == 1 and gates.exit_code(mk("SKIP", "INFO")) == 1
+    assert gates.exit_code(mk("PASS", "SKIP", "INFO")) == 0
+    assert gates.exit_code(mk("FAIL")) == 1
+    legacy = {"gates": [{"status": LEGACY_FAIL}]}
+    assert gates.exit_code(legacy) == 1 and gates.overall(legacy) == "FAIL"
     assert (gates.EXIT_USAGE, gates.EXIT_IO, gates.EXIT_INTERNAL) == (2, 3, 4)
 
 
@@ -182,3 +187,31 @@ def test_sha256_file(tmp_path):
     p = tmp_path / "f.bin"
     p.write_bytes(b"abc")
     assert gates.sha256_file(p) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+def test_id_with_trailing_newline_rejected():
+    doc = good()
+    doc["gates"][0]["id"] = "X03\n"
+    assert any("does not match" in e for e in gates.validation_errors(doc))
+
+
+def test_write_uses_lf_and_leaves_no_tmp(tmp_path):
+    p = tmp_path / "g.json"
+    gates.write(p, good())
+    assert b"\r" not in p.read_bytes()
+    assert sorted(x.name for x in tmp_path.iterdir() if x.name != ".git") == ["g.json"]
+
+
+def test_read_accepts_bom(tmp_path):
+    p = tmp_path / "g.json"
+    p.write_bytes(b"\xef\xbb\xbf" + gates.dumps(good()).encode("ascii"))
+    assert gates.read(p) == good()
+
+
+def test_audit_json_dict_and_bad_rows():
+    row = dict(id="C01", check="a", status="PASS", value="1", threshold="x", lesson="y", note="")
+    doc = gates.from_audit_report({"run": "r", "checks": [row]})
+    assert doc["gates"][0]["id"] == "C01"
+    for bad in ({"no": "checks"}, [{"id": "C01"}], 5):
+        with pytest.raises(gates.GateError):
+            gates.from_audit_report(bad)

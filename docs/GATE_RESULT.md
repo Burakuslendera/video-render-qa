@@ -45,20 +45,22 @@ The validator checks the id shape only; it does not enforce the namespace table.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | every gate PASS, WARN, SKIP, NOTM or INFO |
-| 1 | at least one gate FAIL |
+| 0 | overall verdict PASS or WARN |
+| 1 | any gate FAIL or NOTM, or nothing measured (empty list, or only SKIP / INFO) |
 | 2 | usage error |
 | 3 | I/O error |
 | 4 | internal error |
 
-`gates.exit_code(doc)` returns 0 or 1; the other codes belong to each tool's own error handling.
+`gates.exit_code(doc)` returns 0 or 1, and is 0 exactly when `overall(doc)` is PASS or WARN. Not measured is never a
+pass: this matches the studio audit, which exits 1 for a FAIL or a NOT MEASURED result. The other codes belong to each
+tool's own error handling.
 `gates.overall(doc)` gives one verdict: FAIL, else NOTM (any NOTM, or nothing measured), else WARN, else PASS.
 
 ## Reading and writing
 
 - Writer (`gates.dumps`, `gates.write`): validates first, emits ASCII-only JSON, English statuses only.
-  Writing is atomic (temp file, then rename).
-- Reader (`gates.loads`, `gates.read`): first maps legacy verdict strings to English, then validates.
+  Writing is atomic (temp file, then rename) and always uses LF line endings.
+- Reader (`gates.loads`, `gates.read`; a UTF-8 BOM is accepted): first maps legacy verdict strings to English, then validates.
 - Legacy strings are read and never written. They are the Turkish words for passed / failed / not measured
   (`GE\u00c7T\u0130`, `KALDI`, `\u00d6L\u00c7\u00dcLMED\u0130` in unicode escapes), their ASCII-folded forms, and the audit
   report verdict wordings `NOT MEASURED` and `PASS (warnings)`. The table is `gates.LEGACY_STATUS`; the
@@ -66,7 +68,7 @@ The validator checks the id shape only; it does not enforce the namespace table.
 
 ## Studio audit mapping
 
-`gates.from_audit_report(report)` accepts an `audit.Report` (anything with `.rows`) or a list of row dicts
+`gates.from_audit_report(report)` accepts an `audit.Report` (anything with `.rows`), a list of row dicts, or a whole `audit.json` dict (rows under `checks`)
 (`id, check, status, value, threshold, lesson, note`):
 
 | audit row | gate-result/1 |
@@ -75,8 +77,8 @@ The validator checks the id shape only; it does not enforce the namespace table.
 | `check` | `name` |
 | `status` | `status` (legacy strings mapped) |
 | `value` | `value` (numpy values become plain numbers; NaN or Infinity become the strings `"NaN"`, `"Infinity"`, `"-Infinity"`) |
-| `threshold` (the `rule` argument of `Report.add`) | `threshold` as text |
-| `lesson` (the `tag` argument, after the lesson-table lookup) | `lesson` as text |
+| `threshold` (the `threshold` argument of `Report.add`) | `threshold` as text |
+| `lesson` (the `lesson` argument, after the lesson-table lookup) | `lesson` as text |
 | `note` | `detail.note` when non-empty |
 
 The audit itself is not changed by this module.
