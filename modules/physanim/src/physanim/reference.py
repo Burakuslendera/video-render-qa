@@ -1,0 +1,204 @@
+"""``Reference600``: the 600 Hz reference-motion contract (numpy only, no MuJoCo import).
+
+A ``Reference600`` is one character's reference motion sampled on a fixed 600 Hz grid. It is the interface
+between the tracker's reference (studio ``physics/ref600_adapter.py``), the flight solver and the transfer
+sampler. The full contract (time base, units, frames, quaternion and hemisphere rules, events) is in
+``docs/REFERENCE600.md``; this module is its executable form: construct, :meth:`Reference600.validate`,
+:meth:`Reference600.save` / :meth:`Reference600.load`, and the event helpers.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+RATE_HZ = 600
+DT = 1.0 / RATE_HZ
+FORMAT = "physanim-reference600"
+REVISION = 1
+EVENT_KEYS = ("kind", "t_sim", "frame_sub")
+KIND_RE = re.compile(r"^[a-z][a-z0-9_]*(:[a-z0-9_]+)?$")
+SUB_TOL = 1e-6          # tolerance (in samples) when mapping t_sim to frame_sub
+UNIT_TOL = 1e-6         # tolerance of |root quaternion| - 1
+
+
+class ReferenceError(ValueError):
+    """The reference violates the Reference600 contract."""
+
+
+def frame_sub_of(t_sim: float, t0: float) -> int:
+    """Index of the last 600 Hz sample at or before ``t_sim`` (``SUB_TOL`` samples of slack)."""
+    return int(np.floor((float(t_sim) - float(t0)) * RATE_HZ + SUB_TOL))
+
+
+def make_event(kind: str, t_sim: float, t0: float) -> dict:
+    """An event ``{kind, t_sim, frame_sub}`` with ``frame_sub`` derived from ``t_sim`` and ``t0``."""
+    return {"kind": str(kind), "t_sim": float(t_sim), "frame_sub": frame_sub_of(t_sim, t0)}
+
+
+def hemisphere_fix(quat: np.ndarray) -> np.ndarray:
+    """Return a copy of a (N, 4) w-first quaternion track obeying the hemisphere rule.
+
+    Rule: sample 0 has ``w >= 0`` (when ``w == 0`` the first non-zero of x, y, z is positive) and every
+    sample has a non-negative dot product with its predecessor. The rotations are unchanged (q and -q).
+    """
+    q = np.array(quat, dtype=np.float64, copy=True)
+    if len(q) == 0:
+        return q
+    first = q[0]
+    lead = first[0] if first[0] != 0.0 else next((c for c in first[1:] if c != 0.0), 1.0)
+    if lead < 0.0:
+        q[0] = -first
+    for k in range(1, len(q)):
+        if q[k] @ q[k - 1] < 0.0:
+            q[k] = -q[k]
+    return q
+
+
+def events_from_contact(contact: np.ndarray, names, t0: float) -> list[dict]:
+    """Touchdown / take-off events from per-foot boolean flags on the 600 Hz grid.
+
+    ``touchdown:<name>`` at the first sample of a flagged run, ``takeoff:<name>`` at the first sample
+    after it. A foot already flagged at sample 0 produces no touchdown (the state before sample 0 is unknown).
+    """
+    contact = np.asarray(contact, bool)
+    out = []
+    for i, name in enumerate(names):
+        ch = np.nonzero(contact[1:, i] != contact[:-1, i])[0] + 1
+        for k in ch:
+            out.append(make_event(("touchdown:" if contact[k, i] else "takeoff:") + str(name), t0 + k * DT, t0))
+    out.sort(key=lambda e: (e["t_sim"], e["kind"]))
+    return out
+
+
+@dataclass
+class Reference600:
+    """600 Hz reference motion. Field meanings and units: ``docs/REFERENCE600.md``.
+
+    ``q`` (n, nq): MuJoCo qpos, root free joint first (position m, unit quaternion w x y z), then hinges (rad).
+    ``qvel`` (n, nv), ``nv = nq - 1``: MuJoCo qvel (root linear world m/s, root angular body frame rad/s, hinges
+    rad/s). ``qacc`` (n, nv) or None: ``d qvel / dt``. ``contact`` (n, F) bool: per-foot stance flags named by
+    ``contact_names``. ``events``: list of ``{kind, t_sim, frame_sub}``. ``meta``: JSON-able dict.
+    """
+    t0: float
+    q: np.ndarray
+    qvel: np.ndarray
+    contact: np.ndarray
+    contact_names: tuple
+    qacc: np.ndarray | None = None
+    events: list = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+
+    # ------------------------------------------------------------------ derived
+    @property
+    def n(self) -> int:
+        return int(self.q.shape[0])
+
+    @property
+    def rate_hz(self) -> int:
+        return RATE_HZ
+
+    @property
+    def dt(self) -> float:
+        return DT
+
+    @property
+    def t(self) -> np.ndarray:
+        """Sample times ``t0 + k / 600`` (computed, never stored)."""
+        return self.t0 + np.arange(self.n) / RATE_HZ
+
+    # ------------------------------------------------------------------ contract check
+    def validate(self) -> "Reference600":
+        """Raise :class:`ReferenceError` on the first contract violation; return ``self`` otherwise."""
+        def bad(msg):
+            raise ReferenceError(msg)
+
+        if not np.isfinite(self.t0):
+            bad("t0 must be finite")
+        for name in ("q", "qvel", "qacc"):
+            a = getattr(self, name)
+            if a is None and name == "qacc":
+                continue
+            if not isinstance(a, np.ndarray) or a.dtype != np.float64 or a.ndim != 2:
+                bad(f"{name} must be a 2-D float64 array")
+            if not np.isfinite(a).all():
+                bad(f"{name} has non-finite values")
+        n, nq = self.q.shape
+        if n < 1 or nq < 8:
+            bad(f"q must be (n >= 1, nq >= 8: free root + at least one hinge), got {self.q.shape}")
+        if self.qvel.shape != (n, nq - 1):
+            bad(f"qvel must be {(n, nq - 1)} (nv = nq - 1), got {self.qvel.shape}")
+        if self.qacc is not None and self.qacc.shape != self.qvel.shape:
+            bad(f"qacc must match qvel {self.qvel.shape}, got {self.qacc.shape}")
+        c = self.contact
+        if not isinstance(c, np.ndarray) or c.dtype != np.bool_ or c.ndim != 2 or c.shape[0] != n:
+            bad(f"contact must be a bool array (n, F) with n = {n}")
+        if len(self.contact_names) != c.shape[1] or len(set(self.contact_names)) != c.shape[1]:
+            bad("contact_names must be unique and one per contact column")
+        if not all(isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9_]*", s) for s in self.contact_names):
+            bad("contact_names must match [a-z][a-z0-9_]*")
+        rq = self.q[:, 3:7]
+        if np.abs(np.linalg.norm(rq, axis=1) - 1.0).max() > UNIT_TOL:
+            bad(f"root quaternion is not unit within {UNIT_TOL}")
+        lead = rq[0, 0] if rq[0, 0] != 0.0 else next((x for x in rq[0, 1:] if x != 0.0), 1.0)
+        if lead < 0.0:
+            bad("hemisphere rule: sample 0 must have w >= 0")
+        if n > 1:
+            dots = np.einsum("ij,ij->i", rq[1:], rq[:-1])
+            if (dots < 0.0).any():
+                bad(f"hemisphere rule: quaternion sign flip at sample {int(np.argmax(dots < 0.0)) + 1}")
+        t_end = self.t0 + (n - 1) * DT
+        last = None
+        for i, e in enumerate(self.events):
+            if not isinstance(e, dict) or tuple(sorted(e)) != tuple(sorted(EVENT_KEYS)):
+                bad(f"event {i} must have exactly the keys {EVENT_KEYS}")
+            if not isinstance(e["kind"], str) or not KIND_RE.match(e["kind"]):
+                bad(f"event {i}: kind {e['kind']!r} does not match {KIND_RE.pattern}")
+            if isinstance(e["t_sim"], bool) or not isinstance(e["t_sim"], (int, float)) or not np.isfinite(e["t_sim"]):
+                bad(f"event {i}: t_sim must be a finite number")
+            if isinstance(e["frame_sub"], bool) or not isinstance(e["frame_sub"], (int, np.integer)):
+                bad(f"event {i}: frame_sub must be an int")
+            if e["t_sim"] < self.t0 - SUB_TOL * DT or e["t_sim"] > t_end + SUB_TOL * DT:
+                bad(f"event {i}: t_sim outside [t0, t0 + (n-1)/600]")
+            if e["frame_sub"] != frame_sub_of(e["t_sim"], self.t0) or not 0 <= e["frame_sub"] < n:
+                bad(f"event {i}: frame_sub is not floor((t_sim - t0) * 600)")
+            if last is not None and (e["t_sim"], e["kind"]) < last:
+                bad(f"event {i}: events must be sorted by (t_sim, kind)")
+            last = (e["t_sim"], e["kind"])
+        try:
+            json.dumps(self.meta, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            bad(f"meta must be JSON-able: {exc}")
+        return self
+
+    # ------------------------------------------------------------------ storage
+    def save(self, path) -> Path:
+        """Write ``<path>`` (``.npz``; arrays exact, events and meta as JSON strings). Returns the path."""
+        self.validate()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        arrays = dict(
+            format=np.array(FORMAT), rev=np.array(REVISION), rate_hz=np.array(RATE_HZ), t0=np.array(self.t0, np.float64),
+            q=self.q, qvel=self.qvel, contact=self.contact, contact_names=np.array(self.contact_names, dtype=str),
+            events_json=np.array(json.dumps(self.events, sort_keys=True)),
+            meta_json=np.array(json.dumps(self.meta, sort_keys=True, allow_nan=False)))
+        if self.qacc is not None:
+            arrays["qacc"] = self.qacc
+        np.savez(path, **arrays)
+        return path
+
+    @classmethod
+    def load(cls, path) -> "Reference600":
+        with np.load(Path(path), allow_pickle=False) as z:
+            if str(z["format"]) != FORMAT:
+                raise ReferenceError(f"not a {FORMAT} file: {z['format']}")
+            if int(z["rev"]) != REVISION or int(z["rate_hz"]) != RATE_HZ:
+                raise ReferenceError(f"unsupported rev {int(z['rev'])} / rate {int(z['rate_hz'])} Hz")
+            ref = cls(t0=float(z["t0"]), q=z["q"], qvel=z["qvel"], contact=z["contact"],
+                      contact_names=tuple(str(s) for s in z["contact_names"]),
+                      qacc=z["qacc"] if "qacc" in z.files else None,
+                      events=json.loads(str(z["events_json"])), meta=json.loads(str(z["meta_json"])))
+        return ref.validate()
