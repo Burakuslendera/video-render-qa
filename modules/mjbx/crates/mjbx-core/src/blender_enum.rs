@@ -95,6 +95,9 @@ impl EnumProp {
     pub fn check_runtime_table(self, runtime: &[(String, i64)]) -> Result<()> {
         let table = self.table();
         for (name, value) in table {
+            if runtime.iter().filter(|(n, _)| n == name).count() > 1 {
+                return Err(CoreError::Enum(format!("{self:?}: Blender lists {name} more than once")));
+            }
             match runtime.iter().find(|(n, _)| n == name) {
                 None => return Err(CoreError::Enum(format!("{self:?}: Blender has no item {name}"))),
                 Some((_, v)) if *v != i64::from(*value) => {

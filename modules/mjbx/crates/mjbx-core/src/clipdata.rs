@@ -139,7 +139,8 @@ impl ClipMeta {
         Ok(m)
     }
 
-    /// Serialise with sorted, stable keys (struct order is fixed).
+    /// Serialise with a stable key order (struct field order, not alphabetical). `from_json` does not
+    /// cross-check fps, frames or contact_frame against the arrays; `Clip::validate` and the D2 reader do.
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).map_err(|e| CoreError::Schema(format!("sidecar json: {e}")))
     }

@@ -162,7 +162,7 @@ fn fps_29_97_is_exact_for_a_million_frames() {
 fn ticks_on_and_off_the_grid() {
     for (fps, ticks_per_frame) in [(Fps::F24, 25), (Fps::F25, 24), (Fps::F30, 20), (Fps::F60, 10)] {
         for k in -50..(if cfg!(miri) { 200 } else { 5000 }) {
-            let s = fps.frame_to_tick(k);
+            let s = fps.frame_to_tick(k).unwrap();
             assert!(s.exact && s.deviation_s == 0.0 && s.tick == Tick(k * ticks_per_frame), "{fps:?} {k}");
             assert_eq!(fps.tick_to_frame_exact(s.tick), Some(k));
         }
@@ -171,7 +171,7 @@ fn ticks_on_and_off_the_grid() {
     let (mut worst, mut off) = (0.0f64, 0);
     let n_frames: i64 = if cfg!(miri) { 2_000 } else { 100_000 };
     for k in 0..n_frames {
-        let s = f.frame_to_tick(k);
+        let s = f.frame_to_tick(k).unwrap();
         worst = worst.max(s.deviation_s);
         if !s.exact {
             off += 1;
@@ -185,26 +185,47 @@ fn ticks_on_and_off_the_grid() {
         1.0 / 1200.0
     );
     assert!(worst <= 1.0 / 1200.0 + 1e-15);
-    assert_eq!(f.tick_to_frame_floor(Tick(1001)), 50);
-    assert_eq!(f.tick_to_frame_floor(Tick(1000)), 49);
+    assert_eq!(f.tick_to_frame_floor(Tick(1001)).unwrap(), 50);
+    assert_eq!(f.tick_to_frame_floor(Tick(1000)).unwrap(), 49);
 }
 
 #[test]
 fn fps_parsing() {
-    assert_eq!(Fps::from_blender(30, 1.001).unwrap(), Fps::NTSC30);
-    assert_eq!(Fps::from_blender(24, 1.001).unwrap(), Fps::NTSC24);
-    assert_eq!(Fps::from_blender(60, 1.001).unwrap(), Fps::NTSC60);
-    assert_eq!(Fps::from_blender(60, 1.0).unwrap(), Fps::F60);
+    // Blender stores fps_base as float32: 1.001 reads back as 1.0010000467300415 (measured in Blender 5.3.0
+    // for the 23.98 / 29.97 / 59.94 presets). Both spellings must give the exact broadcast fractions.
+    let blender_base = f64::from(1.001f32);
+    assert_eq!(blender_base, 1.0010000467300415);
+    for base in [blender_base, 1.001] {
+        assert_eq!(Fps::from_blender(30, base).unwrap(), (Fps::NTSC30, false));
+        assert_eq!(Fps::from_blender(24, base).unwrap(), (Fps::NTSC24, false));
+        assert_eq!(Fps::from_blender(60, base).unwrap(), (Fps::NTSC60, false));
+        assert_eq!(Fps::from_blender(120, base).unwrap(), (Fps::new(120000, 1001).unwrap(), false));
+    }
+    assert_eq!(Fps::from_blender(60, 1.0).unwrap(), (Fps::F60, false));
+    assert_eq!(Fps::from_blender(25, 1.0).unwrap(), (Fps::F25, false));
+    // an unknown base still gives a bounded fraction, flagged as approximate
+    let (f, approx) = Fps::from_blender(30, f64::from(1.5f32)).unwrap();
+    assert_eq!((f, approx), (Fps::new(20, 1).unwrap(), false)); // 30 / 1.5 = 20 exactly
+    let (f, approx) = Fps::from_blender(30, f64::from(1.002f32)).unwrap();
+    assert!(approx && f == Fps::new(15000, 501).unwrap(), "{f:?}");
+    assert_eq!(Fps::from_f64(29.97).unwrap().0, Fps::NTSC30);
+    // a base that needs a denominator above 10000 is refused
+    assert!(Fps::from_blender(30, 1.0 + f64::from(f32::EPSILON)).is_err());
     assert_eq!(Fps::from_f64(29.97).unwrap(), (Fps::NTSC30, true));
     assert_eq!(Fps::from_f64(23.976).unwrap(), (Fps::NTSC24, true));
     assert_eq!(Fps::from_f64(59.94).unwrap(), (Fps::NTSC60, true));
     assert_eq!(Fps::from_f64(30.0).unwrap(), (Fps::F30, false));
+    // NTSC snapping is relative (1e-5): 29.975 and 1000.004 are not NTSC spellings
+    assert!(!Fps::from_f64(29.975).unwrap().1);
+    assert!(!Fps::from_f64(1000.004).unwrap().1);
+    assert_eq!(Fps::from_f64(29.97003).unwrap(), (Fps::NTSC30, true));
     assert_eq!(Fps::from_f64(12.5).unwrap().0, Fps::new(25, 2).unwrap());
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9, 29.123456789012, std::f64::consts::PI * 10.0] {
         assert!(matches!(Fps::from_f64(bad), Err(CoreError::BadFps(_))), "{bad}");
     }
     for bad in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
         assert!(Fps::from_blender(30, bad).is_err());
+        assert!(Fps::from_blender(30, f64::from(bad as f32)).is_err());
     }
     assert!(Fps::from_blender(0, 1.0).is_err());
     assert!(Fps::new(0, 1).is_err() && Fps::new(1, 0).is_err());
@@ -212,17 +233,45 @@ fn fps_parsing() {
 }
 
 #[test]
-fn blender_f32_frame_axis_cannot_hold_one_microsecond() {
-    // D0 audit m4: Blender stores key frames as f32. First frame at 30 fps whose rounding error exceeds 1 us:
-    let first = (1..100_000u32).find(|k| {
-        let x = f64::from(*k) + 0.3;
-        let r = blender_enum::to_blender_f32(x).unwrap();
-        (f64::from(r) - x).abs() / 30.0 > 1e-6
-    });
-    eprintln!("f32 frame axis: first frame k (+0.3 sub-frame) with error > 1 us at 30 fps: {first:?}");
-    assert!(first.is_some_and(|k| (256..=4096).contains(&k)), "{first:?}");
+fn blender_f32_frame_axis_error_budget() {
+    // Blender stores key frames as f32. Worst case rounding error of a frame position in [2^e, 2^(e+1)) is
+    // half an ulp = 2^(e-24) frames. First octave where it exceeds 1 us, per frame rate:
+    let first_octave =
+        |fps: Fps| (0..20).map(|e| 1u64 << e).find(|k| (0.5 * (*k as f64) / 16777216.0) * 2.0 / fps.as_f64() > 1e-6);
+    let table: Vec<_> =
+        [Fps::F24, Fps::F30, Fps::NTSC30, Fps::F60].iter().map(|f| (f.as_f64(), first_octave(*f))).collect();
+    eprintln!("first octave start (frame) whose worst-case f32 error > 1 us: {table:?}");
+    assert_eq!(first_octave(Fps::F24), Some(512));
+    assert_eq!(first_octave(Fps::F30), Some(512));
+    assert_eq!(first_octave(Fps::NTSC30), Some(512));
+    assert_eq!(first_octave(Fps::F60), Some(1024));
+    // 600 Hz tick positions: first tick whose f32 rounding error exceeds 1 us
+    let first_tick = |fps: Fps| {
+        (1..200_000i64).find(|t| {
+            let frame = fps.seconds_to_frame(*t as f64 / 600.0);
+            let r = blender_enum::to_blender_f32(frame).unwrap();
+            (f64::from(r) - frame).abs() / fps.as_f64() > 1e-6
+        })
+    };
+    let ticks: Vec<_> =
+        [Fps::F24, Fps::F30, Fps::NTSC30, Fps::F60].iter().map(|f| (f.as_f64(), first_tick(*f))).collect();
+    eprintln!("first 600 Hz tick with f32 frame error > 1 us: {ticks:?}");
+    // the audit measured tick 10255 (frame 512.24) at 29.97 fps in Blender 5.3
+    assert_eq!(first_tick(Fps::NTSC30), Some(10255));
+    assert_eq!(first_tick(Fps::F30), Some(20481));
+    assert_eq!(first_tick(Fps::F24), Some(12804));
     assert!(blender_enum::to_blender_f32(f64::NAN).is_err());
     assert!(blender_enum::to_blender_f32(1e300).is_err());
+}
+
+#[test]
+fn huge_frame_and_tick_values_are_errors_not_wraps() {
+    let f = Fps::NTSC30;
+    assert!(f.frame_to_tick(i64::MAX).is_err());
+    assert!(f.frame_to_tick(i64::MIN).is_err());
+    assert!(Fps::new(u32::MAX, 1).unwrap().tick_to_frame_floor(Tick(i64::MAX)).is_err());
+    assert_eq!(Fps::new(u32::MAX, 1).unwrap().tick_to_frame_exact(Tick(i64::MAX)), None);
+    assert!(f.frame_to_tick(1_000_000_000_000).is_ok());
 }
 
 #[test]
@@ -506,6 +555,10 @@ fn enum_table_equals_the_measured_blender_5_3_values() {
         rt[last].1 -= 1;
         rt.push(("EXTRA".into(), 99));
         assert!(p.check_runtime_table(&rt).is_err());
+        rt.pop();
+        let dup = rt[0].clone();
+        rt.push(dup);
+        assert!(p.check_runtime_table(&rt).is_err()); // duplicate identifier
         rt.pop();
         rt.pop();
         assert!(p.check_runtime_table(&rt).is_err()); // one item missing

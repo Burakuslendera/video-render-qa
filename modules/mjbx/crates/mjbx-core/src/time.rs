@@ -96,28 +96,43 @@ impl Fps {
         Ok(Fps { num: num / g, den: den / g })
     }
 
-    /// Blender's pair: `fps` and `fps_base` (`fps / fps_base` frames per second). `fps_base` is turned
-    /// into a fraction with a denominator up to 1_000_000; it must reproduce the float within 1e-9
-    /// relative error, else the input is rejected.
-    pub fn from_blender(fps: u32, fps_base: f64) -> Result<Fps> {
-        if fps == 0 || !fps_base.is_finite() || fps_base <= 0.0 {
+    /// Blender's pair: `fps` and `fps_base` (`fps / fps_base` frames per second).
+    ///
+    /// Blender stores `fps_base` as **float32**: setting 1.001 (the 23.98, 29.97 and 59.94 presets) reads
+    /// back as `1.0010000467300415`. So the base is matched at float32 precision: the simplest fraction
+    /// `n/d` with `d <= 10000` whose `f32` value equals `fps_base as f32` wins (1001/1000 for the
+    /// presets, 1/1 for 1.0). The second tuple field is `true` ("approximate") when the resulting
+    /// rate is not one of the known ones (the integer rates and 24000/1001, 30000/1001, 60000/1001,
+    /// 120000/1001); the fraction is still the best bounded one, but the caller should report it. No
+    /// fraction within the bound is an error.
+    pub fn from_blender(fps: u32, fps_base: f64) -> Result<(Fps, bool)> {
+        if fps == 0 || !fps_base.is_finite() || fps_base <= 0.0 || fps_base > 1.0e6 {
             return Err(CoreError::BadFps(format!("fps {fps}, base {fps_base}")));
         }
-        let (n, d) = rationalize(fps_base, 1_000_000, 1e-9)
-            .ok_or_else(|| CoreError::BadFps(format!("fps_base {fps_base} is not a simple fraction")))?;
+        let b32 = fps_base as f32;
+        let mut found = None;
+        for d in 1..=10_000u64 {
+            let n = (fps_base * d as f64).round();
+            if n >= 1.0 && ((n / d as f64) as f32) == b32 {
+                found = Some((n as u64, d));
+                break;
+            }
+        }
+        let (n, d) = found.ok_or_else(|| CoreError::BadFps(format!("fps_base {fps_base} is not a simple fraction")))?;
         // fps / (n/d) = fps*d / n
         let num = (fps as u64) * d;
-        let den = n;
-        let g = gcd(num, den);
-        let (num, den) = (num / g, den / g);
+        let g = gcd(num, n);
+        let (num, den) = (num / g, n / g);
         if num > u32::MAX as u64 || den > u32::MAX as u64 {
             return Err(CoreError::BadFps(format!("fps {fps}, base {fps_base} overflows")));
         }
-        Ok(Fps { num: num as u32, den: den as u32 })
+        let f = Fps { num: num as u32, den: den as u32 };
+        let known = f.den == 1 || (f.den == 1001 && matches!(f.num, 24000 | 30000 | 60000 | 120000));
+        Ok((f, !known))
     }
 
     /// Interpret a stored `f64` frame rate (clip rev 1 keeps `fps` as a float). Integers are exact; the
-    /// decimal spellings 23.976, 29.97, 59.94 (within 0.005 of `k * 1000/1001`) snap to the exact NTSC
+    /// decimal spellings 23.976, 29.97, 59.94 (within 1e-5 relative of `k * 1000/1001`) snap to the exact NTSC
     /// fraction and the second tuple field is `true`; any other value must be a simple fraction (denominator up to 10000,
     /// within 1e-12 relative) or it is rejected.
     pub fn from_f64(x: f64) -> Result<(Fps, bool)> {
@@ -130,7 +145,7 @@ impl Fps {
         let k = (x * 1001.0 / 1000.0).round();
         if k >= 1.0 {
             let ntsc = k * 1000.0 / 1001.0;
-            if (x - ntsc).abs() <= 0.005 {
+            if (k as u64) % 1001 != 0 && (x - ntsc).abs() <= 1e-5 * x {
                 return Ok((Fps::new(k as u32 * 1000, 1001)?, true));
             }
         }
@@ -167,32 +182,31 @@ impl Fps {
         t * self.num as f64 / self.den as f64
     }
 
-    /// Frame `k` snapped to the 600 Hz grid. `tick = round(k * den * 600 / num)`.
-    pub fn frame_to_tick(self, k: i64) -> TickSnap {
+    /// Frame `k` snapped to the 600 Hz grid. `tick = round(k * den * 600 / num)`. Errors when the tick
+    /// does not fit in `i64`.
+    pub fn frame_to_tick(self, k: i64) -> Result<TickSnap> {
         let n = k as i128 * self.den as i128 * RATE_HZ as i128;
         let d = self.num as i128;
         let tick = (2 * n + d).div_euclid(2 * d); // round half up
         let rem = tick * d - n; // exact, in units of 1/(600 d) s
-        TickSnap {
-            tick: Tick(tick as i64),
-            exact: rem == 0,
-            deviation_s: rem.abs() as f64 / (RATE_HZ as f64 * d as f64),
-        }
+        let tick = i64::try_from(tick).map_err(|_| CoreError::TimeRange(format!("frame {k} as a tick")))?;
+        Ok(TickSnap { tick: Tick(tick), exact: rem == 0, deviation_s: rem.abs() as f64 / (RATE_HZ as f64 * d as f64) })
     }
 
-    /// Frame index of a tick when the tick sits exactly on a frame, else `None`.
+    /// Frame index of a tick when the tick sits exactly on a frame, else `None` (also `None` when the
+    /// frame index does not fit in `i64`).
     pub fn tick_to_frame_exact(self, tick: Tick) -> Option<i64> {
         // frame = tick * num / (600 den); exact iff divisible
         let n = tick.0 as i128 * self.num as i128;
         let d = RATE_HZ as i128 * self.den as i128;
-        if n % d == 0 { Some((n / d) as i64) } else { None }
+        if n % d == 0 { i64::try_from(n / d).ok() } else { None }
     }
 
-    /// The last frame at or before the tick (`floor`).
-    pub fn tick_to_frame_floor(self, tick: Tick) -> i64 {
+    /// The last frame at or before the tick (`floor`). Errors when it does not fit in `i64`.
+    pub fn tick_to_frame_floor(self, tick: Tick) -> Result<i64> {
         let n = tick.0 as i128 * self.num as i128;
         let d = RATE_HZ as i128 * self.den as i128;
-        n.div_euclid(d) as i64
+        i64::try_from(n.div_euclid(d)).map_err(|_| CoreError::TimeRange(format!("tick {} as a frame", tick.0)))
     }
 }
 

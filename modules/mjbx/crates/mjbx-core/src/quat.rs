@@ -116,6 +116,9 @@ impl Quat {
     /// angle times the axis. The shortest representative (`w >= 0`) is used, so the result has length
     /// at most `pi / 2`. Inverse of [`Quat::exp`] for unit input with `w >= 0`.
     pub fn log(self) -> [f64; 3] {
+        if !self.is_finite() {
+            return [f64::NAN; 3];
+        }
         let q = if self.0[0] < 0.0 { self.neg() } else { self };
         let [w, x, y, z] = q.0;
         let n = (x * x + y * y + z * z).sqrt();
@@ -240,7 +243,9 @@ pub fn check_continuous(track: &[Quat]) -> Result<()> {
 }
 
 /// Unwrap a sequence of angles in radians in place so neighbours differ by at most pi (the shortest way
-/// around), like `numpy.unwrap`. Errors on non-finite input.
+/// around), like `numpy.unwrap`, except that a step of exactly +pi is turned into -pi (numpy keeps +pi), so
+/// later samples can differ from numpy by whole turns. Errors on non-finite input; finite input with
+/// steps near `f64::MAX` can still overflow to NaN, so keep angles in a sane range.
 pub fn unwrap_angles(a: &mut [f64]) -> Result<()> {
     if let Some(i) = a.iter().position(|v| !v.is_finite()) {
         return Err(CoreError::NonFinite(format!("angle {i}")));

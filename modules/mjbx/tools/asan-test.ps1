@@ -55,7 +55,8 @@ if ($SelfCheck) {
     if ($clean.Code -ne 0) { Write-Output $clean.Text; Write-Error 'selfcheck: clean test failed'; $fail++ } else { Write-Output 'selfcheck: clean test passed' }
     foreach ($t in @('heap_overflow', 'stack_overflow')) {
         $r = Invoke-Cargo @('test', '--manifest-path', $m, '--target', $target, '--', '--ignored', $t)
-        $hit = ($r.Text -match 'AddressSanitizer') -and ($r.Text -match 'lib\.rs:\d+') -and ($r.Code -ne 0)
+        $kind = if ($t -eq 'heap_overflow') { 'heap-buffer-overflow' } else { 'stack-buffer-overflow' }
+        $hit = ($r.Text -match "AddressSanitizer: $kind") -and ($r.Text -match 'asan_selfcheck[\\/]src[\\/]lib\.rs:\d+') -and ($r.Code -ne 0)
         if ($hit) { Write-Output "selfcheck: $t reported by ASan with file:line (exit $($r.Code))" }
         else { Write-Output $r.Text; Write-Error "selfcheck: $t was NOT reported"; $fail++ }
     }
