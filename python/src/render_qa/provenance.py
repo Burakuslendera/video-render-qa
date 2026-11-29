@@ -47,7 +47,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from . import __version__, gates
-from .blender_run import _kill_tree
+from .blender_run import kill_tree
 from .winjob import popen_in_job
 
 SCHEMA = "run-provenance/1"
@@ -99,13 +99,27 @@ def _base(s: str) -> str:
     return parts[-1] if parts else s
 
 
+_PATHISH = re.compile(r"[\\/]|^[A-Za-z]:|^~|^file:", re.I)
+_NAME_KEY = re.compile(r"^[^\\/:]+$")
+
+
+def _path_value(v: str) -> str:
+    """A path-like value (separator, drive prefix, drive-relative form, ~, file: URI) is reduced to its file
+    name, whether it is absolute or relative (so '../../x/clip.npz' keeps only 'clip.npz')."""
+    v = re.sub(r"^file:/*", "", v, flags=re.I)
+    v = re.sub(r"^[A-Za-z]:(?![\\/])", "", v)  # drive-relative: the drive letter goes too
+    return _base(v) if _PATHISH.search(v) else v
+
+
 def _scrub(arg: str) -> str:
-    if _ABS_RE.match(arg):
-        return _base(arg)
+    # attached short option: -iPATH, -oPATH
+    m = re.match(r"^(-[A-Za-z])(.+)$", arg)
+    if m and _PATHISH.search(m.group(2)) and not arg.startswith("--"):
+        return m.group(1) + _path_value(m.group(2))
     k, sep, v = arg.partition("=")
-    if sep and _ABS_RE.match(v):
-        return f"{k}={_base(v)}"
-    return arg
+    if sep and _NAME_KEY.match(k):  # --opt=PATH or NAME=PATH
+        return f"{k}={_path_value(v)}"
+    return _path_value(arg)
 
 
 def sanitize_command(argv: Sequence[str]) -> list[str]:
@@ -126,7 +140,7 @@ def sanitize_command(argv: Sequence[str]) -> list[str]:
         if a in ("-o", "--out"):
             skip = True
             continue
-        if a.startswith("--out="):
+        if a.startswith("--out=") or (a.startswith("-o") and not a.startswith("--") and len(a) > 2):
             continue
         out.append(_scrub(a))
     return out
@@ -178,7 +192,7 @@ def _probe(cmd: Sequence[str], timeout: float = VERSION_TIMEOUT, cwd: str | Path
     try:
         out, _err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_tree(p, job)
+        kill_tree(p, job)
         try:
             p.communicate(timeout=10)
         except Exception:
@@ -384,6 +398,7 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
             exclude: Sequence[str | Path] = (), no_command: bool = False) -> dict:
     """Build a record for the running environment. ``command`` defaults to ``sys.argv`` (sanitised).
     Raises ToolProbeError when an explicitly requested tool cannot be measured."""
+    exclude = [*exclude, *(outputs or {}).values()]  # declared outputs are hashed under "outputs", not in the tree
     run = measure_running(blender=blender, ffmpeg=ffmpeg, python=python, repo=repo, studio_repo=studio_repo,
                           locks=locks, exclude=exclude)
     if run["tool_errors"]:
@@ -400,9 +415,15 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
         "repos": run["repos"],
         "platform": platform_info(),
     }
-    rec["cacheable"] = all(r.get("tree_hash") for r in rec["repos"].values())
+    rec["cacheable"] = is_cacheable(rec["repos"])
     rec["digest"] = digest(rec)
     return rec
+
+
+def is_cacheable(repos: Mapping[str, Mapping[str, Any]]) -> bool:
+    """True when every repository has a source-tree hash. It does not mean the tree is clean: uncommitted
+    content is inside the hash, so a dirty run has a valid key but is only a preliminary result."""
+    return all(r.get("tree_hash") for r in repos.values())
 
 
 def digest(rec: Mapping[str, Any]) -> str:
@@ -411,6 +432,7 @@ def digest(rec: Mapping[str, Any]) -> str:
              for k, r in (rec.get("repos") or {}).items()}
     plat = rec.get("platform") or {}
     part = {"inputs": rec.get("inputs", {}), "command": rec.get("command", []), "tools": rec.get("tools", {}),
+            "cacheable": rec.get("cacheable"),
             "locks": rec.get("locks", {}), "repos": repos,
             "platform": {"system": plat.get("system"), "machine": plat.get("machine")}}
     text = json.dumps(part, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
@@ -433,6 +455,8 @@ def validate_record(rec: Any) -> dict:
         for name, h in (rec.get(sect) or {}).items():
             if not isinstance(h, str) or not h:
                 raise ProvenanceError(f"{sect}[{name!r}] must be a hash string")
+    if rec.get("cacheable") is not is_cacheable(rec["repos"]):
+        raise ProvenanceError("cacheable does not match the recorded repositories (edited by hand?)")
     if not isinstance(rec.get("digest"), str) or rec["digest"] != digest(rec):
         raise ProvenanceError("digest does not match the record content (edited by hand?)")
     return dict(rec)
@@ -529,6 +553,8 @@ def _repo_status(r: Mapping, n: Mapping | None) -> tuple[str, list[str]]:
         notes.append("the running tree is dirty")
     if rc != nc:
         notes.append("the running commit differs from the recorded one")
+    elif r.get("tree_hash") is None or n.get("tree_hash") is None:
+        return gates.NOTM, ["the source tree could not be hashed on at least one side"]
     elif r.get("tree_hash") != n.get("tree_hash"):
         notes.append("the source tree content differs from the recorded one")
     return (gates.WARN if notes else gates.PASS), notes
@@ -655,7 +681,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rec = read(x.run_json)
         running = measure_running(blender=x.blender, ffmpeg=x.ffmpeg, python=x.python, repo=x.repo,
                                   studio_repo=x.studio_repo, locks=parse_files(x.lock),
-                                  exclude=[p for p in (x.out,) if p])
+                                  exclude=[x.run_json, *([x.out] if x.out else []),
+                                           *parse_files(x.artifact).values()])
         doc = check(rec, running=running, inputs=parse_files(x.input), outputs=parse_files(x.artifact))
         text = gates.dumps(doc)
         if x.out:

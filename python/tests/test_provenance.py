@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -35,6 +36,7 @@ def _rec(tmp_path, tools=None, repos=None, **kw):
     rec = provenance.collect({"clip.npz": f}, command=["tool", "--x"], repo=tmp_path, **kw)
     rec["tools"] = tools or _tools()
     rec["repos"] = repos or {"engine": dict(CLEAN)}
+    rec["cacheable"] = provenance.is_cacheable(rec["repos"])
     rec["digest"] = provenance.digest(rec)
     return rec, f
 
@@ -463,3 +465,116 @@ def test_cli_exit_codes_2_3_4(tmp_path, monkeypatch, capsys):
         raise RuntimeError("boom")
     monkeypatch.setattr(provenance, "collect", boom)
     assert provenance.main(["record", "-o", str(run), "--repo", str(tmp_path)]) == gates.EXIT_INTERNAL
+
+
+# ---------------------------------------------------------------- follow-ups (cache safety)
+
+def _leaks(text, tmp_path):
+    parts = [p for p in tmp_path.parts[1:]] + ["secretdir", "/srv", "srv/", "job"]
+    if tmp_path.drive:
+        parts.append(tmp_path.drive)
+    return [p for p in parts if p in text]
+
+
+def test_sanitiser_closes_attached_relative_and_uri_gaps(tmp_path):
+    root = tmp_path / "secretdir" / "job"
+    clip = str(root / "clip.npz")
+    cases = [
+        ("-i" + clip, "-iclip.npz"),
+        ("-i/srv/job/secretdir/clip.npz", "-iclip.npz"),
+        ("../../secretdir/job/clip.npz", "clip.npz"),
+        ("--in=../../secretdir/clip.npz", "--in=clip.npz"),
+        ("NAME=../../a/b.npz", "NAME=b.npz"),
+        ("file:///srv/job/secretdir/clip.npz", "clip.npz"),
+        (root.as_uri() + "/clip.npz", "clip.npz"),
+        ("--src=" + root.as_uri() + "/clip.npz", "--src=clip.npz"),
+        ("plain", "plain"), ("--n=3", "--n=3"), ("-n3", "-n3"), ("3.5", "3.5"),
+    ]
+    out = provenance.sanitize_command(["tool"] + [c for c, _ in cases])
+    assert out == ["tool"] + [e for _, e in cases]
+    assert not _leaks(json.dumps(out), tmp_path)
+    # an attached -o is the run.json path: dropped like "-o PATH"
+    assert provenance.sanitize_command(["tool", "-o" + clip, "-x"]) == ["tool", "-x"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-relative paths exist on Windows only (see #35)")
+def test_sanitiser_drive_relative_paths(tmp_path):
+    rel = tmp_path.drive + "secretdir" + os.sep + "clip.npz"  # drive letter + relative path
+    bare = tmp_path.drive + "clip.npz"
+    out = provenance.sanitize_command(["tool", rel, bare, "-i" + rel])
+    assert out == ["tool", "clip.npz", "clip.npz", "-iclip.npz"]
+    assert not _leaks(json.dumps(out), tmp_path)
+
+
+def _cli_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _repo(repo)
+    data = tmp_path / "clip.npz"
+    data.write_bytes(b"abc")
+    return repo, data
+
+
+@needs_git
+def test_check_excludes_the_run_json_it_reads(tmp_path, capsys):
+    repo, data = _cli_repo(tmp_path)
+    run, gate = repo / "run.json", repo / "gate.json"
+    assert provenance.main(["record", "-o", str(run), "-i", str(data), "--repo", str(repo)]) == 0
+    assert provenance.git_state(repo)["dirty"] is True  # control: untracked run.json counts when not excluded
+    capsys.readouterr()
+    provenance.main(["check", str(run), "-i", str(data), "--repo", str(repo), "--out", str(gate)])
+    doc = gates.loads(capsys.readouterr().out)
+    assert _by_id(doc)["P03"]["status"] == "PASS"
+    assert not _by_id(doc)["P03"]["detail"]
+
+
+@needs_git
+def test_outputs_inside_the_repo_do_not_change_the_key(tmp_path, capsys):
+    repo, data = _cli_repo(tmp_path)
+    out = repo / "out.bin"
+    before = provenance.collect({"in": data}, command=["t"], repo=repo, exclude=[out])
+    out.write_bytes(b"video")  # the stage writes its output into the repository
+    after = provenance.collect({"in": data}, outputs={"out.bin": out}, command=["t"], repo=repo)
+    assert after["repos"]["engine"]["dirty"] is False
+    assert after["digest"] == before["digest"] and after["outputs"] == {"out.bin": gates.sha256_file(out)}
+    control = provenance.collect({"in": data}, command=["t"], repo=repo)  # output not declared: dirty
+    assert control["repos"]["engine"]["dirty"] is True and control["digest"] != before["digest"]
+    # CLI: record and check with --artifact leave P03 clean
+    run = tmp_path / "run.json"
+    args = ["-i", str(data), "--artifact", str(out), "--repo", str(repo)]
+    assert provenance.main(["record", "-o", str(run), *args]) == 0
+    capsys.readouterr()
+    provenance.main(["check", str(run), *args])
+    doc = gates.loads(capsys.readouterr().out)
+    assert _by_id(doc)["P03"]["status"] == "PASS" and _by_id(doc)["P05"]["status"] == "PASS"
+
+
+def test_cacheable_is_covered_by_the_digest_and_validated(tmp_path):
+    rec, _ = _rec(tmp_path)
+    assert rec["cacheable"] is True
+    bad = dict(rec, cacheable=False)
+    with pytest.raises(provenance.ProvenanceError, match="cacheable"):
+        provenance.validate_record(bad)
+    assert provenance.digest(dict(rec, cacheable=False)) != provenance.digest(rec)
+    nohash = {"engine": dict(CLEAN, tree_hash=None)}
+    rec2, _ = _rec(tmp_path, repos=nohash)
+    rec2["cacheable"] = provenance.is_cacheable(rec2["repos"])
+    rec2["digest"] = provenance.digest(rec2)
+    assert rec2["cacheable"] is False and provenance.validate_record(rec2)
+
+
+def test_missing_tree_hash_never_passes(tmp_path):
+    nohash = {"engine": dict(CLEAN, tree_hash=None)}
+    rec, f = _rec(tmp_path, repos=nohash)
+    rec["cacheable"] = provenance.is_cacheable(rec["repos"])
+    rec["digest"] = provenance.digest(rec)
+    both = provenance.check(rec, running=_running(repos=nohash), inputs={"clip.npz": f})
+    assert _by_id(both)["P03"]["status"] == "NOTM" and gates.exit_code(both) == 1
+    one = provenance.check(rec, running=_running(), inputs={"clip.npz": f})
+    assert _by_id(one)["P03"]["status"] == "NOTM"
+
+
+def test_kill_tree_is_imported_by_its_public_name():
+    from render_qa import blender_run
+    assert provenance.kill_tree is blender_run.kill_tree
+    assert not hasattr(provenance, "_kill_tree")

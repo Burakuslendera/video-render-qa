@@ -9,11 +9,11 @@ provenance check run.json -i clip.npz --artifact out.mp4 [--python VENV_PYTHON] 
 
 - `inputs`, `outputs`: sha256 by normalised name (relative, forward slashes, lower case; never a full path).
 - `locks`: sha256 of `uv.lock`, `requirements.lock`, `python/uv.lock`, `modules/physanim/uv.lock` when present, plus `--lock`.
-- `command`: tool name and arguments with absolute paths reduced to file names; `--no-command` stores nothing.
+- `command`: tool name and arguments. Any path-like token (contains a separator, starts with a drive letter, `~` or `file:`; also glued forms such as `-iPATH` and `--opt=PATH`, `NAME=PATH`) is reduced to its file name, absolute or relative, so `../../x/clip.npz` keeps only `clip.npz`. The run.json path (`-o`) is dropped. `--no-command` stores nothing.
 - `tools`: python, numpy, mujoco, mujoco_warp, warp_lang, ffmpeg, blender, node, render_qa. A `null` always has a reason in `tool_notes`. `--python PATH` reads the first five from another interpreter (package metadata only, nothing is imported). A tool requested with `--python`, `--blender` or `--ffmpeg` that cannot be measured stops `record` with exit 3.
-- `repos.engine` (and `repos.studio` with `--studio-repo`): `commit`, `dirty`, `tree_hash`. Dirty means modified or staged tracked files or untracked files that `.gitignore` does not hide; the `run.json` path and `.pipeline/` are left out. `tree_hash` covers the HEAD tree, the `git diff HEAD` bytes and the untracked files, so it is the source-tree hash including uncommitted content.
+- `repos.engine` (and `repos.studio` with `--studio-repo`): `commit`, `dirty`, `tree_hash`. Dirty means modified or staged tracked files or untracked files that `.gitignore` does not hide; the `run.json` path (also when `check` reads it), the `--out` file, every declared `--artifact` (they are hashed under `outputs`, so a stage that writes its outputs into the repository does not change the key) and `.pipeline/` are left out. `tree_hash` covers the HEAD tree, the `git diff HEAD` bytes and the untracked files, so it is the source-tree hash including uncommitted content.
 - `platform`: OS and machine only (no kernel release).
-- `digest`: sha256 of inputs, command, tools, locks, repos and platform. Uncommitted changes and another command change it, so it can be used as a cache key; `cacheable` is false when a repository is missing. It is verified on read.
+- `digest`: sha256 of inputs, command, tools, locks, repos and platform. Uncommitted changes and another command change it, so it can be used as a cache key; `cacheable` (also inside the digest and validated on read) is false when a repository has no source-tree hash. `cacheable` does not mean a clean tree: uncommitted content is inside the hash, so a dirty run has a valid key but is only a preliminary result.
 
 `check` prints a `gate-result/1` document (see `GATE_RESULT.md`) and exits with the usual gate exit code.
 
