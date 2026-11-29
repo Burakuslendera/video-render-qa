@@ -9,6 +9,11 @@ try:
     import physanim  # noqa: F401  (installed)
 except ImportError:
     sys.path.insert(0, str(HERE.parent / "src"))
+# monorepo layout: use this checkout's render-qa launcher (python/src), never an installed copy from
+# another worktree (the Blender tests need it)
+_RQA = HERE.parents[2] / "python" / "src"
+if _RQA.is_dir():
+    sys.path.insert(0, str(_RQA))
 
 
 @pytest.fixture
