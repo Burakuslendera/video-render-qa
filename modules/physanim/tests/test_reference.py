@@ -190,6 +190,8 @@ def test_required_meta_keys(key):
 @pytest.mark.parametrize("key,val,match", [
     ("model_profile", {"legs": "athlete"}, "model_profile"),
     ("model_digest", "abc", "model_digest"),
+    ("model_digest", {"format": "x", "rev": 1, "hash": "abc"}, "model_digest"),
+    ("model_digest", {"format": "x", "rev": 1}, "model_digest"),
     ("clip_sha256", "G" * 64, "clip_sha256"),
     ("pad_s", {"pre": -1, "post": 0}, "pad_s"),
     ("spline", "", "spline"),
@@ -274,4 +276,14 @@ def test_optional_mask_shapes():
         ref.validate()
     ref = make()
     ref.strict_mask = np.zeros(ref.n, bool)
+    ref.validate()
+
+
+def test_model_digest_meta_accepted():
+    ref = make()
+    ref.meta["model_digest"] = {"format": "physanim-model-digest", "rev": 1, "hash": "a" * 64}
+    ref.validate()
+    ref.meta["model_digest"]["json"] = "{}"
+    ref.validate()
+    ref.meta["model_digest"] = None
     ref.validate()

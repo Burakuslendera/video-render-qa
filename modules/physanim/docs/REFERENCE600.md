@@ -135,7 +135,7 @@ Required keys (validate checks presence and shape):
 | `source` | str, producer name (`track.Reference` for the adapter) |
 | `joint_names` | list of str, the `nq - 7` hinge names in MuJoCo order |
 | `model_profile` | `{legs: str, ranges: str}`; the player build profile the arrays belong to. A consumer whose model profile differs must fail (R7) |
-| `model_digest` | 64-hex sha256 of the model digest (C4 `model_digest`) or `null` until C4 lands; producers write `null` for now |
+| `model_digest` | `{format, rev, hash[, json]}` or `null`. `format` / `rev` are `physanim.model.DIGEST_FORMAT` / `DIGEST_REV` (`physanim-model-digest`, 1), `hash` is `digest_hash(model)` (64-hex sha256; same-build identity only, see `model.py`), optional `json` is `digest_to_json(model_digest(model))` (about 26 kB) for a tolerance compare (`compare_digests`) across builds. The producer builds the digest from the very model it generated the arrays with. `null` only when the producer cannot compute it (an engine without `model_digest`); a consumer treats `null` as "model not verified", never as a match |
 | `clip_sha256` | 64-hex sha256 of the source clip file, or `null` when the source has no file |
 | `spline` | str, interpolation that produced the 600 Hz samples (`natural_cubic` for the tracker) |
 | `pad_s` | `{pre: s, post: s}`, hold padding added before / after the clip's keys |

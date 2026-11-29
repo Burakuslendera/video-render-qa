@@ -233,9 +233,16 @@ class Reference600:
         mp = m["model_profile"]
         if not (isinstance(mp, dict) and isinstance(mp.get("legs"), str) and isinstance(mp.get("ranges"), str)):
             bad("meta.model_profile must be {legs: str, ranges: str}")
-        for k in ("model_digest", "clip_sha256"):
-            if m[k] is not None and not (isinstance(m[k], str) and re.fullmatch(r"[0-9a-f]{64}", m[k])):
-                bad(f"meta.{k} must be null or a 64-char lower-case hex sha256")
+        if m["clip_sha256"] is not None and not (isinstance(m["clip_sha256"], str)
+                                                 and re.fullmatch(r"[0-9a-f]{64}", m["clip_sha256"])):
+            bad("meta.clip_sha256 must be null or a 64-char lower-case hex sha256")
+        md = m["model_digest"]
+        if md is not None:
+            if not (isinstance(md, dict) and set(md) - {"json"} == {"format", "rev", "hash"}
+                    and isinstance(md["format"], str) and isinstance(md["rev"], int) and not isinstance(md["rev"], bool)
+                    and isinstance(md["hash"], str) and re.fullmatch(r"[0-9a-f]{64}", md["hash"])
+                    and (("json" not in md) or isinstance(md["json"], str))):
+                bad("meta.model_digest must be null or {format: str, rev: int, hash: 64-hex[, json: str]}")
         if not isinstance(m["spline"], str) or not m["spline"]:
             bad("meta.spline must be a non-empty str")
         pad = m["pad_s"]
