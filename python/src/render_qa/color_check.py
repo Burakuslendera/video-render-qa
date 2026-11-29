@@ -29,8 +29,10 @@ EXPECTED_TAGS = {"color_range": "tv", "color_space": "bt709", "color_transfer": 
 # BT.709 / BT.601 luma weights (Kr, Kb) for the reachable-code model
 _MATRIX_K = {"bt709": (0.2126, 0.0722), "bt601": (0.299, 0.114)}
 AUTO = "auto"
-AUTO_SLACK = 1  # auto limit = best reachable channel difference + this
-_REACH_RADIUS = 4  # search +-4 codes around the ideal Y'CbCr
+# Default encode chain of the target pipeline: only the swscale conversion matters for flat patches.
+DEFAULT_ENCODE_FILTER = "scale=out_color_matrix=bt709:out_range=tv"
+_REACH_RADIUS = 4  # floor search: +-4 codes around the ideal Y'CbCr
+_PATCH = 16        # realized-chain probe: flat patch size in pixels (centre 8x8 is read)
 
 
 def _ideal_yuv(rgb, matrix: str, range_: str) -> np.ndarray:
@@ -45,8 +47,8 @@ def _ideal_yuv(rgb, matrix: str, range_: str) -> np.ndarray:
 
 
 def _model_decode(codes: np.ndarray, matrix: str, range_: str) -> np.ndarray:
-    """Float YUV -> RGB with rounding and clipping (fallback when ffmpeg is unavailable; it can be
-    optimistic by one code compared with swscale's fixed-point arithmetic)."""
+    """Float YUV -> RGB with rounding and clipping. Single codes can differ by 1 from ffmpeg's decode (the
+    checker's filter); the floor taken over all candidates matches it (tests/test_color_check.py)."""
     kr, kb = _MATRIX_K[matrix]
     c = codes.astype(np.float64)
     if range_ == "tv":
@@ -58,56 +60,71 @@ def _model_decode(codes: np.ndarray, matrix: str, range_: str) -> np.ndarray:
     return np.clip(np.round(np.stack([r, g, b], axis=1) * 255.0), 0, 255)
 
 
-def _ffmpeg_decode(codes: np.ndarray, matrix: str, range_: str) -> np.ndarray | None:
-    """Decode flat 2x2 blocks of candidate (Y, Cb, Cr) codes with the same filter the checker uses on video."""
-    n = len(codes)
-    luma = np.repeat(np.repeat(codes[:, 0].astype(np.uint8)[None, :], 2, axis=1), 2, axis=0)  # 2 rows, 2 px/block
-    raw = luma.tobytes() + codes[:, 1].astype(np.uint8).tobytes() + codes[:, 2].astype(np.uint8).tobytes()
-    flt, _ = decode_filter({"pix_fmt": "yuv420p"}, matrix, range_)
-    try:
-        r = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-                            "-s", f"{2 * n}x2", "-i", "-", "-vf", flt, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                           input=raw, capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    out = np.frombuffer(r.stdout, dtype=np.uint8)
-    if out.size != 2 * n * 2 * 3:
-        return None
-    return out.reshape(2, 2 * n, 3)[0, ::2].astype(np.float64)
-
-
-def best_reachable_dch(rgb, matrix: str = "bt709", range_: str = "tv", use_ffmpeg: bool = True) -> dict:
-    """Smallest max-channel difference (0-255) that ANY 8-bit Y'CbCr code triple can decode to for this target.
-
-    The search covers +-_REACH_RADIUS codes around the ideal Y'CbCr. A flat area has identical chroma in each
-    2x2 block, so 4:2:0 subsampling does not shrink the reachable set. Decoding goes through ffmpeg with the
-    checker's own decode filter (so swscale's fixed-point rounding is included); without ffmpeg a float model
-    is used. Edges, text and lossy compression can only add error on top of this floor.
-    """
+def best_reachable_dch(rgb, matrix: str = "bt709", range_: str = "tv") -> dict:
+    """The floor: smallest max-channel difference (0-255) that ANY 8-bit Y'CbCr code triple decodes to for this
+    target. Exhaustive search over +-_REACH_RADIUS codes around the ideal code, float model, no ffmpeg.
+    On a flat area every 2x2 block has the same chroma, so 4:2:0 subsampling does not shrink the set; edges and
+    text only add error on top of this floor."""
     target = np.array([int(v) for v in rgb], dtype=np.float64)
     center = np.round(_ideal_yuv(rgb, matrix, range_)).astype(int)
     span = np.arange(-_REACH_RADIUS, _REACH_RADIUS + 1)
     grid = np.stack(np.meshgrid(span, span, span, indexing="ij"), axis=-1).reshape(-1, 3) + center
     grid = np.clip(grid, 0, 255)
-    decoded = _ffmpeg_decode(grid, matrix, range_) if use_ffmpeg else None
-    source = "ffmpeg" if decoded is not None else "model"
-    if decoded is None:
-        decoded = _model_decode(grid, matrix, range_)
-    diff = np.abs(decoded - target).max(axis=1)
+    diff = np.abs(_model_decode(grid, matrix, range_) - target).max(axis=1)
     i = int(np.argmin(diff))
     return {"best_dch": int(diff[i]), "best_yuv": [int(v) for v in grid[i]],
             "ideal_yuv": [round(float(v), 2) for v in _ideal_yuv(rgb, matrix, range_)],
-            "reachable_codes": int((diff == diff[i]).sum()), "source": source}
+            "reachable_codes": int((diff == diff[i]).sum())}
 
 
-def channel_limit(arg, target_hex: str, decode: dict | None) -> tuple[int, dict]:
-    """Channel-difference limit for one target. arg is an int (explicit, the old behavior) or 'auto'."""
+def realized_dch(targets: list[str], matrix: str, range_: str, encode_filter: str) -> dict[str, dict]:
+    """What the encode chain actually delivers: each target colour as a flat patch goes through
+    `encode_filter` -> yuv420p (lossless, so identical to qp0) -> the checker's decode filter. One ffmpeg call
+    each way for all targets. Returns {hex: {"dch", "rgb"}} measured on the centre of each patch."""
+    uniq = list(dict.fromkeys(targets))
+    cols = min(len(uniq), 16)
+    rows = -(-len(uniq) // cols)
+    w, h = cols * _PATCH, rows * _PATCH
+    img = np.zeros((h, w, 3), np.uint8)
+    for i, hx in enumerate(uniq):
+        r, k = divmod(i, cols)
+        img[r * _PATCH:(r + 1) * _PATCH, k * _PATCH:(k + 1) * _PATCH] = hex_rgb(hx)
+    size = f"{w}x{h}"
+    enc = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size,
+                          "-i", "-", "-vf", f"{encode_filter},format=yuv420p", "-f", "rawvideo", "-pix_fmt",
+                          "yuv420p", "-"], input=img.tobytes(), capture_output=True, check=True).stdout
+    flt, _ = decode_filter({"pix_fmt": "yuv420p"}, matrix, range_)
+    dec = subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s",
+                          size, "-i", "-", "-vf", flt, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         input=enc, capture_output=True, check=True).stdout
+    out = np.frombuffer(dec, np.uint8).reshape(h, w, 3).astype(np.float64)
+    res = {}
+    for i, hx in enumerate(uniq):
+        r, k = divmod(i, cols)
+        c = out[r * _PATCH + 4:(r + 1) * _PATCH - 4, k * _PATCH + 4:(k + 1) * _PATCH - 4].reshape(-1, 3)
+        med = np.median(c, axis=0)
+        res[hx] = {"dch": int(np.abs(med - np.array(hex_rgb(hx))).max()), "rgb": [int(v) for v in med]}
+    return res
+
+
+def channel_limit(arg, target_hex: str, decode: dict | None, realized: dict | None) -> tuple[int, dict]:
+    """Channel-difference limit for one target. arg is an int (explicit, the old behavior) or 'auto'.
+
+    auto, video: limit = max(1, realized), where realized is the error the encode chain itself produces for a
+    flat patch of this colour. The floor (best any code can do) is reported next to it; when realized > floor
+    the chain loses codes to rounding and the info says so (`encoder_rounding_loss`). Lossless PNG: 1."""
     if arg != AUTO:
         return int(arg), {"mode": "explicit"}
-    if decode is None:  # lossless PNG: no quantization, every code is reachable
-        return AUTO_SLACK, {"mode": AUTO, "best_dch": 0, "source": "lossless"}
-    reach = best_reachable_dch(hex_rgb(target_hex), decode["matrix"], decode["range"])
-    return reach["best_dch"] + AUTO_SLACK, {"mode": AUTO} | reach
+    if decode is None:
+        return 1, {"mode": AUTO, "source": "lossless", "floor": 0}
+    floor = best_reachable_dch(hex_rgb(target_hex), decode["matrix"], decode["range"])
+    info = {"mode": AUTO, "source": "encode_chain", "floor": floor["best_dch"], "floor_yuv": floor["best_yuv"],
+            "ideal_yuv": floor["ideal_yuv"]}
+    if realized is None:  # chain not modelled (not 8-bit yuv420p): stay strict
+        return 1, info | {"source": "not_modelled"}
+    info |= {"realized": realized["dch"], "realized_rgb": realized["rgb"],
+             "encoder_rounding_loss": realized["dch"] > floor["best_dch"]}
+    return max(1, realized["dch"]), info
 
 
 def _channel_arg(v: str):
@@ -187,9 +204,14 @@ def main(argv=None):
     ap.add_argument("--channel-threshold", type=_channel_arg, default=AUTO,
                     help="PASS also requires the largest channel difference (0-255) <= this. dE00 alone is loose "
                          "for light colors (two near-white colors such as #F0F0F0 vs #F2F2F2 differ by well under 1). "
-                         "'auto' (default): per target, the best channel difference any 8-bit YUV code can reach "
-                         "under the decode in use, plus 1 (lossless PNG: 1). An integer is a fixed limit "
-                         "(the old default was 1)")
+                         "'auto' (default): video - per target, what the encode chain itself delivers for a flat "
+                         "patch of that color (--encode-filter), at least 1; a visible encoder_rounding_loss note is "
+                         "added when that is above the best any 8-bit code could do. Lossless PNG - 1. An integer "
+                         "is a fixed limit (the old default was 1)")
+    ap.add_argument("--encode-filter", default=None,
+                    help="ffmpeg filter that converts RGB to the delivered YUV in your encode chain (used by "
+                         "--channel-threshold auto). Default: [color_check] encode_filter in render-qa.toml, "
+                         "$RENDER_QA_COLOR_ENCODE_FILTER, else '" + DEFAULT_ENCODE_FILTER + "'")
     ap.add_argument("--radius", type=float, default=10.0, help="palette mode: dE00 radius around the target")
     ap.add_argument("--erode", type=int, default=2, help="palette mode: edge removal (pixels)")
     ap.add_argument("--matrix", default="auto", choices=["auto", "bt709", "bt601"])
@@ -242,10 +264,21 @@ def main(argv=None):
     measurements = []
     decode_meta = meta.get("decode")
     limits: dict[str, tuple[int, dict]] = {}
+    encode_filter = a.encode_filter or config.get("color_check", "encode_filter", "RENDER_QA_COLOR_ENCODE_FILTER",
+                                                  DEFAULT_ENCODE_FILTER)
+    realized_map: dict[str, dict] = {}
+    notes: list[str] = []
+    if a.channel_threshold == AUTO and decode_meta:
+        if meta["tags"].get("pix_fmt") == "yuv420p":
+            wanted_hex = [b["expected"] for b in regions] if regions else list(targets.values())
+            if wanted_hex:
+                realized_map = realized_dch(wanted_hex, decode_meta["matrix"], decode_meta["range"], encode_filter)
+        else:
+            notes.append(f"channel limit 1: pix_fmt {meta['tags'].get('pix_fmt')} is not modelled by the encode probe")
 
     def limit_for(hx: str):
         if hx not in limits:
-            limits[hx] = channel_limit(a.channel_threshold, hx, decode_meta)
+            limits[hx] = channel_limit(a.channel_threshold, hx, decode_meta, realized_map.get(hx))
         return limits[hx]
 
     for k, frame in frames.items():
@@ -293,16 +326,23 @@ def main(argv=None):
                         f"{meta['decode']['matrix']}/{meta['decode']['range']})")
     parts = [f"{o['name']}@{o['frame']} {o.get('measured_hex', '-')} dE {o.get('de2000', '-')} "
              f"dch {o.get('channel_diff_max', '-')}/{o.get('channel_limit', '-')}" for o in measurements]
-    limit_txt = (f"best reachable code distance + {AUTO_SLACK}" if a.channel_threshold == AUTO
+    limit_txt = ("max(1, realized dch of the encode chain)" if a.channel_threshold == AUTO
                  else str(a.channel_threshold))
+    for hx, (lim, reach) in limits.items():
+        if reach.get("encoder_rounding_loss"):
+            notes.append(f"encoder_rounding_loss {hx}: encode chain delivers dch {reach['realized']} but the best "
+                         f"any 8-bit code reaches is {reach['floor']} (try flags=accurate_rnd+full_chroma_int "
+                         f"in the scale filter)")
+    note_txt = (" | " + "; ".join(notes)) if notes else ""
     z = envelope("color-check", groups=a.group, result=result,
                  summary=f"{len(passed)}/{len(found)} colors dE00<={a.threshold} and dch<=limit ({limit_txt}): "
-                         + "; ".join(parts) + tag_note,
+                         + "; ".join(parts) + tag_note + note_txt,
                  criterion=f"decoded color vs expected hex: CIEDE2000 <= {a.threshold} and channel difference <= "
                            f"{limit_txt}; video: bt709/tv/yuv420p tags",
                  machine=machine_record(a, 0.3),
                  data=meta | {"threshold": a.threshold, "channel_threshold": a.channel_threshold,
-                              "measurements": measurements})
+                              "encode_filter": encode_filter if a.channel_threshold == AUTO else None,
+                              "notes": notes, "measurements": measurements})
     write_json(z, a.output)
     return 0 if result == RESULT_PASS else 1
 

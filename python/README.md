@@ -9,7 +9,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `seek-parity` | Remotion `still --frame=N` vs. frame N of a sequential render |
 | `resource-sampler` | process-tree memory, GPU memory, startup/render/shutdown phases of a command |
 | `audio-sync` | event frames vs. peak times in the mix WAV |
-| `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference) |
+| `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
