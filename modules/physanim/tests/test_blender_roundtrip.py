@@ -1,17 +1,26 @@
 """MuJoCo -> Blender -> MuJoCo round trip. Optional: needs Blender 5.x.
 
-Set PHYSANIM_BLENDER to the Blender executable (or put ``blender`` on PATH); otherwise the test is skipped.
+Blender is started through ``render_qa.blender_run`` (``blender-run``), which always passes
+``-b --factory-startup -noaudio --python-exit-code 1`` and applies a timeout. Set RENDER_QA_BLENDER (or the older
+PHYSANIM_BLENDER) to the Blender executable, or put ``blender`` on PATH; with no Blender, or without the
+render-qa package (python/ in this repository), the tests are skipped; a configured but unusable Blender fails them.
 """
 import json
 import os
-import shutil
-import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 pytest.importorskip("mujoco")
+_CONFIGURED = os.environ.get("RENDER_QA_BLENDER") or os.environ.get("PHYSANIM_BLENDER")
+try:
+    from render_qa import blender_run
+except ImportError as e:
+    if _CONFIGURED:      # a Blender was asked for: never skip the round trip silently
+        pytest.fail(f"a Blender is configured but render_qa.blender_run cannot be imported ({e}); "
+                    "install the dev group (it provides psutil)", pytrace=False)
+    pytest.skip("render-qa package not importable", allow_module_level=True)
 
 import toy_model  # noqa: E402
 from helpers import pose_table  # noqa: E402
@@ -19,15 +28,14 @@ from physanim.clip import load_clip, save_clip, validate  # noqa: E402
 from physanim.model import clip_from_qpos, dump_rig, load_model  # noqa: E402
 from physanim.verify import verify  # noqa: E402
 
-BLENDER = os.environ.get("PHYSANIM_BLENDER") or shutil.which("blender")
+BLENDER = blender_run.resolve_blender()      # raises BlenderNotFound if a configured path is wrong: the tests fail
 SCRIPTS = Path(__file__).resolve().parents[1] / "blender"
-pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set PHYSANIM_BLENDER)")
+pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set RENDER_QA_BLENDER)")
 
 
 def blender(*args, blend=None):
-    cmd = [BLENDER, "-b"] + ([str(blend)] if blend else []) + ["--factory-startup", "-noaudio", "--python-exit-code", "1"] + list(args)
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    r = blender_run.run_blender(args, blend=blend, blender=BLENDER, timeout=300)
+    assert r.exit_code == 0, f"exit {r.returncode} timed_out={r.timed_out} " + r.stdout[-2000:] + r.stderr[-2000:]
     return r.stdout
 
 
@@ -147,9 +155,8 @@ def test_export_pads_missing_flags(tmp_path):
 
 def test_export_missing_site_fails(tmp_path):
     _, _, _, blend = _applied(tmp_path)
-    cmd = [BLENDER, "-b", str(blend), "--factory-startup", "-noaudio", "--python-exit-code", "1", "-P",
-           str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe", "--site", "no_such_site"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    assert r.returncode != 0
+    r = blender_run.run_blender(["-P", str(SCRIPTS / "export_clip.py"), "--", str(tmp_path / "out"), "probe",
+                                 "--site", "no_such_site"], blend=blend, blender=BLENDER, timeout=300)
+    assert r.exit_code != 0 and not r.timed_out
     assert "no empty with mujoco_site = 'no_such_site'" in r.stdout + r.stderr
     assert not (tmp_path / "out" / "probe.npz").exists()
