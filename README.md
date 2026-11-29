@@ -63,7 +63,7 @@ npm test                              # leak-guard tests (Node >= 20)
 ```
 
 Measurement tools: [python/README.md](python/README.md). Physics animation:
-[modules/physanim/README.md](modules/physanim/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md).
+[modules/physanim/README.md](modules/physanim/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md). Running the tests: [docs/TESTING.md](docs/TESTING.md).
 
 ## leak-guard
 
