@@ -95,12 +95,16 @@ modules/physanim/
 ## Tests
 
 ```sh
-uv run pytest                                    # or: python -m pytest
-PHYSANIM_BLENDER=/path/to/blender uv run pytest  # also runs the Blender round trip
+uv sync --group dev                                          # includes psutil, which the Blender launcher needs
+uv run pytest                                                # or: python -m pytest
+RENDER_QA_BLENDER=/path/to/blender uv run pytest             # also runs the Blender round trip
 ```
 
-Tests that need MuJoCo are skipped when it is not installed; the Blender round trip is skipped unless
-`PHYSANIM_BLENDER` is set or `blender` is on `PATH`.
+Tests that need MuJoCo are skipped when it is not installed. The Blender round trip starts Blender through
+`render_qa.blender_run` (the `python/` package of this repository, found automatically in a checkout). It runs
+when `RENDER_QA_BLENDER` (or the older `PHYSANIM_BLENDER`) names a Blender, or `blender` is on `PATH`; it is
+skipped only when there is none. If a variable is set but wrong, or the launcher cannot be imported, the tests
+fail instead of skipping.
 
 ## Status
 

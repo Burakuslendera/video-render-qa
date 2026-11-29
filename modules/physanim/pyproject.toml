@@ -24,4 +24,5 @@ pythonpath = ["src"]
 dev = [
     "pytest>=9.2.0",
     "hypothesis>=6.152.0",
+    "psutil>=7.2.2",      # the Blender round-trip tests start Blender through render_qa.blender_run
 ]
