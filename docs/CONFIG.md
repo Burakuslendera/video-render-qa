@@ -29,6 +29,7 @@ Relative paths from environment variables and the defaults are resolved against 
 | Frames seek-parity checks | - | `seek_parity.frames` (comma-separated) | `29,1,15`: seek forward, back, then into the middle |
 | Frame rate used to report seek times | - | `seek_parity.fps` | `30` |
 | Palette for color-check palette mode | - | `color_check.palette` (table name = "#RRGGBB") | none (pass `--palette` or `--region`) |
+| ffmpeg filter that converts RGB to YUV in your encode chain (color-check `--channel-threshold auto`) | `RENDER_QA_COLOR_ENCODE_FILTER` | `color_check.encode_filter` | `scale=out_color_matrix=bt709:out_range=tv` |
 | Extra keys whose lists head-angle-error never uses as the trajectory | - | `head_angle.ignored_keys` (list) | none (built-in: events, contacts, markers, keyframes) |
 | Input JSON key renames | - | `input.key_aliases` (table old = "new") | none |
 | Config file location | `RENDER_QA_CONFIG` | - | `render-qa.toml` here or in a parent directory, up to the repository root |
@@ -39,6 +40,23 @@ default is per user rather than per repository.
 `input.key_aliases` lets head-angle-error and audio-sync read files written with other key names
 (for example by an exporter in another language) without converting them. Renames apply to every
 object key in the loaded JSON; an existing key with the new name is never overwritten.
+
+## color-check channel limit
+
+`--channel-threshold` is `auto` by default, or an integer (a fixed limit; the old default was 1).
+
+- **Lossless PNG:** limit 1.
+- **Video:** each expected color is encoded as a flat patch with the encode filter above (RGB to yuv420p, lossless, so it equals qp0)
+  and decoded with the checker's own decode filter. `limit = max(1, realized)`, where `realized` is the largest channel
+  difference that chain produces. The **floor**, the best any 8-bit Y'CbCr code triple can reach for that color, is computed
+  with a float model and reported next to it (`reachable.floor`, `reachable.realized`).
+- When `realized > floor`, the chain loses codes to rounding. The JSON (`data.notes`) and the summary then carry an
+  `encoder_rounding_loss` note per color; adding `flags=accurate_rnd+full_chroma_int` to the `scale` filter usually brings
+  the chain down to the floor. Set `encode_filter` to the filter your pipeline really uses; a looser filter loosens the gate.
+- If the encode filter's `out_color_matrix`/`out_range` contradicts the decode settings (`--matrix`, `--range`, tags),
+  or `realized` is more than 2 above the floor, the probe would only measure that mismatch. The limit then stays 1 and
+  an `encode_decode_mismatch` note is emitted. A filter ffmpeg rejects stops the run with a message instead of a traceback.
+- Videos that are not 8-bit yuv420p get limit 1 and a note (the probe does not model them).
 
 ## Example `render-qa.toml`
 
@@ -53,6 +71,9 @@ project = "."
 gl = "angle"
 chromium_flags = { force_high_performance_gpu = true }
 frames = "29,1,15"
+
+[color_check]
+encode_filter = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
 
 [color_check.palette]
 background = "#FFFFFF"
