@@ -44,6 +44,12 @@ import { join, relative, resolve } from "node:path";
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 
+// Fixed diff options: no rename detection (a renamed file must still show its added lines),
+// fixed a/ b/ prefixes (a local diff.*Prefix setting must not change the paths), unquoted
+// paths, and no external diff or textconv driver.
+const DIFF_OPTS = ["--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv"];
+const QUOTE = ["-c", "core.quotePath=false"];
+
 const repoRoot = git("rev-parse", "--show-toplevel").trim();
 
 const DEFAULT_CONFIG = {
@@ -83,8 +89,10 @@ const config = loadConfig();
 
 // ---- path-scoped patterns ----
 // exceptPaths entries: an exact path, a directory prefix ("audio/" or "audio"), or a glob where
-// "*" matches within one path segment, "**" matches across segments and "?" one character.
-// A glob that ends with "/" covers everything below it.
+// "*" matches within one path segment ("dir/*" = direct children only), "**" matches across
+// segments and "?" one character. A glob that ends with "/" covers everything below it.
+// Scoped pattern flags: "g" and "y" are stripped (stateful); default "iu". Text is NFC-normalized
+// before scoped matching.
 const normPath = (p) => String(p).replace(/\\/g, "/").replace(/^(\.\/)+/, "");
 
 function globToRegExp(glob) {
@@ -108,7 +116,7 @@ function pathExcepted(path, specs) {
   const p = normPath(path);
   return specs.some((s) => {
     const spec = normPath(s);
-    if (/[*?]/.test(spec)) return globToRegExp(spec).test(p) || globToRegExp(spec.replace(/\/+$/, "") + "/**").test(p);
+    if (/[*?]/.test(spec)) return globToRegExp(spec).test(p);
     return p === spec || p.startsWith(spec.endsWith("/") ? spec : spec + "/");
   });
 }
@@ -121,12 +129,23 @@ function compileScoped(list) {
     if (!Array.isArray(except) || except.some((x) => typeof x !== "string")) {
       throw new Error(`leak-guard.config.json: scopedPatterns[${i}].exceptPaths must be an array of strings`);
     }
-    return { name: `scoped pattern ${e.name || "#" + (i + 1)}`, re: new RegExp(e.pattern, e.flags || "iu"), except };
+    // "g" and "y" make RegExp.test stateful (lastIndex) and would skip matches, so they are stripped.
+    const flags = String(e.flags || "iu").replace(/[gy]/g, "");
+    let re;
+    try { re = new RegExp(e.pattern, flags); } catch (err) {
+      throw new Error(`leak-guard.config.json: scopedPatterns[${i}] is not a valid regular expression or flags (${err.message.split(":")[0]})`);
+    }
+    return { name: `scoped pattern ${e.name || "#" + (i + 1)}`, re, except };
   });
 }
 
-const scopedRules = compileScoped(config.scopedPatterns);
-const NOREPLY = /^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$|^[A-Za-z0-9-]+@users\.noreply\.github\.com$/;
+let scopedRules;
+try { scopedRules = compileScoped(config.scopedPatterns); } catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
+// GitHub noreply identities, plus exactly the web-flow committer address GitHub uses for merges.
+const NOREPLY = /^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$|^[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$/;
 
 const builtinRules = [
   // Any e-mail except no-reply addresses (GitHub noreply, Co-Authored-By noreply@...).
@@ -150,8 +169,13 @@ function textRules() {
 // Scoped patterns skip files matched by their exceptPaths; every other rule always applies.
 function checkText(label, lines, path = null) {
   const problems = [];
-  const rules = [...textRules(), ...scopedRules.filter((r) => path === null || !pathExcepted(path, r.except))];
+  const rules = textRules();
+  const scoped = scopedRules.filter((r) => path === null || !pathExcepted(path, r.except));
   lines.forEach(({ n, text }) => {
+    const nfc = text.normalize("NFC"); // decomposed letters must not slip past scoped patterns
+    for (const r of scoped) {
+      if (r.re.test(nfc)) problems.push(`${label}:${n}: ${r.name}`);
+    }
     for (const r of rules) {
       if (r.re.test(text)) problems.push(`${label}:${n}: ${r.name}`);
     }
@@ -167,12 +191,14 @@ function allowed(path) {
 function addedLines(diff) {
   let file = "?";
   let n = 0;
+  let inHunk = false; // "+++ " is a file header only between "diff --git" and the first "@@"
   const byFile = new Map();
   for (const raw of diff.split("\n")) {
-    if (raw.startsWith("+++ ")) { file = raw.replace(/^\+\+\+ (b\/)?/, ""); continue; }
+    if (raw.startsWith("diff --git ") || raw.startsWith("diff --cc ")) { inHunk = false; continue; }
+    if (!inHunk && raw.startsWith("+++ ")) { file = raw.replace(/^\+\+\+ (b\/)?/, "").replace(/\t+$/, ""); continue; }
     const h = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
-    if (h) { n = Number(h[1]); continue; }
-    if (raw.startsWith("+") && !raw.startsWith("+++")) {
+    if (h) { n = Number(h[1]); inHunk = true; continue; }
+    if (inHunk && raw.startsWith("+")) {
       if (!byFile.has(file)) byFile.set(file, []);
       byFile.get(file).push({ n, text: raw.slice(1) });
       n++;
@@ -189,7 +215,7 @@ function preCommit() {
     if (!NOREPLY.test(mail)) problems.push(`${v}: e-mail is not a GitHub noreply address`);
   }
 
-  const staged = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+  const staged = git(...QUOTE, "diff", "--cached", ...DIFF_OPTS, "--name-only", "--diff-filter=ACMR", "-z")
     .split("\0").filter(Boolean);
   for (const f of staged) {
     if (f === "leak-guard.config.json") continue;
@@ -203,7 +229,7 @@ function preCommit() {
     problems.push(...checkText(f, [{ n: 0, text: f }], f).map((p) => p.replace(":0:", " (path):")));
   }
 
-  const diff = git("diff", "--cached", "-U0", "--no-color", "--diff-filter=ACMR", "--", ".", ":(exclude)leak-guard.config.json");
+  const diff = git(...QUOTE, "diff", "--cached", ...DIFF_OPTS, "-U0", "--no-color", "--diff-filter=ACMR", "--", ".", ":(exclude)leak-guard.config.json");
   for (const [f, ls] of addedLines(diff)) problems.push(...checkText(f, ls, f));
   return problems;
 }
@@ -287,7 +313,7 @@ function checkCommit(sha, entries) {
   });
   const msg = git("show", "-s", "--format=%B", sha).split(/\r?\n/).map((text, i) => ({ n: i + 1, text }));
   problems.push(...checkText(`${id} message`, msg));
-  const diff = git("show", "--format=", "-m", "--first-parent", "-U0", "--no-color", "--diff-filter=ACMR",
+  const diff = git(...QUOTE, "show", ...DIFF_OPTS, "--format=", "-m", "--first-parent", "-U0", "--no-color", "--diff-filter=ACMR",
     sha, "--", ".", ":(exclude)leak-guard.config.json");
   for (const [f, ls] of addedLines(diff)) problems.push(...checkText(`${id} ${f}`, ls, f));
   if (purgedHit(entries, sha)) problems.push(`${id}: commit is in the purged list`);
@@ -383,7 +409,7 @@ if (problems.length) {
     : mode === "pre-push" ? "leak-guard: push blocked." : "leak-guard: commit blocked.");
   for (const p of problems) console.error("  - " + p);
   if (mode !== "audit") {
-    console.error("Move private material to the maintainer's notes, or adjust leak-guard.config.json (allowPaths) for legitimate files.");
+    console.error("Move private material to the maintainer's notes, or adjust leak-guard.config.json for legitimate files (allowPaths for type/size rules, scopedPatterns[].exceptPaths for scoped text rules).");
   }
   process.exit(1);
 }

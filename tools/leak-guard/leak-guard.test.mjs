@@ -448,3 +448,137 @@ test("a malformed scopedPatterns entry fails closed", () => {
     assert.match(r.stderr, /scopedPatterns\[0\]\.pattern must be a string/);
   } finally { s.done(); }
 });
+
+// ---- hardening (audit follow-up) ----
+
+const bad = (r, re) => { assert.equal(r.status, 1, out(r)); assert.match(r.stderr, re); };
+
+test("rename evasion: a pure rename out of an exempt path is flagged (pre-commit and audit)", () => {
+  const s = scopedSandbox();
+  try {
+    s.stage("audio/mix.mjs", TR);
+    s.git("commit", "-q", "-m", "exempt");
+    mkdirSync(join(s.repo, "tools"), { recursive: true });
+    s.git("mv", "audio/mix.mjs", "tools/mix.py");
+    bad(s.run(["pre-commit"]), /tools\/mix\.py:1: scoped pattern tr-letters/);
+    s.git("commit", "-q", "-m", "rename");
+    bad(s.run(["audit"]), /tools\/mix\.py:1: scoped pattern tr-letters/);
+  } finally { s.done(); }
+});
+
+test("rename evasion: rename plus edit is flagged on every line (pre-push)", () => {
+  const s = scopedSandbox();
+  try {
+    s.put("audio/mix.mjs", `${TR}\nplain\n`);
+    s.git("add", "-A");
+    s.git("commit", "-q", "-m", "exempt");
+    const base = s.git("rev-parse", "HEAD");
+    mkdirSync(join(s.repo, "tools"), { recursive: true });
+    s.git("mv", "audio/mix.mjs", "tools/mix.py");
+    s.put("tools/mix.py", `${TR}\nplain\nmore ${TR}\n`);
+    s.git("add", "-A");
+    s.git("commit", "-q", "-m", "rename+edit");
+    const r = s.prePush([update(s.git("rev-parse", "HEAD"), "main", base)]);
+    bad(r, /tools\/mix\.py:1: scoped pattern/);
+    assert.match(r.stderr, /tools\/mix\.py:3: scoped pattern/);
+  } finally { s.done(); }
+});
+
+test("content lines starting with '++' cannot reassign the file path", () => {
+  const s = scopedSandbox();
+  try {
+    s.stage("tools/x.py", `++ b/audio/y.mjs\n${TR}`);
+    const r = s.run(["pre-commit"]);
+    bad(r, /tools\/x\.py:2: scoped pattern/);
+    // and a '++' content line is itself scanned
+    s.git("reset", "-q");
+    s.stage("tools/z.py", `++ ${TR}`);
+    bad(s.run(["pre-commit"]), /tools\/z\.py:1: scoped pattern/);
+  } finally { s.done(); }
+});
+
+test("stateful g/y flags are stripped: every matching line is reported", () => {
+  const s = scopedSandbox({ scopedPatterns: [{ name: "t", pattern: NON_ASCII_LETTER, flags: "giuy" }] });
+  try {
+    s.stage("a.py", `${TR}\n${TR}\n${TR}`);
+    const r = s.run(["pre-commit"]);
+    for (const n of [1, 2, 3]) assert.match(r.stderr, new RegExp(`a\.py:${n}: scoped pattern t`));
+  } finally { s.done(); }
+});
+
+test("invalid pattern or flags fail with a short message and no stack trace", () => {
+  for (const entry of [{ pattern: "(", exceptPaths: [] }, { pattern: "a", flags: "zz" }]) {
+    const s = scopedSandbox({ scopedPatterns: [entry] });
+    try {
+      s.stage("a.txt", "x");
+      const r = s.run(["pre-commit"]);
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /scopedPatterns\[0\] is not a valid regular expression or flags/);
+      assert.ok(!/\n\s+at /.test(r.stderr), r.stderr);
+    } finally { s.done(); }
+  }
+});
+
+test("decomposed (NFD) letters are matched by scoped patterns", () => {
+  const s = scopedSandbox();
+  try {
+    s.stage("a.py", "s" + String.fromCodePoint(0x327) + "x"); // s + combining cedilla
+    bad(s.run(["pre-commit"]), /a\.py:1: scoped pattern/);
+  } finally { s.done(); }
+});
+
+test("glob semantics: dir/* is direct children only; dir/** and dir/ cover everything below", () => {
+  const s = scopedSandbox({ scopedPatterns: [{ name: "t", pattern: NON_ASCII_LETTER, exceptPaths: ["one/*", "two/**", "three/"] }] });
+  try {
+    s.stage("one/a.ts", TR);
+    s.stage("two/x/y.ts", TR);
+    s.stage("three/x/y.ts", TR);
+    s.stage("one/sub/b.ts", TR);
+    const r = s.run(["pre-commit"]);
+    bad(r, /one\/sub\/b\.ts:1: scoped pattern/);
+    for (const f of ["one/a.ts", "two/x/y.ts", "three/x/y.ts"]) assert.ok(!r.stderr.includes(`${f}:`), r.stderr);
+  } finally { s.done(); }
+});
+
+test("a local diff.dstPrefix or mnemonicPrefix setting cannot exempt a path", () => {
+  for (const [k, v] of [["diff.dstPrefix", "audio/"], ["diff.mnemonicPrefix", "true"], ["diff.noprefix", "true"]]) {
+    const s = scopedSandbox();
+    try {
+      s.git("config", k, v);
+      s.stage("tools/x.py", TR);
+      bad(s.run(["pre-commit"]), /tools\/x\.py:1: scoped pattern/);
+    } finally { s.done(); }
+  }
+});
+
+test("block message points at exceptPaths", () => {
+  const s = scopedSandbox();
+  try {
+    s.stage("tools/x.py", TR);
+    assert.match(s.run(["pre-commit"]).stderr, /exceptPaths/);
+  } finally { s.done(); }
+});
+
+test("commit-msg mode applies scoped patterns to the message", () => {
+  const s = scopedSandbox();
+  try {
+    const f = join(s.dir, "msg.txt");
+    writeFileSync(f, `subject ${TR}\n# comment ${TR}\n`);
+    bad(s.run(["commit-msg", f]), /commit message:1: scoped pattern tr-letters/);
+    writeFileSync(f, "plain subject\n");
+    assert.equal(s.run(["commit-msg", f]).status, 0);
+  } finally { s.done(); }
+});
+
+test("committer noreply@github.com (web-flow merges) is accepted; look-alikes are not", () => {
+  const s = sandbox();
+  try {
+    const base = s.commit("hello");
+    const ok = s.commit("web", "merge", { GIT_COMMITTER_EMAIL: "noreply" + "@github.com" });
+    assert.equal(s.prePush([update(ok, "main", base)]).status, 0);
+    for (const mail of ["other" + "@github.com", "noreply" + "@github.com.example.org", "xnoreply" + "@github.com"]) {
+      const head = s.commit("x" + mail, "m", { GIT_COMMITTER_EMAIL: mail });
+      bad(s.prePush([update(head, "main", ok)]), /committer e-mail is not a GitHub noreply/);
+    }
+  } finally { s.done(); }
+});
