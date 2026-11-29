@@ -15,6 +15,11 @@ def _quat_track(n, rng):
     return R.hemisphere_fix(q)
 
 
+META = {"source": "test", "joint_names": [], "model_profile": {"legs": "athlete", "ranges": "tennis"},
+        "model_digest": None, "clip_sha256": "0" * 64, "spline": "natural_cubic", "pad_s": {"pre": 0.5, "post": 2.5},
+        "sim_time_of_clip_zero_s": 0.5, "clamp_velocity_rule": "zero_clamped", "time_grid_max_dev_s": 0.0}
+
+
 def make(n=60, nq=10, seed=0, t0=-0.25):
     rng = np.random.default_rng(seed)
     q = rng.normal(size=(n, nq))
@@ -23,11 +28,17 @@ def make(n=60, nq=10, seed=0, t0=-0.25):
     contact[:20, 0] = True
     contact[35:, 0] = True
     contact[:, 1] = True
-    ref = R.Reference600(t0=t0, q=q, qvel=rng.normal(size=(n, nq - 1)), qacc=rng.normal(size=(n, nq - 1)),
-                         contact=contact, contact_names=("foot_right", "foot_left"),
-                         events=R.events_from_contact(contact, ("foot_right", "foot_left"), t0),
-                         meta={"source": "test", "joint_names": ["a", "b", "c"]})
-    return ref
+    qvel = rng.normal(size=(n, nq - 1))
+    qacc = rng.normal(size=(n, nq - 1))
+    clamped = np.zeros((n, nq - 1), bool)
+    clamped[5:9, 7] = True
+    qvel[clamped] = 0.0
+    qacc[clamped] = 0.0
+    meta = dict(META)
+    meta["joint_names"] = [f"j{i}" for i in range(nq - 7)]
+    return R.Reference600(t0=t0, q=q, qvel=qvel, qacc=qacc, contact_flags=contact, contact_names=("foot_right", "foot_left"),
+                          events=R.events_from_contact(contact, ("foot_right", "foot_left"), t0), meta=meta,
+                          clamped=clamped, key_mask=np.arange(n) % 20 == 0)
 
 
 def test_valid_and_time_grid():
@@ -58,7 +69,7 @@ def test_save_load_roundtrip_exact(tmp_path):
     ref.events.append(R.make_event("racket_contact", ref.t0 + 40.5 / 600, ref.t0))
     p = ref.save(tmp_path / "r.npz")
     back = R.Reference600.load(p)
-    for name in ("q", "qvel", "qacc", "contact"):
+    for name in ("q", "qvel", "qacc", "contact_flags"):
         assert np.array_equal(getattr(back, name), getattr(ref, name))
     assert back.t0 == ref.t0 and back.contact_names == ref.contact_names
     assert back.events == ref.events and back.meta == ref.meta
@@ -110,8 +121,8 @@ def test_non_unit_quaternion_rejected():
     (lambda r: r.events.append({"kind": "ok", "t_sim": r.t0 + 50.0 / 600, "frame_sub": 50.0}), "must be an int"),
     (lambda r: r.events.append({"kind": "ok", "t_sim": r.t0 + 5.0, "frame_sub": 3000}), "outside"),
     (lambda r: r.events.append({"kind": "ok", "t_sim": r.t0 + 2.0 / 600, "frame_sub": 2}), "sorted"),
-    (lambda r: setattr(r, "meta", {"x": float("nan")}), "JSON"),
-    (lambda r: setattr(r, "contact", r.contact.astype(np.uint8)), "bool"),
+    (lambda r: setattr(r, "meta", {**META, "x": float("nan")}), "non-finite"),
+    (lambda r: setattr(r, "contact_flags", r.contact_flags.astype(np.uint8)), "bool"),
     (lambda r: setattr(r, "qvel", r.qvel[:, :-1].copy()), "qvel must be"),
     (lambda r: setattr(r, "contact_names", ("foot_right", "foot_right")), "unique"),
 ])
@@ -144,3 +155,123 @@ def test_deepcopy_independent():
     c = copy.deepcopy(ref)
     c.q[0, 0] += 1
     assert ref.q[0, 0] != c.q[0, 0]
+
+
+def test_clamp_rule_enforced():
+    ref = make()
+    ref.qvel[6, 7] = 0.1                       # clamped sample with a non-zero velocity
+    with pytest.raises(R.ReferenceError, match="zero_clamped"):
+        ref.validate()
+    ref = make()
+    ref.qacc[6, 7] = 0.1
+    with pytest.raises(R.ReferenceError, match="zero_clamped"):
+        ref.validate()
+    ref = make()
+    ref.clamped = None
+    with pytest.raises(R.ReferenceError, match="needs the `clamped` mask"):
+        ref.validate()
+    ref = make()
+    ref.meta["clamp_velocity_rule"] = "source"
+    ref.qvel[6, 7] = 0.1
+    ref.validate()                              # 'source' makes no consistency claim
+    ref.meta["clamp_velocity_rule"] = "nonsense"
+    with pytest.raises(R.ReferenceError, match="clamp_velocity_rule"):
+        ref.validate()
+
+
+@pytest.mark.parametrize("key", list(META))
+def test_required_meta_keys(key):
+    ref = make()
+    del ref.meta[key]
+    with pytest.raises(R.ReferenceError, match="missing required keys"):
+        ref.validate()
+
+
+@pytest.mark.parametrize("key,val,match", [
+    ("model_profile", {"legs": "athlete"}, "model_profile"),
+    ("model_digest", "abc", "model_digest"),
+    ("clip_sha256", "G" * 64, "clip_sha256"),
+    ("pad_s", {"pre": -1, "post": 0}, "pad_s"),
+    ("spline", "", "spline"),
+    ("sim_time_of_clip_zero_s", "0.5", "sim_time_of_clip_zero_s"),
+    ("joint_names", ["a"], "joint_names"),
+])
+def test_meta_value_checks(key, val, match):
+    ref = make()
+    ref.meta[key] = val
+    with pytest.raises(R.ReferenceError, match=match):
+        ref.validate()
+
+
+def test_meta_int_keys_rejected_and_nested_nan():
+    ref = make()
+    ref.meta["x"] = {1: "a"}
+    with pytest.raises(R.ReferenceError, match="keys must be str"):
+        ref.validate()
+    ref = make()
+    ref.meta["x"] = [{"y": float("inf")}]
+    with pytest.raises(R.ReferenceError, match="non-finite"):
+        ref.validate()
+
+
+def test_numpy_int_frame_sub_saves(tmp_path):
+    ref = make()
+    ref.events = [{"kind": "racket_contact", "t_sim": np.float64(ref.t0 + 12.0 / 600), "frame_sub": np.int64(12)}]
+    back = R.Reference600.load(ref.save(tmp_path / "r.npz"))
+    assert back.events[0]["frame_sub"] == 12 and type(back.events[0]["frame_sub"]) is int
+
+
+def test_kind_trailing_newline_rejected():
+    ref = make()
+    ref.events = [R.make_event("racket_contact\n", ref.t0 + 1.0 / 600, ref.t0)]
+    with pytest.raises(R.ReferenceError, match="kind"):
+        ref.validate()
+
+
+def test_save_returns_real_path(tmp_path):
+    p = make().save(tmp_path / "x.ref600")
+    assert p.name == "x.ref600.npz" and p.exists()
+    p2 = make().save(tmp_path / "y.npz")
+    assert p2.name == "y.npz" and p2.exists()
+
+
+def test_non_contiguous_rejected():
+    ref = make()
+    ref.q = np.asfortranarray(ref.q)
+    with pytest.raises(R.ReferenceError, match="C-contiguous"):
+        ref.validate()
+
+
+def test_foreign_npz_raises_reference_error(tmp_path):
+    p = tmp_path / "f.npz"
+    np.savez(p, a=np.zeros(3))
+    with pytest.raises(R.ReferenceError):
+        R.Reference600.load(p)
+    np.savez(p, format=np.array(R.FORMAT))        # right tag, nothing else
+    with pytest.raises(R.ReferenceError):
+        R.Reference600.load(p)
+    with pytest.raises(R.ReferenceError):
+        R.Reference600.load(tmp_path / "missing.npz")
+
+
+def test_hemisphere_w_zero():
+    q = np.array([[0.0, -1.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0]])
+    f = R.hemisphere_fix(q)
+    assert (f[0] == [0.0, 1.0, 0.0, 0.0]).all()
+    ref = make()
+    ref.q[:, 3:7] = f[0]
+    ref.q[:, 3:7] = [0.0, 1.0, 0.0, 0.0]
+    ref.validate()
+    ref.q[:, 3:7] = [0.0, -1.0, 0.0, 0.0]
+    with pytest.raises(R.ReferenceError, match="w >= 0"):
+        ref.validate()
+
+
+def test_optional_mask_shapes():
+    ref = make()
+    ref.key_mask = ref.key_mask[:-1].copy()
+    with pytest.raises(R.ReferenceError, match="key_mask"):
+        ref.validate()
+    ref = make()
+    ref.strict_mask = np.zeros(ref.n, bool)
+    ref.validate()
