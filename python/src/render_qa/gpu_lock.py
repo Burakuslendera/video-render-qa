@@ -13,8 +13,13 @@ lock and a slow holder can never delete a lock that someone else owns now. The m
 `<lock>.mutex` (msvcrt on Windows, flock on POSIX): the OS drops it when its holder dies, so a killed
 process can never leave it behind. The mutex file itself is never deleted.
 
-A missing owner file (lock just created) counts as held for STALE_NO_OWNER_S; an owner file that exists but
-cannot be read (e.g. briefly locked by a scanner) always counts as held.
+Other writers of this lock (the studio render script, the Blender runner, a manual `mkdir` lock) only write
+`sahip.txt`, a human-readable note. A directory holding `sahip.txt` and no usable `owner.json` is *held*, at any
+age: it is reported (with its age) but never broken automatically, because without a process record there is
+no way to know that its writer is gone. We write both files ourselves.
+
+A directory with neither file (lock just created) counts as held for STALE_NO_OWNER_S; an owner file that
+exists but cannot be read (e.g. briefly locked by a scanner) always counts as held.
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ from pathlib import Path
 from . import config
 
 OWNER_FILE = "owner.json"
+HOLDER_NOTE_FILE = "sahip.txt"  # plain-text holder note written by every kind of lock holder (name kept for compatibility)
 STALE_NO_OWNER_S = 60.0
 UNREADABLE = object()  # sentinel: owner file exists but could not be read
 
@@ -140,6 +146,9 @@ def lock_is_stale(lock: Path | None = None) -> tuple[bool, str]:
             age = time.time() - lock.stat().st_mtime
         except OSError:
             return False, "free"
+        if (lock / HOLDER_NOTE_FILE).exists():
+            # no age in the text: the waiter logs a line only when this text changes
+            return False, f"held by a writer that left only {HOLDER_NOTE_FILE} (no {OWNER_FILE}); never broken automatically"
         if age > STALE_NO_OWNER_S:
             return True, f"no owner file for {age:.0f} s"
         return False, "no owner file yet"
@@ -240,6 +249,32 @@ def _write_owner(lock: Path, record: dict) -> None:
         except PermissionError:  # a reader has the file open (Windows)
             time.sleep(0.01 * (i + 1))
     os.replace(tmp, lock / OWNER_FILE)
+
+
+def _write_holder_note(lock: Path, record: dict) -> None:
+    """Plain-text holder note, the format every other lock writer uses."""
+    text = "".join(f"{k}: {record.get(k, '')}" + chr(10) for k in ("owner", "pid", "acquired_at", "token"))
+    tmp = lock / f"{HOLDER_NOTE_FILE}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    for i in range(20):
+        try:
+            os.replace(tmp, lock / HOLDER_NOTE_FILE)
+            return
+        except PermissionError:  # a reader has the file open (Windows)
+            time.sleep(0.01 * (i + 1))
+    os.replace(tmp, lock / HOLDER_NOTE_FILE)
+
+
+def _has_holder_note(lock: Path) -> bool:
+    return (Path(lock) / HOLDER_NOTE_FILE).exists()
+
+
+def _timeout_hint(lock: Path) -> str:
+    if _has_holder_note(lock) and not (Path(lock) / OWNER_FILE).exists():
+        return (f"{chr(10)}The lock directory holds only {HOLDER_NOTE_FILE} (written by another tool, no process record), "
+                f"so it is never broken automatically. If its writer is gone, check {HOLDER_NOTE_FILE} inside it, "
+                f"then remove the directory by hand.")
+    return ""
 
 
 def _dir_identity(path: Path):
@@ -357,43 +392,59 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
     with _exit_on_termination_signals():
         try:
             while True:
-                try:
-                    lock.parent.mkdir(parents=True, exist_ok=True)
-                    os.mkdir(lock)
-                    created = True
+                while True:
                     try:
-                        created_id = _dir_identity(lock)
-                    except OSError:
-                        created_id = None
-                    break
-                except FileExistsError:
-                    seen = read_lock_owner(lock)
-                    stale, why = lock_is_stale(lock)
-                    if seen is None:
-                        continue  # released in the meantime: try again at once
-                    if why == "free":
-                        # transient filesystem error while looking at the lock: do not spin, honour max_s
-                        if time.time() - start > max_s:
-                            raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}")
-                        time.sleep(min(wait_s, 0.05))
-                        continue
-                    if stale and isinstance(seen, dict):
+                        lock.parent.mkdir(parents=True, exist_ok=True)
+                        os.mkdir(lock)
+                        created = True
                         try:
-                            if break_stale_lock(lock, seen.get("token")):
-                                print(f"[lock] reclaimed stale GPU lock ({why})", file=sys.stderr, flush=True)
+                            created_id = _dir_identity(lock)
+                        except OSError:
+                            created_id = None
+                        break
+                    except FileExistsError:
+                        seen = read_lock_owner(lock)
+                        stale, why = lock_is_stale(lock)
+                        if seen is None:
+                            continue  # released in the meantime: try again at once
+                        if why == "free":
+                            # transient filesystem error while looking at the lock: do not spin, honour max_s
+                            if time.time() - start > max_s:
+                                raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}")
+                            time.sleep(min(wait_s, 0.05))
                             continue
-                        except (OSError, TimeoutError) as e:
-                            why = f"stale, but could not break it yet: {e}"
-                    if time.time() - start > max_s:
-                        raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}")
-                    if why != last_why:
-                        print(f"[lock] busy ({why}); retrying every {wait_s:g} s", file=sys.stderr, flush=True)
-                        last_why = why
-                    # a lock that was just created gets its owner file within moments: look again soon
-                    time.sleep(min(wait_s, 0.2) if seen == {} else wait_s)
-            record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
-            with _mutex(lock):
-                _write_owner(lock, record)
+                        if stale and isinstance(seen, dict):
+                            try:
+                                if break_stale_lock(lock, seen.get("token")):
+                                    print(f"[lock] reclaimed stale GPU lock ({why})", file=sys.stderr, flush=True)
+                                continue
+                            except (OSError, TimeoutError) as e:
+                                why = f"stale, but could not break it yet: {e}"
+                        if time.time() - start > max_s:
+                            raise SystemExit(f"GPU lock not acquired within {max_s:.0f} s: {lock}" + _timeout_hint(lock))
+                        if why != last_why:
+                            print(f"[lock] busy ({why}); retrying every {wait_s:g} s", file=sys.stderr, flush=True)
+                            last_why = why
+                        # a lock that was just created gets its owner file within moments: look again soon.
+                        # A holder-note-only lock is a settled foreign lock: normal poll interval.
+                        time.sleep(min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s)
+                record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
+                with _mutex(lock):
+                    # the directory may have been taken for abandoned and replaced while we were stalled
+                    try:
+                        mine = (created_id is None or _dir_identity(lock) == created_id) and read_lock_owner(lock) == {}
+                    except OSError:
+                        mine = False
+                    if mine:
+                        _write_owner(lock, record)  # first: a kill before the note leaves a breakable lock
+                        _write_holder_note(lock, record)
+                if not mine:
+                    print("[lock] our fresh lock directory was replaced before we wrote the owner; starting over",
+                          file=sys.stderr, flush=True)
+                    created = False
+                    created_id = None
+                    continue
+                break
             yield GpuLock(lock, token, record, time.time() - start)
         finally:
             if created:
