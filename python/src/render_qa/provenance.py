@@ -1,7 +1,7 @@
 """provenance: write and read ``run.json`` and assert that the running tools match the recorded ones.
 
 ``run.json`` (schema ``run-provenance/1``) records what produced an output: the sha256 of every input and
-output file, lock-file hashes, a normalised command line, tool versions (Python, numpy, MuJoCo, mujoco-warp,
+output file, lock-file hashes, a display command line plus the sha256 of the unsanitised command (``command_sha256``), tool versions (Python, numpy, MuJoCo, mujoco-warp,
 warp-lang, ffmpeg, Node, render_qa, optionally Blender), the git state of the engine repository (and of a
 studio repository when given) with a hash of the source tree including uncommitted content, and the platform.
 Every tool that could not be measured is ``null`` AND has an explicit reason in ``tool_notes``.
@@ -20,7 +20,7 @@ Every tool that could not be measured is ``null`` AND has an explicit reason in 
   re-hashed is NOTM; nothing recorded and nothing given is SKIP.
 * P06 lock files: a changed lock file is WARN; a recorded one that is missing now is NOTM.
 
-``digest`` is the sha256 of the deterministic part of a record: inputs, normalised command, tools, lock
+``digest`` is the sha256 of the deterministic part of a record: inputs, ``command_sha256``, tools, lock
 hashes, repository commits, dirty flags and source-tree hashes, platform identity (OS and machine). Outputs,
 timestamps and notes are not part of it. Two records of the same inputs, command, tools and source tree have
 equal digests, and uncommitted changes change it, so it is safe as a cache key (``cacheable`` is false when a
@@ -99,51 +99,114 @@ def _base(s: str) -> str:
     return parts[-1] if parts else s
 
 
-_PATHISH = re.compile(r"[\\/]|^[A-Za-z]:|^~|^file:", re.I)
+_ABS_VALUE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+_PATH_START = re.compile(r"^(?:\.\.?[\\/]|~|file:|[A-Za-z]:)", re.I)
 _NAME_KEY = re.compile(r"^[^\\/:]+$")
 
 
-def _path_value(v: str) -> str:
-    """A path-like value (separator, drive prefix, drive-relative form, ~, file: URI) is reduced to its file
-    name, whether it is absolute or relative (so '../../x/clip.npz' keeps only 'clip.npz')."""
+def _norm(p: str) -> str:
+    p = p.replace("\\", "/").rstrip("/")
+    return p.casefold() if sys.platform == "win32" else p
+
+
+def _is_real_path(v: str) -> bool:
+    """Only real path-like tokens are touched: absolute, `./` `../` `~` `file:` or drive prefixed, containing a
+    backslash, or existing on disk. A value such as 30000/1001, 3/4, scale=iw/2:ih/2 or 2026/11/29 is not one."""
+    if not v:
+        return False
+    return bool(_ABS_VALUE.match(v) or _PATH_START.match(v) or "\\" in v or os.path.exists(v))
+
+
+def _display_value(v: str) -> str:
+    """Display form of one value: a real path is reduced to its file name; a home directory becomes `~`;
+    an absolute or climbing path without a file extension (a directory, whose name may be a user name)
+    becomes `<dir>`. Used for the readable `command` only, never for the cache key."""
+    if not _is_real_path(v):
+        return v
+    absolute = bool(_ABS_VALUE.match(v)) or v.lower().startswith("file:")
     v = re.sub(r"^file:/*", "", v, flags=re.I)
     v = re.sub(r"^[A-Za-z]:(?![\\/])", "", v)  # drive-relative: the drive letter goes too
-    return _base(v) if _PATHISH.search(v) else v
+    home = _norm(str(Path.home()))
+    if re.fullmatch(r"~[^\\/]*", v) or _norm(v) == home or _norm("/" + v) == home:
+        return "~"
+    base = _base(v)
+    if (absolute or v.startswith("..")) and ("." not in base or base in (".", "..")):
+        return "<dir>"
+    return base
 
 
-def _scrub(arg: str) -> str:
-    # attached short option: -iPATH, -oPATH
+def _map_token(arg: str, fn) -> str:
+    """Apply ``fn`` to the value part of a token: glued short option (-iPATH), --opt=VALUE, NAME=VALUE or the token."""
     m = re.match(r"^(-[A-Za-z])(.+)$", arg)
-    if m and _PATHISH.search(m.group(2)) and not arg.startswith("--"):
-        return m.group(1) + _path_value(m.group(2))
+    if m and not arg.startswith("--") and _is_real_path(m.group(2)):
+        return m.group(1) + fn(m.group(2))
     k, sep, v = arg.partition("=")
-    if sep and _NAME_KEY.match(k):  # --opt=PATH or NAME=PATH
-        return f"{k}={_path_value(v)}"
-    return _path_value(arg)
+    if sep and _NAME_KEY.match(k):
+        return f"{k}={fn(v)}"
+    return fn(arg)
 
 
-def sanitize_command(argv: Sequence[str]) -> list[str]:
-    """Tool name (base name of argv[0]) plus the arguments with absolute paths reduced to file names.
-    The run.json path itself (``-o/--out``) is dropped: it is not an input of the run."""
-    if not argv:
-        return []
-    head = _base(str(argv[0]))
+def _tool_name(argv0: str) -> str:
+    head = _base(str(argv0))
     for suf in (".py", ".exe"):
         if head.lower().endswith(suf):
             head = head[: -len(suf)]
-    out = [head]
+    return head
+
+
+def _argv_tokens(argv: Sequence[str]) -> list[str]:
+    """Raw arguments after argv[0], without the run.json path (``-o/--out``: not an input of the run)."""
+    out: list[str] = []
     skip = False
     for a in (str(x) for x in argv[1:]):
         if skip:
             skip = False
-            continue
-        if a in ("-o", "--out"):
+        elif a in ("-o", "--out"):
             skip = True
+        elif a.startswith("--out=") or (a.startswith("-o") and not a.startswith("--") and len(a) > 2):
             continue
-        if a.startswith("--out=") or (a.startswith("-o") and not a.startswith("--") and len(a) > 2):
-            continue
-        out.append(_scrub(a))
+        else:
+            out.append(a)
     return out
+
+
+def sanitize_command(argv: Sequence[str]) -> list[str]:
+    """Readable command for display: tool name plus the arguments with real paths reduced (see
+    ``_display_value``). It is NOT the cache key: see ``command_key``."""
+    if not argv:
+        return []
+    return [_tool_name(argv[0])] + [_map_token(a, _display_value) for a in _argv_tokens(argv)]
+
+
+def _abs_string(v: str) -> str | None:
+    """The value as a forward-slash absolute path string, or None when it is not an absolute path."""
+    if v.lower().startswith("file:"):
+        v = re.sub(r"^file:(//)?", "", v, flags=re.I)
+        if re.match(r"^/[A-Za-z]:", v):
+            v = v[1:]
+    if _ABS_VALUE.match(v):
+        return v.replace("\\", "/")
+    return None
+
+
+def _key_value(v: str, root: Path | None) -> str:
+    s = _abs_string(v)
+    if s is None:
+        return v
+    if root is not None:
+        r = str(root).replace("\\", "/").rstrip("/")
+        if _norm(s).startswith(_norm(r) + "/"):
+            return s[len(r) + 1:]
+    return "abs:" + s
+
+
+def command_key(argv: Sequence[str], root: Path | None = None) -> str:
+    """sha256 of the UNsanitised argv with absolute paths made relative to ``root`` (the repository or work root).
+    Nothing readable is stored: only this hash. Different fps, ratios or config paths give different keys."""
+    if not argv:
+        return hashlib.sha256(b"[]").hexdigest()
+    toks = [_tool_name(argv[0])] + [_map_token(a, lambda v: _key_value(v, root)) for a in _argv_tokens(argv)]
+    return hashlib.sha256(json.dumps(toks, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def parse_files(specs: Sequence[str | Path]) -> dict[str, Path]:
@@ -316,15 +379,27 @@ def git_root(repo: str | Path | None = None) -> Path | None:
     return Path(out.decode("utf-8", "replace").strip())
 
 
+def _rel_posix(root: Path, p: str | Path) -> str | None:
+    try:
+        rel = Path(p).resolve().relative_to(root.resolve())
+    except (ValueError, OSError):
+        return None
+    return PurePosixPath(*rel.parts).as_posix() if rel.parts else None
+
+
+def _is_tracked(root: Path, p: str | Path) -> bool:
+    rel = _rel_posix(root, p)
+    return rel is not None and _git(["ls-files", "--error-unmatch", "--", f":(literal){rel}"], root) is not None
+
+
 def _excludes(root: Path, exclude: Sequence[str | Path]) -> list[str]:
-    specs = [f":(exclude){d}" for d in STATE_DIRS]
-    base = root.resolve()
+    """Literal exclude pathspecs (no glob magic: a file called ``gen[a-z].txt`` hides only itself) for untracked
+    paths only: a tracked file is never excluded, so a real source change cannot be hidden."""
+    specs = [f":(exclude,literal){d}" for d in STATE_DIRS]
     for e in exclude:
-        try:
-            rel = Path(e).resolve().relative_to(base)
-        except (ValueError, OSError):
-            continue
-        specs.append(f":(exclude){PurePosixPath(*rel.parts).as_posix()}")
+        rel = _rel_posix(root, e)
+        if rel is not None and not _is_tracked(root, e):
+            specs.append(f":(exclude,literal){rel}")
     return specs
 
 
@@ -398,7 +473,12 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
             exclude: Sequence[str | Path] = (), no_command: bool = False) -> dict:
     """Build a record for the running environment. ``command`` defaults to ``sys.argv`` (sanitised).
     Raises ToolProbeError when an explicitly requested tool cannot be measured."""
-    exclude = [*exclude, *(outputs or {}).values()]  # declared outputs are hashed under "outputs", not in the tree
+    argv = sys.argv if command is None else command
+    root = git_root(repo)
+    for name, op in (outputs or {}).items():
+        if root is not None and _is_tracked(root, op):
+            raise ProvenanceError(f"output {name!r} is a tracked file: excluding it would hide a source change")
+    exclude = [*exclude, *(outputs or {}).values()]  # declared untracked outputs are hashed under "outputs"
     run = measure_running(blender=blender, ffmpeg=ffmpeg, python=python, repo=repo, studio_repo=studio_repo,
                           locks=locks, exclude=exclude)
     if run["tool_errors"]:
@@ -406,7 +486,8 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
     rec = {
         "schema": SCHEMA,
         "created": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "command": [] if no_command else sanitize_command(sys.argv if command is None else command),
+        "command": [] if no_command else sanitize_command(argv),
+        "command_sha256": command_key(argv, root or Path.cwd()),
         "inputs": hash_files(inputs or {}),
         "outputs": hash_files(outputs or {}),
         "locks": run["locks"],
@@ -431,7 +512,7 @@ def digest(rec: Mapping[str, Any]) -> str:
     repos = {k: {"commit": r.get("commit"), "dirty": r.get("dirty"), "tree_hash": r.get("tree_hash")}
              for k, r in (rec.get("repos") or {}).items()}
     plat = rec.get("platform") or {}
-    part = {"inputs": rec.get("inputs", {}), "command": rec.get("command", []), "tools": rec.get("tools", {}),
+    part = {"inputs": rec.get("inputs", {}), "command_sha256": rec.get("command_sha256"), "tools": rec.get("tools", {}),
             "cacheable": rec.get("cacheable"),
             "locks": rec.get("locks", {}), "repos": repos,
             "platform": {"system": plat.get("system"), "machine": plat.get("machine")}}
@@ -455,6 +536,8 @@ def validate_record(rec: Any) -> dict:
         for name, h in (rec.get(sect) or {}).items():
             if not isinstance(h, str) or not h:
                 raise ProvenanceError(f"{sect}[{name!r}] must be a hash string")
+    if not isinstance(rec.get("command_sha256"), str):
+        raise ProvenanceError("'command_sha256' is missing")
     if rec.get("cacheable") is not is_cacheable(rec["repos"]):
         raise ProvenanceError("cacheable does not match the recorded repositories (edited by hand?)")
     if not isinstance(rec.get("digest"), str) or rec["digest"] != digest(rec):
@@ -625,7 +708,10 @@ def check(rec: Mapping[str, Any], *, running: Mapping[str, Any] | None = None,
           outputs: Mapping[str, str | Path] | None = None) -> dict:
     """Compare a record with the running environment; returns a ``gate-result/1`` document.
 
-    ``running`` has the shape of ``measure_running`` (default: measured now, no Blender). Recorded inputs and
+    ``running`` has the shape of ``measure_running`` (default: measured now, no Blender, and WITHOUT any
+    path exclusion: library callers that use the default must pass ``running=measure_running(exclude=[...])``
+    themselves, listing the run.json they read, their own result file and every declared output; the CLI does
+    this). Recorded inputs and
     outputs that are not given are reported as NOTM, never skipped silently."""
     rec = validate_record(rec)
     if running is None:

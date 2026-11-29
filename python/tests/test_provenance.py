@@ -236,7 +236,7 @@ def test_command_has_no_absolute_paths(tmp_path):
     assert "tools" not in json.dumps(rec["command"]) and "data" not in json.dumps(rec["command"])
     assert rec["command"][0] == "prov"
     assert rec["command"][1:] == ["record", "-i", "clip.npz", "--blender=blender.exe", "--artifact",
-                                  "NAME=o.mp4", "--note", "x", "--x=y.bin"]
+                                  "NAME=o.mp4", "--note", "<dir>", "--x=y.bin"]
     out = tmp_path / "run.json"
     provenance.write(out, rec)
     assert "secretdir" not in out.read_text(encoding="ascii")
@@ -432,7 +432,7 @@ def test_cli_record_check_and_exit_codes(tmp_path, capsys):
     rec = json.loads(run.read_text(encoding="utf-8"))
     assert rec["inputs"] == {"clip.npz": gates.sha256_file(f)}
     # main records the argv it was given (not sys.argv), without absolute paths or the run.json path
-    assert rec["command"] == ["provenance", "record", "-i", "clip.npz", "--repo", tmp_path.name]
+    assert rec["command"] == ["provenance", "record", "-i", "clip.npz", "--repo", "<dir>"]
     assert str(tmp_path.parent) not in run.read_text(encoding="utf-8")
     # a recorded MuJoCo that differs from the running one exits 1
     rec["tools"]["mujoco"] = "0.0.1-recorded"
@@ -578,3 +578,81 @@ def test_kill_tree_is_imported_by_its_public_name():
     from render_qa import blender_run
     assert provenance.kill_tree is blender_run.kill_tree
     assert not hasattr(provenance, "_kill_tree")
+
+
+# ---------------------------------------------------------------- lossless key, literal excludes, home dir
+
+def test_command_key_separates_values_that_display_the_same(tmp_path):
+    def key(*a):
+        return provenance.collect({}, command=["t", *a], repo=tmp_path)["digest"]
+
+    assert key("--fps=30000/1001") != key("--fps=24000/1001")
+    assert key("--ratio=3/4") != key("--ratio=4/3")
+    assert key("--vf=scale=iw/2:ih/2") != key("--vf=scale=iw/4:ih/4")
+    assert key("--config", "presets/fast/cfg.toml") != key("--config", "presets/slow/cfg.toml")
+    assert key("--config", "presets/fast/cfg.toml") == key("--config", "presets/fast/cfg.toml")
+
+
+def test_display_keeps_values_that_are_not_paths(tmp_path):
+    argv = ["t", "--fps=30000/1001", "--ratio=3/4", "--vf=scale=iw/2:ih/2", "--date=2026/11/29",
+            "--url=https://example.org/api/v1", "--inputs=a/x.npz,b/y.npz", "--config", "presets/fast/cfg.toml"]
+    assert provenance.sanitize_command(argv) == argv
+    rec = provenance.collect({}, command=argv, repo=tmp_path)
+    assert rec["command"] == argv and len(rec["command_sha256"]) == 64
+
+
+@needs_git
+def test_command_key_is_relative_to_the_repo_root(tmp_path):
+    keys = []
+    for name in ("a", "b"):
+        repo = tmp_path / name
+        repo.mkdir()
+        _repo(repo)
+        argv = ["t", "-i", str(repo / "data" / "clip.npz"), "--out-dir=" + str(repo / "out")]
+        rec = provenance.collect({}, command=argv, repo=repo)
+        keys.append(rec["command_sha256"])
+        assert str(repo) not in json.dumps(rec)  # nothing readable holds the absolute path
+    assert keys[0] == keys[1]  # same layout in two places: same key
+    other = provenance.collect({}, command=["t", "-i", str(tmp_path / "a" / "data" / "other.npz")], repo=tmp_path / "a")
+    assert other["command_sha256"] != keys[0]
+
+
+@needs_git
+def test_literal_exclude_does_not_hide_a_tracked_file(tmp_path):
+    _repo(tmp_path)
+    (tmp_path / "genx.txt").write_text("1" + chr(10), encoding="utf-8")
+    _git(tmp_path, "add", "genx.txt")
+    _git(tmp_path, "commit", "-q", "-m", "g", "--no-gpg-sign")
+    odd = tmp_path / "gen[a-z].txt"  # a real file name that is also a glob
+    odd.write_text("out" + chr(10), encoding="utf-8")
+    base = provenance.collect({}, outputs={"o": odd}, command=["t"], repo=tmp_path)
+    assert base["repos"]["engine"]["dirty"] is False
+    (tmp_path / "genx.txt").write_text("2" + chr(10), encoding="utf-8")  # a real source change
+    changed = provenance.collect({}, outputs={"o": odd}, command=["t"], repo=tmp_path)
+    assert changed["repos"]["engine"]["dirty"] is True and changed["digest"] != base["digest"]
+
+
+@needs_git
+def test_tracked_file_as_artifact_is_refused(tmp_path, capsys):
+    _repo(tmp_path)
+    with pytest.raises(provenance.ProvenanceError, match="tracked"):
+        provenance.collect({}, outputs={"f.py": tmp_path / "f.py"}, command=["t"], repo=tmp_path)
+    run = tmp_path / "run.json"
+    code = provenance.main(["record", "-o", str(run), "--artifact", str(tmp_path / "f.py"), "--repo", str(tmp_path)])
+    assert code == gates.EXIT_USAGE and not run.exists()
+    # check never excludes a tracked path either: a modified tracked file stays visible
+    (tmp_path / "f.py").write_text("changed" + chr(10), encoding="utf-8")
+    assert provenance.git_state(tmp_path, exclude=[tmp_path / "f.py"])["dirty"] is True
+
+
+def test_home_directory_arguments_do_not_leak_the_user_name(tmp_path, monkeypatch):
+    home = tmp_path / "fakehome"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    argv = ["t", "HOME=" + str(home), "USERPROFILE=" + str(home), "--repo=" + str(home), "-i" + str(home),
+            "HOME=/srv/job/someone", "--cache=/srv/job/cachedir", "-i", str(home / "clip.npz")]
+    out = provenance.sanitize_command(argv)
+    assert out == ["t", "HOME=~", "USERPROFILE=~", "--repo=~", "-i~", "HOME=<dir>", "--cache=<dir>", "-i", "clip.npz"]
+    text = json.dumps(out)
+    assert "fakehome" not in text and "someone" not in text and "cachedir" not in text
