@@ -1,0 +1,19 @@
+[package]
+name = "mjbx-core"
+description = "Pure numeric core of mjbx: quaternions, time contract, physanim-clip rev 2 types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: parse f64 exactly (needed for 1e-12 golden comparison and bit-exact JSON round trips)
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
