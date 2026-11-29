@@ -9,6 +9,8 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
 - **feasibility metrics** from free-floating inverse dynamics: torque ratio, stance vertical force, air
   force/moment residual, centre of pressure outside the support polygon, flagged-but-floating feet,
   self-penetration ([docs/FEASIBILITY.md](docs/FEASIBILITY.md));
+- **flight metrics** for jumps: airborne phases, angular momentum about the CoM, air moment residual, CoM
+  ballistic fit, take-off / landing timing ([docs/FLIGHT_METRICS.md](docs/FLIGHT_METRICS.md));
 - the **Reference600 contract**: 600 Hz reference samples, stance flags and sub-frame events shared by the
   tracker adapter, the flight solver and the transfer sampler ([docs/REFERENCE600.md](docs/REFERENCE600.md));
 - the **CoM acceleration kink metric** (`physanim.kinks`): ballistic-residual peak of the CoM in flight, the one
