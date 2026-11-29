@@ -11,6 +11,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
+| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
@@ -21,6 +22,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
+Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md).
 
 ## Envelope
 

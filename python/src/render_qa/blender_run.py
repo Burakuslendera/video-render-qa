@@ -124,6 +124,9 @@ def _kill_tree(p: subprocess.Popen, job=None) -> None:
     psutil.wait_procs(procs, timeout=10)
 
 
+kill_tree = _kill_tree  # public name for other modules (provenance probes)
+
+
 def _die_with_parent() -> None:        # pragma: no cover  (runs in the child between fork and exec)
     """Linux: Blender gets SIGKILL when blender-run dies (even by SIGKILL), so it is never orphaned."""
     try:
