@@ -192,6 +192,10 @@ def test_required_meta_keys(key):
     ("model_digest", "abc", "model_digest"),
     ("model_digest", {"format": "x", "rev": 1, "hash": "abc"}, "model_digest"),
     ("model_digest", {"format": "x", "rev": 1}, "model_digest"),
+    ("model_digest", {"format": "other-format", "rev": 1, "hash": "a" * 64}, "needs"),
+    ("model_digest", {"format": R.DIGEST_FORMAT, "rev": 99, "hash": "a" * 64}, "needs"),
+    ("time_grid_max_dev_s", -1e-9, ">= 0"),
+    ("t_clip0_s", 0.5, "t_clip0_s"),
     ("clip_sha256", "G" * 64, "clip_sha256"),
     ("pad_s", {"pre": -1, "post": 0}, "pad_s"),
     ("spline", "", "spline"),
@@ -287,3 +291,18 @@ def test_model_digest_meta_accepted():
     ref.validate()
     ref.meta["model_digest"] = None
     ref.validate()
+
+
+def test_clamp_mask_on_root_dofs_rejected():
+    ref = make()
+    ref.clamped[3, 2] = True
+    ref.qvel[3, 2] = 0.0
+    ref.qacc[3, 2] = 0.0
+    with pytest.raises(R.ReferenceError, match="root dofs"):
+        ref.validate()
+
+
+def test_digest_constants_match_model_module():
+    pytest.importorskip("mujoco")
+    from physanim import model as M
+    assert (R.DIGEST_FORMAT, R.DIGEST_REV) == (M.DIGEST_FORMAT, M.DIGEST_REV)

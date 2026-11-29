@@ -22,10 +22,18 @@ disagree, `Reference600.validate()` is the tie-breaker and the text is a bug.
 - **Tracker record axis (sim axis).** The tracker records its simulation from sample 0 of its reference, so a
   tracked record's own `t_sim` is `k / 600`, zero at the start of the pre-roll. Events in a tracker record
   (`dusme`, `itme`, ...) use that axis and the same field name `t_sim`. **Do not mix them.**
-- `meta["sim_time_of_clip_zero_s"]` (required) converts: `t_sim_record = t_contract + sim_time_of_clip_zero_s`.
-  For the tracker adapter it is the pre-roll length (0.5 s with the usual hold), i.e. the value the tracker
-  record stores as `t_clip0_s`. This is the only name for the offset; `t_clip0_s` is **not** used in a
-  `Reference600` meta (in tracker records it means this same offset, never a clip-axis time).
+- `meta["sim_time_of_clip_zero_s"]` (required) is the offset between the two axes at the **start** of the
+  record: for the tracker adapter the pre-roll length (0.5 s with the usual hold), the value a tracker record
+  stores as `t_clip0_s`. `t_clip0_s` is **not** used in a `Reference600` meta (validate rejects it).
+- **General mapping (a tracker record's reference clock can hold).** The tracker may stop its reference clock
+  (gate waits, rate changes; `metrics.clock_hold_s`: 49 of the 54 records in the 032 tracking folder hold, up to
+  0.58 s). Then record time and contract time are not a constant offset apart. The exact mapping is the record's
+  per-step array `ref_clock_<label>` (clip time of the reference at each record step, float32, so about 1e-4 s
+  resolution at 10 s): the record step `s` plays contract time `ref_clock_<label>[s]`. To find a
+  `Reference600` event `t_sim` in a record, search `ref_clock_<label>` for it; do not add an offset.
+- The simple formula `t_sim_record = t_contract + sim_time_of_clip_zero_s` holds **only for a record without
+  reference-clock hold** (up to the first hold). Consumers that cannot check `clock_hold_s == 0` must use
+  `ref_clock_<label>`.
 
 ## Arrays
 
@@ -44,7 +52,7 @@ least one hinge), `nv = nq - 1`.
 | `strict_mask` | (n,) bool, optional | | sample lies inside a strict span, where the producer guarantees the source clip exactly |
 
 Naming: `contact_flags` is the name clip format rev 2 uses for the same concept; clip rev 1 stores the two
-feet as `foot_contact_right` / `foot_contact_left`, which map to the columns of the same names here.
+feet as `foot_contact_right` / `foot_contact_left`, which map to the columns `foot_right` / `foot_left` here.
 
 Layout of `q` / `qvel` follows the model the producer used (joint order = MuJoCo order, root first). The hinge
 names are `meta["joint_names"]`. Ball and slide joints are not covered (same limit as the clip format,
@@ -71,7 +79,14 @@ Producers may clip hinge values into the model's joint range. `qvel` and `qacc` 
 | `zero_clamped` | `clamped[k, d]` is True where hinge dof `d` is held at its limit in sample `k`; there `qvel[k, d] == 0` **and** `qacc[k, d] == 0` exactly (checked by `validate`). The stored `q` is constant in the sample's neighbourhood only where the clip holds; at the first / last held sample the tangent is a kink, by design: the held value is the truth, the unclipped spline slope is not. The tracker uses the same rule when it builds its centroidal angular momentum (`ensure_L` zeroes the velocity of clamped samples) |
 | `source` | no clamping information: `qvel` / `qacc` are the source's, unmodified. The only legal value for a producer that cannot report clamping; consumers must not assume consistency with `q` at limits |
 
-Root dofs (0..5) are never clamped. An unclamped producer writes `zero_clamped` with an all-False mask.
+Root dofs (0..5) are never clamped (validate rejects a mask on them). An unclamped producer writes
+`zero_clamped` with an all-False mask.
+
+**Overshoot between samples (consumers, R6).** Zeroing the held velocity reduces but does not remove overshoot
+of a Hermite curve that uses `qvel` as the tangent. Measured beyond the joint limit: at 600 Hz samples
+serve 9.2e-4 rad (165 points), `ref_P2_A` 2.0e-3 rad (363 points); at the 30 fps `key_mask` nodes up to
+2.7e-2 rad (serve), because the source spline itself leaves the range. A sampler must therefore clamp
+numerically to the joint range **after** interpolation, and expect a small acceleration step at clamp edges.
 
 ## Quaternion convention and hemisphere rule
 
@@ -135,13 +150,13 @@ Required keys (validate checks presence and shape):
 | `source` | str, producer name (`track.Reference` for the adapter) |
 | `joint_names` | list of str, the `nq - 7` hinge names in MuJoCo order |
 | `model_profile` | `{legs: str, ranges: str}`; the player build profile the arrays belong to. A consumer whose model profile differs must fail (R7) |
-| `model_digest` | `{format, rev, hash[, json]}` or `null`. `format` / `rev` are `physanim.model.DIGEST_FORMAT` / `DIGEST_REV` (`physanim-model-digest`, 1), `hash` is `digest_hash(model)` (64-hex sha256; same-build identity only, see `model.py`), optional `json` is `digest_to_json(model_digest(model))` (about 26 kB) for a tolerance compare (`compare_digests`) across builds. The producer builds the digest from the very model it generated the arrays with. `null` only when the producer cannot compute it (an engine without `model_digest`); a consumer treats `null` as "model not verified", never as a match |
+| `model_digest` | `{format, rev, hash[, json]}` or `null`; `format` / `rev` must equal the contract's `DIGEST_FORMAT` / `DIGEST_REV` (validate rejects others). `format` / `rev` are `physanim.model.DIGEST_FORMAT` / `DIGEST_REV` (`physanim-model-digest`, 1), `hash` is `digest_hash(model)` (64-hex sha256; same-build identity only, see `model.py`), optional `json` is `digest_to_json(model_digest(model))` (about 26 kB) for a tolerance compare (`compare_digests`) across builds. The producer builds the digest from the very model it generated the arrays with. `null` only when the producer cannot compute it (an engine without `model_digest`); a consumer treats `null` as "model not verified", never as a match |
 | `clip_sha256` | 64-hex sha256 of the source clip file, or `null` when the source has no file |
 | `spline` | str, interpolation that produced the 600 Hz samples (`natural_cubic` for the tracker) |
 | `pad_s` | `{pre: s, post: s}`, hold padding added before / after the clip's keys |
 | `sim_time_of_clip_zero_s` | float, offset between the tracker record axis and the contract axis (above) |
 | `clamp_velocity_rule` | `zero_clamped` or `source` (above) |
-| `time_grid_max_dev_s` | float, largest deviation of the producer's own sample times from the grid (0.0 if none) |
+| `time_grid_max_dev_s` | float >= 0, largest deviation of the producer's own sample times from the grid (0.0 if none) |
 
 Recommended: `clip` (name), `contacts` (list of `{label, t_clip_s, kind}` for racket contacts),
 `clamped_counts` (per joint, clamped sample count), `qacc_root_angular`, `quat_global_sign_flipped`.

@@ -20,6 +20,8 @@ DT = 1.0 / RATE_HZ
 FORMAT = "physanim-reference600"
 REVISION = 1
 CLAMP_RULES = ("zero_clamped", "source")
+DIGEST_FORMAT = "physanim-model-digest"      # must equal physanim.model.DIGEST_FORMAT / DIGEST_REV (tested)
+DIGEST_REV = 1
 EVENT_KEYS = ("kind", "t_sim", "frame_sub")
 KIND_RE = re.compile(r"[a-z][a-z0-9_]*(:[a-z0-9_]+)?")      # used with fullmatch
 SUB_TOL = 1e-6          # tolerance (in samples) when mapping t_sim to frame_sub
@@ -159,6 +161,8 @@ class Reference600:
             bad("contact_names must be a tuple, unique, one per contact_flags column")
         if not all(isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9_]*", s) for s in self.contact_names):
             bad("contact_names must match [a-z][a-z0-9_]*")
+        if self.clamped is not None and isinstance(self.clamped, np.ndarray) and self.clamped.ndim == 2                 and self.clamped.shape[1] >= 6 and self.clamped[:, :6].any():
+            bad("clamped must not mark the root dofs 0..5")
         for name, shape in (("clamped", self.qvel.shape), ("key_mask", (n,)), ("strict_mask", (n,))):
             a = getattr(self, name)
             if a is not None and (not isinstance(a, np.ndarray) or a.dtype != np.bool_ or a.shape != shape
@@ -216,6 +220,8 @@ class Reference600:
             elif not (x is None or isinstance(x, (str, int, bool))):
                 bad(f"{path}: {type(x).__name__} is not JSON-able")
         walk(m)
+        if "t_clip0_s" in m:
+            bad("meta must not contain t_clip0_s (use sim_time_of_clip_zero_s; see the time-axis section)")
         missing = [k for k in REQUIRED_META if k not in m]
         if missing:
             bad(f"meta is missing required keys {missing}")
@@ -243,6 +249,8 @@ class Reference600:
                     and isinstance(md["hash"], str) and re.fullmatch(r"[0-9a-f]{64}", md["hash"])
                     and (("json" not in md) or isinstance(md["json"], str))):
                 bad("meta.model_digest must be null or {format: str, rev: int, hash: 64-hex[, json: str]}")
+            if md["format"] != DIGEST_FORMAT or md["rev"] != DIGEST_REV:
+                bad(f"meta.model_digest is {md['format']}/{md['rev']}, this contract needs {DIGEST_FORMAT}/{DIGEST_REV}")
         if not isinstance(m["spline"], str) or not m["spline"]:
             bad("meta.spline must be a non-empty str")
         pad = m["pad_s"]
@@ -252,6 +260,8 @@ class Reference600:
         for k in ("sim_time_of_clip_zero_s", "time_grid_max_dev_s"):
             if isinstance(m[k], bool) or not isinstance(m[k], (int, float)):
                 bad(f"meta.{k} must be a number")
+        if m["time_grid_max_dev_s"] < 0:
+            bad("meta.time_grid_max_dev_s must be >= 0")
 
     # ------------------------------------------------------------------ storage
     def save(self, path) -> Path:
