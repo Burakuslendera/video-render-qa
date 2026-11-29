@@ -200,13 +200,28 @@ def _key_value(v: str, root: Path | None) -> str:
     return "abs:" + s
 
 
-def command_key(argv: Sequence[str], root: Path | None = None) -> str:
+def command_key(argv: Sequence[str], root: Path | None = None, *, verbatim: bool = False) -> str:
     """sha256 of the UNsanitised argv with absolute paths made relative to ``root`` (the repository or work root).
-    Nothing readable is stored: only this hash. Different fps, ratios or config paths give different keys."""
+    Nothing readable is stored: only this hash. Different fps, ratios or config paths give different keys.
+
+    ``verbatim=True`` is for an external command that is only run (pipeline stages): nothing is dropped
+    (``-o`` / ``--out`` values are part of the key, ``s -o a.mp4`` and ``s -o b.mp4`` differ) and argv[0] keeps
+    its directory. The default form drops the run.json path, which only makes sense for provenance's own argv."""
     if not argv:
         return hashlib.sha256(b"[]").hexdigest()
-    toks = [_tool_name(argv[0])] + [_map_token(a, lambda v: _key_value(v, root)) for a in _argv_tokens(argv)]
+    if verbatim:
+        toks = [_key_value(str(argv[0]), root)] + [_map_token(str(a), lambda v: _key_value(v, root)) for a in argv[1:]]
+    else:
+        toks = [_tool_name(argv[0])] + [_map_token(a, lambda v: _key_value(v, root)) for a in _argv_tokens(argv)]
     return hashlib.sha256(json.dumps(toks, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def env_fingerprint(env: Mapping[str, str | None]) -> str:
+    """sha256 of an environment slice: ``{NAME: value or None}``. ``None`` (unset) differs from ``""`` (empty).
+    Only this hash is stored, never a value."""
+    items = {str(k): (None if v is None else str(v)) for k, v in env.items()}
+    return hashlib.sha256(json.dumps(items, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def parse_files(specs: Sequence[str | Path]) -> dict[str, Path]:
@@ -394,11 +409,19 @@ def _is_tracked(root: Path, p: str | Path) -> bool:
 
 def _excludes(root: Path, exclude: Sequence[str | Path]) -> list[str]:
     """Literal exclude pathspecs (no glob magic: a file called ``gen[a-z].txt`` hides only itself) for untracked
-    paths only: a tracked file is never excluded, so a real source change cannot be hidden."""
+    paths only: a tracked file is never excluded, so a real source change cannot be hidden. One git call
+    decides which of the paths hold tracked files."""
     specs = [f":(exclude,literal){d}" for d in STATE_DIRS]
-    for e in exclude:
-        rel = _rel_posix(root, e)
-        if rel is not None and not _is_tracked(root, e):
+    rels = [r for r in (_rel_posix(root, e) for e in exclude) if r is not None]
+    tracked: set[str] = set()
+    if rels:
+        out = _git(["ls-files", "-z", "--", *[f":(literal){r}" for r in rels]], root)
+        names = [n for n in (out or b"").decode("utf-8", "surrogateescape").split("\0") if n]
+        for r in rels:
+            if any(n == r or n.startswith(r + "/") for n in names):
+                tracked.add(r)
+    for rel in rels:
+        if rel not in tracked:
             specs.append(f":(exclude,literal){rel}")
     return specs
 
@@ -415,11 +438,11 @@ def git_state(repo: str | Path | None = None, exclude: Sequence[str | Path] = ()
     root = git_root(repo)
     if root is None:
         return none
-    commit = _git(["rev-parse", "HEAD"], root)
-    tree = _git(["rev-parse", "HEAD^{tree}"], root)
-    if not commit or not tree:
+    ids = _git(["rev-parse", "HEAD", "HEAD^{tree}"], root)
+    parts = ids.decode().split() if ids else []
+    if len(parts) != 2:
         return none
-    commit_s, tree_s = commit.decode().strip(), tree.decode().strip()
+    commit_s, tree_s = parts
     spec = ["--", ".", *_excludes(root, exclude)]
     diff = _git(["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", *spec], root)
     names = _git(["ls-files", "--others", "--exclude-standard", "-z", *spec], root)
@@ -470,24 +493,38 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
             locks: Mapping[str, str | Path] | None = None, command: Sequence[str] | None = None,
             blender: str | Path | None = None, ffmpeg: str | None = None, python: str | Path | None = None,
             repo: str | Path | None = None, studio_repo: str | Path | None = None,
-            exclude: Sequence[str | Path] = (), no_command: bool = False) -> dict:
+            exclude: Sequence[str | Path] = (), no_command: bool = False,
+            verbatim_command: bool = False, env: Mapping[str, str | None] | None = None,
+            implicit: Mapping[str, str] | None = None, running: Mapping[str, Any] | None = None) -> dict:
     """Build a record for the running environment. ``command`` defaults to ``sys.argv`` (sanitised).
-    Raises ToolProbeError when an explicitly requested tool cannot be measured."""
+    Raises ToolProbeError when an explicitly requested tool cannot be measured.
+
+    Extra keys for callers that run an external command (pipeline-run); all are optional and, when absent, the
+    record and its digest are exactly what they were before:
+
+    * ``verbatim_command``: key the command without dropping ``-o`` / ``--out`` (see ``command_key``).
+    * ``env``: an allow-listed environment slice (``{NAME: value or None}``); stored as ``env_sha256`` and part
+      of the digest.
+    * ``implicit``: ``{name: hash string}`` of things the command reads without declaring them (an interpreter,
+      an undeclared file whose content was hashed); stored as ``implicit`` and part of the digest.
+    * ``running``: an environment already measured with ``measure_running`` (the tools are then not probed
+      again); the caller owns the exclusions it used."""
     argv = sys.argv if command is None else command
     root = git_root(repo)
     for name, op in (outputs or {}).items():
         if root is not None and _is_tracked(root, op):
             raise ProvenanceError(f"output {name!r} is a tracked file: excluding it would hide a source change")
     exclude = [*exclude, *(outputs or {}).values()]  # declared untracked outputs are hashed under "outputs"
-    run = measure_running(blender=blender, ffmpeg=ffmpeg, python=python, repo=repo, studio_repo=studio_repo,
-                          locks=locks, exclude=exclude)
+    run = running if running is not None else measure_running(
+        blender=blender, ffmpeg=ffmpeg, python=python, repo=repo, studio_repo=studio_repo, locks=locks,
+        exclude=exclude)
     if run["tool_errors"]:
         raise ToolProbeError("; ".join(sorted(set(run["tool_errors"].values()))))
     rec = {
         "schema": SCHEMA,
         "created": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "command": [] if no_command else sanitize_command(argv),
-        "command_sha256": command_key(argv, root or Path.cwd()),
+        "command_sha256": command_key(argv, root or Path.cwd(), verbatim=verbatim_command),
         "inputs": hash_files(inputs or {}),
         "outputs": hash_files(outputs or {}),
         "locks": run["locks"],
@@ -496,6 +533,10 @@ def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[
         "repos": run["repos"],
         "platform": platform_info(),
     }
+    if env is not None:
+        rec["env_sha256"] = env_fingerprint(env)
+    if implicit:
+        rec["implicit"] = dict(sorted((str(k), str(v)) for k, v in implicit.items()))
     rec["cacheable"] = is_cacheable(rec["repos"])
     rec["digest"] = digest(rec)
     return rec
@@ -516,6 +557,10 @@ def digest(rec: Mapping[str, Any]) -> str:
             "cacheable": rec.get("cacheable"),
             "locks": rec.get("locks", {}), "repos": repos,
             "platform": {"system": plat.get("system"), "machine": plat.get("machine")}}
+    if rec.get("env_sha256") is not None:  # only when present: records written before it keep their digest
+        part["env_sha256"] = rec["env_sha256"]
+    if rec.get("implicit"):
+        part["implicit"] = rec["implicit"]
     text = json.dumps(part, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
@@ -538,6 +583,12 @@ def validate_record(rec: Any) -> dict:
                 raise ProvenanceError(f"{sect}[{name!r}] must be a hash string")
     if not isinstance(rec.get("command_sha256"), str):
         raise ProvenanceError("'command_sha256' is missing")
+    if rec.get("env_sha256") is not None and not isinstance(rec["env_sha256"], str):
+        raise ProvenanceError("'env_sha256' must be a hash string")
+    imp = rec.get("implicit")
+    if imp is not None and (not isinstance(imp, Mapping) or
+                            any(not isinstance(k, str) or not isinstance(v, str) or not v for k, v in imp.items())):
+        raise ProvenanceError("'implicit' must map names to hash strings")
     if rec.get("cacheable") is not is_cacheable(rec["repos"]):
         raise ProvenanceError("cacheable does not match the recorded repositories (edited by hand?)")
     if not isinstance(rec.get("digest"), str) or rec["digest"] != digest(rec):

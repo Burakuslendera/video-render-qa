@@ -35,11 +35,14 @@ def tree_records(root: psutil.Process) -> list[dict]:
 
 
 def run_tracked(cmd: list[str], cwd, stdout, lock=None, use_job: bool = True, poll_s: float = 0.25,
-                stderr=subprocess.STDOUT) -> int:
+                stderr=subprocess.STDOUT, env=None, timeout_s: float | None = None) -> int:
     """Run `cmd` to completion inside a job (Windows) and keep `lock`'s tree record current.
-    `stderr` defaults to merging into `stdout`; pass None to inherit it.
+    `stderr` defaults to merging into `stdout`; pass None to inherit it. `env` replaces the child environment
+    (default: inherit). `timeout_s`: end the command after that many seconds and raise
+    `subprocess.TimeoutExpired` (the whole tree is ended).
     Returns the exit code. Whatever is left of the tree when the command returns is ended with the job."""
-    p, job, _mode = popen_in_job(cmd, use_job=use_job, cwd=cwd, stdout=stdout, stderr=stderr)
+    p, job, _mode = popen_in_job(cmd, use_job=use_job, cwd=cwd, stdout=stdout, stderr=stderr, env=env)
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     try:
         try:
             root = psutil.Process(p.pid)
@@ -56,9 +59,16 @@ def run_tracked(cmd: list[str], cwd, stdout, lock=None, use_job: bool = True, po
             try:
                 return p.wait(poll_s)
             except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise
                 continue
     finally:
         if p.poll() is None:
+            try:
+                for child in psutil.Process(p.pid).children(recursive=True):
+                    child.kill()  # no job (POSIX, or --no-job): do not leave the grandchildren behind
+            except psutil.Error:
+                pass
             p.kill()
             p.wait()
         if job is not None:

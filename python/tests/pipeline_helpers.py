@@ -1,0 +1,165 @@
+"""Shared helpers for the pipeline-run tests: a throw-away git project with a dummy stage program.
+
+The dummy program (``stage.py``) is the only thing the stages run. It reads its inputs, appends a line to the
+file named by ``STAGE_COUNT`` (so a test can count how often a stage really ran), optionally waits while the
+``HOLD`` file exists, optionally exits with a given code, writes a gate document, and writes its output.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from render_qa.pipeline import cli
+
+PY = sys.executable
+
+STAGE_PY = r'''
+import argparse, json, os, sys, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--out")
+ap.add_argument("--in", dest="ins", action="append", default=[])
+ap.add_argument("--cfg", action="append", default=[])
+ap.add_argument("--text", default="")
+ap.add_argument("-o", dest="opt", default="")
+ap.add_argument("--exit", type=int, default=0)
+ap.add_argument("--gate")
+ap.add_argument("--gate-status", default="PASS")
+ap.add_argument("--half", action="store_true", help="write half of the output, then wait for HOLD to go away")
+ap.add_argument("--no-output", action="store_true")
+ap.add_argument("--sleep", type=float, default=0.0)
+a = ap.parse_args()
+
+count = os.environ.get("STAGE_COUNT")
+if count:
+    with open(count, "a", encoding="utf-8") as f:
+        f.write(f"{time.time()}\n")
+
+def hold():
+    h = os.environ.get("HOLD")
+    while h and os.path.exists(h):
+        time.sleep(0.05)
+
+time.sleep(a.sleep)
+body = "".join(open(p, encoding="utf-8").read() for p in a.ins + a.cfg) + a.text + a.opt + os.environ.get("VARIANT", "")
+if a.out and not a.no_output:
+    with open(a.out, "w", encoding="utf-8") as f:
+        if a.half:
+            f.write(body[: len(body) // 2] or "x")
+            f.flush()
+            hold()
+            f.write(body[len(body) // 2:])
+        else:
+            f.write(body)
+if not a.half:
+    hold()
+if a.gate:
+    g = {"schema": "gate-result/1", "tool": "dummy", "tool_version": "1", "inputs": {},
+         "gates": [{"id": "X01", "name": "dummy gate", "status": a.gate_status, "value": 1.5,
+                    "threshold": "<= 1", "lesson": "R1", "detail": {}}]}
+    with open(a.gate, "w", encoding="utf-8") as f:
+        json.dump(g, f)
+sys.exit(a.exit)
+'''
+
+
+def q(s) -> str:
+    """A TOML basic string (JSON string syntax is a subset of it)."""
+    return json.dumps(str(s))
+
+
+def val(v) -> str:
+    """TOML value for a list of strings or a table of strings."""
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{q(k)} = {q(x)}" for k, x in v.items()) + " }"
+    return json.dumps(list(v))
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=tester", "-c", "commit.gpgsign=false",
+                    *args], cwd=root, check=True, capture_output=True)
+
+
+class Proj:
+    """A git repository ``proj`` (scripts and data committed) plus ``side`` outside it for counters and locks."""
+
+    def __init__(self, tmp: Path):
+        self.root = tmp / "proj"
+        self.side = tmp / "side"
+        self.root.mkdir()
+        self.side.mkdir()
+        (self.root / "stage.py").write_text(STAGE_PY, encoding="utf-8")
+        (self.root / "data").mkdir()
+        (self.root / "data" / "a.txt").write_text("alpha", encoding="utf-8")
+        (self.root / "note.txt").write_text("note", encoding="utf-8")
+        (self.root / ".gitignore").write_text("ignored/\npipeline.toml\n", encoding="utf-8")
+        git(self.root, "init", "-q")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.manifest_path = self.root / "pipeline.toml"
+        self.hold = self.side / "hold"
+
+    # -- manifest building
+    def stage(self, name: str, args: list[str] | None = None, *, inputs=None, outputs=None, env=None,
+              extra: str = "", count: bool = True, hold: bool = False, prog: list[str] | None = None) -> str:
+        cmd = prog if prog is not None else [PY, "stage.py", *(args or [])]
+        env = dict(env or {})
+        if count:
+            env["STAGE_COUNT"] = str(self.side / f"{name}.count")
+        if hold:
+            env["HOLD"] = str(self.hold)
+        lines = ["[[stage]]", f"name = {q(name)}", f"command = {json.dumps(cmd)}"]
+        if inputs is not None:
+            lines.append(f"inputs = {val(inputs)}")
+        if outputs is not None:
+            lines.append(f"outputs = {val(outputs)}")
+        if env:
+            lines.append("env = {" + ", ".join(f"{k} = {q(v)}" for k, v in env.items()) + "}")
+        if extra:
+            lines.append(extra)
+        return "\n".join(lines) + "\n"
+
+    def chain(self, n: int = 3, *, hold_at: int | None = None, gate_at: int | None = None, fail_at: int | None = None,
+              first_in: str = "data/a.txt", pipeline_extra: str = "", stage_extra: dict | None = None) -> str:
+        """n stages: s1 reads data/a.txt, every later one reads the previous output (out/sK.txt)."""
+        parts = ['[pipeline]\nname = "dummy"\nrepo = "."\n' + pipeline_extra + "\n"]
+        for k in range(1, n + 1):
+            src = first_in if k == 1 else f"out/s{k - 1}.txt"
+            out = f"out/s{k}.txt"
+            args = ["--in", "{in:i}", "--out", "{out:o}", "--text", f"[s{k}]"]
+            outputs = {"o": out}
+            extra = (stage_extra or {}).get(k, "")
+            if gate_at == k:
+                args += ["--gate", "{out:g}", "--gate-status", "PASS"]
+                outputs["g"] = f"out/s{k}.gate.json"
+                extra += '\ngate = "g"'
+            if fail_at == k:
+                args += ["--exit", "1"]
+            parts.append(self.stage(f"s{k}", args, inputs={"i": src}, outputs=outputs, hold=(hold_at == k), extra=extra))
+        return "\n".join(parts)
+
+    def write(self, text: str) -> Path:
+        self.manifest_path.write_text(text, encoding="utf-8")
+        return self.manifest_path
+
+    # -- running
+    def run(self, capsys, *args: str) -> tuple[int, str, str]:
+        capsys.readouterr()
+        code = cli.main([str(self.manifest_path), *args])
+        cap = capsys.readouterr()
+        return code, cap.out, cap.err
+
+    def table(self) -> dict:
+        return json.loads((self.root / ".pipeline" / "table.json").read_text(encoding="utf-8"))
+
+    def statuses(self) -> dict[str, str]:
+        return {r["stage"]: r["status"] for r in self.table()["stages"]}
+
+    def runs(self, name: str) -> int:
+        f = self.side / f"{name}.count"
+        return len(f.read_text().splitlines()) if f.exists() else 0
+
+    def out(self, name: str) -> Path:
+        return self.root / "out" / name
