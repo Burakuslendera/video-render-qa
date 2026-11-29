@@ -1,0 +1,9 @@
+# Standalone crate (its own workspace) used by asan-test.ps1 -SelfCheck to prove that the ASan runner
+# reports real memory errors. It deliberately contains unsafe code; nothing depends on it.
+[workspace]
+
+[package]
+name = "asan_selfcheck"
+version = "0.0.0"
+edition = "2024"
+publish = false
