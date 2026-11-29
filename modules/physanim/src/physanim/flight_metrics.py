@@ -12,7 +12,7 @@ foot is flagged as carrying load?* In free fall
 Input is the same data a ``Reference600`` holds (``q``, ``qvel`` on a fixed grid) or a tracker record's
 ``qpos`` / ``qvel`` rows, plus a boolean per-sample "airborne" mask (no foot flagged). Only MuJoCo's own
 kinematics (``mj_kinematics``, ``mj_comPos``) and ``mj_angmomMat`` (angular momentum about the subtree CoM)
-are used; there is no scipy. Nothing here simulates: it measures the motion it is given.
+are used (plus ``mj_inverse`` for the optional ``qacc`` variant); there is no scipy. Nothing here simulates: it measures the motion it is given.
 
 Definitions (all in the world frame, SI units):
 
@@ -106,7 +106,9 @@ class FlightMetrics:
     takeoff_timing_err_s: float | None = None       # largest |timing_err_s| over phases that have one
     limit_exceed_samples: int = 0
     limit_margin_min_rad: float | None = None
-    inverse_moment_resid_nm: float | None = None    # same residual from mj_inverse + qacc, when qacc is given
+    inverse_moment_resid_nm: float | None = None    # instantaneous moment about the CoM from mj_inverse + qacc (same interior as the fd residual)
+    phases_unmeasured: int = 0                      # phases whose interior is too short for the derivatives
+    timing_unmeasured: int = 0                      # closed phases without a ballistic flight time (landing above what the CoM can reach)
 
     def to_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -271,6 +273,7 @@ def flight_metrics(model, q, qvel, air, *, t0: float = 0.0, rate_hz: float = RAT
         lo_i, hi_i = edge, len(ks) - 1 - edge            # interior sample indices (inclusive)
         if hi_i - lo_i + 1 < 3:
             ph.note = "interior shorter than 3 samples: derivatives not measured"
+            res.phases_unmeasured += 1
             res.phases.append(ph)
             continue
         ph.measured = True
@@ -302,6 +305,8 @@ def flight_metrics(model, q, qvel, air, *, t0: float = 0.0, rate_hz: float = RAT
                     ph.note = "no positive ballistic flight time to the landing height"
             else:
                 ph.note = "the fitted take-off velocity never reaches the landing height"
+        if ph.duration_flags_s is not None and ph.timing_err_s is None:
+            res.timing_unmeasured += 1
         res.phases.append(ph)
         meas.append(ph)
 
@@ -313,7 +318,7 @@ def flight_metrics(model, q, qvel, air, *, t0: float = 0.0, rate_hz: float = RAT
         te = [abs(p.timing_err_s) for p in meas if p.timing_err_s is not None]
         res.takeoff_timing_err_s = max(te) if te else None
         if qa is not None:
-            res.inverse_moment_resid_nm = _inverse_moment(model, d, root, q, v, qa, meas, mass)
+            res.inverse_moment_resid_nm = _inverse_moment(model, d, root, q, v, qa, meas, mass, edge)
     return res
 
 
@@ -325,8 +330,12 @@ def _com_at(m, d, root_body, q, v, mat):
     return d.subtree_com[root_body].copy()
 
 
-def _inverse_moment(m, d, root, q, v, qa, phases, mass) -> float:
+def _inverse_moment(m, d, root, q, v, qa, phases, mass, edge) -> float:
     """Largest moment about the CoM that ``mj_inverse`` needs on the airborne interior (needs ``qacc``), N m.
+
+    This is the instantaneous value from the supplied ``qacc`` (not a central difference of ``L``), over the
+    interior samples ``k0 + edge .. k1 - edge`` like the fd residual. The two differ when ``qacc`` is not the grid
+    derivative of ``qvel`` (the tracker reference: 871 vs 901 N m on keys46 r1).
 
     Contacts and joint limits are switched off for the call, as :mod:`physanim.feasibility` does. The moment is
     the root-dof torque (body frame) rotated to the world frame and moved from the root origin to the CoM.
@@ -336,7 +345,7 @@ def _inverse_moment(m, d, root, q, v, qa, phases, mass) -> float:
     try:
         best = 0.0
         for p in phases:
-            for k in range(p.k0 + 1, p.k1):
+            for k in range(p.k0 + edge, p.k1 - edge + 1):
                 d.qpos[:] = q[k]
                 d.qvel[:] = v[k]
                 d.qacc[:] = qa[k]
@@ -376,8 +385,14 @@ def check_limits(fm: FlightMetrics, limits: dict | None = None) -> list[dict]:
     vals = {"air_moment_resid_bwm": fm.air_moment_resid_bwm, "com_accel_dev_mps2": fm.com_accel_dev_mps2,
             "com_fit_resid_m": fm.com_fit_resid_m, "takeoff_timing_err_s": fm.takeoff_timing_err_s}
     if fm.phases:
+        # a phase that could not be measured (short interior, or no ballistic flight time to its landing sample) is
+        # never dropped from the aggregate: every phase row becomes "not measured" unless a limit already failed
+        blind = fm.phases_unmeasured > 0
         for name, val in vals.items():
-            rows.append({"name": name, "value": val, "limit": lim[name], "ok": None if val is None else bool(val <= lim[name])})
+            ok = None if val is None else bool(val <= lim[name])
+            if ok is not False and (blind or (name == "takeoff_timing_err_s" and fm.timing_unmeasured > 0)):
+                ok = None
+            rows.append({"name": name, "value": val, "limit": lim[name], "ok": ok})
     if fm.limit_margin_min_rad is not None:
         rows.append({"name": "limit_exceed_samples", "value": fm.limit_exceed_samples, "limit": lim["limit_exceed_samples"],
                      "ok": bool(fm.limit_exceed_samples <= lim["limit_exceed_samples"])})

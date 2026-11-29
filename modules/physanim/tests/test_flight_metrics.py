@@ -271,3 +271,59 @@ def test_reference600_rejects_bad_contract_and_type(m):
         FM.flight_metrics_from_reference(m, bad)
     with pytest.raises(FM.FlightError):
         FM.flight_metrics_from_reference(m, "nope")
+
+
+def _two_flights(m, bad_second=None):
+    """Two separate free-fall flights back to back (each its own phase); ``bad_second`` edits the second one."""
+    Q1, V1, a1 = simulate(m)
+    Q2, V2, a2 = simulate(m, **(bad_second or {}))
+    return np.vstack([Q1, Q2]), np.vstack([V1, V2]), np.concatenate([a1, a2])
+
+
+def test_unmeasurable_flight_is_not_hidden_by_a_clean_one(m):
+    Q, V, air = _two_flights(m)
+    ok = FM.flight_metrics(m, Q, V, air)
+    assert len(ok.phases) == 2 and ok.timing_unmeasured == 0 and all(r["ok"] for r in FM.check_limits(ok))
+    n1 = PRE + AIR + POST
+    Q2 = Q.copy()
+    Q2[n1 + PRE + AIR, 2] += 1.0                      # landing sample of flight 2 far above anything the CoM reaches
+    fm = FM.flight_metrics(m, Q2, V, air)
+    assert fm.timing_unmeasured == 1 and fm.phases[1].timing_err_s is None
+    rows = {r["name"]: r for r in FM.check_limits(fm)}
+    assert rows["takeoff_timing_err_s"]["ok"] is None            # never a pass
+
+
+def test_short_interior_phase_is_counted(m):
+    Q, V, air = simulate(m)
+    air[:] = False
+    air[20:26] = True                                             # 6 samples: a phase, but edge=3 leaves < 3 interior
+    fm = FM.flight_metrics(m, Q, V, air, edge=3)
+    assert fm.phases_unmeasured == 1
+    assert all(r["ok"] is None for r in FM.check_limits(fm) if r["name"] != "limit_exceed_samples")
+
+
+def test_second_flight_failure_is_aggregated(m):
+    Q, V, air = _two_flights(m, bad_second=dict(torque=np.array([0.0, 100.0, 0.0])))
+    fm = FM.flight_metrics(m, Q, V, air)
+    assert fm.phases[0].air_moment_resid_nm < 1e-3 and fm.phases[1].air_moment_resid_nm > 90
+    assert fm.air_moment_resid_nm == pytest.approx(fm.phases[1].air_moment_resid_nm)
+    assert {r["name"]: r for r in FM.check_limits(fm)}["air_moment_resid_bwm"]["ok"] is False
+
+
+def test_edge_masks_a_push_at_the_start(m):
+    Q, V, air = simulate(m, torque=np.array([0.0, 150.0, 0.0]), k_from=PRE, k_to=PRE + 3)
+    assert FM.flight_metrics(m, Q, V, air, edge=1).air_moment_resid_nm > 100
+    assert FM.flight_metrics(m, Q, V, air, edge=6).air_moment_resid_nm < 1.0       # masked: documented limit of edge
+    assert max(FM.flight_metrics(m, Q, V, air, edge=6).phases[0].dL_end_xyz, key=abs) != 0.0   # edge-independent
+
+
+def test_inverse_moment_with_force_and_torque_matches_fd(m):
+    """Force on the pelvis (off the whole-body CoM) plus a torque: the lever arm and the frame of the inverse variant."""
+    Q, V, air = simulate(m, torque=np.array([30.0, 60.0, -20.0]), force=np.array([150.0, -200.0, 100.0]),
+                         k_from=PRE + 5, k_to=PRE + 60)
+    A = np.gradient(V, 1.0 / RATE, axis=0)
+    fm = FM.flight_metrics(m, Q, V, air, qacc=A)
+    assert fm.air_moment_resid_nm > 30
+    assert fm.inverse_moment_resid_nm == pytest.approx(fm.air_moment_resid_nm, rel=0.05)
+    fm6 = FM.flight_metrics(m, Q, V, air, qacc=A, edge=6)
+    assert fm6.inverse_moment_resid_nm == pytest.approx(fm6.air_moment_resid_nm, rel=0.05)
