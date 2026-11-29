@@ -8,7 +8,9 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
 - a **round-trip verifier** that recomputes the clip with MuJoCo forward kinematics;
 - **feasibility metrics** from free-floating inverse dynamics: torque ratio, stance vertical force, air
   force/moment residual, centre of pressure outside the support polygon, flagged-but-floating feet,
-  self-penetration ([docs/FEASIBILITY.md](docs/FEASIBILITY.md)).
+  self-penetration ([docs/FEASIBILITY.md](docs/FEASIBILITY.md));
+- the **Reference600 contract**: 600 Hz reference samples, stance flags and sub-frame events shared by the
+  tracker adapter, the flight solver and the transfer sampler ([docs/REFERENCE600.md](docs/REFERENCE600.md)).
 
 The module is self-contained: it does not import anything from the rest of this repository and can be
 copied out on its own. It is scene-agnostic: it works with MJCF models whose joints are one free root joint
@@ -87,7 +89,7 @@ modules/physanim/
                   geometry.py, verify.py, feasibility.py, cli.py
   blender/        build_rig.py, apply_clip.py, export_clip.py
   tests/          synthetic toy biped (toy_model.py) and synthetic clips only
-  docs/           CLIP_FORMAT.md, FEASIBILITY.md, REFERENCES.md
+  docs/           CLIP_FORMAT.md, FEASIBILITY.md, REFERENCE600.md, REFERENCES.md
 ```
 
 ## Tests
