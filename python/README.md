@@ -11,6 +11,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
+| `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |

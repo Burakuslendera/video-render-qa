@@ -1,21 +1,35 @@
 """provenance: write and read ``run.json`` and assert that the running tools match the recorded ones.
 
-``run.json`` (schema ``run-provenance/1``) records what produced an output: the sha256 of every input, the
-command line, tool versions (Python, numpy, MuJoCo, ffmpeg, optionally Blender), the git commit with a dirty
-flag, and the platform. ``check`` compares a record with the running environment and returns a
-``gate-result/1`` document built with ``render_qa.gates``:
+``run.json`` (schema ``run-provenance/1``) records what produced an output: the sha256 of every input and
+output file, lock-file hashes, a normalised command line, tool versions (Python, numpy, MuJoCo, mujoco-warp,
+warp-lang, ffmpeg, Node, render_qa, optionally Blender), the git state of the engine repository (and of a
+studio repository when given) with a hash of the source tree including uncommitted content, and the platform.
+Every tool that could not be measured is ``null`` AND has an explicit reason in ``tool_notes``.
 
-* P01 MuJoCo version: recorded != running is FAIL (exit 1). A record without a MuJoCo version while MuJoCo
-  is installed is NOTM (cannot be verified, never a pass); neither side has MuJoCo: SKIP.
-* P02 other tool versions (Python, numpy, ffmpeg, Blender): a difference is WARN.
-* P03 git: a dirty tree (recorded or running) or a different commit is WARN; no repository is NOTM.
-* P04 input hashes: a changed or missing input is FAIL (only when inputs are given to ``check``).
+``check`` compares a record with the running environment and returns a ``gate-result/1`` document built with
+``render_qa.gates``:
 
-``digest`` is the sha256 of the deterministic part of a record (inputs, tools, git commit, platform), so two
-records of the same inputs in the same environment have equal digests. Timestamps and the command line are
-stored but excluded from it.
+* P01 MuJoCo version: recorded != running is FAIL (exit 1). Any side that cannot be measured is NOTM (never a
+  pass); neither side has MuJoCo: SKIP with a note. Use ``--python PATH`` to read the versions from the
+  interpreter that runs the physics.
+* P02 other tool versions: a difference is WARN; a recorded tool that cannot be measured now (including a
+  requested ``--blender`` that fails) is NOTM.
+* P03 git (engine, and studio when recorded): dirty tree, another commit or other source-tree content is WARN;
+  a repository on one side only is NOTM; no repository on either side is SKIP.
+* P04 input hashes, P05 output hashes: a changed or unreadable file is FAIL; a recorded file that was not
+  re-hashed is NOTM; nothing recorded and nothing given is SKIP.
+* P06 lock files: a changed lock file is WARN; a recorded one that is missing now is NOTM.
 
-Cross-platform: pathlib only, LF line endings, ASCII-only JSON.
+``digest`` is the sha256 of the deterministic part of a record: inputs, normalised command, tools, lock
+hashes, repository commits, dirty flags and source-tree hashes, platform identity (OS and machine). Outputs,
+timestamps and notes are not part of it. Two records of the same inputs, command, tools and source tree have
+equal digests, and uncommitted changes change it, so it is safe as a cache key (``cacheable`` is false when a
+repository is missing).
+
+Exit codes of the CLI follow ``render_qa.gates``: 0 PASS/WARN, 1 FAIL/NOTM, 2 usage or bad record, 3 I/O or a
+requested tool that cannot be measured, 4 internal error.
+
+Cross-platform: pathlib only, LF line endings, ASCII-only JSON, no absolute paths in the record.
 """
 from __future__ import annotations
 
@@ -25,100 +39,101 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
-from pathlib import Path
+from importlib import metadata as _md
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from . import __version__, gates
+from .blender_run import _kill_tree
+from .winjob import popen_in_job
 
 SCHEMA = "run-provenance/1"
 TOOL = "provenance"
-GIT_TIMEOUT = 30
+GIT_TIMEOUT = 60
 VERSION_TIMEOUT = 20
+TOOL_KEYS = ("python", "numpy", "mujoco", "mujoco_warp", "warp_lang", "ffmpeg", "blender", "node", "render_qa")
+PY_KEYS = ("python", "numpy", "mujoco", "mujoco_warp", "warp_lang")
+_DIST = {"numpy": "numpy", "mujoco": "mujoco", "mujoco_warp": "mujoco-warp", "warp_lang": "warp-lang"}
+LOCK_CANDIDATES = ("uv.lock", "requirements.lock", "python/uv.lock", "modules/physanim/uv.lock")
+STATE_DIRS = (".pipeline",)  # never counted as uncommitted source
+_ABS_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~)")
+
+_PY_SCRIPT = "\n".join([
+    "import json, platform",
+    "from importlib import metadata as m",
+    "def v(n):",
+    "    try:",
+    "        return m.version(n)",
+    "    except m.PackageNotFoundError:",
+    "        return None",
+    "print(json.dumps({'python': platform.python_version(), 'numpy': v('numpy'), 'mujoco': v('mujoco'),"
+    " 'mujoco_warp': v('mujoco-warp'), 'warp_lang': v('warp-lang')}))",
+])
 
 
 class ProvenanceError(ValueError):
-    """The record is missing or does not follow run-provenance/1."""
+    """Bad usage or a record that does not follow run-provenance/1 (exit 2)."""
 
 
-# ---------------------------------------------------------------- collecting
-
-def _run_first_line(cmd: Sequence[str], cwd: str | Path | None = None, timeout: int = VERSION_TIMEOUT) -> str | None:
-    try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout, cwd=None if cwd is None else str(cwd))
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    lines = r.stdout.strip().splitlines()
-    return lines[0].strip() if lines else None
+class ToolProbeError(OSError):
+    """A tool that was explicitly requested could not be measured (exit 3)."""
 
 
-def mujoco_version() -> str | None:
-    try:
-        import mujoco  # type: ignore
-    except Exception:
-        return None
-    return str(getattr(mujoco, "__version__", None) or "unknown")
+# ---------------------------------------------------------------- names and command line
+
+def normalize_name(name: str) -> str:
+    """Input/output name: forward slashes, lower case, relative. Absolute names and '..' are rejected."""
+    n = str(name).replace("\\", "/").strip()
+    while n.startswith("./"):
+        n = n[2:]
+    if not n or _ABS_RE.match(n) or ".." in n.split("/"):
+        raise ProvenanceError(f"bad input name {name!r}: must be a relative name without '..'")
+    return n.lower()
 
 
-def numpy_version() -> str | None:
-    try:
-        import numpy
-    except Exception:
-        return None
-    return str(numpy.__version__)
+def _base(s: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", s) if p]
+    return parts[-1] if parts else s
 
 
-def ffmpeg_version(exe: str = "ffmpeg") -> str | None:
-    return _run_first_line([exe, "-version"])
+def _scrub(arg: str) -> str:
+    if _ABS_RE.match(arg):
+        return _base(arg)
+    k, sep, v = arg.partition("=")
+    if sep and _ABS_RE.match(v):
+        return f"{k}={_base(v)}"
+    return arg
 
 
-def blender_version(exe: str | Path | None) -> str | None:
-    """First line of ``blender --version`` (starts Blender for an instant: no scene, no GPU work)."""
-    if not exe:
-        return None
-    return _run_first_line([str(exe), "--version"])
+def sanitize_command(argv: Sequence[str]) -> list[str]:
+    """Tool name (base name of argv[0]) plus the arguments with absolute paths reduced to file names.
+    The run.json path itself (``-o/--out``) is dropped: it is not an input of the run."""
+    if not argv:
+        return []
+    head = _base(str(argv[0]))
+    for suf in (".py", ".exe"):
+        if head.lower().endswith(suf):
+            head = head[: -len(suf)]
+    out = [head]
+    skip = False
+    for a in (str(x) for x in argv[1:]):
+        if skip:
+            skip = False
+            continue
+        if a in ("-o", "--out"):
+            skip = True
+            continue
+        if a.startswith("--out="):
+            continue
+        out.append(_scrub(a))
+    return out
 
 
-def tool_versions(blender: str | Path | None = None, ffmpeg: str = "ffmpeg") -> dict[str, str | None]:
-    return {
-        "python": platform.python_version(),
-        "numpy": numpy_version(),
-        "mujoco": mujoco_version(),
-        "ffmpeg": ffmpeg_version(ffmpeg),
-        "blender": blender_version(blender),
-    }
-
-
-def git_state(repo: str | Path | None = None) -> dict[str, Any]:
-    """Commit and dirty flag of the repository containing ``repo`` (default: current directory).
-
-    ``dirty`` counts modified and staged tracked files; untracked files are ignored on purpose, so writing
-    ``run.json`` into the tree does not make it dirty. ``commit`` is None outside a repository.
-    """
-    cwd = Path(repo) if repo else Path.cwd()
-    commit = _run_first_line(["git", "rev-parse", "HEAD"], cwd=cwd, timeout=GIT_TIMEOUT)
-    if commit is None:
-        return {"commit": None, "dirty": None}
-    try:
-        r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT, cwd=str(cwd))
-    except (OSError, subprocess.SubprocessError):
-        return {"commit": commit, "dirty": None}
-    if r.returncode != 0:
-        return {"commit": commit, "dirty": None}
-    return {"commit": commit, "dirty": bool(r.stdout.strip())}
-
-
-def platform_info() -> dict[str, str]:
-    return {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
-
-
-def parse_inputs(specs: Sequence[str | Path]) -> dict[str, Path]:
-    """``NAME=PATH`` or ``PATH`` (the name is then the file name). Duplicate names are an error."""
+def parse_files(specs: Sequence[str | Path]) -> dict[str, Path]:
+    """``NAME=PATH`` or ``PATH`` (the name is then the file name). Names are normalised; duplicates are an error."""
     out: dict[str, Path] = {}
     for s in specs:
         s = str(s)
@@ -127,36 +142,277 @@ def parse_inputs(specs: Sequence[str | Path]) -> dict[str, Path]:
             path = Path(p)
         else:
             path, name = Path(s), Path(s).name
-        if name in out:
-            raise ProvenanceError(f"duplicate input name {name!r}; use NAME=PATH to disambiguate")
-        out[name] = path
+        key = normalize_name(name)
+        if key in out:
+            raise ProvenanceError(f"duplicate name {key!r}; use NAME=PATH to disambiguate")
+        out[key] = path
     return out
 
 
-def hash_inputs(inputs: Mapping[str, str | Path]) -> dict[str, str]:
-    return {name: gates.sha256_file(p) for name, p in sorted(inputs.items())}
+parse_inputs = parse_files
 
 
-def collect(inputs: Mapping[str, str | Path] | None = None, *, command: Sequence[str] | None = None,
-            blender: str | Path | None = None, ffmpeg: str = "ffmpeg", repo: str | Path | None = None) -> dict:
-    """Build a record for the running environment. ``command`` defaults to ``sys.argv``."""
+def hash_files(files: Mapping[str, str | Path]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name, p in files.items():
+        key = normalize_name(name)
+        if key in out:
+            raise ProvenanceError(f"duplicate name {key!r} after normalisation")
+        out[key] = gates.sha256_file(p)
+    return dict(sorted(out.items()))
+
+
+hash_inputs = hash_files
+
+
+# ---------------------------------------------------------------- probing tools
+
+def _probe(cmd: Sequence[str], timeout: float = VERSION_TIMEOUT, cwd: str | Path | None = None) -> str:
+    """Run a short query command; a timeout ends the whole process tree. Raises ToolProbeError."""
+    try:
+        p, job, _mode = popen_in_job([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                     cwd=None if cwd is None else str(cwd))
+    except OSError as e:
+        raise ToolProbeError(f"{_base(str(cmd[0]))}: cannot start ({type(e).__name__})") from e
+    try:
+        out, _err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(p, job)
+        try:
+            p.communicate(timeout=10)
+        except Exception:
+            pass
+        raise ToolProbeError(f"{_base(str(cmd[0]))}: timed out after {timeout:g} s") from None
+    finally:
+        if job is not None:
+            job.close()
+    if p.returncode != 0:
+        raise ToolProbeError(f"{_base(str(cmd[0]))}: exit code {p.returncode}")
+    return out
+
+
+def dist_version(dist: str) -> str | None:
+    try:
+        return _md.version(dist)
+    except _md.PackageNotFoundError:
+        return None
+
+
+def probe_python(exe: str | Path) -> dict[str, str | None]:
+    """Versions of python / numpy / mujoco / mujoco-warp / warp-lang as installed for another interpreter
+    (package metadata only: nothing is imported, no GPU is touched)."""
+    out = _probe([str(exe), "-I", "-c", _PY_SCRIPT])
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError) as e:
+        raise ToolProbeError("python: could not parse the version query output") from e
+    return {k: (data.get(k) if isinstance(data.get(k), str) else None) for k in PY_KEYS}
+
+
+def ffmpeg_version(exe: str = "ffmpeg") -> str | None:
+    out = _probe([exe, "-version"])
+    m = re.search(r"^ffmpeg version (\S+)", out, re.M)
+    if m:
+        return m.group(1)
+    raise ToolProbeError("ffmpeg: could not parse the version")
+
+
+def node_version(exe: str = "node") -> str | None:
+    out = _probe([exe, "--version"]).strip().splitlines()
+    if out and out[0].strip():
+        return out[0].strip()
+    raise ToolProbeError("node: empty version output")
+
+
+def blender_version(exe: str | Path) -> str:
+    out = _probe([str(exe), "--version"])
+    m = re.search(r"^Blender\s+(\S+)", out, re.M)
+    if not m:
+        raise ToolProbeError("blender: could not parse the version")
+    return m.group(1)
+
+
+def tool_versions(blender: str | Path | None = None, ffmpeg: str | None = None,
+                  python: str | Path | None = None) -> tuple[dict, dict, dict]:
+    """Return ``(tools, notes, errors)``. ``tools`` maps every key of TOOL_KEYS to a version or None. ``notes``
+    gives a reason for every None. ``errors`` lists tools that were explicitly requested (``blender``,
+    ``ffmpeg``, ``python`` = the five interpreter keys) but could not be measured."""
+    tools: dict[str, str | None] = dict.fromkeys(TOOL_KEYS)
+    notes: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    tools["render_qa"] = __version__
+    if python:
+        try:
+            tools.update(probe_python(python))
+        except ToolProbeError as e:
+            for k in PY_KEYS:
+                errors[k] = str(e)
+        where = "the --python interpreter"
+    else:
+        tools["python"] = platform.python_version()
+        for k, dist in _DIST.items():
+            tools[k] = dist_version(dist)
+        where = "this interpreter (pass --python PATH to read another one)"
+    for k in PY_KEYS:
+        if tools[k] is None and k not in errors:
+            notes[k] = f"not installed in {where}"
+    try:
+        tools["ffmpeg"] = ffmpeg_version(ffmpeg or "ffmpeg")
+    except ToolProbeError as e:
+        if ffmpeg:
+            errors["ffmpeg"] = str(e)
+        else:
+            notes["ffmpeg"] = f"not measured: {e}"
+    try:
+        tools["node"] = node_version()
+    except ToolProbeError as e:
+        notes["node"] = f"not measured: {e}"
+    if blender:
+        try:
+            tools["blender"] = blender_version(blender)
+        except ToolProbeError as e:
+            errors["blender"] = str(e)
+    else:
+        notes["blender"] = "not requested (pass --blender)"
+    for k, msg in errors.items():
+        notes[k] = f"unmeasured: {msg}"
+    return tools, notes, errors
+
+
+def platform_info() -> dict[str, str]:
+    """Stable identity: OS and machine (no kernel release, which changes on every update)."""
+    return {"system": platform.system(), "machine": platform.machine()}
+
+
+# ---------------------------------------------------------------- git
+
+def _git(args: Sequence[str], cwd: Path) -> bytes | None:
+    try:
+        r = subprocess.run(["git", *args], capture_output=True, cwd=str(cwd), timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def git_root(repo: str | Path | None = None) -> Path | None:
+    out = _git(["rev-parse", "--show-toplevel"], Path(repo) if repo else Path.cwd())
+    if not out or not out.strip():
+        return None
+    return Path(out.decode("utf-8", "replace").strip())
+
+
+def _excludes(root: Path, exclude: Sequence[str | Path]) -> list[str]:
+    specs = [f":(exclude){d}" for d in STATE_DIRS]
+    base = root.resolve()
+    for e in exclude:
+        try:
+            rel = Path(e).resolve().relative_to(base)
+        except (ValueError, OSError):
+            continue
+        specs.append(f":(exclude){PurePosixPath(*rel.parts).as_posix()}")
+    return specs
+
+
+def git_state(repo: str | Path | None = None, exclude: Sequence[str | Path] = ()) -> dict[str, Any]:
+    """Git state of the repository containing ``repo`` (default: current directory).
+
+    ``commit``: HEAD or None outside a repository. ``dirty``: modified or staged tracked files or untracked
+    files that are not ignored (``.gitignore`` is respected); the paths in ``exclude`` and ``.pipeline/``
+    are left out so writing run.json never dirties the tree. ``tree_hash``: sha256 over the HEAD tree id,
+    the bytes of ``git diff HEAD`` and the name and content hash of every untracked file.
+    """
+    none = {"commit": None, "dirty": None, "tree_hash": None}
+    root = git_root(repo)
+    if root is None:
+        return none
+    commit = _git(["rev-parse", "HEAD"], root)
+    tree = _git(["rev-parse", "HEAD^{tree}"], root)
+    if not commit or not tree:
+        return none
+    commit_s, tree_s = commit.decode().strip(), tree.decode().strip()
+    spec = ["--", ".", *_excludes(root, exclude)]
+    diff = _git(["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", *spec], root)
+    names = _git(["ls-files", "--others", "--exclude-standard", "-z", *spec], root)
+    if diff is None or names is None:
+        return {"commit": commit_s, "dirty": None, "tree_hash": None}
+    h = hashlib.sha256(diff)
+    untracked = sorted(n for n in names.decode("utf-8", "surrogateescape").split("\0") if n)
+    for n in untracked:
+        p = root / n
+        try:
+            fh = gates.sha256_file(p) if p.is_file() else "not-a-file"
+        except OSError:
+            fh = "unreadable"
+        h.update(f"\0{n}\0{fh}\n".encode("utf-8", "surrogateescape"))
+    dirty = bool(diff) or bool(untracked)
+    content = h.hexdigest() if dirty else ""
+    tree_hash = hashlib.sha256(f"{tree_s}\n{content}".encode("ascii")).hexdigest()
+    return {"commit": commit_s, "dirty": dirty, "tree_hash": tree_hash}
+
+
+def discover_locks(root: Path | None, extra: Mapping[str, str | Path] | None = None) -> dict[str, str]:
+    """sha256 of the known lock files under the repository root (relative posix names) plus ``extra``."""
+    out: dict[str, str] = {}
+    if root is not None:
+        for rel in LOCK_CANDIDATES:
+            p = root / rel
+            if p.is_file():
+                out[rel] = gates.sha256_file(p)
+    if extra:
+        out.update(hash_files(extra))
+    return dict(sorted(out.items()))
+
+
+# ---------------------------------------------------------------- collecting
+
+def measure_running(*, blender=None, ffmpeg=None, python=None, repo=None, studio_repo=None,
+                    locks: Mapping[str, str | Path] | None = None, exclude: Sequence[str | Path] = ()) -> dict:
+    """The running environment in record shape (plus ``tool_errors`` for requested tools that failed)."""
+    tools, notes, errors = tool_versions(blender, ffmpeg, python)
+    repos = {"engine": git_state(repo, exclude)}
+    if studio_repo:
+        repos["studio"] = git_state(studio_repo, exclude)
+    return {"tools": tools, "tool_notes": notes, "tool_errors": errors, "repos": repos,
+            "locks": discover_locks(git_root(repo), locks)}
+
+
+def collect(inputs: Mapping[str, str | Path] | None = None, *, outputs: Mapping[str, str | Path] | None = None,
+            locks: Mapping[str, str | Path] | None = None, command: Sequence[str] | None = None,
+            blender: str | Path | None = None, ffmpeg: str | None = None, python: str | Path | None = None,
+            repo: str | Path | None = None, studio_repo: str | Path | None = None,
+            exclude: Sequence[str | Path] = (), no_command: bool = False) -> dict:
+    """Build a record for the running environment. ``command`` defaults to ``sys.argv`` (sanitised).
+    Raises ToolProbeError when an explicitly requested tool cannot be measured."""
+    run = measure_running(blender=blender, ffmpeg=ffmpeg, python=python, repo=repo, studio_repo=studio_repo,
+                          locks=locks, exclude=exclude)
+    if run["tool_errors"]:
+        raise ToolProbeError("; ".join(sorted(set(run["tool_errors"].values()))))
     rec = {
         "schema": SCHEMA,
         "created": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "command": [str(a) for a in (sys.argv if command is None else command)],
-        "inputs": hash_inputs(inputs or {}),
-        "tools": tool_versions(blender, ffmpeg),
-        "git": git_state(repo),
+        "command": [] if no_command else sanitize_command(sys.argv if command is None else command),
+        "inputs": hash_files(inputs or {}),
+        "outputs": hash_files(outputs or {}),
+        "locks": run["locks"],
+        "tools": run["tools"],
+        "tool_notes": run["tool_notes"],
+        "repos": run["repos"],
         "platform": platform_info(),
     }
+    rec["cacheable"] = all(r.get("tree_hash") for r in rec["repos"].values())
     rec["digest"] = digest(rec)
     return rec
 
 
 def digest(rec: Mapping[str, Any]) -> str:
-    """sha256 of the deterministic part of a record (no timestamp, no command line, no digest)."""
-    part = {"inputs": rec.get("inputs", {}), "tools": rec.get("tools", {}),
-            "git_commit": (rec.get("git") or {}).get("commit"), "platform": rec.get("platform", {})}
+    """sha256 of the deterministic part of a record (see the module docstring)."""
+    repos = {k: {"commit": r.get("commit"), "dirty": r.get("dirty"), "tree_hash": r.get("tree_hash")}
+             for k, r in (rec.get("repos") or {}).items()}
+    plat = rec.get("platform") or {}
+    part = {"inputs": rec.get("inputs", {}), "command": rec.get("command", []), "tools": rec.get("tools", {}),
+            "locks": rec.get("locks", {}), "repos": repos,
+            "platform": {"system": plat.get("system"), "machine": plat.get("machine")}}
     text = json.dumps(part, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
@@ -168,12 +424,17 @@ def validate_record(rec: Any) -> dict:
         raise ProvenanceError("run.json is not an object")
     if rec.get("schema") != SCHEMA:
         raise ProvenanceError(f"schema must be {SCHEMA!r}, got {rec.get('schema')!r}")
-    for key, typ in (("inputs", Mapping), ("tools", Mapping), ("git", Mapping), ("command", list)):
+    for key, typ in (("inputs", Mapping), ("tools", Mapping), ("repos", Mapping), ("command", list)):
         if not isinstance(rec.get(key), typ):
             raise ProvenanceError(f"{key!r} is missing or has the wrong type")
-    for name, h in rec["inputs"].items():
-        if not isinstance(h, str) or not h:
-            raise ProvenanceError(f"inputs[{name!r}] must be a hash string")
+    if not isinstance(rec["repos"].get("engine"), Mapping):
+        raise ProvenanceError("repos.engine is missing")
+    for sect in ("inputs", "outputs", "locks"):
+        for name, h in (rec.get(sect) or {}).items():
+            if not isinstance(h, str) or not h:
+                raise ProvenanceError(f"{sect}[{name!r}] must be a hash string")
+    if not isinstance(rec.get("digest"), str) or rec["digest"] != digest(rec):
+        raise ProvenanceError("digest does not match the record content (edited by hand?)")
     return dict(rec)
 
 
@@ -204,126 +465,212 @@ def _g(gid, name, status, value=None, threshold=None, detail=None):
     return gates.make_gate(gid, name, status, value, threshold, None, detail)
 
 
-def check(rec: Mapping[str, Any], *, running: Mapping[str, Any] | None = None,
-          inputs: Mapping[str, str | Path] | None = None) -> dict:
-    """Compare a record with the running environment; returns a ``gate-result/1`` document.
+def _unknown(v: Any) -> bool:
+    return isinstance(v, str) and v.strip().lower() in ("", "unknown")
 
-    ``running`` is a dict with ``tools`` and ``git`` (default: measured now, without Blender). A tool that
-    is None on one side only (for example Blender when no path is given) is listed as not compared, never as
-    a difference. ``inputs`` are re-hashed and compared with the recorded hashes (names given only).
-    """
-    rec = validate_record(rec)
-    tools_rec = rec["tools"]
-    if running is None:
-        running = {"tools": tool_versions(blender=None), "git": git_state()}
-    tools_now = running["tools"]
-    rows = []
 
-    # P01 MuJoCo
+def _gate_mujoco(rec: Mapping, running: Mapping) -> dict:
     name = "MuJoCo version matches the record"
-    rm, nm = tools_rec.get("mujoco"), tools_now.get("mujoco")
+    rm, nm = rec["tools"].get("mujoco"), running["tools"].get("mujoco")
+    err = (running.get("tool_errors") or {}).get("mujoco")
+    notes = {"recorded": (rec.get("tool_notes") or {}).get("mujoco"),
+             "running": (running.get("tool_notes") or {}).get("mujoco")}
+    notes = {k: v for k, v in notes.items() if v}
+    val = {"recorded": rm, "running": nm}
+    if err:
+        return _g("P01", name, gates.NOTM, val, "recorded == running", {"error": err})
+    if _unknown(rm) or _unknown(nm):
+        return _g("P01", name, gates.NOTM, val, "recorded == running", {"note": "a version is unknown", **notes})
     if rm is None and nm is None:
-        rows.append(_g("P01", name, gates.SKIP, None, "recorded == running",
-                       {"note": "MuJoCo is not recorded and not installed"}))
-    elif rm is None:
-        rows.append(_g("P01", name, gates.NOTM, {"recorded": None, "running": nm}, "recorded == running",
-                       {"note": "the record has no MuJoCo version to compare"}))
-    else:
-        rows.append(_g("P01", name, gates.PASS if rm == nm else gates.FAIL,
-                       {"recorded": rm, "running": nm}, "recorded == running"))
+        return _g("P01", name, gates.SKIP, None, "recorded == running",
+                  {"note": "MuJoCo is not recorded and not installed", **notes})
+    if rm is None or nm is None:
+        return _g("P01", name, gates.NOTM, val, "recorded == running",
+                  {"note": "one side has no MuJoCo version to compare (pass --python PATH?)", **notes})
+    return _g("P01", name, gates.PASS if rm == nm else gates.FAIL, val, "recorded == running")
 
-    # P02 other tools
+
+def _gate_tools(rec: Mapping, running: Mapping) -> dict:
+    tr, tn = rec["tools"], running["tools"]
+    errs = running.get("tool_errors") or {}
     diffs: dict[str, Any] = {}
-    skipped: list[str] = []
-    for k in sorted(set(tools_rec) | set(tools_now)):
+    unmeasured: dict[str, str] = {}
+    for k in sorted(set(tr) | set(tn)):
         if k == "mujoco":
             continue
-        a, b = tools_rec.get(k), tools_now.get(k)
-        if a is None and b is None:
+        a, b = tr.get(k), tn.get(k)
+        if k in errs:
+            unmeasured[k] = errs[k]
+        elif a is None and b is None:
             continue
-        if a is None or b is None:
-            skipped.append(k)
+        elif b is None:
+            unmeasured[k] = "recorded, but not measured in this run"
         elif a != b:
             diffs[k] = {"recorded": a, "running": b}
-    rows.append(_g("P02", "other tool versions match the record", gates.WARN if diffs else gates.PASS,
-                   diffs or None, "recorded == running", {"not_compared": skipped} if skipped else None))
+    status = gates.NOTM if unmeasured else (gates.WARN if diffs else gates.PASS)
+    detail = {"unmeasured": unmeasured} if unmeasured else None
+    return _g("P02", "other tool versions match the record", status, diffs or None, "recorded == running", detail)
 
-    # P03 git
-    name = "git tree is clean and at the recorded commit"
-    g_rec, g_now = rec["git"], running.get("git") or {}
-    if g_now.get("commit") is None:
-        rows.append(_g("P03", name, gates.NOTM, None, "clean, same commit",
-                       {"note": "no git repository at the working directory"}))
+
+def _repo_status(r: Mapping, n: Mapping | None) -> tuple[str, list[str]]:
+    if n is None:
+        return gates.NOTM, ["this repository was not given to check (--repo / --studio-repo)"]
+    rc, nc = r.get("commit"), n.get("commit")
+    if rc is None and nc is None:
+        return gates.SKIP, ["no repository on either side"]
+    if rc is None:
+        return gates.NOTM, ["the record has no commit: the code version cannot be verified"]
+    if nc is None:
+        return gates.NOTM, ["no git repository at the working directory"]
+    notes = []
+    if r.get("dirty"):
+        notes.append("the record was made on a dirty tree")
+    if n.get("dirty"):
+        notes.append("the running tree is dirty")
+    if rc != nc:
+        notes.append("the running commit differs from the recorded one")
+    elif r.get("tree_hash") != n.get("tree_hash"):
+        notes.append("the source tree content differs from the recorded one")
+    return (gates.WARN if notes else gates.PASS), notes
+
+
+def _gate_git(rec: Mapping, running: Mapping) -> dict:
+    order = {gates.SKIP: 0, gates.PASS: 1, gates.WARN: 2, gates.NOTM: 3}
+    worst, per, notes = gates.SKIP, {}, {}
+    for name, r in sorted(rec["repos"].items()):
+        n = (running.get("repos") or {}).get(name)
+        st, nt = _repo_status(r, n)
+        per[name] = {"recorded_commit": r.get("commit"), "running_commit": (n or {}).get("commit"),
+                     "recorded_dirty": r.get("dirty"), "running_dirty": (n or {}).get("dirty"),
+                     "status": st}
+        if nt:
+            notes[name] = nt
+        if order[st] > order[worst]:
+            worst = st
+    return _g("P03", "git tree is clean and at the recorded commit", worst, per, "clean, same commit",
+              {"notes": notes} if notes else None)
+
+
+def _gate_hashes(gid: str, name: str, recorded: Mapping[str, str], given: Mapping[str, str | Path] | None) -> dict:
+    given = {normalize_name(k): v for k, v in (given or {}).items()}
+    bad: dict[str, Any] = {}
+    for n, p in sorted(given.items()):
+        want = recorded.get(n)
+        try:
+            got = gates.sha256_file(p)
+        except OSError as e:
+            bad[n] = {"recorded": want, "running": None, "error": type(e).__name__}
+            continue
+        if want is None or want != got:
+            bad[n] = {"recorded": want, "running": got}
+    unchecked = sorted(n for n in recorded if n not in given)
+    if bad:
+        status = gates.FAIL
+    elif unchecked:
+        status = gates.NOTM
+    elif not recorded and not given:
+        status = gates.SKIP
     else:
-        notes = []
-        if g_rec.get("dirty"):
-            notes.append("the record was made on a dirty tree")
-        if g_now.get("dirty"):
-            notes.append("the running tree is dirty")
-        if g_rec.get("commit") and g_rec["commit"] != g_now["commit"]:
-            notes.append("the running commit differs from the recorded one")
-        rows.append(_g("P03", name, gates.WARN if notes else gates.PASS,
-                       {"recorded_commit": g_rec.get("commit"), "running_commit": g_now["commit"],
-                        "recorded_dirty": g_rec.get("dirty"), "running_dirty": g_now.get("dirty")},
-                       "clean, same commit", {"notes": notes} if notes else None))
+        status = gates.PASS
+    return _g(gid, name, status, bad or None, "sha256 equal", {"not_checked": unchecked} if unchecked else None)
 
-    # P04 inputs
-    if inputs:
-        bad: dict[str, Any] = {}
-        for iname, p in sorted(inputs.items()):
-            want = rec["inputs"].get(iname)
-            try:
-                got = gates.sha256_file(p)
-            except OSError as e:
-                bad[iname] = {"recorded": want, "running": None, "error": type(e).__name__}
-                continue
-            if want is None or want != got:
-                bad[iname] = {"recorded": want, "running": got}
-        rows.append(_g("P04", "input hashes match the record", gates.FAIL if bad else gates.PASS,
-                       bad or None, "sha256 equal"))
 
+def _gate_locks(rec: Mapping, running: Mapping) -> dict:
+    rl, nl = rec.get("locks") or {}, running.get("locks") or {}
+    diffs = {k: {"recorded": rl[k], "running": nl.get(k)} for k in sorted(rl) if k in nl and rl[k] != nl[k]}
+    for k in sorted(nl):
+        if k not in rl:
+            diffs[k] = {"recorded": None, "running": nl[k]}
+    missing = sorted(k for k in rl if k not in nl)
+    if missing:
+        st = gates.NOTM
+    elif diffs:
+        st = gates.WARN
+    elif not rl and not nl:
+        st = gates.SKIP
+    else:
+        st = gates.PASS
+    return _g("P06", "lock files match the record", st, diffs or None, "sha256 equal",
+              {"missing_now": missing} if missing else None)
+
+
+def check(rec: Mapping[str, Any], *, running: Mapping[str, Any] | None = None,
+          inputs: Mapping[str, str | Path] | None = None,
+          outputs: Mapping[str, str | Path] | None = None) -> dict:
+    """Compare a record with the running environment; returns a ``gate-result/1`` document.
+
+    ``running`` has the shape of ``measure_running`` (default: measured now, no Blender). Recorded inputs and
+    outputs that are not given are reported as NOTM, never skipped silently."""
+    rec = validate_record(rec)
+    if running is None:
+        running = measure_running()
+    rows = [_gate_mujoco(rec, running), _gate_tools(rec, running), _gate_git(rec, running),
+            _gate_hashes("P04", "input hashes match the record", rec["inputs"], inputs),
+            _gate_hashes("P05", "output hashes match the record", rec.get("outputs") or {}, outputs),
+            _gate_locks(rec, running)]
     return gates.make_result(TOOL, __version__, rows, rec["inputs"])
 
 
 # ---------------------------------------------------------------- CLI
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-i", "--input", action="append", default=[], help="input file, PATH or NAME=PATH (repeatable)")
+    p.add_argument("--artifact", action="append", default=[], help="output file, PATH or NAME=PATH (repeatable)")
+    p.add_argument("--lock", action="append", default=[], help="extra lock file, PATH or NAME=PATH (repeatable)")
+    p.add_argument("--blender", help="Blender executable whose version is measured")
+    p.add_argument("--ffmpeg", help="ffmpeg executable (default: ffmpeg on PATH)")
+    p.add_argument("--python", help="interpreter whose mujoco / numpy / warp versions are read")
+    p.add_argument("--repo", help="directory inside the engine git repository (default: current directory)")
+    p.add_argument("--studio-repo", help="directory inside the studio git repository")
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="provenance", description="Record and check run.json provenance.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("record", help="write run.json for the running environment")
     r.add_argument("-o", "--out", default="run.json")
-    r.add_argument("-i", "--input", action="append", default=[], help="input file, PATH or NAME=PATH (repeatable)")
-    r.add_argument("--blender", help="Blender executable whose version is recorded")
-    r.add_argument("--ffmpeg", default="ffmpeg")
-    r.add_argument("--repo", help="directory inside the git repository to record (default: current directory)")
+    r.add_argument("--no-command", action="store_true", help="do not store the command line")
+    _common(r)
     c = sub.add_parser("check", help="compare run.json with the running environment")
     c.add_argument("run_json")
-    c.add_argument("-i", "--input", action="append", default=[], help="re-hash this input and compare")
-    c.add_argument("--blender", help="Blender executable to compare with the recorded version")
-    c.add_argument("--ffmpeg", default="ffmpeg")
-    c.add_argument("--repo", help="directory inside the git repository to check (default: current directory)")
     c.add_argument("--out", help="also write the gate-result/1 document here")
+    _common(c)
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
     try:
-        x = ap.parse_args(argv)
+        x = build_parser().parse_args(args)
     except SystemExit as e:
-        return gates.EXIT_USAGE if e.code not in (0, None) else 0
+        return gates.EXIT_USAGE if e.code not in (0, None) else gates.EXIT_OK
     try:
         if x.cmd == "record":
-            rec = collect(parse_inputs(x.input), blender=x.blender, ffmpeg=x.ffmpeg, repo=x.repo)
+            rec = collect(parse_files(x.input), outputs=parse_files(x.artifact), locks=parse_files(x.lock),
+                          command=["provenance", *args], blender=x.blender, ffmpeg=x.ffmpeg, python=x.python,
+                          repo=x.repo, studio_repo=x.studio_repo, exclude=[x.out], no_command=x.no_command)
             write(x.out, rec)
-            print(f"wrote {x.out} digest={rec['digest']}")
+            print(f"wrote run.json digest={rec['digest']} cacheable={str(rec['cacheable']).lower()}")
             return gates.EXIT_OK
         rec = read(x.run_json)
-        running = {"tools": tool_versions(x.blender, x.ffmpeg), "git": git_state(x.repo)}
-        doc = check(rec, running=running, inputs=parse_inputs(x.input))
+        running = measure_running(blender=x.blender, ffmpeg=x.ffmpeg, python=x.python, repo=x.repo,
+                                  studio_repo=x.studio_repo, locks=parse_files(x.lock),
+                                  exclude=[p for p in (x.out,) if p])
+        doc = check(rec, running=running, inputs=parse_files(x.input), outputs=parse_files(x.artifact))
         text = gates.dumps(doc)
         if x.out:
             gates.write(x.out, doc)
         print(text)
         return gates.exit_code(doc)
-    except (ProvenanceError, OSError) as e:
+    except ProvenanceError as e:
+        print(f"provenance: {e}", file=sys.stderr)
+        return gates.EXIT_USAGE
+    except OSError as e:
         print(f"provenance: {e}", file=sys.stderr)
         return gates.EXIT_IO
+    except Exception as e:  # noqa: BLE001  internal error: never mixed with FAIL (1)
+        print(f"provenance: internal error: {type(e).__name__}: {e}", file=sys.stderr)
+        return gates.EXIT_INTERNAL
 
 
 if __name__ == "__main__":
