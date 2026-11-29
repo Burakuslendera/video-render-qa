@@ -5,7 +5,9 @@
 //   1. Author/committer e-mail must be a GitHub noreply address.
 //   2. Staged files: blocked extensions (renders, audio, scene files) and size limit.
 //   3. Added lines: e-mail addresses, absolute user/drive paths, repo config patterns,
-//      optional non-ASCII-language guard, and the maintainer's PRIVATE patterns.
+//      optional non-ASCII-language guard, path-scoped config patterns (scopedPatterns:
+//      [{pattern, exceptPaths}], applied to every file except the excepted paths), and the
+//      maintainer's PRIVATE patterns.
 // Checks (commit-msg):  the commit message against the same text rules.
 // Checks (pre-push):    for every commit being pushed (new branches: commits not on any remote ref):
 //   author/committer e-mail is noreply, the message and the added diff lines pass the text rules,
@@ -35,9 +37,9 @@
 //   node leak-guard.mjs scan <file...>      (manual check, e.g. on existing files)
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
@@ -54,6 +56,7 @@ const DEFAULT_CONFIG = {
   allowPaths: [],          // path prefixes exempt from extension/size checks
   forbidNonAscii: false,   // true for repos that must stay English-only
   extraPatterns: [],       // repo-level (non-private) regexes
+  scopedPatterns: [],      // [{pattern, exceptPaths, name?, flags?}]: regex applied everywhere except exceptPaths
 };
 
 function loadConfig() {
@@ -77,6 +80,52 @@ function loadPrivatePatterns() {
 }
 
 const config = loadConfig();
+
+// ---- path-scoped patterns ----
+// exceptPaths entries: an exact path, a directory prefix ("audio/" or "audio"), or a glob where
+// "*" matches within one path segment, "**" matches across segments and "?" one character.
+// A glob that ends with "/" covers everything below it.
+const normPath = (p) => String(p).replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+
+function globToRegExp(glob) {
+  let g = normPath(glob);
+  if (g.endsWith("/")) g += "**";
+  let re = "";
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === "*") {
+      if (g[i + 1] === "*") {
+        i++;
+        if (g[i + 1] === "/") { i++; re += "(?:.*/)?"; } else re += ".*";
+      } else re += "[^/]*";
+    } else if (c === "?") re += "[^/]";
+    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+function pathExcepted(path, specs) {
+  const p = normPath(path);
+  return specs.some((s) => {
+    const spec = normPath(s);
+    if (/[*?]/.test(spec)) return globToRegExp(spec).test(p) || globToRegExp(spec.replace(/\/+$/, "") + "/**").test(p);
+    return p === spec || p.startsWith(spec.endsWith("/") ? spec : spec + "/");
+  });
+}
+
+function compileScoped(list) {
+  if (!Array.isArray(list)) throw new Error("leak-guard.config.json: scopedPatterns must be an array");
+  return list.map((e, i) => {
+    if (!e || typeof e.pattern !== "string") throw new Error(`leak-guard.config.json: scopedPatterns[${i}].pattern must be a string`);
+    const except = e.exceptPaths ?? [];
+    if (!Array.isArray(except) || except.some((x) => typeof x !== "string")) {
+      throw new Error(`leak-guard.config.json: scopedPatterns[${i}].exceptPaths must be an array of strings`);
+    }
+    return { name: `scoped pattern ${e.name || "#" + (i + 1)}`, re: new RegExp(e.pattern, e.flags || "iu"), except };
+  });
+}
+
+const scopedRules = compileScoped(config.scopedPatterns);
 const NOREPLY = /^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$|^[A-Za-z0-9-]+@users\.noreply\.github\.com$/;
 
 const builtinRules = [
@@ -97,9 +146,11 @@ function textRules() {
   return rules;
 }
 
-function checkText(label, lines) {
+// `path` is the repo-relative file the lines belong to (null: no file, e.g. a commit message).
+// Scoped patterns skip files matched by their exceptPaths; every other rule always applies.
+function checkText(label, lines, path = null) {
   const problems = [];
-  const rules = textRules();
+  const rules = [...textRules(), ...scopedRules.filter((r) => path === null || !pathExcepted(path, r.except))];
   lines.forEach(({ n, text }) => {
     for (const r of rules) {
       if (r.re.test(text)) problems.push(`${label}:${n}: ${r.name}`);
@@ -149,11 +200,11 @@ function preCommit() {
     }
     const size = Number(git("cat-file", "-s", `:${f}`).trim());
     if (!allowed(f) && size > config.maxFileBytes) problems.push(`${f}: ${size} bytes > limit`);
-    problems.push(...checkText(f, [{ n: 0, text: f }]).map((p) => p.replace(":0:", " (path):")));
+    problems.push(...checkText(f, [{ n: 0, text: f }], f).map((p) => p.replace(":0:", " (path):")));
   }
 
   const diff = git("diff", "--cached", "-U0", "--no-color", "--diff-filter=ACMR", "--", ".", ":(exclude)leak-guard.config.json");
-  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(f, ls));
+  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(f, ls, f));
   return problems;
 }
 
@@ -169,7 +220,7 @@ function scan(files) {
   for (const f of files) {
     if (statSync(f).isDirectory()) continue;
     const lines = readFileSync(f, "utf8").split(/\r?\n/).map((text, i) => ({ n: i + 1, text }));
-    problems.push(...checkText(f, lines));
+    problems.push(...checkText(f, lines, normPath(relative(realpathSync.native(repoRoot), realpathSync.native(resolve(f))))));
   }
   return problems;
 }
@@ -238,7 +289,7 @@ function checkCommit(sha, entries) {
   problems.push(...checkText(`${id} message`, msg));
   const diff = git("show", "--format=", "-m", "--first-parent", "-U0", "--no-color", "--diff-filter=ACMR",
     sha, "--", ".", ":(exclude)leak-guard.config.json");
-  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(`${id} ${f}`, ls));
+  for (const [f, ls] of addedLines(diff)) problems.push(...checkText(`${id} ${f}`, ls, f));
   if (purgedHit(entries, sha)) problems.push(`${id}: commit is in the purged list`);
   return problems;
 }
