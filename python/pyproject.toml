@@ -23,6 +23,7 @@ head-angle-error = "render_qa.head_angle:main"
 summary = "render_qa.summary:main"
 machine-idle = "render_qa.machine:main"
 gpu-run = "render_qa.gpu_run:main"
+blender-run = "render_qa.blender_run:main"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
