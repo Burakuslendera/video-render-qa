@@ -127,7 +127,7 @@ def test_dump_validation():
 
 @needs_ffmpeg
 def test_dump_frame_count_must_match_video(tmp_path):
-    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(60))
+    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(60, w=1280, h=720))
     (tmp_path / "d.json").write_text(json.dumps(sm.good_dump(n=90)))
     doc = sg.run(v, tmp_path / "d.json", only=["S02", "S03"])
     assert status(doc, "S02") == "NOTM" and status(doc, "S03") == "NOTM"
@@ -177,9 +177,10 @@ def test_s07_continuous_cut_passes_and_mutations_fail(tmp_path):
 
 
 @needs_ffmpeg
-def test_s07_no_cuts_is_skip_and_auto_cuts_are_info(tmp_path):
+def test_s07_undeclared_is_notm_empty_is_skip_and_auto_cuts_are_info(tmp_path):
     v = sm.write_video(tmp_path / "c.mp4", sm.cut_sequence(60, 30, "scene"))
-    assert status(sg.run(v, only=["S07"]), "S07") == "SKIP"
+    assert status(sg.run(v, only=["S07"]), "S07") == "NOTM"  # nothing says whether a seam exists
+    assert status(sg.run(v, cuts=[], only=["S07"]), "S07") == "SKIP"  # explicitly: no seams
     g = gate(sg.run(v, auto_cuts=True, only=["S07"]), "S07")
     assert g["status"] == "INFO" and g["detail"]["cuts"][0]["cut_frame"] == 30
 
@@ -188,7 +189,7 @@ def test_s07_no_cuts_is_skip_and_auto_cuts_are_info(tmp_path):
 
 @needs_ffmpeg
 def test_run_output_is_valid_gate_result_and_cli_exit_codes(tmp_path):
-    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(60))
+    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(60, w=1280, h=720))
     (tmp_path / "d.json").write_text(json.dumps(sm.good_dump(n=60)))
     (tmp_path / "r.log").write_text(sm.tone_log())
     out = tmp_path / "o.json"
@@ -202,3 +203,149 @@ def test_run_output_is_valid_gate_result_and_cli_exit_codes(tmp_path):
                     "-o", str(out), "--only", "S05"]) == 1
     assert sg.main(["--only", "S04"]) == 2  # reserved id
     assert sg.main(["--video", str(tmp_path / "missing.mp4"), "--only", "S01"]) == 3
+
+
+# ------------------------------------------------------------------ audit fixes (B1, M1-M5, minors)
+
+def _bad_video(tmp_path):
+    p = tmp_path / "corrupt.mp4"
+    p.write_bytes(np.random.default_rng(0).integers(0, 255, 4096, dtype=np.uint8).tobytes())
+    return p
+
+
+@needs_ffmpeg
+def test_b1_unreadable_video_is_notm_for_every_video_gate(tmp_path):
+    (tmp_path / "d.json").write_text(json.dumps(sm.good_dump(n=60)))
+    doc = sg.run(_bad_video(tmp_path), tmp_path / "d.json", only=["S01", "S02", "S03", "S07"], cuts=[10])
+    assert [status(doc, i) for i in ("S01", "S02", "S03", "S07")] == ["NOTM"] * 4
+    assert "unreadable" in gate(doc, "S02")["detail"]["reason"]
+    assert sg.main(["--video", str(_bad_video(tmp_path)), "--dump", str(tmp_path / "d.json"),
+                    "--only", "S02,S03", "-o", str(tmp_path / "o.json")]) == 1
+
+
+@needs_ffmpeg
+def test_b1_dump_size_and_fps_must_match_the_video(tmp_path):
+    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(60), fps=30)  # 320x180 @ 30
+    (tmp_path / "wrong_size.json").write_text(json.dumps(sm.good_dump(n=60)))  # claims 1280x720
+    doc = sg.run(v, tmp_path / "wrong_size.json", only=["S02", "S03"])
+    assert status(doc, "S02") == "NOTM" and status(doc, "S03") == "NOTM"
+    assert "1280x720" in gate(doc, "S03")["detail"]["reason"]
+    (tmp_path / "wrong_fps.json").write_text(json.dumps(sm.good_dump(n=60, fps=60, w=320, h=180)))
+    doc = sg.run(v, tmp_path / "wrong_fps.json", only=["S02", "S03"])
+    assert status(doc, "S02") == "NOTM" and "fps" in gate(doc, "S02")["detail"]["reason"]
+
+
+def test_b1_dump_only_run_reports_that_the_video_was_not_checked():
+    doc = sg.run(None, sm.good_dump(), only=["S02", "S03"])
+    assert gate(doc, "S03")["detail"]["video_checked"] is False
+
+
+def test_m1_no_video_no_seam_gate():
+    assert sg.main(["--only", "S07"]) == 1  # not measured
+
+
+@needs_ffmpeg
+def test_m1_dump_without_cuts_key_is_notm(tmp_path):
+    v = sm.write_video(tmp_path / "v.mp4", sm.moving_frames(40, w=1280, h=720))
+    d = sm.good_dump(n=40)
+    del d["cuts"]
+    assert status(sg.run(v, d, only=["S07"]), "S07") == "NOTM"
+    d["cuts"] = []
+    assert status(sg.run(v, d, only=["S07"]), "S07") == "SKIP"
+
+
+@needs_ffmpeg
+def test_m2_one_frame_video_is_notm_not_a_crash(tmp_path):
+    v = sm.write_video(tmp_path / "one.mp4", sm.moving_frames(1))
+    assert status(sg.run(v, only=["S01"]), "S01") == "NOTM"
+    assert sg.main(["--video", str(v), "--only", "S01"]) == 1
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d["cameras"]["main"].update(fov=0),
+    lambda d: d["cameras"]["main"].update(rect=[0, 0, 1280, 0]),
+    lambda d: d.update(frames={"a": 1}),
+    lambda d: d["frames"].__setitem__(2, "not a dict"),
+    lambda d: d["frames"][2].update(ball="abc"),
+    lambda d: d["frames"][2].update(ball=[1, 2]),
+    lambda d: d["frames"][2].update(players=[[1, 2]]),
+    lambda d: d.update(width=float("inf")),
+    lambda d: d["frames"][2].update(n=7),
+])
+def test_m2_malformed_dump_is_notm_never_a_traceback(mutate):
+    d = sm.good_dump(n=30)
+    mutate(d)
+    doc = sg.run(None, d, only=["S02", "S03"])
+    assert [status(doc, i) for i in ("S02", "S03")] == ["NOTM", "NOTM"]
+
+
+def test_m2_non_object_dump_file(tmp_path):
+    (tmp_path / "d.json").write_text("[1, 2]")
+    assert status(sg.run(None, tmp_path / "d.json", only=["S02"]), "S02") == "NOTM"
+
+
+@needs_ffmpeg
+def test_m2_corrupt_video_in_s07_is_notm_and_missing_file_is_io_error(tmp_path):
+    assert status(sg.run(_bad_video(tmp_path), cuts=[10], only=["S07"]), "S07") == "NOTM"
+    assert sg.main(["--video", str(tmp_path / "nope.mp4"), "--cuts", "10", "--only", "S07"]) == 3
+
+
+def test_m3_unreadable_tone_line_fails_instead_of_being_skipped():
+    exp = {"name": "NeutralToneMapping", "exposure": 1.0}
+    good = sm.tone_log()
+    for bad in ('TONE_MAPPING {"name": "ACESFilmicToneMapping", "exposure": 1.0}, source: x',
+                'TONE_MAPPING:{"name": "ACESFilmicToneMapping", "exposure": 1.0}',
+                'TONE_MAPPING {broken',
+                'TONE_MAPPING'):
+        assert sg.gate_s05(exp, good + bad + "\n")["status"] == "FAIL", bad
+    assert sg.gate_s05(exp, 'TONE_MAPPING: {"name": "NeutralToneMapping", "exposure": 1.0}')["status"] == "PASS"
+
+
+@needs_ffmpeg
+def test_m4_plain_background_is_not_blank_but_a_flat_frame_is(tmp_path):
+    big = sm.moving_frames(60, w=1280, h=720)
+    g = gate(sg.run(sm.write_video(tmp_path / "big.mp4", big), only=["S01"]), "S01")
+    assert g["status"] == "PASS" and g["detail"]["flat_frames"] == 0
+    blank = sg.run(sm.write_video(tmp_path / "blank.mp4", sm.blank_tail(big, 20)), only=["S01"])
+    assert status(blank, "S01") == "FAIL" and gate(blank, "S01")["detail"]["flat_frames"] == 40
+
+
+def test_m5_s07_features_match_the_float64_reference():
+    from render_qa.common import srgb_to_lab
+    from conftest import scene
+    a = scene(width=640, height=360, seed=2)
+    ref = srgb_to_lab(sg._pool(a, 2).astype(np.float64))[..., 0]
+    assert np.abs(sg._lstar(a, 2) - ref).max() < 0.01
+    f = sg.frame_features(a)
+    assert f["lab"].shape == (90, 160, 3) and f["mask"].any()
+    assert sg.step_metrics(f, f)["de"] == 0.0
+
+
+def test_minor_top_down_camera_needs_an_up_vector():
+    d = sm.good_dump(n=5)
+    d["cameras"]["main"].update(pos=[0, 0, 20], target=[0, 0, 0])
+    assert sg.run(None, d, only=["S02"])["gates"][0]["status"] == "NOTM"
+    d["cameras"]["main"]["up"] = [0, 1, 0]
+    d["frames"] = [dict(f, ball=[0.5, 0.5, 0.0], players=[[1, 1, 0]]) for f in d["frames"]]
+    assert sg.gate_s02(sg.load_dump(d))["status"] == "PASS"
+
+
+def test_minor_cli_tone_mapping_flag(tmp_path):
+    (tmp_path / "r.log").write_text(sm.tone_log())
+    out = tmp_path / "o.json"
+    base = ["--log", str(tmp_path / "r.log"), "--only", "S05", "-o", str(out)]
+    assert sg.main(base + ["--tone-mapping", "NeutralToneMapping:1.0"]) == 0
+    assert sg.main(base + ["--tone-mapping", "NeutralToneMapping:2"]) == 1
+    assert sg.main(base + ["--tone-mapping", "garbage"]) == 2
+
+
+def test_golden_vector_in_camera_dump_md():
+    """The vector printed in docs/CAMERA_DUMP.md: a producer can check its own projection against it."""
+    cam = {"pos": [0, -10, 0], "target": [0, 0, 0], "up": [0, 0, 1], "fov": 40, "rect": [0, 0, 1000, 500]}
+    for p, want in (([0, 0, 0], (500.0, 250.0, 10.0)), ([1, 0, 0], (568.687, 250.0, 10.0)),
+                    ([0, 0, 1], (500.0, 181.313, 10.0)), ([2, 5, -1], (591.583, 295.791, 15.0))):
+        assert sg.project(cam, p, (1000, 500)) == pytest.approx(want, abs=1e-3)
+    assert sg.ball_radius_px(cam, 10.0, 0.0335, (1000, 500)) == pytest.approx(2.301, abs=1e-3)
+    ortho = {"pos": [0, -10, 0], "target": [0, 0, 0], "up": [0, 0, 1], "ortho": {"w": 20, "h": 10}, "rect": [0, 0, 1000, 500]}
+    assert sg.project(ortho, [1, 0, 1], (1000, 500))[:2] == pytest.approx((550.0, 200.0))
+    assert sg.ball_radius_px(ortho, 10.0, 0.0335, (1000, 500)) == pytest.approx(1.675, abs=1e-3)

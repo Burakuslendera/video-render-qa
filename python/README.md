@@ -11,6 +11,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
+| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |

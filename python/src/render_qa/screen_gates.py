@@ -41,7 +41,7 @@ ALL_GATES = ("S01", "S02", "S03", "S05", "S07")
 class Thresholds:
     window_s: float = 1.0            # S01: a window this long must contain motion
     motion_min: float = 0.05         # S01: mean tblend |diff| of luma (0..255 scale) below this = static [T]
-    flat_range: float = 2.0          # S01: YHIGH - YLOW at or below this = flat (blank) frame [T]
+    flat_range: float = 4.0          # S01: YMAX - YMIN at or below this = flat (blank) frame [T]
     in_frame_ratio: float = 0.95     # S02 [T]
     max_gap_s: float = 0.5           # S02: longest run of frames without ball (or without players) [T]
     ball_radius_m: float = 0.0335    # S03 default (tennis ball) when the dump does not give one
@@ -80,10 +80,13 @@ def video_fps(path: str | Path) -> float:
 
 
 def motion_series(video: str | Path) -> tuple[list[float], list[float]]:
-    """(per-step mean luma difference between consecutive frames, per-frame luma spread YHIGH-YLOW)."""
-    diff = _signalstats(video, "tblend=all_mode=difference")["YAVG"]
+    """(per-step mean luma difference between consecutive frames, per-frame luma range YMAX-YMIN).
+
+    The range uses the true extremes: the 10th/90th percentile spread (YHIGH-YLOW) marks any frame that is
+    mostly one shade as blank, which a legitimate frame with a plain background is."""
+    diff = _signalstats(video, "tblend=all_mode=difference").get("YAVG", [])
     st = _signalstats(video)
-    spread = [h - l for h, l in zip(st["YHIGH"], st["YLOW"])]
+    spread = [h - l for h, l in zip(st.get("YMAX", []), st.get("YMIN", []))]
     return diff, spread
 
 
@@ -134,28 +137,101 @@ class DumpError(ValueError):
     pass
 
 
+def _vec3(v: Any) -> bool:
+    return (isinstance(v, (list, tuple)) and len(v) == 3
+            and all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in v))
+
+
+def _pose_errors(cam: Any) -> str | None:
+    """None when the pose is usable, else why not."""
+    if not isinstance(cam, dict):
+        return "pose must be an object"
+    for k in ("pos", "target"):
+        if not _vec3(cam.get(k)):
+            return f"{k} must be 3 finite numbers"
+    up = cam.get("up")
+    if up is not None and not _vec3(up):
+        return "up must be 3 finite numbers"
+    fwd = np.asarray(cam["target"], float) - np.asarray(cam["pos"], float)
+    if np.linalg.norm(fwd) < 1e-9:
+        return "pos and target coincide"
+    fwd /= np.linalg.norm(fwd)
+    upv = np.asarray(up if up is not None else [0, 0, 1], float)
+    if np.linalg.norm(np.cross(fwd, upv)) < 1e-6 * max(1.0, np.linalg.norm(upv)):
+        return "view direction is parallel to up (set `up` for a top-down camera)"
+    if cam.get("ortho"):
+        o = cam["ortho"]
+        if not (isinstance(o, dict) and all(isinstance(o.get(k), (int, float)) and math.isfinite(o[k]) and o[k] > 0
+                                            for k in ("w", "h"))):
+            return "ortho needs positive w and h"
+    else:
+        fov = cam.get("fov")
+        if not (isinstance(fov, (int, float)) and math.isfinite(fov) and 0 < fov < 180):
+            return "fov must be a number in (0, 180)"
+    rect = cam.get("rect")
+    if rect is not None and not (isinstance(rect, (list, tuple)) and len(rect) == 4
+                                 and all(isinstance(c, (int, float)) and math.isfinite(c) for c in rect)
+                                 and rect[2] > 0 and rect[3] > 0):
+        return "rect must be [x0, y0, w, h] with w, h > 0"
+    return None
+
+
 def load_dump(src: str | Path | dict) -> dict:
     """Read and check a camera-dump/1 document. Raises DumpError listing the problems."""
     doc = src if isinstance(src, dict) else json.loads(Path(src).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise DumpError("the document must be a JSON object")
     errs: list[str] = []
     if doc.get("schema") != DUMP_SCHEMA:
         errs.append(f"schema must be {DUMP_SCHEMA}")
     for k in ("fps", "width", "height"):
-        if not isinstance(doc.get(k), (int, float)) or doc.get(k) <= 0:
-            errs.append(f"{k} must be a positive number")
+        v = doc.get(k)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0:
+            errs.append(f"{k} must be a positive finite number")
+    cams = doc.get("cameras") or {}
+    if not isinstance(cams, dict):
+        errs.append("cameras must be an object")
+        cams = {}
+    bad_labels = {lab for lab, c in cams.items() if _pose_errors(c)}
+    for lab in sorted(bad_labels):
+        errs.append(f"cameras[{lab!r}]: {_pose_errors(cams[lab])}")
+    tm = doc.get("tone_mapping")
+    if tm is not None and not isinstance(tm, dict):
+        errs.append("tone_mapping must be an object")
+    if "cuts" in doc and not (isinstance(doc["cuts"], list) and all(isinstance(c, int) and not isinstance(c, bool)
+                                                                     for c in doc["cuts"])):
+        errs.append("cuts must be a list of integers")
+    rad = doc.get("ball_radius_m", 0.0335)
+    if not isinstance(rad, (int, float)) or not math.isfinite(rad) or rad <= 0:
+        errs.append("ball_radius_m must be a positive number")
     frames = doc.get("frames")
     if not isinstance(frames, list) or not frames:
         errs.append("frames must be a non-empty list")
         frames = []
-    cams = doc.get("cameras") or {}
-    for i, f in enumerate(frames[:100000]):
+    for i, f in enumerate(frames):
+        if len(errs) >= 8:
+            break
+        if not isinstance(f, dict):
+            errs.append(f"frames[{i}] must be an object")
+            continue
+        if "n" in f and f["n"] != i:
+            errs.append(f"frames[{i}].n is {f['n']!r}, frames must be in order with n equal to the index")
         cam = f.get("cam")
         if isinstance(cam, str):
-            cam = cams.get(cam)
-        if not isinstance(cam, dict) or "pos" not in cam or "target" not in cam or not ("fov" in cam or "ortho" in cam):
-            errs.append(f"frames[{i}].cam needs pos, target and fov or ortho")
-        if errs and len(errs) >= 8:
-            break
+            if cam not in cams:
+                errs.append(f"frames[{i}].cam {cam!r} is not in cameras")
+            elif cam in bad_labels:
+                errs.append(f"frames[{i}].cam {cam!r} is unusable")
+        else:
+            why = _pose_errors(cam)
+            if why:
+                errs.append(f"frames[{i}].cam: {why}")
+        b = f.get("ball")
+        if b is not None and not _vec3(b):
+            errs.append(f"frames[{i}].ball must be null or 3 finite numbers")
+        pl = f.get("players", [])
+        if pl is not None and not (isinstance(pl, list) and all(_vec3(p) for p in pl)):
+            errs.append(f"frames[{i}].players must be a list of 3 finite numbers")
     if errs:
         raise DumpError("; ".join(errs[:8]))
     return doc
@@ -278,28 +354,35 @@ def gate_s03(doc: dict, th: Thresholds | None = None) -> dict:
 
 
 # ------------------------------------------------------------------ S05 tone mapping
+# ------------------------------------------------------------------ S05 tone mapping
 
-_TM_TAG = re.compile(r"TONE_MAPPING (\{.*?\})(?:\"|$|\s)")
+_TM_WORD = "TONE_MAPPING"
+_TM_JSON = re.compile(r"TONE_MAPPING[:\s]\s*(\{.*\})")
 
 
 def parse_tone_log(text: str) -> list[dict]:
-    """TONE_MAPPING {"name": ..., "exposure": ...} lines of a render log (escaped quotes tolerated)."""
+    """One entry per log line that contains ``TONE_MAPPING``. A line whose JSON cannot be read (trailing
+    garbage that breaks the object, a colon glued to the object, a truncated line) becomes
+    ``{"unparsable": <line>}`` and makes S05 FAIL: a line that cannot be read is never ignored, because it may be
+    the one canvas that differs. Escaped quotes, as browser consoles print them, are accepted."""
     out = []
     for line in text.splitlines():
-        m = _TM_TAG.search(line)
-        if m:
-            try:
-                out.append(json.loads(m.group(1).replace('\\"', '"')))
-            except json.JSONDecodeError:
-                out.append({"unparsable": m.group(1)})
+        if _TM_WORD not in line:
+            continue
+        m = _TM_JSON.search(line)
+        try:
+            obj = json.loads(m.group(1).replace('\\"', '"')) if m else None
+        except json.JSONDecodeError:
+            obj = None
+        out.append(obj if isinstance(obj, dict) else {"unparsable": line.strip()[:200]})
     return out
 
 
 def gate_s05(expected: dict | None, log_text: str | None, th: Thresholds | None = None) -> dict:
     th = th or Thresholds()
     name = "tone mapping matches render log"
-    thr = "every logged TONE_MAPPING equals the scene meta (name, exposure)"
-    if not expected or "name" not in expected or "exposure" not in expected:
+    thr = "every logged TONE_MAPPING equals the scene meta (name, exposure); an unreadable line fails"
+    if not isinstance(expected, dict) or "name" not in expected or "exposure" not in expected:
         return G.make_gate("S05", name, G.NOTM, None, thr, LESSON, {"reason": "no expected tone mapping (dump tone_mapping)"})
     if log_text is None:
         return G.make_gate("S05", name, G.NOTM, None, thr, LESSON, {"reason": "no render log given"})
@@ -307,31 +390,71 @@ def gate_s05(expected: dict | None, log_text: str | None, th: Thresholds | None 
     if not seen:
         return G.make_gate("S05", name, G.NOTM, None, thr, LESSON,
                            {"reason": "render log has no TONE_MAPPING line", "expected": expected})
-    bad = [s for s in seen if s.get("name") != expected["name"] or not isinstance(s.get("exposure"), (int, float))
-           or abs(float(s["exposure"]) - float(expected["exposure"])) > th.exposure_tol]
+
+    def differs(s: dict) -> bool:
+        e = s.get("exposure")
+        if "unparsable" in s or s.get("name") != expected["name"]:
+            return True
+        return isinstance(e, bool) or not isinstance(e, (int, float)) or abs(float(e) - float(expected["exposure"])) > th.exposure_tol
+    bad = [s for s in seen if differs(s)]
     return G.make_gate("S05", name, G.FAIL if bad else G.PASS, len(bad), thr, LESSON,
                        {"expected": expected, "log_lines": len(seen), "mismatched": bad[:5]})
 
 
 # ------------------------------------------------------------------ S07 cut jump
 
-def _small_lab(rgb: np.ndarray, s: int = 4) -> np.ndarray:
+_M_Y = np.array([0.2126729, 0.7151522, 0.0721750])
+
+
+def _pool_sum(rgb: np.ndarray, s: int) -> np.ndarray:
+    """Sum of every s x s block (uint16, exact); the mean is the sum divided by s*s."""
     h, w = (rgb.shape[0] // s) * s, (rgb.shape[1] // s) * s
-    small = rgb[:h, :w].astype(np.float64).reshape(h // s, s, w // s, s, 3).mean((1, 3))
-    return srgb_to_lab(small)
+    x = rgb[:h, :w].astype(np.uint16)
+    acc = x[0::s, 0::s].copy()
+    for i in range(s):
+        for j in range(s):
+            if i or j:
+                acc += x[i::s, j::s]
+    return acc
 
 
-def step_metrics(a: np.ndarray, b: np.ndarray) -> dict:
-    """Color (mean per-pixel dE00) and edge shift between two RGB frames, as cut-jump measures them."""
-    from .cut_jump import edge_map, phase_correlation
-    de = float(ciede2000(_small_lab(a), _small_lab(b)).mean())
+def _pool(rgb: np.ndarray, s: int) -> np.ndarray:
+    return _pool_sum(rgb, s).astype(np.float32) / np.float32(s * s)
+
+
+_LIN_LUT: dict[int, np.ndarray] = {}
+
+
+def _lin(sums: np.ndarray, s: int) -> np.ndarray:
+    """sRGB -> linear light of block sums through a lookup table (a block sum is an integer, so this is exact)."""
+    if s not in _LIN_LUT:
+        c = np.arange(255 * s * s + 1, dtype=np.float64) / (255.0 * s * s)
+        _LIN_LUT[s] = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    return _LIN_LUT[s][sums]
+
+
+def _lstar(rgb: np.ndarray, s: int = 2) -> np.ndarray:
+    """CIE L* (D65), float32, of the s x s block means of an RGB frame; equals ``srgb_to_lab(mean)[..., 0]``."""
+    y = _lin(_pool_sum(rgb, s), s) @ _M_Y.astype(np.float32)
+    f = np.where(y > 216 / 24389, np.cbrt(y), (np.float32(24389 / 27) * y + 16) / 116)
+    return (116 * f - 16).astype(np.float32)
+
+
+def frame_features(rgb: np.ndarray) -> dict:
+    """Everything S07 needs from one frame, computed once: Lab at 1/4 size (colour) and the L* edge map at 1/2."""
+    from .cut_jump import edge_map
+    lab = srgb_to_lab(_pool(rgb, 4))
+    mag, mask = edge_map(_lstar(rgb, 2))
+    return {"lab": lab, "mag": mag, "mask": mask}
+
+
+def step_metrics(fa: dict, fb: dict) -> dict:
+    """Colour (mean per-pixel dE00) and edge shift between two frames' features, as cut-jump measures them."""
+    from .cut_jump import phase_correlation
     s = 2
-    la = _small_lab(a, s)[..., 0]
-    lb = _small_lab(b, s)[..., 0]
-    ma, ka = edge_map(la)
-    mb, kb = edge_map(lb)
-    dx, dy, sharp = phase_correlation(ma, mb)
-    reliable = bool(ka.any() and kb.any() and sharp >= 5)
+    de = float(ciede2000(fa["lab"], fb["lab"]).mean())
+    dx, dy, sharp = phase_correlation(fa["mag"], fb["mag"])
+    reliable = bool(fa["mask"].any() and fb["mask"].any() and sharp >= 5)
     return {"de": de, "shift": float(math.hypot(dx, dy)) * s, "reliable": reliable}
 
 
@@ -346,12 +469,18 @@ def gate_s07(frames: dict[int, np.ndarray], cuts: Sequence[int], th: Thresholds 
     name = "cut jump"
     thr = f"excess over neighbouring steps: dE00 <= {th.cut_color_excess}, shift <= {th.cut_shift_excess} px"
     if not cuts:
-        return G.make_gate("S07", name, G.SKIP, None, thr, LESSON, {"reason": "no cuts declared"})
+        return G.make_gate("S07", name, G.SKIP, None, thr, LESSON, {"reason": "no seams to check (cuts is empty)"})
+    cache: dict[int, dict] = {}
+
+    def feat(k: int) -> dict:
+        if k not in cache:
+            cache[k] = frame_features(frames[k])
+        return cache[k]
     rows = []
     for c in cuts:
-        cut = step_metrics(frames[c - 1], frames[c])
-        base = [step_metrics(frames[k - 1], frames[k]) for k in
-                [*range(c - th.cut_context, c), *range(c + 1, c + 1 + th.cut_context + 0)]
+        cut = step_metrics(feat(c - 1), feat(c))
+        base = [step_metrics(feat(k - 1), feat(k)) for k in
+                [*range(c - th.cut_context, c), *range(c + 1, c + 1 + th.cut_context)]
                 if (k - 1) in frames and k in frames]
         b_de = float(np.median([m["de"] for m in base])) if base else 0.0
         b_sh = float(np.median([m["shift"] for m in base])) if base else 0.0
@@ -376,7 +505,7 @@ def detect_cuts(video: str | Path, score: float = 0.3) -> list[int]:
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + r.stderr.strip()[-300:])
-    # metadata lines carry pts_time; map to frame index through the frame rate
+    # metadata lines carry pts_time; map to frame index through the frame rate (constant rate, PTS from 0)
     fps = video_fps(video)
     out = []
     for line in r.stdout.splitlines():
@@ -396,9 +525,32 @@ def load_cut_frames(video: str | Path, cuts: Sequence[int], th: Thresholds, tota
 
 # ------------------------------------------------------------------ driver
 
+NAMES = {"S01": "blank or static frames", "S02": "ball and players in frame", "S03": "minimum ball radius in pixels",
+         "S05": "tone mapping matches render log", "S07": "cut jump"}
+
+
+def _video_facts(video: str | Path) -> dict:
+    """width, height, fps and frame count of the video; raises when ffprobe cannot read it."""
+    info = video_info(video)
+    return {"width": int(info["width"]), "height": int(info["height"]), "fps": video_fps(video),
+            "frames": video_frame_count(video)}
+
+
+def _dump_video_mismatch(doc: dict, v: dict) -> str | None:
+    if int(doc["width"]) != v["width"] or int(doc["height"]) != v["height"]:
+        return f"dump is {doc['width']}x{doc['height']} but the video is {v['width']}x{v['height']}"
+    if abs(float(doc["fps"]) - v["fps"]) > 0.01:
+        return f"dump fps is {doc['fps']} but the video is {v['fps']:.3f}"
+    if len(doc["frames"]) != v["frames"]:
+        return f"dump has {len(doc['frames'])} frames but the video has {v['frames']}"
+    return None
+
+
 def run(video: str | Path | None = None, dump: str | Path | dict | None = None, log: str | Path | None = None,
         cuts: Iterable[int] | None = None, auto_cuts: bool = False, only: Iterable[str] = ALL_GATES,
         th: Thresholds | None = None, tone_expected: dict | None = None) -> dict:
+    """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids;
+    everything that cannot be measured is a NOTM gate with a reason."""
     th = th or Thresholds()
     only = set(only)
     unknown = only - set(ALL_GATES)
@@ -406,66 +558,112 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
         raise ValueError(f"unknown gate ids {sorted(unknown)}; S04 and S06 are reserved")
     gates: list[dict] = []
     inputs: dict[str, str] = {}
-    for label, p in (("video", video), ("dump", dump if not isinstance(dump, dict) else None), ("log", log)):
+    for p in (video, dump if not isinstance(dump, dict) else None, log):
         if p:
-            inputs[Path(p).name] = G.sha256_file(p)
+            inputs[Path(p).name] = G.sha256_file(p)  # raises OSError when missing
 
-    def notm(gid: str, name: str, reason: str):
-        gates.append(G.make_gate(gid, name, G.NOTM, None, None, LESSON, {"reason": reason}))
+    def notm(gid: str, reason: str, **extra):
+        gates.append(G.make_gate(gid, NAMES[gid], G.NOTM, None, None, LESSON, {"reason": reason, **extra}))
 
     doc = None
     dump_err = None
     if dump is not None:
         try:
             doc = load_dump(dump)
-        except (DumpError, json.JSONDecodeError, OSError) as e:
+        except (DumpError, json.JSONDecodeError, UnicodeDecodeError) as e:
             dump_err = f"camera dump unusable: {e}"
-    nframes = None
+    facts = None
+    video_err = None
     if video:
         try:
-            nframes = video_frame_count(video)
-        except Exception:  # noqa: BLE001
-            nframes = None
+            facts = _video_facts(video)
+        except (subprocess.CalledProcessError, RuntimeError, KeyError, ValueError, json.JSONDecodeError) as e:
+            video_err = f"video unreadable: {type(e).__name__}"
     if "S01" in only:
         if not video:
-            notm("S01", "blank or static frames", "no video given")
+            notm("S01", "no video given")
+        elif video_err:
+            notm("S01", video_err)
         else:
-            diff, spread = motion_series(video)
-            gates.append(gate_s01(diff, spread, video_fps(video), th))
-    for gid, fn, nm in (("S02", gate_s02, "ball and players in frame"), ("S03", gate_s03, "minimum ball radius in pixels")):
+            try:
+                diff, spread = motion_series(video)
+            except RuntimeError as e:
+                diff, spread = [], []
+                video_err = f"video unreadable: {e}"
+            if video_err:
+                notm("S01", video_err)
+            else:
+                gates.append(gate_s01(diff, spread, facts["fps"], th))
+    for gid, fn in (("S02", gate_s02), ("S03", gate_s03)):
         if gid not in only:
             continue
         if doc is None:
-            notm(gid, nm, dump_err or "no camera dump given")
-        elif nframes is not None and nframes != len(doc["frames"]):
-            notm(gid, nm, f"dump has {len(doc['frames'])} frames but the video has {nframes}")
+            notm(gid, dump_err or "no camera dump given", video_checked=False)
+        elif video and video_err:
+            notm(gid, video_err, video_checked=False)
+        elif facts and _dump_video_mismatch(doc, facts):
+            notm(gid, _dump_video_mismatch(doc, facts), video_checked=True)
         else:
-            gates.append(fn(doc, th))
+            g = fn(doc, th)
+            g["detail"]["video_checked"] = bool(facts)
+            gates.append(g)
     if "S05" in only:
         exp = tone_expected or (doc or {}).get("tone_mapping")
         text = Path(log).read_text(encoding="utf-8", errors="replace") if log else None
         gates.append(gate_s05(exp, text, th))
     if "S07" in only:
         if not video:
-            notm("S07", "cut jump", "no video given")
+            notm("S07", "no video given")
+        elif video_err:
+            notm("S07", video_err)
         else:
-            cl = sorted(set(int(c) for c in (cuts if cuts is not None else (doc or {}).get("cuts") or [])))
-            declared = bool(cl)
-            if not cl and auto_cuts:
-                cl = detect_cuts(video, th.scene_cut_score)
-            cl = [c for c in cl if nframes is None or 0 < c < nframes]
-            fr = load_cut_frames(video, cl, th, nframes or 10 ** 9) if cl else {}
-            gates.append(gate_s07(fr, cl, th, declared))
+            given = cuts if cuts is not None else ((doc or {}).get("cuts") if doc and "cuts" in doc else None)
+            if given is None:
+                # nothing says whether a seam exists: not measured (an explicit empty list means "no seams")
+                cl = detect_cuts(video, th.scene_cut_score) if auto_cuts else []
+                declared = False
+                if not cl:
+                    notm("S07", "seams not declared (give cuts in the dump or --cuts; use an empty list for none)")
+            else:
+                cl, declared = sorted(set(int(c) for c in given)), True
+            if cl:
+                inside = [c for c in cl if 0 < c < facts["frames"]]
+                if not inside:
+                    notm("S07", f"declared cuts {cl[:5]} are outside the video ({facts['frames']} frames)")
+                else:
+                    try:
+                        fr = load_cut_frames(video, inside, th, facts["frames"])
+                        gates.append(gate_s07(fr, inside, th, declared))
+                    except (subprocess.CalledProcessError, RuntimeError, KeyError) as e:
+                        notm("S07", f"frames could not be decoded: {type(e).__name__}")
+            elif given is not None:
+                gates.append(gate_s07({}, [], th))
+    gates.sort(key=lambda g: g["id"])
     return G.make_result(TOOL, TOOL_VERSION, gates, inputs)
+
+
+def _parse_tone(text: str) -> dict:
+    name, sep, exp = text.rpartition(":")
+    if not sep or not name:
+        raise ValueError("--tone-mapping must look like NAME:EXPOSURE, for example NeutralToneMapping:1.0")
+    try:
+        return {"name": name, "exposure": float(exp)}
+    except ValueError:
+        raise ValueError(f"exposure {exp!r} is not a number") from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="screen-gates", description="Screen content gates S01, S02, S03, S05, S07.")
     ap.add_argument("--video")
     ap.add_argument("--dump", help="camera dump (docs/CAMERA_DUMP.md)")
-    ap.add_argument("--log", help="render log with a TONE_MAPPING line")
-    ap.add_argument("--cuts", help="comma separated frame indices of the first frame after each cut that must be seamless")
-    ap.add_argument("--auto-cuts", action="store_true", help="when no cuts are declared, measure ffmpeg scene cuts and report them as INFO (editorial cuts are intended jumps)")
+    ap.add_argument("--log", help="render log with TONE_MAPPING lines")
+    ap.add_argument("--tone-mapping", metavar="NAME:EXPOSURE",
+                    help="expected tone mapping for S05 (overrides tone_mapping of the dump)")
+    ap.add_argument("--cuts", help="comma separated frame indices of the first frame after each cut that must be "
+                                   "seamless; an empty string declares that there are none")
+    ap.add_argument("--auto-cuts", action="store_true",
+                    help="when no cuts are declared, measure ffmpeg scene cuts and report them as INFO "
+                         "(editorial cuts are intended jumps)")
     ap.add_argument("--only", help="comma separated gate ids (default: all five)")
     ap.add_argument("--motion-min", type=float)
     ap.add_argument("--min-ball-px", type=float)
@@ -477,14 +675,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if x.min_ball_px is not None:
         th.min_ball_px = x.min_ball_px
     try:
-        doc = run(x.video, x.dump, x.log, [int(c) for c in x.cuts.split(",")] if x.cuts else None, x.auto_cuts,
-                  x.only.split(",") if x.only else ALL_GATES, th)
+        tone = _parse_tone(x.tone_mapping) if x.tone_mapping else None
+        cuts = None if x.cuts is None else [int(c) for c in x.cuts.split(",") if c.strip()]
+        doc = run(x.video, x.dump, x.log, cuts, x.auto_cuts, x.only.split(",") if x.only else ALL_GATES, th, tone)
     except ValueError as e:
         print(f"usage error: {e}", file=sys.stderr)
         return G.EXIT_USAGE
-    except (OSError, RuntimeError) as e:
-        print(f"io error: {e}", file=sys.stderr)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"io error: {type(e).__name__}: {e}", file=sys.stderr)
         return G.EXIT_IO
+    except Exception as e:  # noqa: BLE001 - the exit-code contract: internal errors are 4, never a FAIL
+        print(f"internal error: {type(e).__name__}: {e}", file=sys.stderr)
+        return G.EXIT_INTERNAL
     if x.output:
         G.write(x.output, doc)
     else:
