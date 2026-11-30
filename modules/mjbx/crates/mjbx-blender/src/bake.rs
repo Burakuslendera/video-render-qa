@@ -308,8 +308,10 @@ pub fn finish_export(
     };
     let mut arrays_extra = BTreeMap::new();
     arrays_extra.insert("qpos".to_string(), NpyArray::from_f64(&[n, rig.nq], &qpos)?);
-    arrays_extra
-        .insert("joint_names".to_string(), NpyArray::from_strings(&joints.keys().cloned().collect::<Vec<_>>())?);
+    let mut hinges_by_adr = hinges;
+    hinges_by_adr.sort_by_key(|h| h.qposadr);
+    let joint_names: Vec<String> = hinges_by_adr.iter().map(|h| h.name.clone()).collect();
+    arrays_extra.insert("joint_names".to_string(), NpyArray::from_strings(&joint_names)?);
     if let Some(sw) = &site_world {
         arrays_extra.insert("site_world".to_string(), NpyArray::from_f64(&[n, 3], sw)?);
     }

@@ -233,3 +233,48 @@ fn the_export_is_written_by_the_one_clip_writer_and_read_back_identically() {
     let (npz2, side2) = mjbx_io::clipfile::write_clip(&e.clip).unwrap();
     assert_eq!((npz, side), (npz2, side2), "deterministic bytes");
 }
+
+#[test]
+fn joint_names_follow_qposadr_order_even_when_not_alphabetical() {
+    let hinge = |name: &str, adr: usize, q0: f64| {
+        json!({"name": name, "body": "torso", "type": "hinge", "qposadr": adr, "qpos0": q0, "range": [-2.0, 2.0],
+               "pos": [0.0, 0.0, 0.0], "axis": [1.0, 0.0, 0.0], "rest_anchor": [0.0, 0.0, 0.0],
+               "rest_axis": [1.0, 0.0, 0.0]})
+    };
+    let rig_json = json!({
+        "format": "physanim-rig", "rev": 1, "source": "test", "nq": 10,
+        "qpos0": [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.15, -0.1, 0.05],
+        "root_body": "torso", "root_z_qpos0": 0.9,
+        "bodies": [{"name": "torso", "parent": null, "pos": [0.0, 0.0, 0.9], "quat": [1.0, 0.0, 0.0, 0.0],
+                    "joints": ["root", "z_hinge", "a_hinge", "m_hinge"]}],
+        "joints": [
+            {"name": "root", "body": "torso", "type": "free", "qposadr": 0, "qpos0": null, "range": [-12.0, 12.0],
+             "pos": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "rest_anchor": [0.0, 0.0, 0.0], "rest_axis": [0.0, 0.0, 1.0]},
+            hinge("z_hinge", 7, 0.15),
+            hinge("a_hinge", 8, -0.1),
+            hinge("m_hinge", 9, 0.05)
+        ],
+        "geoms": [], "sites": []
+    });
+    let rig = mjbx_blender::rig::RigDesc::from_json(&rig_json.to_string()).unwrap();
+    let mut r = raw_json(1);
+    r["joint_order"] = json!(["z_hinge", "a_hinge", "m_hinge"]);
+    let e = finish_export(&parse_raw(&r.to_string()).unwrap(), &arrays(1), &rig, &ExportOpts { name: None }).unwrap();
+    assert_eq!(e.clip.arrays_extra["joint_names"].strings().unwrap(), vec!["z_hinge", "a_hinge", "m_hinge"]);
+    match mjbx_io::clipfile::check_qpos(&e.clip) {
+        Some(mjbx_io::clipfile::Check::Pass(worst)) => assert!(worst < 1e-12, "worst diff {worst}"),
+        other => panic!("expected check_qpos Pass, got {other:?}"),
+    }
+    let (npz, side) = mjbx_io::clipfile::write_clip(&e.clip).unwrap();
+    let doc = mjbx_io::verify::verify(
+        &mjbx_io::verify::VerifyInput {
+            npz_name: "probe.npz",
+            npz: &npz,
+            sidecar_name: Some("probe.json"),
+            sidecar: Some(side.as_bytes()),
+        },
+        &mjbx_io::limits::Limits::default(),
+    );
+    assert_eq!(doc.gates.iter().find(|g| g.id == "V06").unwrap().status, Status::Pass, "{:?}", doc.gates);
+    assert!(doc.gates.iter().all(|g| !matches!(g.status, Status::Fail | Status::Notm)), "{:?}", doc.gates);
+}

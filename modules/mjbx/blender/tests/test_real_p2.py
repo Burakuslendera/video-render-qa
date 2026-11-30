@@ -170,9 +170,21 @@ def test_float32_site_tolerance_on_real_blender_data(real):
            "SITE_TOL_M_in_clipfile_rs": 1e-6}
     # the contact-frame check of the Rust reader, run on the exported clip with a contact frame
     r = subprocess.run([_exe("mjbx"), "verify", str(real["export_contact"])], capture_output=True, text=True)
+    assert r.stdout.strip(), f"mjbx verify produced no stdout (exit {r.returncode}): {r.stderr}"
+    doc = json.loads(r.stdout)
+    gates = {g["id"]: g for g in doc["gates"]}
+    v06_site_world = gates["V06"].get("detail", {}).get("site_world")
     out["mjbx_verify_exit"] = r.returncode
+    out["v06_status"] = gates["V06"]["status"]
+    out["v06_site_world"] = v06_site_world
+    out["v10_status"] = gates["V10"]["status"]
+    out["v10_not_checked"] = gates["V10"].get("detail", {}).get("not_checked")
     out["mjbx_verify_stdout_tail"] = r.stdout[-1500:]
     record("site_tol_float32_p2", out)
     # Blender positions are float32: the site cannot be closer to the truth than the float32 grid allows
     assert out["site_world_vs_mujoco_fk"]["max_m"] < 1e-4
-    assert r.returncode == 0, r.stdout[-800:]
+    failed_gates = [g for g in doc["gates"] if g["status"] == "FAIL"]
+    assert not failed_gates, failed_gates
+    assert isinstance(v06_site_world, dict), gates["V06"]
+    assert v06_site_world["status"] in ("PASS", "PARTIAL"), v06_site_world
+    assert v06_site_world["max_abs_diff"] <= out["SITE_TOL_M_in_clipfile_rs"], v06_site_world

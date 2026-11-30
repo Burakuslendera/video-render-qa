@@ -1,6 +1,6 @@
 """Build a Blender rig from a MuJoCo rig description (run inside Blender 5.x).
 
-Thin wrapper: the implementation lives in ``modules/mjbx/blender/mjbx_blender/build_rig.py`` (package D5, the
+Thin wrapper: the implementation lives in ``modules/mjbx/blender/mjbx_blender/rig.py`` (package D5, the
 single source). This file only keeps the old path and command line working:
 ``blender -b -P build_rig.py -- ...``.
 """

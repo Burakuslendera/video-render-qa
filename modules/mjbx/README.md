@@ -1,8 +1,9 @@
 # mjbx
 
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
-the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2), and
-`mjbx-sample` (package D3).
+the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2),
+`mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
+`modules/mjbx/blender/mjbx_blender` (package D5).
 
 ## mjbx-core
 
@@ -95,6 +96,68 @@ r1 the authored 30 fps keys set a floor of about 12.5 m/s^2 for any cubic Hermit
 second divided difference 12.48, free-tangent optimum 12.54). On the other flights the floor is below 1 m/s^2
 and the measured values come from the tangent rules, not the keys. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
 recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the best measured (1.55 vs 4.98).
+
+## mjbx-blender and the Blender bridge (package D5)
+
+`mjbx-blender` is the deterministic Rust numeric half of the Blender bridge (`#![forbid(unsafe_code)]`),
+paired with thin Blender 5.x Python glue in `modules/mjbx/blender/mjbx_blender/`. Every subcommand prints
+a `gate-result/1` document with the same exit codes as `mjbx` (0 PASS or WARN, 1 rejected input or FAIL,
+NOTM or nothing measured, 2 usage, 3 I/O, 4 internal), refuses to overwrite an input file, and writes
+outputs atomically via temporary files (`--overwrite` required for existing targets).
+
+```
+mjbx-blender plan         --rig <rig.json> --clip <clip.npz> --out-dir <dir> [--scene-fps <fps>]
+                          [--frame-start <n>] [--stride <k>] [--name <name>]
+                          [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
+mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
+mjbx-blender export-plan  --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json>
+                          [--overwrite]
+mjbx-blender finish       --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>]
+                          [--report <file>] [--overwrite]
+```
+
+The Python package `modules/mjbx/blender/mjbx_blender` contains only Blender API glue and never computes
+clip math:
+
+| module | role |
+| --- | --- |
+| `fcurves.py` | writes keyframes into Blender 5.x layered actions (`strip.channelbag(slot)`) in the fixed write order (`co`, interpolation, handle types, handles, `fc.update()`, readback) using runtime RNA enum values |
+| `apply_clip.py` | importer: calls `mjbx-blender plan`, builds the rig, writes curves via `fcurves.py`, reads all curves back, and saves the `.blend` only if `mjbx-blender verify-apply` passes |
+| `export_clip.py` | exporter ("bake"): asks `mjbx-blender export-plan` for sample frames, evaluates poses via `frame_set(frame, subframe=...)` (supporting `--density K`), and passes raw samples to `mjbx-blender finish` |
+| `rig.py` | builds the MuJoCo-to-Blender armature, hinge range constraints, mannequin geoms, and site empties (`build_rig`) |
+| `bridge.py` | locates `mjbx-blender` via `--bin` or `MJBX_BLENDER_BIN`, executes subcommands, and parses `gate-result/1` output |
+| `scene_probe.py` | read-only scene serializer emitting plain-JSON `mjbx-scene/1` dictionaries (actions via `strip.channelbag(slot)`, bones, constraints) without making decisions |
+
+Single-source rule (R1): all `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
+only in `modules/mjbx/blender/mjbx_blender/fcurves.py`. Likewise, `apply_clip.py`, `export_clip.py`, and
+`rig.py` live only in `modules/mjbx/blender/mjbx_blender/`; the scripts under `modules/physanim/blender/`
+(`apply_clip.py`, `export_clip.py`, `build_rig.py`) are thin wrappers that delegate to `mjbx_blender`.
+
+Running the bridge tests and regressions: `bridge.py` resolves the binary strictly from `--bin` or
+`MJBX_BLENDER_BIN` (no `PATH` search and no hardcoded fallback), and tests launch Blender headless via
+`render_qa.blender_run` (`blender -b --factory-startup`) using `RENDER_QA_BLENDER`. Without
+`RENDER_QA_BLENDER`, Blender tests skip; with Blender configured but `MJBX_BLENDER_BIN` missing, they fail.
+
+```
+cargo build -p mjbx-blender
+# Set MJBX_BLENDER_BIN to the built mjbx-blender binary and RENDER_QA_BLENDER to Blender 5.x:
+pytest modules/mjbx/blender/tests                    # full bridge suite (including regress)
+pytest modules/mjbx/blender/tests/test_regress.py    # blender/regress d1-d5 scripts vs regress/expected/*.json
+```
+
+### Why not `mcp-for-blender` as a server
+
+This bridge deliberately runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Blender Python
+glue rather than running `mcp-for-blender` as an interactive server:
+
+- Headless batch execution (`blender -b --factory-startup`) guarantees clean per-run state with zero
+  persistent socket/server lifecycle, port management, or interactive session drift.
+- Numeric planning, clamping, quaternion continuity, and export finishing stay in deterministic,
+  limit-checked Rust (`f64`, `#![forbid(unsafe_code)]`) instead of ad-hoc RPC tool calls.
+- Single-source F-curve write order (`fcurves.py`) paired with exact float32 readback gates
+  (`mjbx-blender verify-apply`) enforces write fidelity before a `.blend` is saved.
+- Useful patterns such as structured scene inspection (cf. `scene_probe.py`) can be studied independently
+  without adopting an MCP server runtime.
 
 ## Commands
 
