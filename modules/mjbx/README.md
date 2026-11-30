@@ -106,14 +106,16 @@ NOTM or nothing measured, 2 usage, 3 I/O, 4 internal), refuses to overwrite an i
 outputs atomically via temporary files (`--overwrite` required for existing targets).
 
 ```
-mjbx-blender plan         --rig <rig.json> --clip <clip.npz> --out-dir <dir> [--scene-fps <fps>]
-                          [--frame-start <n>] [--stride <k>] [--name <name>]
-                          [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
-mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
-mjbx-blender export-plan  --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json>
-                          [--overwrite]
-mjbx-blender finish       --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>]
-                          [--report <file>] [--overwrite]
+mjbx-blender plan           --rig <rig.json> --clip <clip.npz> --out-dir <dir> [--scene-fps <fps>]
+                            [--frame-start <n>] [--stride <k>] [--name <name>]
+                            [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
+mjbx-blender verify-apply   --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
+mjbx-blender export-plan    --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json>
+                            [--overwrite]
+mjbx-blender finish         --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>]
+                            [--report <file>] [--overwrite]
+mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> --stride <k> [--out <report.json>]
+                            [--overwrite]
 ```
 
 The Python package `modules/mjbx/blender/mjbx_blender` contains only Blender API glue and never computes
@@ -144,6 +146,36 @@ cargo build -p mjbx-blender
 pytest modules/mjbx/blender/tests                    # full bridge suite (including regress)
 pytest modules/mjbx/blender/tests/test_regress.py    # blender/regress d1-d5 scripts vs regress/expected/*.json
 ```
+
+### Dense transfer tolerance and mode policy
+
+Measured real-data dense transfer deviation against MuJoCo forward kinematics on the 600 Hz P2 clip
+(7,501 ticks, 22 objects, Blender 5.3.0):
+
+- Half-frames: max **0.0097 mm** (`8,250/8,250` compared/total)
+- All ticks: max **0.0106 mm** (`165,022/165,022` compared/total)
+- On-frame: max **0.0090 mm** (`8,272/8,272` compared/total)
+
+The likely cause is Blender `float32` keyframe and matrix storage (hypothesis; not yet isolated by a
+controlled ablation). **This ~10 um residual is accepted as-is and is not to be corrected**: it is two
+orders of magnitude below the 1.0 mm R4 contract and well below human visual resolution.
+
+To keep this residual observable and catch regressions automatically, `mjbx-blender check-transfer`
+evaluates three gates on every run (`DT01` all-ticks, `DT02` half-frame, `DT03` on-frame):
+
+- **`FAIL > 1.0 mm`** (R4 contract)
+- **`WARN > 0.02 mm`** (regression alarm; exit code remains 0, alarm surfaced)
+- Every gate always prints its finite numeric measurement in `gate-result/1` (never a bare `PASS` without
+  a value).
+
+Transfer mode policy:
+
+- **Dense mode** (full source-rate keys) is the **pipeline default** for all verified and production
+  transfers.
+- **Sparse mode** (on-frame keys only; measured up to **15.19 mm** at half-frames and **23.31 mm** across
+  all ticks on the same P2 clip) is **allowed only for non-final visual preview or scratch checks** where
+  sub-frame accuracy is not required. Error-bounded sparse key reduction is tracked as a separate
+  follow-up task outside D5.
 
 ### Why not `mcp-for-blender` as a server
 

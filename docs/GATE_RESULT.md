@@ -40,6 +40,7 @@ typo cannot hide a field.
 | `V01`-`V10` | `mjbx verify` (clip file checks, package D2) |
 | `T01`-`T12` | `mjbx selftest` (the checker's own negative cases, package D2) |
 | `S01`-`S07` | `render_qa.screen_gates` |
+| `DT01`-`DT03` | `mjbx-blender check-transfer` (dense transfer tolerance, package D5) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 

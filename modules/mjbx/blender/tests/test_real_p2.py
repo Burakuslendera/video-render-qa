@@ -12,15 +12,22 @@ What is measured, all against MuJoCo forward kinematics of the same ``qpos`` tab
 Positions are the world positions of the mannequin geoms and the site; the comparison counts compared/total.
 """
 import json
+import math
 import os
 import shutil
 import subprocess
+import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from conftest import BRIDGE, PROBES, REPO, record
+
+if str(BRIDGE) not in sys.path:
+    sys.path.insert(0, str(BRIDGE))
+from mjbx_blender import bridge  # noqa: E402
 
 mujoco = pytest.importorskip("mujoco")
 from physanim.model import dump_rig, load_model  # noqa: E402
@@ -120,6 +127,42 @@ def test_r4_half_frame_offset(real):
         w, t = real[f"world_{tag}"], real["truth"]
         out[tag] = {"half_frames": _err_mm(w, t, half), "on_frame": _err_mm(w, t, on), "all_ticks": _err_mm(w, t, every)}
     record("r4_half_frame_offset_p2", out)
+
+    work = Path(real["work"])
+    world_dense_npz = work / "world_dense.npz"
+    truth_npz = work / "truth_dense.npz"
+    names = real["names"]
+    max_len = max((len(s) for s in names), default=1)
+    np.savez(
+        truth_npz,
+        names=np.asarray(names, dtype=f"<U{max_len}"),
+        pos=np.asarray(real["truth"], dtype="<f8"),
+    )
+    rc, gate_doc = bridge.check_transfer(
+        _exe("mjbx-blender"),
+        world_dense_npz,
+        truth_npz,
+        stride=STRIDE,
+        ok_codes=(0, 1),
+    )
+    record("r4_dense_transfer_gate", gate_doc)
+    print(bridge.format_transfer_summary(gate_doc))
+
+    assert rc == 0, gate_doc
+    assert isinstance(gate_doc, dict), gate_doc
+    gates = {g["id"]: g for g in gate_doc.get("gates", [])}
+    for gid in ("DT01", "DT02", "DT03"):
+        assert gid in gates, gate_doc
+        g = gates[gid]
+        assert g.get("status") in ("PASS", "WARN"), g
+        val = g.get("value")
+        assert isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val), g
+        if g.get("status") == "WARN":
+            warnings.warn(
+                f"{gid} ({g.get('name')}): WARN value={val} threshold={g.get('threshold')}",
+                stacklevel=1,
+            )
+
     assert out["dense"]["half_frames"]["max_mm"] <= 1.0, out["dense"]
     assert out["dense"]["all_ticks"]["max_mm"] <= 1.0, out["dense"]
     # the measurement discriminates: sparse keys are clearly worse at half frames and exact on the key frames

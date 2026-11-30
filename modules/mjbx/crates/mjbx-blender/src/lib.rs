@@ -19,3 +19,4 @@ pub mod bake;
 pub mod plan;
 pub mod readback;
 pub mod rig;
+pub mod transfer;

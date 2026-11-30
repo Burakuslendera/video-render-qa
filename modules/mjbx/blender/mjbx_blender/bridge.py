@@ -4,10 +4,14 @@ The executable is named with ``--bin`` or ``$MJBX_BLENDER_BIN``; there is no sea
 built-in location, so a missing or wrong path is an error and never a different program.
 """
 import json
+import math
 import os
 import subprocess
 
 ENV_VAR = "MJBX_BLENDER_BIN"
+TRANSFER_GATE_IDS = ("DT01", "DT02", "DT03")
+TRANSFER_WARN_MM = 0.02
+TRANSFER_FAIL_MM = 1.0
 
 
 class BridgeError(RuntimeError):
@@ -66,3 +70,86 @@ def split_options(args, valued, flags=()):
             pos.append(a)
         i += 1
     return pos, opt, flg
+
+
+def check_transfer(exe, blender_npz, truth_npz, *, stride, out=None, overwrite=False, ok_codes=(0,)):
+    """Run ``mjbx-blender check-transfer``; returns ``(returncode, parsed gate-result/1 doc)``.
+
+    Raises BridgeError (a RuntimeError subclass) when the exit code is outside ``ok_codes`` or stdout is not a
+    JSON object.
+    """
+    cmd = [
+        str(exe),
+        "check-transfer",
+        "--blender", str(blender_npz),
+        "--truth", str(truth_npz),
+        "--stride", str(int(stride)),
+    ]
+    if out is not None:
+        cmd += ["--out", str(out)]
+    if overwrite:
+        cmd.append("--overwrite")
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    doc = None
+    if r.stdout.strip():
+        try:
+            doc = json.loads(r.stdout)
+        except ValueError:
+            doc = None
+    if r.returncode not in ok_codes:
+        bad = []
+        if isinstance(doc, dict):
+            bad = [f"{g.get('id')} {g.get('name')} [{g.get('status')}]" for g in doc.get("gates", [])
+                   if isinstance(g, dict) and g.get("status") in ("FAIL", "NOTM")]
+        parts = []
+        if bad:
+            parts.append("; ".join(bad))
+        if r.stderr.strip():
+            parts.append(f"stderr={r.stderr.strip()[:2000]}")
+        if r.stdout.strip():
+            parts.append(f"stdout={r.stdout.strip()[:2000]}")
+        detail = " | ".join(parts) or "no output"
+        raise BridgeError(f"mjbx-blender check-transfer exited {r.returncode}: {detail}")
+    if not isinstance(doc, dict):
+        raise BridgeError(
+            f"mjbx-blender check-transfer returned non-JSON stdout (exit {r.returncode}): "
+            f"stderr={r.stderr.strip()[:1000]!r} stdout={r.stdout.strip()[:1000]!r}"
+        )
+    return r.returncode, doc
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def format_transfer_summary(doc):
+    """Format DT01/DT02/DT03 from a ``gate-result/1`` document as a single ASCII line with numeric mm values.
+
+    Raises ValueError if any DT01..DT03 gate is missing or if a PASS/WARN/FAIL gate lacks a finite numeric value.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get("gates"), list):
+        raise ValueError("transfer gate document must be a dict with a 'gates' list")
+    by_id = {}
+    for g in doc["gates"]:
+        if isinstance(g, dict) and isinstance(g.get("id"), str):
+            by_id[g["id"]] = g
+    parts = []
+    for gid in TRANSFER_GATE_IDS:
+        g = by_id.get(gid)
+        if g is None:
+            raise ValueError(f"missing transfer gate {gid}")
+        status = g.get("status")
+        if not isinstance(status, str) or not status or not status.isascii() or any(ch.isspace() for ch in status):
+            raise ValueError(f"{gid}: invalid status {status!r}")
+        val = g.get("value")
+        if status in ("PASS", "WARN", "FAIL"):
+            if not _is_finite_number(val):
+                raise ValueError(f"{gid}: {status} gate requires a finite numeric value, got {val!r}")
+            parts.append(f"{gid}={status}({float(val):.4f}mm)")
+        elif val is None:
+            parts.append(f"{gid}={status}(n/a)")
+        elif _is_finite_number(val):
+            parts.append(f"{gid}={status}({float(val):.4f}mm)")
+        else:
+            raise ValueError(f"{gid}: {status} gate has non-numeric value {val!r}")
+    return " ".join(parts) + f" [warn>{TRANSFER_WARN_MM}mm fail>{TRANSFER_FAIL_MM}mm]"

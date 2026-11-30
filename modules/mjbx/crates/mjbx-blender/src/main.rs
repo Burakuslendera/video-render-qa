@@ -6,6 +6,7 @@
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
+//! mjbx-blender check-transfer --blender W.npz --truth T.npz --stride K [--out P] [--overwrite]
 //! ```
 //!
 //! Every command prints a `gate-result/1` document. Exit codes: 0 PASS or WARN, 1 rejected input or FAIL,
@@ -23,6 +24,7 @@ use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_ra
 use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
 use mjbx_blender::readback::{parse_readback, verify_apply};
 use mjbx_blender::rig::RigDesc;
+use mjbx_blender::transfer::check_dense_transfer;
 use mjbx_core::time::Fps;
 use mjbx_io::clipfile::{read_clip, write_clip};
 use mjbx_io::fileid::same_file;
@@ -38,7 +40,8 @@ const USAGE: &str = "usage:
                     [--stride <k>] [--name <name>] [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
   mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
   mjbx-blender export-plan --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json> [--overwrite]
-  mjbx-blender finish --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>] [--report <file>] [--overwrite]";
+  mjbx-blender finish --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>] [--report <file>] [--overwrite]
+  mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> --stride <k> [--out <report.json>] [--overwrite]";
 
 enum Fail {
     Usage(String),
@@ -361,6 +364,41 @@ fn cmd_finish(args: &[String]) -> Result<i32, Fail> {
     Ok(print_doc(&doc)?)
 }
 
+fn file_name(p: &Path, fallback: &str) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn cmd_check_transfer(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["blender", "truth", "stride", "out"], &["overwrite"])?;
+    let (blender_p, truth_p) = (PathBuf::from(a.need("blender")?), PathBuf::from(a.need("truth")?));
+    let stride: usize = a.need("stride")?.parse().map_err(|_| Fail::Usage("--stride".into()))?;
+    let out = a.opt.get("out").map(PathBuf::from);
+    if let Some(o) = &out {
+        refuse_inputs(&[o.as_path()], &[blender_p.as_path(), truth_p.as_path()])?;
+    }
+    let limits = Limits::default();
+    let blender_bytes = read_file(&blender_p, limits.max_file_bytes)?;
+    let truth_bytes = read_file(&truth_p, limits.max_file_bytes)?;
+    let (blender_key, truth_key) = {
+        let bk = file_name(&blender_p, "blender.npz");
+        let tk = file_name(&truth_p, "truth.npz");
+        if bk == tk { ("blender.npz".to_string(), "truth.npz".to_string()) } else { (bk, tk) }
+    };
+    let mut inputs = BTreeMap::new();
+    inputs.insert(blender_key, sha256_hex(&blender_bytes));
+    inputs.insert(truth_key, sha256_hex(&truth_bytes));
+    let blender_npz = read_npz(&blender_bytes, &limits)?;
+    let truth_npz = read_npz(&truth_bytes, &limits)?;
+    let doc = check_dense_transfer(&blender_npz, &truth_npz, stride, inputs)?;
+    if let Some(o) = &out {
+        write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
+    }
+    Ok(print_doc(&doc)?)
+}
+
 fn real_main() -> Result<i32, Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -371,6 +409,7 @@ fn real_main() -> Result<i32, Fail> {
         "verify-apply" => cmd_verify_apply(rest),
         "export-plan" => cmd_export_plan(rest),
         "finish" => cmd_finish(rest),
+        "check-transfer" => cmd_check_transfer(rest),
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(0)
