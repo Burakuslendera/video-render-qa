@@ -589,4 +589,24 @@ mod tests {
         let ok = ledger(&[("array:a", 4, 4, false)]);
         assert_eq!(doc_for(&ok, Status::Pass).unwrap().gates[9].status, Status::Pass);
     }
+
+    // O11: a row that differs outside the quaternion columns is not a sign flip, even when the quaternion
+    // columns were negated as well.
+    #[test]
+    fn sign_only_rejects_changes_outside_the_quaternion_columns() {
+        use crate::npy::NpyArray;
+        let row = [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.3];
+        let a = NpyArray::from_f64(&[1, 8], &row).unwrap();
+        let mut flipped = row;
+        for v in &mut flipped[3..7] {
+            *v = -*v;
+        }
+        assert!(sign_only("qpos", &a, &NpyArray::from_f64(&[1, 8], &flipped).unwrap()));
+        let mut also_changed = flipped;
+        also_changed[7] = 0.4;
+        assert!(!sign_only("qpos", &a, &NpyArray::from_f64(&[1, 8], &also_changed).unwrap()));
+        let mut half = row;
+        half[3] = -half[3];
+        assert!(!sign_only("qpos", &a, &NpyArray::from_f64(&[1, 8], &half).unwrap()), "half a quaternion");
+    }
 }

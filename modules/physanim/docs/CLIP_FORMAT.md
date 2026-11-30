@@ -131,9 +131,26 @@ side uses, velocities, contact flags at 600 Hz, events and provenance. Reader an
   an error, not a warning.
 - Input is limited (sizes, entry count, header size, rank) so a hostile file cannot exhaust memory; the
   limits are in `mjbx_io::limits` and a violation is an error naming the limit.
-- A truncated file, trailing bytes, duplicate zip entry names, an entry name that differs between local
-  and central header, a CRC mismatch, object (pickle) arrays and unknown revisions are all errors.
-  Nothing is read partially.
+- A truncated file, bytes after the zip end record, trailing bytes in an array, duplicate zip entry
+  names, an entry name that differs between local and central header, a CRC mismatch, object (pickle)
+  arrays and unknown revisions are all errors. Nothing is read partially.
+- A clip has at least 2 frames (as `physanim.clip.validate`).
+- Where `mjbx` is stricter than `physanim.clip.validate` on rev 1 input, and why: the root quaternion norm
+  must be within 1e-6 of 1 (physanim: 1e-3) and `t[i]` within 1e-9 (relative) of `t[0] + i / fps`
+  (physanim: 1e-6 absolute). Both are the `Reference600` rules that rev 2 consumers rely on; rev 1
+  producers write `arange / fps` and normalised quaternions, so a rev 1 file that only physanim accepts
+  is reported by `verify` (V04) with the measured deviation instead of being passed on to rev 2.
+- The rev 2 sidecar must have `name`, `frames` and `contact_frame`. `frame_sub` of an event is computed
+  with `t0 = t[0]`. `contact_flags` has one row per 600 Hz tick from the first to the last `t_tick`.
+
+### Sidecar canonical form
+
+Writing and every comparison of a sidecar with a rewrite use one canonical form, so semantically equal
+sidecars compare equal: `null` (for `site`, `events`, `model_digest`, `synthetic`,
+`sim_time_of_clip_zero_s`), an empty `events` list and `synthetic: false` are the same as an absent key;
+`fps`, `duration_s` and `sim_time_of_clip_zero_s` are real numbers (`30` is `30.0`); event times are real
+numbers. Keys the reader does not interpret are kept verbatim. `mjbx upgrade` lists the keys the canonical
+form dropped or rewrote (`sidecar_keys_normalised`), so nothing is lost silently.
 
 ### Writer contract (byte-deterministic output)
 
@@ -160,8 +177,14 @@ arrays give the same hash in a stored, deflated or NumPy-written container.
 
 Both print a `gate-result/1` document ([GATE_RESULT.md](../../../docs/GATE_RESULT.md)): gates `V01` to
 `V10` for `verify` and `T01` to `T12` for `selftest`. Exit 0 only for PASS or WARN; NOTM (not measured),
-FAIL and "nothing measured" give 1. `V10` computes coverage from what the checks touched: arrays or keys
-the checks did not examine are NOTM, those kept only by the round trip are WARN, never PASS.
+FAIL and "nothing measured" give 1. `V10` computes coverage from a per-item record of what the checks
+actually compared: an item is *validated* only when a check compared all of its elements. An item that a
+check compared only in part (`site_world`: the producer's per-frame site position has a rule only at the
+contact frame, so one row of N is compared) or that no check covers (carried arrays and keys) is kept by
+the round trip and reported as WARN; an item that was not reached is NOTM. Before the verdict the tool
+checks that the validated, carried and unchecked lists partition the items and that no item was compared
+beyond its size; a violation is an internal error (exit 4), never a verdict. A clip with a site but no
+contact frame has nothing to compare `site_world` with: that part is SKIP and the array is carried.
 
 ### `mjbx import-rec`
 

@@ -923,3 +923,12 @@ fn mjcf_scanner_skips_joint_references_in_equality_and_tendon() {
     </mujoco>"#;
     assert_eq!(joint_names_from_mjcf(xml).unwrap(), vec!["hip".to_string(), "knee".to_string()]);
 }
+
+#[test]
+fn the_writer_emits_the_canonical_form_for_carried_real_numbers() {
+    // 61 frames at 30 fps last exactly 2 s; a producer may write the carried duration_s as the integer 2
+    let mut cf = synthetic_clip(61, 2, false, false).unwrap();
+    cf.meta_extra.insert("duration_s".into(), json!(2));
+    let text = json::dumps(&sidecar_of(&cf).unwrap());
+    assert!(text.contains("\"duration_s\": 2.0"), "{text}");
+}
