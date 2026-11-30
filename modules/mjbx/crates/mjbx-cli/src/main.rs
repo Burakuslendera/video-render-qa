@@ -1,0 +1,542 @@
+//! The `mjbx` command line.
+//!
+//! Exit codes (`docs/GATE_RESULT.md`): 0 success (for `verify` and `selftest`: verdict PASS or WARN),
+//! 1 rejected input or verdict FAIL / NOTM / nothing measured, 2 usage error, 3 I/O error, 4 internal error.
+//! Machine-readable output goes to stdout (or `--out`); messages for people go to stderr.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mjbx_core::time::Fps;
+use mjbx_io::clipfile::{ClipFile, UpgradeReport, read_clip, sidecar_normalised_keys, upgrade_to_rev2, write_clip};
+use mjbx_io::json;
+use mjbx_io::limits::Limits;
+use mjbx_io::npz::{content_sha256, read_npz, sha256_hex};
+use mjbx_io::rec::{RecOptions, import_rec, joint_names_from_mjcf};
+use mjbx_io::selftest::selftest;
+use mjbx_io::verify::{VerifyInput, verify_checked};
+use mjbx_io::{Class, IoError, Stage};
+use serde_json::{Value, json};
+
+const USAGE: &str = "usage:
+  mjbx inspect <clip.npz> [--sidecar <file>] [--no-sidecar]
+  mjbx verify <clip.npz> [--sidecar <file>] [--no-sidecar] [--out <report.json>] [--overwrite]
+  mjbx selftest [--out <report.json>] [--overwrite]
+  mjbx upgrade <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]
+  mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
+                  --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]";
+
+struct Args {
+    pos: Vec<String>,
+    opt: BTreeMap<String, String>,
+    flags: Vec<String>,
+}
+
+enum Fail {
+    Usage(String),
+    Io(IoError),
+}
+
+impl From<IoError> for Fail {
+    fn from(e: IoError) -> Fail {
+        Fail::Io(e)
+    }
+}
+
+fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Result<Args, Fail> {
+    let mut a = Args { pos: vec![], opt: BTreeMap::new(), flags: vec![] };
+    let mut i = 0;
+    while i < args.len() {
+        let s = &args[i];
+        if let Some(k) = s.strip_prefix("--") {
+            if valued.contains(&k) {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| Fail::Usage(format!("--{k} needs a value")))?;
+                if a.opt.insert(k.to_string(), v.clone()).is_some() {
+                    return Err(Fail::Usage(format!("--{k} given twice")));
+                }
+            } else if flags.contains(&k) {
+                a.flags.push(k.to_string());
+            } else {
+                return Err(Fail::Usage(format!("unknown option --{k}")));
+            }
+        } else {
+            a.pos.push(s.clone());
+        }
+        i += 1;
+    }
+    Ok(a)
+}
+
+fn io_err(what: &str, path: &Path, e: std::io::Error) -> IoError {
+    IoError::io(Stage::Container, format!("{what} {}: {e}", path.display()))
+}
+
+fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, IoError> {
+    let meta = fs::metadata(path).map_err(|e| io_err("cannot read", path, e))?;
+    if !meta.is_file() {
+        return Err(IoError::io(Stage::Container, format!("{} is not a file", path.display())));
+    }
+    if meta.len() > limit {
+        return Err(IoError::limit(
+            Stage::Container,
+            format!("{} is {} bytes, over the limit {limit}", path.display(), meta.len()),
+        ));
+    }
+    fs::read(path).map_err(|e| io_err("cannot read", path, e))
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map_or_else(|| "file".to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+/// The sidecar to use: `--sidecar`, else `<stem>.json` beside the `.npz` when it exists, unless `--no-sidecar`.
+fn sidecar_for(npz: &Path, a: &Args) -> Result<Option<(PathBuf, Vec<u8>)>, Fail> {
+    if a.flags.iter().any(|f| f == "no-sidecar") {
+        if a.opt.contains_key("sidecar") {
+            return Err(Fail::Usage("--sidecar and --no-sidecar together".into()));
+        }
+        return Ok(None);
+    }
+    let path = match a.opt.get("sidecar") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let p = npz.with_extension("json");
+            if !p.is_file() {
+                return Ok(None);
+            }
+            p
+        }
+    };
+    let bytes = read_file(&path, Limits::default().max_sidecar_bytes)?;
+    Ok(Some((path, bytes)))
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary name next to `path` that no other process or call shares (process id and a counter).
+fn tmp_name(path: &Path) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().map_or_else(|| "out".into(), std::ffi::OsStr::to_os_string);
+    name.push(format!(".{}.{n}.mjbx-tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+fn write_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, IoError> {
+    let tmp = tmp_name(path);
+    let res = fs::File::create_new(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .map_err(|e| io_err("cannot write", &tmp, e));
+    match res {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Write files so that either all temporary files were written completely or nothing replaced an
+/// existing file: every temporary file is written first, then the files are renamed in the order given.
+/// (A rename that fails after another one succeeded cannot be undone; the error says which files were
+/// already replaced.) Without `overwrite` an existing target is an error.
+fn write_atomic_all(files: &[(&Path, &[u8])], overwrite: bool) -> Result<(), IoError> {
+    if !overwrite && let Some((p, _)) = files.iter().find(|(p, _)| p.exists()) {
+        return Err(IoError::io(Stage::Write, format!("{} exists; pass --overwrite to replace it", p.display())));
+    }
+    let mut tmps: Vec<PathBuf> = Vec::new();
+    for (p, bytes) in files {
+        match write_tmp(p, bytes) {
+            Ok(t) => tmps.push(t),
+            Err(e) => {
+                for t in &tmps {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (i, ((p, _), t)) in files.iter().zip(&tmps).enumerate() {
+        if let Err(e) = fs::rename(t, p) {
+            for t in &tmps[i..] {
+                let _ = fs::remove_file(t);
+            }
+            let done: Vec<String> = files[..i].iter().map(|(p, _)| p.display().to_string()).collect();
+            let note =
+                if done.is_empty() { String::new() } else { format!(" (already replaced: {})", done.join(", ")) };
+            let mut err = io_err("cannot move into place", p, e);
+            err.msg.push_str(&note);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoError> {
+    write_atomic_all(&[(path, bytes)], overwrite)
+}
+
+/// The directory part of a path, `.` for a bare file name.
+fn parent_of(p: &Path) -> &Path {
+    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// True when `a` and `b` are the same file. Compared by file identity (volume serial number and file index
+/// on Windows, device and inode on Unix), so every spelling of a path agrees: relative, `..`, junctions,
+/// `\\?\` and `\\?\UNC\` prefixes, an administrative share (`\\localhost\D$\...`), hard links. A path
+/// that does not exist yet cannot be an existing file; two paths that both do not exist are the same when
+/// their parent directories are the same file and the names are equal (ignoring case on Windows).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.exists(), b.exists()) {
+        (true, true) => same_file::is_same_file(a, b).unwrap_or(true),
+        (false, false) => {
+            let names = match (a.file_name(), b.file_name()) {
+                (Some(x), Some(y)) => {
+                    if cfg!(windows) {
+                        x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+                    } else {
+                        x == y
+                    }
+                }
+                _ => false,
+            };
+            names && same_file::is_same_file(parent_of(a), parent_of(b)).unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+/// An output may never be one of the inputs, whatever the spelling of the path.
+fn refuse_inputs(outputs: &[&Path], inputs: &[&Path]) -> Result<(), Fail> {
+    for o in outputs {
+        for i in inputs {
+            if same_file(o, i) {
+                return Err(Fail::Usage(format!(
+                    "the output {} is also an input; refusing to overwrite it",
+                    o.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit(a: &Args, text: &str, inputs: &[&Path]) -> Result<(), Fail> {
+    match a.opt.get("out") {
+        Some(p) => {
+            refuse_inputs(&[Path::new(p)], inputs)?;
+            Ok(write_atomic(Path::new(p), text.as_bytes(), a.flags.iter().any(|f| f == "overwrite"))?)
+        }
+        None => {
+            print!("{text}");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_verify(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["sidecar", "out"], &["no-sidecar", "overwrite"])?;
+    let [npz] = a.pos.as_slice() else { return Err(Fail::Usage("verify takes one .npz".into())) };
+    let npz = Path::new(npz);
+    let lim = Limits::default();
+    let bytes = read_file(npz, lim.max_file_bytes)?;
+    let side = sidecar_for(npz, &a)?;
+    let name = file_name(npz);
+    let sname = side.as_ref().map(|(p, _)| file_name(p));
+    let doc = verify_checked(
+        &VerifyInput {
+            npz_name: &name,
+            npz: &bytes,
+            sidecar_name: sname.as_deref(),
+            sidecar: side.as_ref().map(|(_, b)| b.as_slice()),
+        },
+        &lim,
+    )?;
+    let mut inputs: Vec<&Path> = vec![npz];
+    if let Some((p, _)) = &side {
+        inputs.push(p);
+    }
+    emit(&a, &doc.to_text()?, &inputs)?;
+    Ok(doc.exit_code())
+}
+
+fn cmd_selftest(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["out"], &["overwrite"])?;
+    if !a.pos.is_empty() {
+        return Err(Fail::Usage("selftest takes no arguments".into()));
+    }
+    let doc = selftest();
+    emit(&a, &doc.to_text()?, &[])?;
+    Ok(doc.exit_code())
+}
+
+fn fps_json(f: f64) -> Value {
+    match Fps::from_f64(f) {
+        Ok((r, _)) => json!({"stored": f, "num": r.num(), "den": r.den()}),
+        Err(_) => json!({"stored": f}),
+    }
+}
+
+fn cmd_inspect(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["sidecar"], &["no-sidecar"])?;
+    let [npz] = a.pos.as_slice() else { return Err(Fail::Usage("inspect takes one .npz".into())) };
+    let npz = Path::new(npz);
+    let lim = Limits::default();
+    let bytes = read_file(npz, lim.max_file_bytes)?;
+    let side = sidecar_for(npz, &a)?;
+    let mut out = serde_json::Map::new();
+    out.insert("file".into(), json!(file_name(npz)));
+    out.insert("npz_sha256".into(), json!(sha256_hex(&bytes)));
+    out.insert(
+        "sidecar".into(),
+        side.as_ref().map_or(Value::Null, |(p, b)| json!({"file": file_name(p), "sha256": sha256_hex(b)})),
+    );
+    let arrays = read_npz(&bytes, &lim);
+    match &arrays {
+        Ok(m) => {
+            out.insert("content_sha256".into(), json!(content_sha256(m)));
+            let list: Vec<Value> =
+                m.iter().map(|(k, v)| json!({"name": k, "dtype": v.descr, "shape": v.shape})).collect();
+            out.insert("arrays".into(), Value::Array(list));
+        }
+        Err(e) => {
+            out.insert("arrays".into(), Value::Null);
+            out.insert(
+                "error".into(),
+                json!({"stage": format!("{:?}", e.stage), "class": format!("{:?}", e.class), "message": e.msg}),
+            );
+            out.insert("valid".into(), json!(false));
+            print!("{}", json::dumps(&Value::Object(out)));
+            return Ok(1);
+        }
+    }
+    match read_clip(&bytes, side.as_ref().map(|(_, b)| b.as_slice()), &lim) {
+        Ok(cf) => {
+            let c = &cf.clip;
+            out.insert("valid".into(), json!(true));
+            out.insert("rev".into(), json!(c.rev));
+            out.insert("name".into(), json!(cf.name));
+            out.insert("frames".into(), json!(c.n()));
+            out.insert("fps".into(), fps_json(c.fps_stored));
+            out.insert("duration_s".into(), json!((c.n() - 1) as f64 / c.fps_stored));
+            out.insert("hinges".into(), json!(c.joints.keys().collect::<Vec<_>>()));
+            out.insert("contact_frame".into(), json!(c.contact_frame));
+            out.insert("has_site".into(), json!(c.site_pos.is_some()));
+            out.insert("events".into(), json!(c.events.len()));
+            out.insert("synthetic".into(), json!(c.synthetic));
+            out.insert("has_sidecar".into(), json!(cf.has_sidecar));
+            out.insert("carried_arrays".into(), json!(cf.arrays_extra.keys().collect::<Vec<_>>()));
+            out.insert("carried_sidecar_keys".into(), json!(cf.meta_extra.keys().collect::<Vec<_>>()));
+            print!("{}", json::dumps(&Value::Object(out)));
+            Ok(0)
+        }
+        Err(e) => {
+            out.insert("valid".into(), json!(false));
+            out.insert(
+                "error".into(),
+                json!({"stage": format!("{:?}", e.stage), "class": format!("{:?}", e.class), "message": e.msg}),
+            );
+            print!("{}", json::dumps(&Value::Object(out)));
+            Ok(e.exit_code())
+        }
+    }
+}
+
+fn save_clip(cf: &ClipFile, out: &Path, overwrite: bool, inputs: &[&Path]) -> Result<(String, String), Fail> {
+    let (npz, text) = write_clip(cf)?;
+    let side = out.with_extension("json");
+    if side == out {
+        return Err(Fail::Usage("the output must not end in .json".into()));
+    }
+    refuse_inputs(&[out, &side], inputs)?;
+    if !overwrite && (out.exists() || side.exists()) {
+        return Err(Fail::Io(IoError::io(
+            Stage::Write,
+            format!("{} or its sidecar exists; pass --overwrite to replace", out.display()),
+        )));
+    }
+    // both temporary files are complete before the first rename; the arrays go first, the sidecar last
+    write_atomic_all(&[(out, &npz), (&side, text.as_bytes())], true)?;
+    Ok((sha256_hex(&npz), sha256_hex(text.as_bytes())))
+}
+
+fn cmd_upgrade(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["sidecar"], &["no-sidecar", "overwrite"])?;
+    let [inp, outp] = a.pos.as_slice() else { return Err(Fail::Usage("upgrade takes <in.npz> <out.npz>".into())) };
+    let (inp, outp) = (Path::new(inp), Path::new(outp));
+    if same_file(inp, outp) {
+        return Err(Fail::Usage("the output must differ from the input".into()));
+    }
+    let lim = Limits::default();
+    let bytes = read_file(inp, lim.max_file_bytes)?;
+    let side = sidecar_for(inp, &a)?;
+    let cf = read_clip(&bytes, side.as_ref().map(|(_, b)| b.as_slice()), &lim)?;
+    let (up, rep): (ClipFile, UpgradeReport) = upgrade_to_rev2(&cf)?;
+    // keys the canonical sidecar form drops or rewrites (null, empty list, false, 30 -> 30.0) are listed
+    let normalised: Vec<String> = match side.as_ref().map(|(_, b)| std::str::from_utf8(b)) {
+        Some(Ok(t)) => match json::parse_strict(t, Stage::Sidecar)? {
+            Value::Object(o) => sidecar_normalised_keys(&o),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    let mut inputs: Vec<&Path> = vec![inp];
+    if let Some((p, _)) = &side {
+        inputs.push(p);
+    }
+    let (n, s) = save_clip(&up, outp, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
+    let doc = json!({"command": "upgrade", "from_rev": cf.clip.rev, "to_rev": 2, "frames": up.clip.n(),
+                     "quat_flips": rep.quat_flips, "qpos_adjusted": rep.qpos_adjusted,
+                     "had_sidecar": cf.has_sidecar, "sidecar_keys_normalised": normalised,
+                     "npz_sha256": n, "sidecar_sha256": s});
+    print!("{}", json::dumps(&doc));
+    Ok(0)
+}
+
+fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["rec", "label", "model", "joints", "foot-flags", "out", "stride", "name"], &["overwrite"])?;
+    if !a.pos.is_empty() {
+        return Err(Fail::Usage("import-rec takes only options".into()));
+    }
+    let need = |k: &str| a.opt.get(k).ok_or_else(|| Fail::Usage(format!("--{k} is required")));
+    let rec = Path::new(need("rec")?);
+    let label = need("label")?;
+    let out = Path::new(need("out")?);
+    let foot = need("foot-flags")?;
+    if foot != "none" {
+        return Err(Fail::Usage("--foot-flags accepts only 'none'".into()));
+    }
+    let stride: usize = match a.opt.get("stride") {
+        Some(s) => s.parse().map_err(|_| Fail::Usage("--stride must be a positive integer".into()))?,
+        None => 1,
+    };
+    let (names, source) = match (a.opt.get("model"), a.opt.get("joints")) {
+        (Some(m), None) => {
+            let xml = String::from_utf8(read_file(Path::new(m), 64 << 20)?)
+                .map_err(|_| Fail::Io(IoError::data(Stage::Structure, "model.xml is not UTF-8")))?;
+            (joint_names_from_mjcf(&xml)?, format!("model:{}", file_name(Path::new(m))))
+        }
+        (None, Some(j)) => (j.split(',').map(str::to_string).collect::<Vec<_>>(), "joints option".to_string()),
+        _ => return Err(Fail::Usage("give exactly one of --model and --joints".into())),
+    };
+    let default_name = out.file_stem().map_or_else(|| "clip".to_string(), |s| s.to_string_lossy().into_owned());
+    let name = a.opt.get("name").cloned().unwrap_or(default_name);
+    let lim = Limits::default();
+    let bytes = read_file(rec, lim.max_file_bytes)?;
+    let (cf, rep) = import_rec(
+        &bytes,
+        &RecOptions { label, joint_names: names, joint_source: source, stride, name: &name, foot_flags_none: true },
+        &lim,
+    )?;
+    let mut inputs: Vec<&Path> = vec![rec];
+    if let Some(m) = a.opt.get("model") {
+        inputs.push(Path::new(m));
+    }
+    let (n, s) = save_clip(&cf, out, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
+    let doc = json!({"command": "import-rec", "label": label, "rec_frames": rep.rec_frames, "clip_frames": rep.clip_frames,
+                     "dropped_tail": rep.dropped_tail, "quat_flips": rep.quat_flips, "qvel_imported": rep.qvel_imported,
+                     "rec_sha256": rep.rec_sha256, "npz_sha256": n, "sidecar_sha256": s});
+    print!("{}", json::dumps(&doc));
+    Ok(0)
+}
+
+fn run(argv: Vec<String>) -> i32 {
+    let Some(cmd) = argv.first() else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let rest = &argv[1..];
+    let res = match cmd.as_str() {
+        "inspect" => cmd_inspect(rest),
+        "verify" => cmd_verify(rest),
+        "selftest" => cmd_selftest(rest),
+        "upgrade" => cmd_upgrade(rest),
+        "import-rec" => cmd_import_rec(rest),
+        "--help" | "-h" | "help" => {
+            println!("{USAGE}");
+            return 0;
+        }
+        other => Err(Fail::Usage(format!("unknown command {other:?}"))),
+    };
+    match res {
+        Ok(code) => code,
+        Err(Fail::Usage(m)) => {
+            eprintln!("mjbx: {m}\n{USAGE}");
+            2
+        }
+        Err(Fail::Io(e)) => {
+            eprintln!("mjbx: {e}");
+            match e.class {
+                Class::Io => 3,
+                Class::Internal => 4,
+                _ => 1,
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match std::panic::catch_unwind(|| run(argv)) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(4)),
+        Err(_) => {
+            eprintln!("mjbx: internal error");
+            ExitCode::from(4)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mjbx-main-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn same_file_is_decided_by_identity_not_by_spelling() {
+        let d = scratch("same");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let f = d.join("a.npz");
+        fs::write(&f, b"x").unwrap();
+        fs::write(d.join("b.npz"), b"x").unwrap();
+        assert!(same_file(&f, &f));
+        assert!(same_file(&f, &d.join("sub").join("..").join("a.npz")));
+        assert!(!same_file(&f, &d.join("b.npz")), "equal content is not the same file");
+        // paths that do not exist yet: same parent and name
+        assert!(same_file(&d.join("new.npz"), &d.join("sub").join("..").join("new.npz")));
+        assert!(!same_file(&d.join("new.npz"), &d.join("other.npz")));
+        assert!(!same_file(&d.join("new.npz"), &f), "a new output is not an existing input");
+        fs::hard_link(&f, d.join("link.npz")).unwrap();
+        assert!(same_file(&f, &d.join("link.npz")), "a hard link is the same file");
+        #[cfg(windows)]
+        {
+            assert!(
+                same_file(&f, &PathBuf::from(f.to_string_lossy().to_uppercase()))
+                    || !PathBuf::from(f.to_string_lossy().to_uppercase()).exists()
+            );
+            let s = f.to_string_lossy().into_owned();
+            let drive = s.chars().next().unwrap();
+            let rest = &s[2..];
+            for unc in [
+                format!(r"\\localhost\{drive}${rest}"),
+                format!(r"\\?\UNC\localhost\{drive}${rest}"),
+                format!(r"\\?\{s}"),
+            ] {
+                if !Path::new(&unc).exists() {
+                    eprintln!("skipped {unc}: not reachable on this machine");
+                    continue;
+                }
+                assert!(same_file(&f, Path::new(&unc)), "{unc}");
+            }
+        }
+    }
+}

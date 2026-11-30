@@ -37,6 +37,8 @@ typo cannot hide a field.
 | `C01`-`C32` | studio `audit.py` (existing, unchanged) |
 | `C33`-`C36` | studio, registered checks (flight, profile, CoM kink, racket) |
 | `X01`-`X10` | `mjbx check` |
+| `V01`-`V10` | `mjbx verify` (clip file checks, package D2) |
+| `T01`-`T12` | `mjbx selftest` (the checker's own negative cases, package D2) |
 | `S01`-`S07` | `render_qa.screen_gates` |
 
 The validator checks the id shape only; it does not enforce the namespace table.
