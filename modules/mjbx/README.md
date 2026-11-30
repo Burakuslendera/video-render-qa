@@ -1,7 +1,7 @@
 # mjbx
 
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
-the workspace; only `mjbx-core` exists so far (package D1).
+the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2).
 
 ## mjbx-core
 
@@ -19,6 +19,30 @@ Compatibility: quaternions are `w x y z`; the hemisphere rules are the ones in
 `modules/physanim/docs/REFERENCE600.md`; clip rev 1 fields keep their names and meaning
 (`modules/physanim/docs/CLIP_FORMAT.md`). The `.npz` reader and writer and the rev 2 document are
 package D2.
+
+## mjbx-io and the command line (package D2)
+
+`mjbx-io` reads and writes `physanim-clip` rev 1 and rev 2 files (`.npz` plus a JSON sidecar) with a
+hand-written, limit-checked `.npy` and `.npz` layer, a byte-deterministic writer, strict JSON, the
+`gate-result/1` model, `verify`, `selftest` and the `match-rec` importer. The format is specified in
+`modules/physanim/docs/CLIP_FORMAT.md` (section Rev 2). `#![forbid(unsafe_code)]`.
+
+```
+mjbx inspect  <clip.npz> [--sidecar <file>] [--no-sidecar]     content hash, arrays, sidecar keys (JSON)
+mjbx verify   <clip.npz> [--sidecar <file>] [--no-sidecar] [--out <report.json>] [--overwrite]
+mjbx selftest [--out <report.json>] [--overwrite]
+mjbx upgrade  <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]   rev 1 to rev 2
+mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
+                --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
+```
+
+Exit codes: 0 PASS or WARN, 1 rejected input or FAIL, NOTM, nothing measured, 2 usage, 3 I/O, 4 internal.
+A malformed, truncated or unknown-revision input is always an error with a non-zero exit, never a partial
+result. Outputs are written to a temporary file and renamed; an existing output needs `--overwrite`.
+
+`tools/npz_interop.py` checks the Rust side against NumPy, `zipfile`, physanim and `render_qa.gates`
+(run it with `python -I` in an environment that has NumPy). `tools/gen_fixtures.py` writes the committed
+test fixtures with NumPy.
 
 ## Commands
 

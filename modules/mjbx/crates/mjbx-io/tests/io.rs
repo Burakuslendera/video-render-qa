@@ -644,3 +644,23 @@ fn site_pos_nan_round_trip_uses_one_canonical_nan() {
     let a = read_npz(&npz, &lim()).unwrap();
     assert!(a["site_pos"].data.as_chunks::<8>().0.iter().all(|c| *c == f64::NAN.to_le_bytes()));
 }
+
+#[test]
+fn content_hash_depends_on_name_dtype_shape_and_data() {
+    let one = |name: &str, a: NpyArray| {
+        let mut m = BTreeMap::new();
+        m.insert(name.to_string(), a);
+        content_sha256(&m)
+    };
+    let v: Vec<f64> = (0..6).map(f64::from).collect();
+    let base = one("x", NpyArray::from_f64(&[2, 3], &v).unwrap());
+    assert_eq!(base, one("x", NpyArray::from_f64(&[2, 3], &v).unwrap()), "same input, same hash");
+    assert_ne!(base, one("x", NpyArray::from_f64(&[3, 2], &v).unwrap()), "shape is part of the hash");
+    assert_ne!(base, one("x", NpyArray::from_f64(&[6], &v).unwrap()), "rank is part of the hash");
+    assert_ne!(base, one("y", NpyArray::from_f64(&[2, 3], &v).unwrap()), "name is part of the hash");
+    let iv: Vec<i64> = (0..6).collect();
+    assert_ne!(base, one("x", NpyArray::from_i64(&[2, 3], &iv).unwrap()), "dtype is part of the hash");
+    let mut w = v.clone();
+    w[5] = 6.0;
+    assert_ne!(base, one("x", NpyArray::from_f64(&[2, 3], &w).unwrap()), "data is part of the hash");
+}

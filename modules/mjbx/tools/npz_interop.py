@@ -54,7 +54,7 @@ def content_sha(arrays):
     """The canonical content hash of `mjbx_io::npz::content_sha256`."""
     h = hashlib.sha256()
     for name in sorted(arrays):
-        a = np.ascontiguousarray(arrays[name])
+        a = np.asarray(arrays[name], order="C")
         h.update(struct.pack("<I", len(name)) + name.encode())
         d = a.dtype.str if a.dtype.kind != "b" else "|b1"
         h.update(struct.pack("<I", len(d)) + d.encode())
@@ -83,7 +83,7 @@ def load(path):
 
 def npy_bytes(a):
     b = io.BytesIO()
-    np.lib.format.write_array(b, np.ascontiguousarray(a), version=(1, 0), allow_pickle=False)
+    np.lib.format.write_array(b, np.asarray(a, order="C"), version=(1, 0), allow_pickle=False)
     return b.getvalue()
 
 
@@ -248,7 +248,7 @@ def main():
                 hs = []
                 for k in range(3):
                     f = os.path.join(w, f"real600_{k}.npz")
-                    run(exe, full[:-1] + [f], w)
+                    run(exe, [f if x == os.path.join(w, "real600.npz") else x for x in full], w)
                     hs.append(sha_file(f))
                 check("real record: three imports are byte-identical", len(set(hs + [sha_file(os.path.join(w, 'real600.npz'))])) == 1, hs)
                 np.savez(os.path.join(w, "real600_np.npz"), **dict(sorted(z.items())))

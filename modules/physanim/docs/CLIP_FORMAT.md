@@ -1,4 +1,8 @@
-# Clip format (`physanim-clip`, rev 1)
+# Clip format (`physanim-clip`, rev 1 and rev 2)
+
+Rev 1 is what the Python tools write today. Rev 2 is what `mjbx` (Rust, `modules/mjbx`) writes and reads;
+it is rev 1 plus optional additions and stricter rules, see [Rev 2](#rev-2). Everything below up to
+"Versioning" describes rev 1 and stays valid for rev 2 unless the Rev 2 section says otherwise.
 
 A clip is one character's motion as joint coordinates of a MuJoCo model, sampled at a fixed frame rate.
 It is the hand-off between the animation tool (Blender), the physics checks and any downstream consumer
@@ -85,4 +89,92 @@ offset. Record the convention used in the metadata.
 ## Versioning
 
 Additive changes (new optional arrays or metadata keys) keep `rev` 1. Renaming or changing the meaning of
-a required array increases `rev`.
+a required array increases `rev`. Rev 2 was introduced because it adds a rule that rev 1 readers do not
+enforce (a sign-continuous root quaternion) and a byte-level writer contract; a reader that knows only
+rev 1 still reads the arrays of a rev 2 file, because every rev 2 array and key is optional and unknown
+ones are ignored.
+
+## Rev 2
+
+Rev 2 is the input and output of the Rust plugin: the same clip, with the 600 Hz timeline the physics
+side uses, velocities, contact flags at 600 Hz, events and provenance. Reader and writer: `mjbx-io`
+(`modules/mjbx/crates/mjbx-io`); command line: `mjbx` (`modules/mjbx/README.md`).
+
+### Additional optional arrays
+
+| key | shape, dtype | meaning |
+| --- | --- | --- |
+| `t_tick` | (N,) int64 | frame time on the 600 Hz grid, in ticks; strictly increasing; within half a tick of `t * 600` |
+| `qvel` | (N, nv) float64 | MuJoCo `qvel` per frame; `nv = 6 + number of hinges` (free joint 6, one per hinge) |
+| `contact_flags` | (M, F) bool | stance flags on the 600 Hz grid, the `Reference600` layout |
+| `contact_names` | (F,) str | column names of `contact_flags`, each `[a-z][a-z0-9_]*`, unique |
+
+### Additional sidecar keys
+
+| key | meaning |
+| --- | --- |
+| `events` | `[{kind, t_sim, frame_sub}]`: `kind` is `[a-z][a-z0-9_]*(:[a-z0-9_]+)?`, `t_sim` finite seconds, `frame_sub = floor((t_sim - t0) * 600 + 1e-6)` as in `Reference600`; in time order |
+| `model_digest` | the `physanim-model-digest` object (`hash` is 64 hex characters) |
+| `synthetic` | `true` for a generated record that is not a capture or tracker output |
+| `sim_time_of_clip_zero_s` | finite offset between the record time axis and clip time 0 |
+
+`format` is `physanim-clip` and `rev` is 2. A rev 1 clip must not carry any of the rev 2 arrays or keys.
+
+### Rules that rev 2 adds
+
+- `root_quat` is **sign-continuous**: `dot(q[i], q[i-1]) >= 0` for every frame. Writers apply the
+  `physanim.clip.continuous_quats` rule; when `qpos` is present its columns 3 to 6 follow. Upgrading a
+  rev 1 file reports the number of frames it negated.
+- `qvel` has `6 + J` columns, `J` the number of `q_<joint>` arrays.
+- When a sidecar is present, `fps`, `frames` and `contact_frame` must equal the arrays, `duration_s`
+  must equal `(frames - 1) / fps` and `joints` must name exactly the `q_<joint>` arrays. A mismatch is
+  an error, not a warning.
+- Input is limited (sizes, entry count, header size, rank) so a hostile file cannot exhaust memory; the
+  limits are in `mjbx_io::limits` and a violation is an error naming the limit.
+- A truncated file, trailing bytes, duplicate zip entry names, an entry name that differs between local
+  and central header, a CRC mismatch, object (pickle) arrays and unknown revisions are all errors.
+  Nothing is read partially.
+
+### Writer contract (byte-deterministic output)
+
+For one input the writer produces the same bytes on every run and every host of the same platform:
+
+- `.npz`: entries sorted by key and named `<key>.npy`; method *stored*; DOS time 1980-01-01 00:00:00; no
+  extra fields, data descriptors, comment or zip64; version needed 20; version made by 20 (MS-DOS);
+  attributes 0.
+- `.npy`: format version 1.0; the header text and padding NumPy writes (`{'descr': ..., 'fortran_order':
+  False, 'shape': (..), }`, padded with spaces to a multiple of 64 bytes, newline last); C order, little
+  endian. A `site_pos` without a site is three NaN, written as the one quiet NaN `0x7ff8000000000000`.
+- Sidecar: UTF-8 without a BOM, ASCII only (`\uXXXX` escapes), keys sorted, one space of indent per
+  level, final newline; numbers in the shortest form that parses back to the same `f64`.
+- Nothing depends on the clock, the working directory, the user name or the insertion order.
+
+### Content hash
+
+`content_sha256` identifies the arrays independent of the container: SHA-256 over, for every array in key
+order, `u32 len(key) | key | u32 len(descr) | descr | u32 ndim | u64 dims... | u64 len(data) | data`, all
+integers little endian, `descr` the NumPy dtype string (`<f8`, `<i8`, `|b1`, `<U5`, ...). The same
+arrays give the same hash in a stored, deflated or NumPy-written container.
+
+### `mjbx verify` and `mjbx selftest`
+
+Both print a `gate-result/1` document ([GATE_RESULT.md](../../../docs/GATE_RESULT.md)): gates `V01` to
+`V10` for `verify` and `T01` to `T12` for `selftest`. Exit 0 only for PASS or WARN; NOTM (not measured),
+FAIL and "nothing measured" give 1. `V10` computes coverage from what the checks touched: arrays or keys
+the checks did not examine are NOTM, those kept only by the round trip are WARN, never PASS.
+
+### `mjbx import-rec`
+
+Converts one player of a studio `match-rec` record (`rec.npz`, 600 Hz, `qpos_<label>`) into a rev 2 clip.
+It takes `qpos` (root position, root quaternion made sign-continuous, hinges in the model's joint order),
+`qvel_<label>` when present and `t_step`. It decimates by an integer divisor of 600 (frames are samples,
+nothing is interpolated) and records `t_tick`. It does not take events, ball or body arrays. The record
+has no foot contact flags, so the caller must pass `--foot-flags none` and the sidecar says the flags are
+all false. Joint names come from the MJCF (`--model`) or `--joints`; a count that differs from the record
+is an error.
+
+### Older studio clips
+
+Clips in the studio asset folder that predate the rev 1 key set (a contact site named `face_site_pos`
+instead of `site_pos`, a sidecar without `format`) are not rev 1 and are rejected with the first missing
+key in the message. They are not converted silently.
