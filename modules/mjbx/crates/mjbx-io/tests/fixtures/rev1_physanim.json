@@ -1,0 +1,16 @@
+{
+ "contact_frame": 6,
+ "duration_s": 0.36666666666666664,
+ "format": "physanim-clip",
+ "fps": 30.0,
+ "frames": 12,
+ "joints": [
+  "elbow",
+  "hip",
+  "knee"
+ ],
+ "name": "rev1_physanim",
+ "note": "fixture written by physanim.clip.save_clip",
+ "rev": 1,
+ "site": "tip"
+}
