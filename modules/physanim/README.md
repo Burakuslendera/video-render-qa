@@ -14,7 +14,10 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
 - the **Reference600 contract**: 600 Hz reference samples, stance flags and sub-frame events shared by the
   tracker adapter, the flight solver and the transfer sampler ([docs/REFERENCE600.md](docs/REFERENCE600.md));
 - the **CoM acceleration kink metric** (`physanim.kinks`): ballistic-residual peak of the CoM in flight, the one
-  definition behind studio gate C35 ([docs/KINKS.md](docs/KINKS.md)).
+  definition behind studio gate C35 ([docs/KINKS.md](docs/KINKS.md));
+- the **flight reference solver** (`physanim.flight`): ballistic CoM and constant angular momentum in flight with a
+  supportable neighbouring stance, solved for a batch of candidates, plus the acceptance gates and the batch
+  generator / sweep selection ([docs/FLIGHT_SOLVER.md](docs/FLIGHT_SOLVER.md)).
 
 The module is self-contained: it does not import anything from the rest of this repository and can be
 copied out on its own. It is scene-agnostic: it works with MJCF models whose joints are one free root joint
@@ -90,10 +93,11 @@ to their body's last bone, and every site becomes an empty `<site>_site`. Detail
 modules/physanim/
   README.md  pyproject.toml
   src/physanim/   clip.py (format), model.py (MuJoCo layout, clip <-> qpos, rig dump), spline.py,
-                  geometry.py, verify.py, feasibility.py, kinks.py, cli.py
+                  geometry.py, verify.py, feasibility.py, kinks.py, cli.py,
+                  flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep)
   blender/        build_rig.py, apply_clip.py, export_clip.py
   tests/          synthetic toy biped (toy_model.py) and synthetic clips only
-  docs/           CLIP_FORMAT.md, FEASIBILITY.md, KINKS.md, REFERENCE600.md, REFERENCES.md
+  docs/           CLIP_FORMAT.md, FEASIBILITY.md, FLIGHT_SOLVER.md, KINKS.md, REFERENCE600.md, REFERENCES.md
 ```
 
 ## Tests
@@ -118,7 +122,8 @@ fail instead of skipping.
 | rig dump, Blender rig / apply / export | stable (tested by a Blender 5.3 round trip) |
 | round-trip verifier | stable |
 | feasibility metrics | stable definitions; limits beyond the physical defaults are left to the user |
-| feasibility optimizer | planned |
+| flight reference solver | new (C6): batch API, gates F01-F05 + C33 / C35, generator and sweep |
+| feasibility optimizer (stance torques, general clips) | planned |
 | tracker gate | planned |
 
 ### Planned
