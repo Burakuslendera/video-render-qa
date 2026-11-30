@@ -377,3 +377,108 @@ fn an_output_spelled_through_the_admin_share_never_replaces_an_input() {
     }
     eprintln!("{tried} of {} spellings were reachable", spellings.len());
 }
+
+// ------------------------------------------------------------------------------------------ mjbx check
+
+fn scene_text(map_new: i64) -> String {
+    format!(
+        r#"{{"schema": "mjbx-scene/1", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": 8,
+            "frame_map_old": 1, "frame_map_new": {map_new}, "bones": []}}"#
+    )
+}
+
+fn check_dir(name: &str) -> PathBuf {
+    let d = tmp(name);
+    let (npz, js) = write_clip(&synthetic_clip(8, 2, false, false).unwrap()).unwrap();
+    fs::write(d.join("c.npz"), npz).unwrap();
+    fs::write(d.join("c.json"), js).unwrap();
+    fs::write(d.join("scene.json"), scene_text(1)).unwrap();
+    d
+}
+
+#[test]
+fn check_with_no_companions_is_not_a_pass_and_prints_gate_result_1() {
+    let d = check_dir("check-bare");
+    let o = run(&["check", "c.npz"], &d);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["schema"], "gate-result/1");
+    assert_eq!(doc["tool"], "mjbx check");
+    let gates = doc["gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 10);
+    assert!(gates.iter().all(|g| g["status"] != "PASS" || g["id"] == "X06"), "{doc}");
+    for g in gates {
+        let c = &g["detail"]["coverage"];
+        if g["status"] == "PASS" {
+            assert_eq!(c["compared"], c["total"]);
+        }
+    }
+    // the same clip is synthetic: that is its own finding
+    assert_eq!(gates.iter().find(|g| g["id"] == "X10").unwrap()["status"], "FAIL");
+}
+
+#[test]
+fn check_runs_only_the_requested_gates_and_derives_the_exit_code_from_them() {
+    let d = check_dir("check-x09");
+    let o = run(&["check", "c.npz", "--checks", "X09", "--scene", "scene.json"], &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    let doc = json_of(&o);
+    assert_eq!(doc["gates"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["gates"][0]["status"], "PASS");
+    assert!(doc["inputs"].as_object().unwrap().contains_key("scene.json"));
+    fs::write(d.join("scene.json"), scene_text(2)).unwrap();
+    let o = run(&["check", "c.npz", "--checks", "X09", "--scene", "scene.json"], &d);
+    assert_eq!(code(&o), 1);
+    assert_eq!(json_of(&o)["gates"][0]["status"], "FAIL");
+    // the same gate without its scene is NOTM, exit 1
+    let o = run(&["check", "c.npz", "--checks", "X09"], &d);
+    assert_eq!(code(&o), 1);
+    assert_eq!(json_of(&o)["gates"][0]["status"], "NOTM");
+}
+
+#[test]
+fn check_usage_and_strict_inputs() {
+    let d = check_dir("check-usage");
+    assert_eq!(code(&run(&["check"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--nope"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--checks", "X11"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--checks", "X01,X01"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--scene"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--scene", "missing.json"], &d)), 3);
+    fs::write(d.join("bad.json"), scene_text(1).replace("fps_base", "fps_bass")).unwrap();
+    let o = run(&["check", "c.npz", "--scene", "bad.json"], &d);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown field"));
+    assert!(o.stdout.is_empty(), "no partial output on a rejected input");
+}
+
+#[test]
+fn check_never_replaces_an_input_with_its_report() {
+    let d = check_dir("check-out");
+    let before = fs::read(d.join("scene.json")).unwrap();
+    for target in ["scene.json", "c.npz", "c.json", "./scene.json", "sub/../scene.json"] {
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let o = run(&["check", "c.npz", "--scene", "scene.json", "--out", target, "--overwrite"], &d);
+        assert_eq!(code(&o), 2, "{target}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(fs::read(d.join("scene.json")).unwrap(), before);
+    let o = run(&["check", "c.npz", "--checks", "X09", "--scene", "scene.json", "--out", "r.json"], &d);
+    assert_eq!(code(&o), 0);
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        json_of(&Output { stdout: fs::read(d.join("r.json")).unwrap(), ..o.clone() })["schema"],
+        "gate-result/1"
+    );
+    // an existing report needs --overwrite
+    let o = run(&["check", "c.npz", "--checks", "X09", "--scene", "scene.json", "--out", "r.json"], &d);
+    assert_eq!(code(&o), 3);
+}
+
+#[test]
+fn check_output_is_byte_identical_across_runs() {
+    let d = check_dir("check-det");
+    let a = run(&["check", "c.npz", "--scene", "scene.json"], &d);
+    let b = run(&["check", "c.npz", "--scene", "scene.json"], &d);
+    assert_eq!(a.stdout, b.stdout);
+    assert!(!a.stdout.is_empty());
+}

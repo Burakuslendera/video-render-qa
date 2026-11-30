@@ -1,0 +1,858 @@
+//! The ten gates. Each one builds a [`Tally`] of what it compared and closes it into a [`Record`].
+
+use std::f64::consts::PI;
+
+use mjbx_core::time::Fps;
+use serde_json::{Map, Value, json};
+
+use super::digest::{Digest3, is_hash};
+use super::kink::{self, KinkStatus};
+use super::mjcf::Model;
+use super::scene::Scene;
+use super::{AXIS_TOL_PX, CheckInput, FLIP_MARGIN, RANGE_TOL, Record, SITE_TOL_MM, Tally, close};
+use crate::clipfile::{ClipFile, read_clip};
+use crate::error::{IoError, Result, Stage};
+use crate::json;
+use crate::limits::Limits;
+use crate::npy::parse_npy;
+use crate::npz::sha256_hex;
+
+/// A model digest as given on the command line: the hash and, when a full digest was given, the digest.
+pub(crate) struct Given {
+    hash: String,
+    full: Option<Digest3>,
+}
+
+/// Everything the gates read, parsed once. Malformed input is an error here, so a gate never sees it.
+pub(crate) struct Ctx {
+    cf: ClipFile,
+    npz_sha: String,
+    has_sidecar: bool,
+    sidecar: Map<String, Value>,
+    model: Option<Model>,
+    given_digest: Option<Given>,
+    scene: Option<Scene>,
+    com: Option<Vec<[f64; 3]>>,
+    source_sha: Option<String>,
+    bin: Option<(String, usize)>,
+    bin_json: Option<Value>,
+    axis: Option<Value>,
+    allow_synthetic: bool,
+}
+
+fn data(m: impl Into<String>) -> IoError {
+    IoError::data(Stage::Structure, m)
+}
+
+fn text(f: &super::NamedBytes<'_>) -> Result<String> {
+    String::from_utf8(f.bytes.to_vec()).map_err(|_| data(format!("{} is not UTF-8", f.name)))
+}
+
+const AXIS_KEYS: [&str; 8] = ["tool", "criterion", "data", "worst_px", "result", "markers", "camera", "reason"];
+
+impl Ctx {
+    pub(crate) fn build(inp: &CheckInput<'_>, limits: &Limits) -> Result<Ctx> {
+        let npz = inp.npz.as_ref().ok_or_else(|| data("no clip was given"))?;
+        let sc = inp.sidecar.as_ref();
+        let cf = read_clip(npz.bytes, sc.map(|s| s.bytes), limits)?;
+        let mut sidecar = Map::new();
+        if let Some(s) = sc {
+            match json::parse_strict(&text(s)?, Stage::Sidecar)? {
+                Value::Object(o) => sidecar = o,
+                _ => return Err(IoError::data(Stage::Sidecar, "the sidecar must be a JSON object")),
+            }
+        }
+        let model = match &inp.model {
+            Some(m) => Some(
+                Model::parse(&text(m)?)
+                    .map_err(|e| IoError::unsupported(Stage::Structure, format!("model {}: {e}", m.name)))?,
+            ),
+            None => None,
+        };
+        let given_digest = match (&inp.model_digest, inp.model_digest_hash) {
+            (None, None) => None,
+            (d, h) => {
+                if let Some(h) = h
+                    && !is_hash(h)
+                {
+                    return Err(data("--model-digest-hash must be 64 lowercase hex characters"));
+                }
+                let full = match d {
+                    Some(f) => {
+                        Some(Digest3::parse(&text(f)?).map_err(|e| data(format!("model digest {}: {e}", f.name)))?)
+                    }
+                    None => None,
+                };
+                let hash = match (&full, h) {
+                    (Some(d), Some(h)) if d.hash() != h => {
+                        return Err(data("--model-digest-hash differs from the hash of the digest file"));
+                    }
+                    (Some(d), _) => d.hash(),
+                    (None, Some(h)) => h.to_string(),
+                    (None, None) => return Err(IoError::internal(Stage::Structure, "digest input vanished")),
+                };
+                Some(Given { hash, full })
+            }
+        };
+        let scene = match &inp.scene {
+            Some(s) => Some(Scene::parse(&text(s)?)?),
+            None => None,
+        };
+        let com = match &inp.com {
+            Some(f) => {
+                let a = parse_npy(f.bytes, limits)?;
+                if a.descr != "<f8" || a.shape.len() != 2 || a.shape[1] != 3 {
+                    return Err(data(format!("{}: the CoM track must be float64 with shape (n, 3)", f.name)));
+                }
+                let v = a.f64s()?;
+                Some(v.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect())
+            }
+            None => None,
+        };
+        let bin = inp.bin.as_ref().map(|b| (b.name.to_string(), b.bytes.len()));
+        let bin_json = match &inp.bin_json {
+            Some(f) => Some(json::parse_strict(&text(f)?, Stage::Structure)?),
+            None => None,
+        };
+        if bin.is_none() && bin_json.is_some() {
+            return Err(data("a .bin JSON was given without the .bin"));
+        }
+        let axis = match &inp.axis_test {
+            Some(f) => {
+                let v = json::parse_strict(&text(f)?, Stage::Structure)?;
+                let o = v.as_object().ok_or_else(|| data("the axis-test result must be a JSON object"))?;
+                if let Some(k) = o.keys().find(|k| !AXIS_KEYS.contains(&k.as_str())) {
+                    return Err(data(format!("axis-test result: unknown key {k:?}")));
+                }
+                if o.get("tool").and_then(Value::as_str) != Some("axis-test") {
+                    return Err(data("axis-test result: tool is not \"axis-test\""));
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        Ok(Ctx {
+            cf,
+            npz_sha: sha256_hex(npz.bytes),
+            has_sidecar: sc.is_some(),
+            sidecar,
+            model,
+            given_digest,
+            scene,
+            com,
+            source_sha: inp.source.as_ref().map(|s| sha256_hex(s.bytes)),
+            bin,
+            bin_json,
+            axis,
+            allow_synthetic: inp.allow_synthetic,
+        })
+    }
+}
+
+pub(crate) fn run_gate(id: &'static str, c: &Ctx) -> Record {
+    let t = match id {
+        "X01" => x01(c),
+        "X02" => x02(c),
+        "X03" => x03(c),
+        "X04" => x04(c),
+        "X05" => x05(c),
+        "X06" => x06(c),
+        "X07" => x07(c),
+        "X08" => x08(c),
+        "X09" => x09(c),
+        _ => x10(c),
+    };
+    close(id, t)
+}
+
+fn n_frames(c: &Ctx) -> u64 {
+    c.cf.clip.n() as u64
+}
+
+/// `joints[name].range_rad` of the sidecar: `None` when the sidecar says nothing about the hinge, an error
+/// text when it says something malformed.
+fn sidecar_range(c: &Ctx, name: &str) -> std::result::Result<Option<[f64; 2]>, String> {
+    let Some(j) = c.sidecar.get("joints").and_then(|j| j.get(name)) else { return Ok(None) };
+    let Some(r) = j.get("range_rad") else { return Ok(None) };
+    let a = r.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("range_rad of {name} is not a pair"))?;
+    match (a[0].as_f64(), a[1].as_f64()) {
+        (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => Ok(Some([lo, hi])),
+        _ => Err(format!("range_rad of {name} is not an increasing pair of finite numbers")),
+    }
+}
+
+fn why_no_sidecar(c: &Ctx) -> &'static str {
+    if c.has_sidecar { "the sidecar does not say" } else { "no sidecar was given" }
+}
+
+// ---------------------------------------------------------------------------------------------- X01
+
+fn x01(c: &Ctx) -> Tally {
+    let mut t = Tally::new("clip range_rad equals the rig range, |delta| <= 1e-6 rad, for every hinge");
+    let hinges: Vec<&String> = c.cf.clip.joints.keys().collect();
+    if hinges.is_empty() {
+        t.note("reason", json!("the clip has no hinge arrays"));
+        return t;
+    }
+    for h in hinges {
+        let clip_r = match sidecar_range(c, h) {
+            Ok(r) => r,
+            Err(e) => {
+                t.fail(1, e);
+                continue;
+            }
+        };
+        let model = c.model.as_ref().map(|m| m.hinge(h).map(|x| x.range));
+        let scene = c.scene.as_ref().map(|s| s.bones.iter().find(|b| &b.name == h).map(|b| b.range_rad));
+        if model.is_none() && scene.is_none() {
+            t.gap(1, format!("{h}: no rig range given (--model or --scene)"));
+            continue;
+        }
+        let Some(clip_r) = clip_r else {
+            t.gap(1, format!("{h}: {} a range_rad for this hinge", why_no_sidecar(c)));
+            continue;
+        };
+        let mut fail = Vec::new();
+        let mut gap = Vec::new();
+        for (src, found) in [("model", model), ("scene", scene)] {
+            let Some(found) = found else { continue };
+            match found {
+                None => fail.push(format!("{h}: the {src} has no such joint")),
+                Some(None) if src == "model" => {
+                    fail.push(format!("{h}: the clip has a range, the model joint is unlimited"))
+                }
+                Some(None) => gap.push(format!("{h}: the scene bone carries no range_rad")),
+                Some(Some(r)) => {
+                    let d = (clip_r[0] - r[0]).abs().max((clip_r[1] - r[1]).abs());
+                    t.value(d);
+                    if d > RANGE_TOL {
+                        fail.push(format!("{h}: clip {clip_r:?} vs {src} {r:?} differ by {d:.3e} rad"));
+                    }
+                }
+            }
+        }
+        if !fail.is_empty() {
+            t.fail(1, fail.join("; "));
+        } else if !gap.is_empty() {
+            t.gap(1, gap.join("; "));
+        } else {
+            t.ok(1);
+        }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X02
+
+fn hash_of(v: Option<&Value>) -> std::result::Result<Option<&str>, String> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(s)) if is_hash(s) => Ok(Some(s)),
+        Some(_) => Err("is not 64 lowercase hex characters".into()),
+    }
+}
+
+fn x02(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "sidecar clip_npz_sha256 equals sha256 of the .npz; source_sha256 equals sha256 of the source record",
+    );
+    match hash_of(c.sidecar.get("clip_npz_sha256")) {
+        Err(e) => t.fail(1, format!("clip_npz_sha256 {e}")),
+        Ok(None) => t.gap(1, format!("clip_npz_sha256: {} it", why_no_sidecar(c))),
+        Ok(Some(h)) if h == c.npz_sha => t.ok(1),
+        Ok(Some(h)) => {
+            t.note("clip_npz_sha256_sidecar", json!(h));
+            t.note("clip_npz_sha256_file", json!(c.npz_sha));
+            t.fail(1, "the .npz does not match clip_npz_sha256 of the sidecar");
+        }
+    }
+    match (hash_of(c.sidecar.get("source_sha256")), &c.source_sha) {
+        (Err(e), _) => t.fail(1, format!("source_sha256 {e}")),
+        (Ok(None), None) => {}
+        (Ok(None), Some(_)) => t.gap(1, format!("source_sha256: a source was given but {} it", why_no_sidecar(c))),
+        (Ok(Some(_)), None) => t.gap(1, "source_sha256: the sidecar names a source but --source was not given"),
+        (Ok(Some(h)), Some(s)) if h == s => t.ok(1),
+        (Ok(Some(h)), Some(s)) => {
+            t.note("source_sha256_sidecar", json!(h));
+            t.note("source_sha256_file", json!(s));
+            t.fail(1, "the source record does not match source_sha256 of the sidecar");
+        }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X03
+
+fn x03(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "clip model_digest.hash equals the digest hash of the model (full digests: every field within 1e-12 + 1e-9 relative)",
+    );
+    let Some(clip_d) = &c.cf.clip.model_digest else {
+        t.gap(1, "the clip carries no model_digest");
+        return t;
+    };
+    let Some(given) = &c.given_digest else {
+        t.gap(1, "no model digest was given (--model-digest or --model-digest-hash)");
+        return t;
+    };
+    t.note("clip_hash", json!(clip_d.hash));
+    t.note("model_hash", json!(given.hash));
+    let clip_full = match &clip_d.json {
+        Some(v) => match Digest3::parse(&v.to_string()) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                t.fail(1, format!("model_digest.json of the clip is unreadable: {e}"));
+                return t;
+            }
+        },
+        None => None,
+    };
+    if let Some(d) = &clip_full
+        && d.hash() != clip_d.hash
+    {
+        t.fail(1, "model_digest.json of the clip does not hash to model_digest.hash");
+        return t;
+    }
+    if clip_d.hash == given.hash {
+        t.ok(1);
+        return t;
+    }
+    match (&clip_full, &given.full) {
+        (Some(a), Some(b)) => {
+            let f = b.compare(a);
+            if f.is_empty() {
+                t.warn(
+                    1,
+                    "the hashes differ but every digest field agrees within tolerance (another build or machine)",
+                );
+            } else {
+                t.note("fields", json!(f));
+                t.fail(1, "the model of the clip differs from the given model");
+            }
+        }
+        _ => t.fail(1, "the digest hashes differ (no full digest on both sides for a tolerance compare)"),
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X04
+
+fn x04(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "scene frame range has the clip's frame count and starts at scene_frame_start; stance flags equal frame by frame",
+    );
+    let n = n_frames(c);
+    let meta_start = c.sidecar.get("scene_frame_start");
+    let Some(s) = &c.scene else {
+        t.gap(1 + u64::from(meta_start.is_some()) + 2 * n, "no scene was given (--scene)");
+        return t;
+    };
+    let count = s.frame_count();
+    if count == n as i64 {
+        t.ok(1);
+    } else {
+        t.note("scene_frames", json!(count));
+        t.note("clip_frames", json!(n));
+        t.fail(1, format!("the scene exports {count} frames, the clip has {n}"));
+    }
+    if let Some(v) = meta_start {
+        match v.as_i64() {
+            Some(m) if m == s.frame_start => t.ok(1),
+            Some(m) => {
+                t.fail(1, format!("scene_frame_start of the sidecar is {m}, the scene starts at {}", s.frame_start))
+            }
+            None => t.fail(1, "scene_frame_start of the sidecar is not an integer"),
+        }
+    }
+    let Some(f) = &s.flags else {
+        t.gap(2 * n, "the scene reports no stance flags");
+        return t;
+    };
+    for (name, scene_f, clip_f) in [
+        ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),
+        ("foot_contact_right", &f.foot_contact_right, &c.cf.clip.foot_contact_right),
+    ] {
+        if scene_f.len() != clip_f.len() {
+            t.fail(n, format!("{name}: the scene has {} flags, the clip {}", scene_f.len(), clip_f.len()));
+            continue;
+        }
+        let diff = scene_f.iter().zip(clip_f).filter(|(a, b)| a != b).count();
+        if diff == 0 {
+            t.ok(n);
+        } else {
+            let shift = (-3i64..=3).filter(|s| *s != 0).find(|s| shifted_equal(scene_f, clip_f, *s));
+            t.note(&format!("{name}_shift_frames"), json!(shift));
+            t.fail(
+                n,
+                format!(
+                    "{name}: {diff} of {n} flags differ{}",
+                    shift.map_or(String::new(), |s| format!(" (equal when shifted by {s} frame)"))
+                ),
+            );
+        }
+    }
+    t
+}
+
+fn shifted_equal(a: &[bool], b: &[bool], s: i64) -> bool {
+    let n = a.len() as i64;
+    let lo = s.max(0);
+    let hi = n + s.min(0);
+    hi > lo && (lo..hi).all(|i| a[i as usize] == b[(i - s) as usize])
+}
+
+// ---------------------------------------------------------------------------------------------- X05
+
+fn x05(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "scene qpos0 equals the model ref per hinge (1e-6 rad); site_world equals model forward kinematics at every frame (1 mm)",
+    );
+    let clip = &c.cf.clip;
+    // qpos0 = ref
+    for h in clip.joints.keys() {
+        let Some(m) = &c.model else {
+            t.gap(1, format!("{h}: no model was given (--model)"));
+            continue;
+        };
+        let Some(mh) = m.hinge(h) else {
+            t.fail(1, format!("{h}: the clip has a hinge the model does not have"));
+            continue;
+        };
+        let Some(sc) = &c.scene else {
+            t.gap(1, format!("{h}: no scene was given (--scene)"));
+            continue;
+        };
+        match sc.bones.iter().find(|b| &b.name == h).map(|b| b.qpos0) {
+            None => t.fail(1, format!("{h}: the scene has no such bone")),
+            Some(None) => t.gap(1, format!("{h}: the scene bone carries no qpos0")),
+            Some(Some(q0)) => {
+                let d = (q0 - mh.reference).abs();
+                t.value(d);
+                if d > RANGE_TOL {
+                    t.fail(1, format!("{h}: scene qpos0 {q0} vs model ref {} differ by {d:.3e} rad", mh.reference));
+                } else {
+                    t.ok(1);
+                }
+            }
+        }
+    }
+    // site_world over every frame
+    let n = n_frames(c);
+    let Some(a) = c.cf.arrays_extra.get("site_world") else {
+        t.note("site_world", json!("absent: not checked, nothing to compare"));
+        return t;
+    };
+    let Some(m) = &c.model else {
+        t.gap(n, "site_world is present but no model was given, so it was not compared (--model)");
+        return t;
+    };
+    let Some(site) = c.cf.site.as_deref() else {
+        t.gap(n, "site_world is present but the sidecar names no site");
+        return t;
+    };
+    if a.shape != [n as usize, 3] || a.descr != "<f8" {
+        t.fail(n, format!("site_world has shape {:?} and dtype {}, expected ({n}, 3) <f8", a.shape, a.descr));
+        return t;
+    }
+    if !m.has_site(site) {
+        t.fail(n, format!("the model has no site {site:?}"));
+        return t;
+    }
+    let sw = match a.f64s() {
+        Ok(v) => v,
+        Err(e) => {
+            t.fail(n, e.msg);
+            return t;
+        }
+    };
+    let (mut worst, mut bad) = (0.0f64, 0u64);
+    for i in 0..n as usize {
+        let q = |name: &str| clip.joints.get(name).map(|v| v[i]);
+        let p = match m.site_world(site, clip.root_pos[i], clip.root_quat[i], &q) {
+            Ok(p) => p,
+            Err(e) => {
+                t.fail(n, format!("frame {i}: {e}"));
+                return t;
+            }
+        };
+        let e = (0..3).map(|k| (p[k] - sw[i * 3 + k]).powi(2)).sum::<f64>().sqrt() * 1000.0;
+        if !e.is_finite() || e > SITE_TOL_MM {
+            bad += 1;
+        }
+        worst = worst.max(e);
+    }
+    t.note("site_world_err_max_mm", json!(worst));
+    t.note("site_world_frames", json!(n));
+    if bad > 0 {
+        t.fail(n, format!("site_world differs from the model by more than {SITE_TOL_MM} mm at {bad} of {n} frames (worst {worst:.4} mm)"));
+    } else {
+        t.ok(n);
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X06
+
+fn x06(c: &Ctx) -> Tally {
+    let mut t = Tally::new("every value inside the joint range (1e-6 rad); |limit - qpos0| < pi - 0.1 for both limits");
+    let n = n_frames(c);
+    if c.cf.clip.joints.is_empty() {
+        t.note("reason", json!("the clip has no hinge arrays"));
+        return t;
+    }
+    for (h, vals) in &c.cf.clip.joints {
+        let mut ranges: Vec<(&str, [f64; 2])> = Vec::new();
+        match sidecar_range(c, h) {
+            Ok(Some(r)) => ranges.push(("sidecar", r)),
+            Ok(None) => {}
+            Err(e) => {
+                t.fail(n + 1, e);
+                continue;
+            }
+        }
+        let mut unlimited = false;
+        let mut qpos0 = None;
+        if let Some(mh) = c.model.as_ref().and_then(|m| m.hinge(h)) {
+            qpos0 = Some(mh.reference);
+            match mh.range {
+                Some(r) => ranges.push(("model", r)),
+                None => unlimited = true,
+            }
+        }
+        if let Some(b) = c.scene.as_ref().and_then(|s| s.bones.iter().find(|b| &b.name == h)) {
+            if qpos0.is_none() {
+                qpos0 = b.qpos0;
+            }
+            if let Some(r) = b.range_rad {
+                ranges.push(("scene", r));
+            }
+        }
+        // samples
+        if ranges.is_empty() && !unlimited {
+            t.gap(n, format!("{h}: no range known (sidecar, --model or --scene)"));
+        } else {
+            let mut worst = 0.0f64;
+            let mut count = 0u64;
+            for (_, [lo, hi]) in &ranges {
+                for v in vals {
+                    let out = (lo - v).max(v - hi);
+                    if out > RANGE_TOL {
+                        count += 1;
+                        worst = worst.max(out);
+                    }
+                }
+            }
+            t.value(worst);
+            if count > 0 {
+                t.fail(n, format!("{h}: {count} value(s) outside the range, worst by {worst:.4} rad"));
+            } else {
+                t.ok(n);
+            }
+        }
+        // limits away from the display flip
+        if ranges.is_empty() {
+            if unlimited { t.ok(1) } else { t.gap(1, format!("{h}: no range known")) }
+        } else if let Some(q0) = qpos0 {
+            let flip = ranges.iter().any(|(_, r)| r.iter().any(|l| (l - q0).abs() >= PI - FLIP_MARGIN));
+            if flip {
+                t.fail(1, format!("{h}: a limit is within {FLIP_MARGIN} rad of a half turn from qpos0 {q0}; Blender shows it flipped"));
+            } else {
+                t.ok(1);
+            }
+        } else {
+            t.gap(1, format!("{h}: qpos0 unknown (--model or --scene), so the limit distance was not measured"));
+        }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X07
+
+fn x07(c: &Ctx) -> Tally {
+    let mut t =
+        Tally::new("every rotation key path matches the bone's rotation mode; no position keys on a connected bone");
+    let mut names: Vec<&str> = c.cf.clip.joints.keys().map(String::as_str).collect();
+    if let Some(s) = &c.scene {
+        for b in &s.bones {
+            if !names.contains(&b.name.as_str()) {
+                names.push(&b.name);
+            }
+        }
+    }
+    if names.is_empty() {
+        t.note("reason", json!("no hinge and no bone"));
+        return t;
+    }
+    let Some(s) = &c.scene else {
+        t.gap(names.len() as u64, "no scene was given (--scene)");
+        return t;
+    };
+    for name in names {
+        let Some(b) = s.bones.iter().find(|b| b.name == name) else {
+            t.gap(1, format!("{name}: the scene has no such bone"));
+            continue;
+        };
+        let (Some(mode), Some(paths)) = (b.rotation_mode, &b.key_paths) else {
+            t.gap(1, format!("{name}: the scene bone carries no rotation_mode or key_paths"));
+            continue;
+        };
+        let mut fail = Vec::new();
+        for p in paths.iter().filter(|p| p.starts_with("rotation_")) {
+            if p != mode.path() {
+                fail.push(format!("{name}: key path {p} in rotation mode {:?}, which uses {}", mode, mode.path()));
+            }
+        }
+        let loc = b.location_keyed.unwrap_or_else(|| paths.iter().any(|p| p == "location"));
+        match (loc, b.connected) {
+            (true, Some(true)) => fail.push(format!("{name}: position keys on a connected bone")),
+            (true, None) => {
+                t.gap(
+                    1,
+                    format!("{name}: position keys exist and the scene does not say whether the bone is connected"),
+                );
+                continue;
+            }
+            _ => {}
+        }
+        if fail.is_empty() { t.ok(1) } else { t.fail(1, fail.join("; ")) }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X08
+
+fn x08(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "CoM acceleration kink in flights: accel <= 6 m/s^2, dv <= 0.3 m/s, spike <= 0.5 m/s (physanim.kinks, C3)",
+    );
+    let Some(flags) = &c.cf.clip.contact_flags else {
+        t.gap(1, "the clip has no contact_flags (600 Hz stance flags, rev 2)");
+        return t;
+    };
+    let Some(com) = &c.com else {
+        t.gap(1, "no CoM track was given (--com): the Rust side has no mass model to compute it");
+        return t;
+    };
+    let r = match kink::com_accel_kink(com, &flags.data, flags.cols) {
+        Ok(r) if flags.rows == com.len() => r,
+        Ok(_) => {
+            t.gap(1, format!("the CoM track has {} rows, the contact flags {}", com.len(), flags.rows));
+            return t;
+        }
+        Err(e) => {
+            t.gap(1, e);
+            return t;
+        }
+    };
+    if let (Some(a), Some(d), Some(s)) = (&r.accel, &r.dv, &r.spike) {
+        t.value(a.value);
+        t.note(
+            "terms",
+            json!({
+            "accel": {"value": a.value, "frame": a.frame, "threshold": a.threshold, "unit": "m/s^2"},
+            "dv": {"value": d.value, "frame": d.frame, "threshold": d.threshold, "unit": "m/s"},
+            "spike": {"value": s.value, "frame": s.frame, "threshold": s.threshold, "unit": "m/s"}}),
+        );
+    }
+    t.note(
+        "flights",
+        json!(
+            r.flights
+                .iter()
+                .map(|f| json!({"start": f.start, "end": f.end, "measured": f.measured}))
+                .collect::<Vec<_>>()
+        ),
+    );
+    if let Some(v) = r.raw_value {
+        t.note("raw_value", json!(v));
+    }
+    for f in &r.flights {
+        if f.measured > 0 {
+            t.ok(1);
+        } else {
+            t.gap(1, format!("flight {}..{} has no judged sample", f.start, f.end));
+        }
+    }
+    match r.status {
+        KinkStatus::Fail => {
+            // the flights were compared; the failing terms are the finding
+            t.fails.push(format!("terms above their threshold: {}", r.failed.join(", ")));
+        }
+        KinkStatus::Skip => t.note("reason", json!("no flight in the record: nothing to judge")),
+        KinkStatus::Pass | KinkStatus::Notm => {}
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X09
+
+fn x09(c: &Ctx) -> Tally {
+    let mut t = Tally::new("frame_map_old equals frame_map_new; scene fps / fps_base equals the clip frame rate");
+    let Some(s) = &c.scene else {
+        t.gap(2, "no scene was given (--scene)");
+        return t;
+    };
+    match (s.frame_map_old, s.frame_map_new) {
+        (Some(o), Some(n)) if o == n => t.ok(1),
+        (Some(o), Some(n)) => {
+            t.fail(1, format!("frame_map_old {o} differs from frame_map_new {n}: Blender retimes the clip"))
+        }
+        _ => t.gap(1, "the scene does not report frame_map_old and frame_map_new"),
+    }
+    match Fps::from_blender(s.fps, s.fps_base) {
+        Err(e) => t.fail(1, format!("scene fps {} / fps_base {}: {e}", s.fps, s.fps_base)),
+        Ok((f, approx)) => {
+            t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
+            t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
+            if f != c.cf.clip.fps {
+                t.fail(
+                    1,
+                    format!(
+                        "the scene runs at {}/{} fps, the clip at {}/{}",
+                        f.num(),
+                        f.den(),
+                        c.cf.clip.fps.num(),
+                        c.cf.clip.fps.den()
+                    ),
+                );
+            } else if approx {
+                t.warn(1, "the rate matches but is not one of the standard rates");
+            } else {
+                t.ok(1);
+            }
+        }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------- X10
+
+fn x10(c: &Ctx) -> Tally {
+    let mut t = Tally::new(
+        "clip not synthetic; f32 frame quantisation <= 1/1200 s; axis test <= 1 px; .bin name and source agree on sha8",
+    );
+    // synthetic record guard
+    match (c.cf.clip.synthetic, c.allow_synthetic) {
+        (false, _) => t.ok(1),
+        (true, true) => t.warn(1, "the clip is synthetic (allowed by --allow-synthetic)"),
+        (true, false) => t.fail(1, "the clip is marked synthetic: it is not a capture or a tracker output"),
+    }
+    // time quantisation of frame numbers stored as f32
+    match &c.scene {
+        None => t.gap(1, "no scene was given (--scene), so the frame range for the f32 quantisation is unknown"),
+        Some(s) => {
+            let top = s.frame_start.unsigned_abs().max(s.frame_end.unsigned_abs()) as f64;
+            let ulp = if top < 1.0 { 0.0 } else { 2f64.powi(top.log2().floor() as i32 - 23) };
+            let bound_s = 0.5 * ulp * f64::from(s.fps_base as f32) / f64::from(s.fps);
+            t.note("quantisation_bound_s", json!(bound_s));
+            if bound_s > 1.0 / 1200.0 {
+                t.fail(
+                    1,
+                    format!(
+                        "f32 frame numbers up to {top} quantise time by up to {bound_s:.3e} s, over half a 600 Hz tick"
+                    ),
+                );
+            } else {
+                t.ok(1);
+            }
+        }
+    }
+    // axis test
+    match &c.axis {
+        None => t.gap(1, "no axis-test result was given (--axis-test)"),
+        Some(v) => {
+            let result = v.get("result").and_then(Value::as_str).unwrap_or("");
+            let worst = v.get("worst_px").and_then(Value::as_f64).filter(|w| w.is_finite());
+            match (result, worst) {
+                ("NOTM", _) => t.gap(
+                    1,
+                    format!(
+                        "the axis test was not measured: {}",
+                        v.get("reason").and_then(Value::as_str).unwrap_or("no reason given")
+                    ),
+                ),
+                (_, None) => t.gap(1, "the axis-test result has no finite worst_px"),
+                (r, Some(w)) => {
+                    t.note("axis_worst_px", json!(w));
+                    if w > AXIS_TOL_PX || r == "FAIL" {
+                        t.fail(
+                            1,
+                            format!("axis test: worst marker error {w} px (limit {AXIS_TOL_PX}), tool result {r:?}"),
+                        );
+                    } else if r == "PASS" {
+                        t.ok(1);
+                    } else {
+                        t.gap(1, format!("the axis-test result {r:?} is neither PASS, FAIL nor NOTM"));
+                    }
+                }
+            }
+        }
+    }
+    bin_part(c, &mut t);
+    t
+}
+
+fn bin_part(c: &Ctx, t: &mut Tally) {
+    let Some((name, len)) = &c.bin else {
+        t.gap(1, "no .bin was given (--bin)");
+        return;
+    };
+    let Some(src) = &c.source_sha else {
+        t.gap(1, "a .bin was given without its source record (--source)");
+        return;
+    };
+    let sha8 = name
+        .strip_suffix(".bin")
+        .and_then(|s| s.rsplit('.').next())
+        .filter(|h| h.len() == 8 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let Some(sha8) = sha8 else {
+        t.fail(1, format!("the .bin name {name:?} does not end in .<sha8>.bin"));
+        return;
+    };
+    let mut fail = Vec::new();
+    if sha8 != &src[..8] {
+        fail.push(format!("the .bin name carries {sha8}, the source record hashes to {}", &src[..8]));
+    }
+    let Some(j) = &c.bin_json else {
+        if fail.is_empty() {
+            t.gap(1, "the .bin name agrees with the source but its JSON was not given (--bin-json): size and source_sha256 not checked");
+        } else {
+            t.fail(1, fail.join("; "));
+        }
+        return;
+    };
+    match j.get("source_sha256").and_then(Value::as_str) {
+        Some(h) if h == src => {}
+        Some(h) => fail.push(format!(
+            "the .bin JSON says source_sha256 {} but the source hashes to {}",
+            &h[..h.len().min(12)],
+            &src[..12]
+        )),
+        None => fail.push("the .bin JSON has no source_sha256".into()),
+    }
+    match j.get("arrays").and_then(Value::as_object) {
+        None => fail.push("the .bin JSON has no arrays table".into()),
+        Some(arrays) => {
+            let mut sum = 0u64;
+            for (k, a) in arrays {
+                let off = a.get("offset").and_then(Value::as_u64);
+                let shape: Option<Vec<u64>> =
+                    a.get("shape").and_then(Value::as_array).map(|s| s.iter().filter_map(Value::as_u64).collect());
+                match (off, shape) {
+                    (Some(o), Some(s)) => {
+                        let size = 4 * s.iter().product::<u64>();
+                        sum += size;
+                        if o + size > *len as u64 {
+                            fail.push(format!("array {k} ends beyond the .bin"));
+                        }
+                    }
+                    _ => fail.push(format!("array {k} has no offset or shape")),
+                }
+            }
+            if sum != *len as u64 {
+                fail.push(format!("the arrays of the JSON hold {sum} bytes, the .bin has {len}"));
+            }
+        }
+    }
+    if fail.is_empty() { t.ok(1) } else { t.fail(1, fail.join("; ")) }
+}

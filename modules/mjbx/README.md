@@ -44,6 +44,17 @@ result. Outputs are written to a temporary file and renamed; an existing output 
 (run it with `python -I` in an environment that has NumPy). `tools/gen_fixtures.py` writes the committed
 test fixtures with NumPy.
 
+## mjbx check (package D4)
+
+```
+mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
+           [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
+           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+```
+
+Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
+exit 0 only for PASS or WARN. See [CHECK.md](CHECK.md).
+
 ## Commands
 
 Toolchain only through the shared Rust devTools environment script (`env.ps1` for PowerShell, `env.sh`
