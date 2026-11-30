@@ -1,0 +1,165 @@
+# Flight reference solver (`physanim.flight`)
+
+Corrects a 600 Hz `Reference600` so that every flight is physically consistent and its neighbouring stance stays
+supportable, for a whole batch of candidates at once.
+
+- **In flight** (no foot flagged): the whole-body centre of mass (CoM) is ballistic and the angular momentum about
+  the CoM is constant. Both are equality constraints (rows J2 and J3).
+- **In the neighbouring stance**: the flagged feet keep their poses, the vertical force stays positive, the centre
+  of pressure (CoP) stays inside the support polygon, unflagged soles stay above the floor and hinges stay within
+  their range.
+- **Phase times** come from the 600 Hz contact flags (J1). A flight is `a..b`, with landing at `b + 1`. The flags
+  are not re-timed.
+
+The solver is kinematic: no physics rollout and no GPU. A batch is numpy-vectorised per chunk of candidates.
+
+## Unknowns and windows
+
+- The unknowns are per-sample corrections `delta` in velocity space of the selected dofs (the root plus the hinges
+  in `SolverConfig.dofs`), applied with `integrate_pos`.
+- A window is a flight padded by `pad_s` (0.15 s) on both sides. Overlapping windows are merged. The first and last
+  `edge` samples are fixed.
+- Outside the windows the motion is untouched.
+- Velocities and accelerations of the output are recomputed from `q` over the whole record (see "Output").
+
+## Two-stage solve
+
+A one-stage formulation, with CoP rows on second differences inside one Gauss-Newton problem, was measured to
+stall on the reference clip (see "Measured attempts"). The solver therefore follows the centroidal-dynamics plus
+full-kinematics decomposition (Dai, Valenzuela and Tedrake 2014) in rounds:
+
+1. **Plan** (`centroidal.plan`, cart-table model of Kajita et al. 2003 with an angular-momentum term).
+   - The CoM height `z(t)` and the vertical force are frozen at the current motion.
+   - The unknowns are the horizontal CoM path `c_xy` and the horizontal angular momentum `L_xy` about the CoM
+     (4 per sample).
+   - The CoP is then linear in the unknowns:
+     `p_k = c_k - s_k (c_{k+1} - 2 c_k + c_{k-1}) + (-Ld_y, Ld_x) / Fz`, with `s_k = z_k / ((zdd_k + g) h^2)`.
+   - Objective: stay close to the current path and momentum; keep the CoP inside the hull by `cxy_margin_m`
+     (squared hinge on the half-planes, only where `Fz >= cxy_min_fz_bw`); zero horizontal acceleration on flight
+     anchors; constant `L` on the J3 anchors.
+   - The objective is convex and C1. It is solved by Newton with a backtracking line search, each step a
+     block-banded Cholesky (bandwidth 2).
+   - A failed line search is reported as `stalled`, never as converged.
+2. **Track** (whole-body Levenberg-Marquardt on an augmented Lagrangian; `rows.evaluate`).
+   - Rows:
+     - prior: deviation from the input;
+     - jerk of the deviation: physical scales, cut at flag edges for the root translation only;
+     - J2: `com[k+1] - 2 com[k] + com[k-1] + g h^2 = 0` (`mj_jacSubtreeCom`);
+     - J3: `L[k+1] = L[k]`, with `L = H v` and `H` from `mj_angmomMat`;
+     - stance-foot pose;
+     - tracking of the planned `c_xy`, its second difference, and the planned `L_xy`.
+   - The one-sided sets (`Fz >= fz_min`, unflagged sole `>= sole_min`, joint limits) are solved as an active set
+     inside the linear model.
+   - A step is accepted only if it lowers the merit. Before the damping grows, a backtracking line search runs
+     along the damped step (`ls_alphas`).
+   - Multipliers move when the inner problem has settled.
+
+Rounds: `cxy_rounds` (3), with `max_iter` (12) LM iterations each and `final_iter` (12) in the last round.
+
+After every round an acceptance proxy is evaluated: the model CoP more than 0.02 m outside where `Fz >= 0.3 BW`,
+plus the J2 and J3 excess over tolerance. The best round is returned. More rounds or longer rounds were measured
+to make the result worse (see below), so the safeguard is part of the method, not a tuning aid.
+
+**Convergence.** A result is `ok` when the returned motion has:
+
+- `max |com second difference + g| <= com_tol_mps2` (0.02 m/s^2) over every flight;
+- `max |L[k+1] - L[k]| <= L_conv_bwm * BW / 600`, with `L_conv_bwm = 0.01 BW m`, one tenth of the C33 air-moment
+  limit.
+
+`L_tol_nms` (0.002 N m s) is only the J3 row scale. Anything else is `not_converged`, `stalled` or `diverged`,
+and the F04 gate is then FAIL. A record without a flight is `skip` (`converged = False`).
+
+## Batch API
+
+```python
+from physanim.flight import Candidate, FootSpec, SolverConfig, solve_batch
+cfg = SolverConfig(feet=(FootSpec("foot_r", "foot_r", ("sole_r",)), FootSpec("foot_l", "foot_l", ("sole_l",))))
+results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], cfg)
+```
+
+- Each candidate has its own motion, flags and stance-foot source.
+- `q_feet` can be `(F, n, nq)` (one source per foot): a sample that became stance after a flag shift then holds
+  the pose of the stance sample it continues.
+- Every input is boundary-checked: finite, unit root quaternion, bool flags of the right shape, closed flights,
+  config numbers finite and in range. A bad input raises `SolveError` before anything is solved.
+
+### Generator and sweep (motion-archive contract, AKIS section 4)
+
+`physanim.flight.generate.FlightGenerator` has the `Generator` shape: `name`, `version`, `needs_gpu = False`,
+`max_batch`, `budget_s`, `niche`, `axes()`, `run_batch()`, `descriptors()`, `quality()`.
+
+- Its axes perturb the base reference:
+  - `takeoff_shift`: flag edges in samples;
+  - `flight_scale`: flight duration;
+  - `crouch`: the caller's crouch dofs over stance, with a raised-cosine blend;
+  - `arm_phase`: delay of the caller's arm dofs;
+  - `seed`.
+- The engine knows no model or sport names; the dof groups are arguments.
+- `run_batch` solves all of its params in one `solve_batch` call. It returns each index exactly once; a
+  candidate that cannot be built or solved has `l1 = None`.
+- It writes per candidate `ref600.npz` (the L1), `gates.json` (gate-result/1) and `run.json`.
+
+`physanim.flight.sweep.run_sweep` implements the selection side for a test or a caller without the archive:
+
+- a deterministic grid subsample (`k`, seed);
+- the gate filter: only overall PASS / WARN survive, and NOTM never does;
+- descriptors normalised by median / IQR (an IQR = 0 dimension is dropped and recorded);
+- MAP-Elites style elites per niche cell (Mouret and Clune 2015; elite-per-cell only, no mutation loop);
+- Gonzalez (1985) farthest-point order of the elites, starting from the best quality, ties to the smaller index.
+
+The rest of the sweep is kept only as the `sweep/1` recipe: generator name, version and file sha256, engine
+commit and dirty flag, slot sha256, axes, seed, `k`, `max_batch`, backend, normalisation, dropped dims, niche,
+diversity, and rows `{i, params_sha256, verdict, gates, descriptors, niche_cell, rank, compute_s}`. Floats are
+repr strings.
+
+## Gates (`physanim.flight.measure`, gate-result/1)
+
+| id | gate | limit |
+| --- | --- | --- |
+| F01 | air force residual: `max |qfrc_inverse[0:3]| / BW` over airborne samples (contacts disabled) | <= 0.3 BW |
+| F02 | CoP more than 0.02 m outside the hull of the flagged soles, among stance samples with `Fz >= 0.3 BW` | <= 5 % |
+| F03 | lowest point of an unflagged sole | >= -5 mm |
+| F04 | solver converged (see above) | status ok |
+| F05 | hinge samples beyond range + 1e-6 rad | 0 |
+| C33 | `physanim.flight_metrics` + `check_limits`, enforce semantics (PASS only if every row is ok) | defaults |
+| C35 | `physanim.kinks.com_accel_kink_from_reference` | defaults |
+
+- F01, F02 and F03 are the studio `physics_check` formulas, re-implemented here and cross-checked on the same
+  arrays.
+- A gate that cannot be measured is NOTM, with the error in `detail`.
+- Before the document is returned, one accounting check runs: one row per id, known statuses only, and no PASS
+  without a finite value.
+- `exit_code` is 0 only for an overall PASS / WARN. FAIL > NOTM > WARN > PASS; SKIP alone is NOTM.
+
+## Output
+
+`measure.output_reference` builds the solved `Reference600`:
+
+- `qvel` / `qacc` are recomputed from `q` everywhere. The input's velocities at clamped samples were not
+  consistent with `q`, so the angular momentum was off by up to 4.28 N m s.
+- A hinge held at a limit on three consecutive samples is `clamped` there, with exactly zero velocity and
+  acceleration (rule `zero_clamped`).
+- Contact events are regenerated from the flags; other events are kept.
+- `meta.flight_solver` records the solver, its version, the status and the params.
+
+## Measured attempts (keys46 r1, one candidate, CPU)
+
+The input fails the acceptance: air 1.91 BW, CoP outside 4.65 %, unflagged sole -24.8 mm. Every attempt below was
+measured with the acceptance formulas.
+
+| attempt | result |
+| --- | --- |
+| equality rows only (prior, jerk, J2, J3) | J2 1.5e-6, J3 2e-5 in 3 Gauss-Newton steps |
+| + foot / Fz / sole / limits, LM | air 0.000, but CoP outside 31 % (CoP not constrained) |
+| hinge CoP rows (ratio form) | stalled; ill-conditioned at small Fz |
+| hinge CoP rows (moment form) + active set | no progress (4.64 %) |
+| CoP target rows alone | 0.45 % |
+| CoP target rows + J2 / J3 | stalled at J2 6.09 m/s^2, 8.7 %; identical without L, foot or sole rows (the conflict is J2 vs CoP) |
+| soft CoP rows | J2 / J3 met, 8.7 %; soft-to-stiff continuation 9.9 %; looser jerk worse |
+| centroidal LP per stance (diagnostic) | feasible, CoP 6 cm inside with `Ld = 0`: the stall is the optimiser, not the data |
+| solver CoP model vs inverse dynamics | median 0.2 mm apart: not a model error |
+| step-length scan at the stall | alpha 0.1 descends, alpha 1 overshoots (frozen `H`): line search added -> 7.8 % |
+| plan `c_xy` only, track position | 31-37 % (position tracking cannot set the acceleration) |
+| + acceleration tracking | first round better, then the plan diverged (`Ld` free in the body) |
+| **plan `(c_xy, L_xy)`, track `c`, `cdd`, `L` (this solver)** | **air 0.000 BW, CoP outside 0.64 %, sole -4.0 mm, C33 PASS, C35 PASS, status ok** |
+| more rounds / longer last round | worse (4.6 % / 18 %): the best-round safeguard |

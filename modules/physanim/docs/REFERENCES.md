@@ -61,3 +61,16 @@ publishers' pages where known.
 | free-floating inverse dynamics (`mj_inverse`) | Kurtz et al. 2023 |
 | planned optimizer (low-dimensional correction, phase timing) | Witkin & Kass 1988; Safonova et al. 2004; Ponton et al. 2018 |
 | planned contact-timing refinement | Mordatch et al. 2012; Posa et al. 2014 |
+
+## Flight solver and batch selection
+
+- S. Kajita, F. Kanehiro, K. Kaneko, K. Fujiwara, K. Harada, K. Yokoi, H. Hirukawa, "Biped walking pattern
+  generation by using preview control of zero-moment point," IEEE ICRA 2003.
+  The cart-table relation between the CoM path and the ZMP used by the planning stage of `physanim.flight`.
+- K. Nishiwaki, S. Kagami, Y. Kuniyoshi, M. Inaba, H. Inoue, "Online generation of humanoid walking motion
+  based on a fast generation method of motion pattern that follows desired ZMP," IEEE/RSJ IROS 2002.
+  Iterative ZMP compensation; the CoP target rows that were measured and replaced by the two-stage solve.
+- J.-B. Mouret, J. Clune, "Illuminating search spaces by mapping elites," arXiv 1504.04909, 2015.
+  Elite-per-cell archive over behaviour descriptors (only that part is used, without the mutation loop).
+- T. F. Gonzalez, "Clustering to minimize the maximum intercluster distance," Theoretical Computer Science
+  38, 1985. Greedy farthest-point selection (2-approximation of k-center).
