@@ -134,3 +134,19 @@ def test_output_reference_zero_clamped(model):
     assert out.meta["clamp_velocity_rule"] == "zero_clamped"
     with pytest.raises(ME.MeasureError):
         ME.output_reference(model, reference(model, Q, flags), Q2[:-1])
+
+
+def test_clip_after_solve_is_rechecked(model):
+    """A hinge left beyond its range is cut to it after the solve; that kink is re-checked, never reported as ok."""
+    Q, flags = jump(model)
+    sh = model.joint("shoulder").id
+    old = model.jnt_range[sh].copy()
+    model.jnt_range[sh] = (-0.01, 0.01)          # the solve moves the shoulder about +-0.02 rad in flight
+    try:
+        groups = tuple(g for g in _cfg().groups if g != "limit")    # nothing in the solve keeps it in range
+        r = solve_batch(model, [Candidate(q=Q, flags=flags, q_feet=Q)], _cfg(groups=groups))[0]
+    finally:
+        model.jnt_range[sh] = old
+    assert r.clip_rad > 0.005
+    assert "post_clip_com_mps2" in r.residuals and "post_clip_L_nms" in r.residuals
+    assert r.status != "ok" and not r.converged, r.residuals

@@ -69,6 +69,12 @@ to make the result worse (see below), so the safeguard is part of the method, no
 `L_tol_nms` (0.002 N m s) is only the J3 row scale. Anything else is `not_converged`, `stalled` or `diverged`,
 and the F04 gate is then FAIL. A record without a flight is `skip` (`converged = False`).
 
+**Joint limits.** The limit rows are soft one-sided rows on `range -/+ limit_margin_rad`. The returned motion is
+still clipped to the true range, as a last guard. A clip changes the motion after the solve, so when it cuts
+anything (`clip_rad > 0`) both residuals are evaluated again on the clipped motion (`post_clip_com_mps2`,
+`post_clip_L_nms`). An `ok` that the clip breaks becomes `not_converged`. The margin (5 mrad) is larger than the
+overshoot measured on the fast lane (1.8 mrad), so on the measured runs the clip cuts nothing.
+
 ## Batch API
 
 ```python
@@ -163,3 +169,13 @@ measured with the acceptance formulas.
 | + acceleration tracking | first round better, then the plan diverged (`Ld` free in the body) |
 | **plan `(c_xy, L_xy)`, track `c`, `cdd`, `L` (this solver)** | **air 0.000 BW, CoP outside 0.64 %, sole -4.0 mm, C33 PASS, C35 PASS, status ok** |
 | more rounds / longer last round | worse (4.6 % / 18 %): the best-round safeguard |
+
+Fast lane (20 seeded perturbations, `fast_lane_params(20, 0)`):
+
+| attempt | result |
+| --- | --- |
+| crouch / arm perturbation over the whole record | seed 0: F02 22 %, 114 of 216 bad samples outside the solve window (the solver cannot fix them) -> perturbation confined to the solve windows |
+| window-confined perturbation, limit margin 0.1 mrad | C33 18 / 20. Seeds 3 and 5 fail with air moment 0.10 / 0.17 BW m in the last flight; seed 0 has F01 0.22 BW while the solver reports ok |
+| hypothesis: zero_clamped velocities | refuted: plain central differences give the same 113.4 N m |
+| hypothesis: final hinge clip (up to 1.8 mrad, a step in q) | confirmed: without the clip, air moment 0.008 / 0.012 BW m and F01 0.002 / 0.001 BW |
+| limit margin 2 mrad / 5 mrad | clip 0 on seeds 0, 3, 5; C33 PASS on all three; F01 0.001-0.002 BW |

@@ -90,7 +90,7 @@ class SolverConfig:
     sole_scale_m: float = 0.0005
     foot_pos_scale_m: float = 0.0005
     foot_rot_scale_rad: float = 0.005
-    limit_margin_rad: float = 1e-4
+    limit_margin_rad: float = 0.005              # > the measured overshoot of the soft limit rows (1.8 mrad): no final clip
     limit_scale_rad: float = 0.0005
     max_step_m: float = 0.05
     max_step_rad: float = 0.2
@@ -600,6 +600,15 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
         before = q[:, hq].copy()
         q[:, hq] = np.clip(q[:, hq], st.sel_lo, st.sel_hi)
         clip = float(np.abs(q[:, hq] - before).max()) if hq.size else 0.0
+        if clip > 0.0:
+            # the clip changes the returned motion after the solve (a kink where a hinge is cut to its range):
+            # the convergence statement is re-checked on the motion that is actually returned
+            Qc = Q.copy()
+            Qc[i] = q
+            a2 = _pack(evaluate(st, cfg, pb, [i], Qc, mu_c, mu_L, cfg.groups), 0)
+            res.update(post_clip_com_mps2=a2["com"], post_clip_L_nms=a2["L"])
+            if s == "ok" and not (a2["com"] <= cfg.com_tol_mps2 and a2["L"] <= L_conv):
+                s = "not_converged"
         v, a_ = fd_vel_acc(q[lo - 1:hi + 2], H)
         results[i] = SolveResult(q=q, qvel=v, qacc=a_, converged=(s == "ok"), iterations=iters[i], status=s,
                                  flights=fls[i], windows=[(lo, hi)], residuals=res, compute_s=elapsed / len(active),
