@@ -29,7 +29,7 @@ R8/R9 reference sampler: sparse keys to the 600 Hz `Reference600` grid
 | part | rule |
 | --- | --- |
 | scalar channels (root position, hinges) | cubic Hermite per key interval; tangents `pchip` (Fritsch-Carlson 1980), `akima` (Akima 1970), `qvel` (recorded key velocities, optionally bounded by the Fritsch-Carlson region `alpha^2 + beta^2 <= 9`), `bessel` (three-point parabola, exact for quadratics; added after the measurement below) |
-| root orientation | Kim-Kim-Shin 1995 cumulative cubic Bezier in the quaternion log space; half-angle control vectors `b1 = h w0 / 6`, `b3 = h w1 / 6`; analytic body angular velocity and acceleration (`qacc_root_angular = exact`) |
+| root orientation | Kim-Kim-Shin 1995 cumulative cubic Bezier in the quaternion log space; half-angle control vectors `b1 = h w0 / 6`, `b3 = h w1 / 6`; analytic body angular velocity and acceleration (`meta.qacc_root_angular = "exact"`, or `"approximate"` when a strict span fixes the root rotation without source `qacc`, whose angular acceleration is then a finite difference) |
 | phase knots | every contact-flag change is a knot exactly on its 600 Hz tick (value and tangent from the local piece, so the scalar curve does not change); orientation pieces are not split (KKS is not closed under subdivision) |
 | strict spans | listed columns copied verbatim; the seam knot takes the span's own velocity (given, or a second-order finite difference), so the seam is C1 |
 | joint range | optional clamp after interpolation, `zero_clamped` rule (velocity and acceleration exactly 0 where clamped) |
@@ -37,10 +37,19 @@ R8/R9 reference sampler: sparse keys to the 600 Hz `Reference600` grid
 Refused with an explicit `SampleError`, never smoothed: non-finite numbers, key times that do not strictly
 increase, fewer than two keys, key or span quaternions that are not unit within 1e-6 (no silent
 normalisation), consecutive orientations about a half turn apart, phase events whose kind is not
-`takeoff:<contact>` / `touchdown:<contact>` or that do not match the flags one to one, events breaking the
-contract grammar or range, spans that overlap on a column / split the quaternion / leave the grid, a grid
-reaching outside the keys (no extrapolation), malformed ranges or producer metadata. `qvel_fc_limit` has no
+`takeoff:<contact>` / `touchdown:<contact>` or that are not exactly the set of flag changes (count, column,
+direction, tick; a change named twice is refused), events breaking the contract grammar or range, spans that
+overlap on a column / split the quaternion / leave the grid, a grid reaching outside the keys (no
+extrapolation), no contact column, malformed ranges or producer metadata. Unknown JSON keys are refused in
+every request object, the matrices included (`deny_unknown_fields`): a misspelt optional field such as
+`strict_span` or `joint_ranges` is an error naming the key, not a silent default. `qvel_fc_limit` has no
 default: the caller decides.
+
+`Report` fields that need something to measure are `null` (`None`) when there is nothing to measure, never
+0.0: `c0_max_jump` / `c1_max_jump` when `junctions_scalar == 0`, the angular pair when
+`junctions_angular == 0` (for example two keys = one piece), a span's `max_dev` when it fixes only the root
+rotation and its `max_dev_quat_rad` when it does not fix it. C1 is measured on the curve before the joint-range
+clamp; clamped samples get velocity 0 by the `zero_clamped` rule, which is a velocity jump by design.
 
 Contract proof: `cargo run --release -p mjbx-sample --example sample_json -- req.json out.json`, then
 `python -I modules/mjbx/tools/sample_contract_check.py out.json [--save x.ref600.npz]` builds a
@@ -56,8 +65,10 @@ Measured (package D3 report; flight-edge value = `physanim.kinks.com_accel_kink`
 | rf4 r2 (A02) | 44.1 | 26.9 | 28.5 | 20.1 | 44.1 | 45.9 |
 | tracked sim, keys every 20th sample (truth 0.16) | 4.98 | 24.0 | 19.4 | 23.8 | 1.55 | 9.0 |
 
-The R8 target (flight edge <= 10 m/s^2 on keys46 r1) is not met by any rule: the authored 30 fps keys are
-the limit. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
+The R8 target (flight edge <= 10 m/s^2 on keys46 r1) is not met by any rule. On the first flight of keys46
+r1 the authored 30 fps keys set a floor of about 12.5 m/s^2 for any cubic Hermite tangent choice (D3 audit:
+second divided difference 12.48, free-tangent optimum 12.54). On the other flights the floor is below 1 m/s^2
+and the measured values come from the tangent rules, not the keys. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
 recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the best measured (1.55 vs 4.98).
 
 ## Commands

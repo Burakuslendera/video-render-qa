@@ -19,16 +19,25 @@ const DT: f64 = 1.0 / RATE_HZ as f64;
 pub struct Report {
     /// Tangent rule used.
     pub tangent: TangentRule,
-    /// Largest value mismatch between the two pieces meeting at a knot (scalar units; m or rad).
-    pub c0_max_jump: f64,
-    /// Largest orientation mismatch between two KKS pieces meeting at a knot (rad).
-    pub c0_max_jump_quat_rad: f64,
-    /// Largest `|v(t-) - v(t+)|` over every knot of every scalar channel, strict-span seams included (m/s or rad/s).
-    pub c1_max_jump: f64,
-    /// Largest `|w(t-) - w(t+)|` of the root body angular velocity over every orientation knot (rad/s).
-    pub c1_max_jump_angular: f64,
-    /// Number of (channel, knot) junctions checked.
+    /// Largest value mismatch between the two pieces meeting at a knot (scalar units; m or rad). `None`
+    /// (JSON `null`) when no scalar junction exists (`junctions_scalar == 0`): not measured, which is not 0.
+    pub c0_max_jump: Option<f64>,
+    /// Largest orientation mismatch between two KKS pieces meeting at a knot (rad); `None` when
+    /// `junctions_angular == 0`.
+    pub c0_max_jump_quat_rad: Option<f64>,
+    /// Largest `|v(t-) - v(t+)|` over every knot of every scalar channel, strict-span seams included (m/s or
+    /// rad/s); `None` when `junctions_scalar == 0`. Measured on the curve before the joint-range clamp: where
+    /// a sample is clamped the `zero_clamped` rule sets its velocity to 0, which is a jump by design.
+    pub c1_max_jump: Option<f64>,
+    /// Largest `|w(t-) - w(t+)|` of the root body angular velocity over every orientation knot (rad/s);
+    /// `None` when `junctions_angular == 0`.
+    pub c1_max_jump_angular: Option<f64>,
+    /// Number of (channel, knot) junctions checked, scalar and orientation together.
     pub junctions_checked: usize,
+    /// Scalar (channel, knot) junctions checked, span seams included.
+    pub junctions_scalar: usize,
+    /// Orientation junctions checked, span seams included.
+    pub junctions_angular: usize,
     /// Grid indices of the phase knots (contact-flag changes).
     pub phase_ticks: Vec<i64>,
     /// Phase knots inserted into scalar channels, summed over channels (a knot already at that time is reused).
@@ -46,7 +55,8 @@ pub struct Report {
     /// Whether sample 0 was negated as a whole (`meta.quat_global_sign_flipped`).
     pub quat_global_sign_flipped: bool,
     /// Per strict span: largest deviation of the output from the span (scalar columns; rad or m) and of the
-    /// orientation (rad). Both 0.0 when the copy is exact.
+    /// orientation (rad), measured on the final output (after the hemisphere rule and the clamp). 0.0 when the
+    /// copy is exact; `None` when the span fixes no column of that kind.
     pub spans: Vec<SpanReport>,
 }
 
@@ -61,10 +71,11 @@ pub struct SpanReport {
     pub k1: usize,
     /// `q` columns the span fixes.
     pub channels: Vec<usize>,
-    /// Largest `|out - span|` over the scalar columns.
-    pub max_dev: f64,
-    /// Largest orientation angle between output and span (rad); 0 when the span does not fix the root rotation.
-    pub max_dev_quat_rad: f64,
+    /// Largest `|out - span|` over the scalar columns; `None` when the span fixes only the root rotation.
+    pub max_dev: Option<f64>,
+    /// Largest orientation angle between output and span (rad); `None` when the span does not fix the root
+    /// rotation.
+    pub max_dev_quat_rad: Option<f64>,
 }
 
 /// `Reference600`-shaped output. Field meanings: `modules/physanim/docs/REFERENCE600.md`.
@@ -240,6 +251,7 @@ struct Acc {
     c1: f64,
     c1w: f64,
     junctions: usize,
+    junctions_q: usize,
     fc_scaled: usize,
     fc_unresolved: usize,
     phase_inserted: usize,
@@ -256,8 +268,17 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
     let mut a = vec![0.0; n * nv];
     let times: Vec<f64> = (0..n).map(|k| grid_time(req.t0, k as i64)).collect();
     let phase_ticks = phase_ticks(&req.contact_flags);
-    let mut acc =
-        Acc { c0: 0.0, c0q: 0.0, c1: 0.0, c1w: 0.0, junctions: 0, fc_scaled: 0, fc_unresolved: 0, phase_inserted: 0 };
+    let mut acc = Acc {
+        c0: 0.0,
+        c0q: 0.0,
+        c1: 0.0,
+        c1w: 0.0,
+        junctions: 0,
+        junctions_q: 0,
+        fc_scaled: 0,
+        fc_unresolved: 0,
+        phase_inserted: 0,
+    };
 
     // ---------------------------------------------------------------- scalar channels
     for c in (0..3).chain(7..nq) {
@@ -428,7 +449,7 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
             let (qb, wb, _) = pieces[j].eval_u(0.0);
             acc.c0q = acc.c0q.max(qa.angle_to(qb));
             acc.c1w = acc.c1w.max((0..3).map(|i| (wa[i] - wb[i]).abs()).fold(0.0, f64::max));
-            acc.junctions += 1;
+            acc.junctions_q += 1;
         }
         let kt: Vec<f64> = knots.iter().map(|k| k.t).collect();
         let srows = span_rows(n, &spans);
@@ -440,7 +461,7 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
                 let (qq, ww, _) = p.eval_u(1.0);
                 acc.c0q = acc.c0q.max(qq.angle_to(quat_of(row(&s.q, 0))));
                 acc.c1w = acc.c1w.max((0..3).map(|i| (ww[i] - dv[0][3 + i]).abs()).fold(0.0, f64::max));
-                acc.junctions += 1;
+                acc.junctions_q += 1;
             }
             if times[k1] < kt[nk - 1] - TIME_EPS {
                 let p = pieces[piece_index(&kt, times[k1] + 0.5 * DT)];
@@ -448,7 +469,7 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
                 acc.c0q = acc.c0q.max(qq.angle_to(quat_of(row(&s.q, s.q.rows - 1))));
                 let last = s.q.rows - 1;
                 acc.c1w = acc.c1w.max((0..3).map(|i| (ww[i] - dv[last][3 + i]).abs()).fold(0.0, f64::max));
-                acc.junctions += 1;
+                acc.junctions_q += 1;
             }
         }
         for k in 0..n {
@@ -514,29 +535,7 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
     }
 
     // ---------------------------------------------------------------- span exactness (measured on the output)
-    let mut span_reports = Vec::new();
-    for s in &req.strict_spans {
-        let ch = span_channels(s, nq);
-        let (mut dev, mut devq) = (0.0f64, 0.0f64);
-        for r in 0..s.q.rows {
-            let k = s.k0 + r;
-            let src = row(&s.q, r);
-            for &c in ch.iter().filter(|c| !(3..7).contains(*c)) {
-                dev = dev.max((q[k * nq + c] - src[c]).abs());
-            }
-            if ch.contains(&3) {
-                devq = devq.max(quat_of(&q[k * nq..(k + 1) * nq]).angle_to(quat_of(src)));
-            }
-        }
-        span_reports.push(SpanReport {
-            label: s.label.clone(),
-            k0: s.k0,
-            k1: s.k0 + s.q.rows - 1,
-            channels: ch,
-            max_dev: dev,
-            max_dev_quat_rad: devq,
-        });
-    }
+    let span_reports: Vec<SpanReport> = req.strict_spans.iter().map(|s| span_exactness(s, &q, nq)).collect();
 
     // ---------------------------------------------------------------- key mask
     let mut key_mask = vec![false; n];
@@ -555,11 +554,13 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
 
     let report = Report {
         tangent: req.tangent,
-        c0_max_jump: acc.c0,
-        c0_max_jump_quat_rad: acc.c0q,
-        c1_max_jump: acc.c1,
-        c1_max_jump_angular: acc.c1w,
-        junctions_checked: acc.junctions,
+        c0_max_jump: (acc.junctions > 0).then_some(acc.c0),
+        c0_max_jump_quat_rad: (acc.junctions_q > 0).then_some(acc.c0q),
+        c1_max_jump: (acc.junctions > 0).then_some(acc.c1),
+        c1_max_jump_angular: (acc.junctions_q > 0).then_some(acc.c1w),
+        junctions_checked: acc.junctions + acc.junctions_q,
+        junctions_scalar: acc.junctions,
+        junctions_angular: acc.junctions_q,
         phase_ticks: phase_ticks.clone(),
         phase_knots_inserted: acc.phase_inserted,
         fc_scaled: acc.fc_scaled,
@@ -585,6 +586,32 @@ pub fn sample(req: &SampleRequest) -> Result<Sampled> {
         meta,
         report,
     })
+}
+
+/// Deviation of the written output `q` (`n x nq`, row-major) from one strict span, on the span's own columns.
+pub(crate) fn span_exactness(s: &StrictSpan, q: &[f64], nq: usize) -> SpanReport {
+    let ch = span_channels(s, nq);
+    let has_scalar = ch.iter().any(|c| !(3..7).contains(c));
+    let has_quat = ch.contains(&3);
+    let (mut dev, mut devq) = (0.0f64, 0.0f64);
+    for r in 0..s.q.rows {
+        let k = s.k0 + r;
+        let src = row(&s.q, r);
+        for &c in ch.iter().filter(|c| !(3..7).contains(*c)) {
+            dev = dev.max((q[k * nq + c] - src[c]).abs());
+        }
+        if has_quat {
+            devq = devq.max(quat_of(&q[k * nq..(k + 1) * nq]).angle_to(quat_of(src)));
+        }
+    }
+    SpanReport {
+        label: s.label.clone(),
+        k0: s.k0,
+        k1: s.k0 + s.q.rows - 1,
+        channels: ch,
+        max_dev: has_scalar.then_some(dev),
+        max_dev_quat_rad: has_quat.then_some(devq),
+    }
 }
 
 fn build_pieces(knots: &[Knot<f64>], m: &[f64]) -> Vec<Piece> {
@@ -648,6 +675,9 @@ fn build_events(req: &SampleRequest, _ticks: &[i64]) -> Result<Vec<Event>> {
                 out.len()
             )));
         }
+        // every given event must be one real change and no change may be named twice: with equal counts that
+        // makes the given list equal to the flag changes as a set
+        let mut seen: Vec<(usize, usize)> = Vec::with_capacity(pe.len());
         for e in pe {
             let (td, col) = parse_phase_kind(&e.kind, &req.contact_names)?;
             let k = ((e.t_sim - req.t0) * RATE_HZ as f64).round();
@@ -660,6 +690,11 @@ fn build_events(req: &SampleRequest, _ticks: &[i64]) -> Result<Vec<Event>> {
             if !matches {
                 return Err(SampleError::PhaseMismatch(format!("{:?} at {} s", e.kind, e.t_sim)));
             }
+            let key = (col, k as usize);
+            if seen.contains(&key) {
+                return Err(SampleError::PhaseMismatch(format!("{:?} at {} s is given twice", e.kind, e.t_sim)));
+            }
+            seen.push(key);
         }
     }
     for e in &req.events {
@@ -667,6 +702,15 @@ fn build_events(req: &SampleRequest, _ticks: &[i64]) -> Result<Vec<Event>> {
     }
     out.sort_by(|a, b| a.t_sim.total_cmp(&b.t_sim).then_with(|| a.kind.cmp(&b.kind)));
     Ok(out)
+}
+
+/// `"exact"` when every root angular acceleration sample is the analytic KKS derivative or a source value;
+/// `"approximate"` when a strict span fixes the root rotation without source `qacc` (its root angular
+/// acceleration is then a finite difference of the span's rates, see `meta.sampler.strict_derivatives`).
+pub(crate) fn qacc_root_angular(req: &SampleRequest) -> &'static str {
+    let nq = req.nq();
+    let fd = req.strict_spans.iter().any(|s| s.qacc.is_none() && span_channels(s, nq).contains(&3));
+    if fd { "approximate" } else { "exact" }
 }
 
 fn build_meta(req: &SampleRequest, r: &Report) -> Value {
@@ -682,7 +726,7 @@ fn build_meta(req: &SampleRequest, r: &Report) -> Value {
     o.insert("sim_time_of_clip_zero_s".into(), json!(m.sim_time_of_clip_zero_s));
     o.insert("clamp_velocity_rule".into(), json!("zero_clamped"));
     o.insert("time_grid_max_dev_s".into(), json!(0.0));
-    o.insert("qacc_root_angular".into(), json!("exact"));
+    o.insert("qacc_root_angular".into(), json!(qacc_root_angular(req)));
     if let Some(c) = &m.clip {
         o.insert("clip".into(), json!(c));
     }
@@ -718,4 +762,42 @@ fn build_meta(req: &SampleRequest, r: &Report) -> Value {
         }),
     );
     Value::Object(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(channels: Option<Vec<usize>>) -> StrictSpan {
+        let nq = 9;
+        let mut data = vec![0.0; 3 * nq];
+        for r in 0..3 {
+            data[r * nq + 3] = 1.0;
+            data[r * nq + 7] = 0.25 * r as f64;
+        }
+        StrictSpan { label: "s".into(), k0: 2, q: Matrix { rows: 3, cols: nq, data }, qvel: None, qacc: None, channels }
+    }
+
+    #[test]
+    fn span_exactness_measures_the_written_output() {
+        let nq = 9;
+        let s = span(None);
+        let mut q = vec![0.0; 6 * nq];
+        q[2 * nq..5 * nq].copy_from_slice(&s.q.data);
+        let rep = span_exactness(&s, &q, nq);
+        assert_eq!((rep.k0, rep.k1), (2, 4));
+        assert_eq!((rep.max_dev, rep.max_dev_quat_rad), (Some(0.0), Some(0.0)));
+        // a hinge written 0.1 away from the span and a 0.2 rad turn of the root
+        q[3 * nq + 7] += 0.1;
+        let (sn, cs) = (0.1f64).sin_cos();
+        q[4 * nq + 3..4 * nq + 7].copy_from_slice(&[cs, 0.0, 0.0, sn]);
+        let rep = span_exactness(&s, &q, nq);
+        assert!((rep.max_dev.unwrap() - 0.1).abs() < 1e-15, "{rep:?}");
+        assert!((rep.max_dev_quat_rad.unwrap() - 0.2).abs() < 1e-12, "{rep:?}");
+        // columns the span does not fix are not measured
+        let rep = span_exactness(&span(Some(vec![3, 4, 5, 6])), &q, nq);
+        assert_eq!(rep.max_dev, None);
+        let rep = span_exactness(&span(Some(vec![8])), &q, nq);
+        assert_eq!((rep.max_dev, rep.max_dev_quat_rad), (Some(0.0), None));
+    }
 }

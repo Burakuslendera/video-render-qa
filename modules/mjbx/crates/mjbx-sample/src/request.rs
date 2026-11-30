@@ -45,20 +45,59 @@ impl TangentRule {
     }
 }
 
+/// Strict deserialisers for the `mjbx_core` matrices inside a request: `mjbx_core::clipdata::Matrix` and
+/// `FlagMatrix` accept unknown keys (other readers rely on that), a request must not.
+mod strict {
+    use mjbx_core::clipdata::{FlagMatrix, Matrix};
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct M {
+        rows: usize,
+        cols: usize,
+        data: Vec<f64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct F {
+        rows: usize,
+        cols: usize,
+        data: Vec<bool>,
+    }
+
+    pub fn matrix<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Matrix, D::Error> {
+        let m = M::deserialize(d)?;
+        Ok(Matrix { rows: m.rows, cols: m.cols, data: m.data })
+    }
+
+    pub fn opt_matrix<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Matrix>, D::Error> {
+        Ok(Option::<M>::deserialize(d)?.map(|m| Matrix { rows: m.rows, cols: m.cols, data: m.data }))
+    }
+
+    pub fn flags<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<FlagMatrix, D::Error> {
+        let f = F::deserialize(d)?;
+        Ok(FlagMatrix { rows: f.rows, cols: f.cols, data: f.data })
+    }
+}
+
 /// A span of grid samples that must be the source exactly (A01 "strict span").
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrictSpan {
     /// Name, carried into the metadata.
     pub label: String,
     /// Grid index of the span's first sample.
     pub k0: usize,
     /// `len x nq` source samples (only the columns in `channels` are used).
+    #[serde(deserialize_with = "strict::matrix")]
     pub q: Matrix,
     /// Optional `len x nv` source velocities; without them the span's own finite differences are used.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::opt_matrix")]
     pub qvel: Option<Matrix>,
     /// Optional `len x nv` source accelerations; without them finite differences of the velocities are used.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::opt_matrix")]
     pub qacc: Option<Matrix>,
     /// `q` columns the span fixes (sorted, unique). `None` means every column. The root quaternion columns
     /// 3..7 are all in or all out.
@@ -68,6 +107,7 @@ pub struct StrictSpan {
 
 /// An event to carry into the output (`racket_contact`, ...). Phase events go in `phase_events`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventIn {
     /// `[a-z][a-z0-9_]*(:[a-z0-9_]+)?`.
     pub kind: String,
@@ -77,6 +117,7 @@ pub struct EventIn {
 
 /// Hold padding in seconds before / after the clip keys (recorded in `meta.pad_s`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pad {
     /// Before the first clip key.
     pub pre: f64,
@@ -85,7 +126,10 @@ pub struct Pad {
 }
 
 /// Producer metadata the `Reference600` contract requires and the sampler cannot derive.
+/// `model_profile` and `model_digest` are free JSON objects checked by [`SampleRequest::validate`] the way
+/// `Reference600` checks them (extra keys in `model_profile` are carried to the output, not dropped).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProducerMeta {
     /// Clip name (`meta.clip`), optional.
     #[serde(default)]
@@ -105,7 +149,12 @@ pub struct ProducerMeta {
 }
 
 /// Everything the sampler needs.
+///
+/// Every request type refuses unknown JSON keys (`deny_unknown_fields`, the matrices included): a misspelt
+/// optional field (`strict_span`, `joint_ranges`, `chanels`, ...) would otherwise fall back to its default and
+/// produce a valid-looking output without the producer's intent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SampleRequest {
     /// Time of output sample 0 (contract axis).
     pub t0: f64,
@@ -114,9 +163,10 @@ pub struct SampleRequest {
     /// Key times, strictly increasing, at least two.
     pub key_t: Vec<f64>,
     /// `K x nq` key qpos (root position, unit root quaternion w x y z, hinges).
+    #[serde(deserialize_with = "strict::matrix")]
     pub key_q: Matrix,
     /// Optional `K x nv` key qvel (root linear world, root angular body, hinge rates); required for `qvel`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::opt_matrix")]
     pub key_v: Option<Matrix>,
     /// Tangent rule.
     pub tangent: TangentRule,
@@ -125,8 +175,9 @@ pub struct SampleRequest {
     /// caller must choose. Ignored by the other rules.
     pub qvel_fc_limit: bool,
     /// `n x F` stance flags on the output grid.
+    #[serde(deserialize_with = "strict::flags")]
     pub contact_flags: FlagMatrix,
-    /// `F` contact column names.
+    /// `F >= 1` contact column names.
     pub contact_names: Vec<String>,
     /// Optional `nq - 7` hinge ranges `[lo, hi]`; samples outside are clamped (rule `zero_clamped`).
     #[serde(default)]
@@ -134,7 +185,8 @@ pub struct SampleRequest {
     /// Strict spans.
     #[serde(default)]
     pub strict_spans: Vec<StrictSpan>,
-    /// Optional explicit phase events; when given they must match the contact-flag changes one to one.
+    /// Optional explicit phase events; when given they must equal the contact-flag changes as a set (same
+    /// count, every event on a change of its column with the right direction, no duplicates).
     #[serde(default)]
     pub phase_events: Option<Vec<EventIn>>,
     /// Other events carried to the output.
@@ -227,6 +279,11 @@ impl SampleRequest {
             (None, _) => {}
         }
         let f = self.contact_names.len();
+        if f == 0 {
+            return Err(SampleError::Shape(
+                "contact_names is empty: at least one contact column is needed (no flags = no stance phases)".into(),
+            ));
+        }
         let c = &self.contact_flags;
         if c.rows != self.n || c.cols != f || c.data.len() != self.n * f {
             return Err(SampleError::Shape(format!(

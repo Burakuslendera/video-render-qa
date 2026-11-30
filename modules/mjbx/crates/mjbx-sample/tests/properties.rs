@@ -33,9 +33,10 @@ fn keys_are_hit_exactly_and_c1_holds() {
             assert!(qrow(&out.q, k).angle_to(kq) < 1e-12, "{rule:?} key {i} rotation");
         }
         let rep = &out.report;
-        assert!(rep.c1_max_jump <= 1e-9 && rep.c1_max_jump_angular <= 1e-9, "{rule:?} {rep:?}");
-        assert!(rep.c0_max_jump <= 1e-12 && rep.c0_max_jump_quat_rad <= 1e-12, "{rule:?} {rep:?}");
-        assert!(rep.junctions_checked > 0);
+        assert!(rep.c1_max_jump.unwrap() <= 1e-9 && rep.c1_max_jump_angular.unwrap() <= 1e-9, "{rule:?} {rep:?}");
+        assert!(rep.c0_max_jump.unwrap() <= 1e-12 && rep.c0_max_jump_quat_rad.unwrap() <= 1e-12, "{rule:?} {rep:?}");
+        assert!(rep.junctions_scalar > 0 && rep.junctions_angular > 0);
+        assert_eq!(rep.junctions_checked, rep.junctions_scalar + rep.junctions_angular);
     }
 }
 
@@ -211,7 +212,7 @@ fn phase_knots_sit_on_the_flag_tick_and_leave_the_curve_unchanged() {
         let worst = a.q.data.iter().zip(&b.q.data).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
         let worst_v = a.qvel.data.iter().zip(&b.qvel.data).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
         assert!(worst < 1e-12 && worst_v < 1e-9, "{rule:?} {worst} {worst_v}");
-        assert!(a.report.c1_max_jump <= 1e-9);
+        assert!(a.report.c1_max_jump.unwrap() <= 1e-9);
     }
 }
 
@@ -236,9 +237,10 @@ fn strict_span_is_copied_exactly_with_a_c1_seam() {
         let out = sample(&r).unwrap();
         let s = &out.report.spans[0];
         assert_eq!((s.k0, s.k1), (205, 354));
-        assert_eq!(s.max_dev, 0.0, "{rule:?}");
-        assert_eq!(s.max_dev_quat_rad, 0.0, "{rule:?}");
-        assert!(out.report.c1_max_jump <= 1e-9 && out.report.c1_max_jump_angular <= 1e-9, "{rule:?} {:?}", out.report);
+        assert_eq!(s.max_dev, Some(0.0), "{rule:?}");
+        assert_eq!(s.max_dev_quat_rad, Some(0.0), "{rule:?}");
+        let rep = &out.report;
+        assert!(rep.c1_max_jump.unwrap() <= 1e-9 && rep.c1_max_jump_angular.unwrap() <= 1e-9, "{rule:?} {rep:?}");
         assert!((205..=354).all(|k| out.strict_mask[k]) && !out.strict_mask[204] && !out.strict_mask[355]);
         // the seam velocity is the span's own finite-difference velocity
         let span_q: Vec<f64> = (0..3).map(|j| r.strict_spans[0].q.data[j * NQ + 7]).collect();
@@ -253,7 +255,7 @@ fn lower_layer_span_leaves_other_channels_to_the_keys() {
     let plain = sample(&r).unwrap();
     r.strict_spans = vec![exact_span(&r, 205, 150, Some(vec![0, 1, 2, 3, 4, 5, 6, 7]))];
     let out = sample(&r).unwrap();
-    assert_eq!(out.report.spans[0].max_dev, 0.0);
+    assert_eq!(out.report.spans[0].max_dev, Some(0.0));
     // hinge 2 (column 8) is not in the span: same as without the span
     assert!((0..out.q.rows).all(|k| get(&out.q, k, 8) == get(&plain.q, k, 8)));
 }
@@ -319,4 +321,54 @@ fn meta_has_every_required_key() {
     assert_eq!(out.meta["clamp_velocity_rule"], "zero_clamped");
     assert_eq!(out.meta["spline"], "hermite_bessel+kks");
     assert!(out.meta.get("t_clip0_s").is_none());
+}
+
+#[test]
+fn two_keys_report_no_continuity_measurement() {
+    // one piece per channel: there is no junction, so the C0 / C1 fields are "not measured", not 0
+    let mut r = request(1, TangentRule::Pchip);
+    r.contact_flags.data.iter_mut().for_each(|f| *f = true);
+    let out = sample(&r).unwrap();
+    let rep = &out.report;
+    assert_eq!((rep.junctions_checked, rep.junctions_scalar, rep.junctions_angular), (0, 0, 0));
+    assert_eq!(rep.c0_max_jump, None);
+    assert_eq!(rep.c1_max_jump, None);
+    assert_eq!(rep.c0_max_jump_quat_rad, None);
+    assert_eq!(rep.c1_max_jump_angular, None);
+    let js = serde_json::to_value(rep).unwrap();
+    assert!(js["c1_max_jump"].is_null() && js["c1_max_jump_angular"].is_null(), "{js}");
+}
+
+#[test]
+fn span_report_fields_follow_the_span_columns() {
+    let mut r = request(30, TangentRule::Pchip);
+    // quaternion only: no scalar deviation is measured
+    r.strict_spans = vec![exact_span(&r, 205, 150, Some(vec![3, 4, 5, 6]))];
+    let out = sample(&r).unwrap();
+    assert_eq!(out.report.spans[0].max_dev, None);
+    assert_eq!(out.report.spans[0].max_dev_quat_rad, Some(0.0));
+    // hinges only: no orientation deviation is measured
+    r.strict_spans = vec![exact_span(&r, 205, 150, Some(vec![7, 8]))];
+    let out = sample(&r).unwrap();
+    assert_eq!(out.report.spans[0].max_dev, Some(0.0));
+    assert_eq!(out.report.spans[0].max_dev_quat_rad, None);
+}
+
+#[test]
+fn qacc_root_angular_reports_finite_difference_spans() {
+    let mut r = request(30, TangentRule::Pchip);
+    assert_eq!(sample(&r).unwrap().meta["qacc_root_angular"], "exact");
+    // a span without qacc that does not fix the rotation: the root angular acceleration is still analytic
+    r.strict_spans = vec![exact_span(&r, 205, 150, Some(vec![7]))];
+    assert_eq!(sample(&r).unwrap().meta["qacc_root_angular"], "exact");
+    // a span without qacc that fixes the rotation: finite difference inside it
+    r.strict_spans = vec![exact_span(&r, 205, 150, Some(vec![3, 4, 5, 6]))];
+    let out = sample(&r).unwrap();
+    assert_eq!(out.meta["qacc_root_angular"], "approximate");
+    assert_eq!(out.meta["sampler"]["strict_derivatives"][0]["qacc"], "finite_difference");
+    // the same span with source accelerations: no finite difference left
+    let mut s = exact_span(&r, 205, 150, Some(vec![3, 4, 5, 6]));
+    s.qacc = Some(mat(150, NQ - 1, |_, _| 0.0));
+    r.strict_spans = vec![s];
+    assert_eq!(sample(&r).unwrap().meta["qacc_root_angular"], "exact");
 }
