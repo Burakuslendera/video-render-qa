@@ -6,17 +6,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mjbx_core::time::Fps;
-use mjbx_io::clipfile::{ClipFile, UpgradeReport, read_clip, upgrade_to_rev2, write_clip};
+use mjbx_io::clipfile::{ClipFile, UpgradeReport, read_clip, sidecar_normalised_keys, upgrade_to_rev2, write_clip};
 use mjbx_io::json;
 use mjbx_io::limits::Limits;
 use mjbx_io::npz::{content_sha256, read_npz, sha256_hex};
 use mjbx_io::rec::{RecOptions, import_rec, joint_names_from_mjcf};
 use mjbx_io::selftest::selftest;
-use mjbx_io::verify::{VerifyInput, verify};
+use mjbx_io::verify::{VerifyInput, verify_checked};
 use mjbx_io::{Class, IoError, Stage};
 use serde_json::{Value, json};
 
@@ -114,28 +116,108 @@ fn sidecar_for(npz: &Path, a: &Args) -> Result<Option<(PathBuf, Vec<u8>)>, Fail>
     Ok(Some((path, bytes)))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoError> {
-    if path.exists() && !overwrite {
-        return Err(IoError::io(Stage::Write, format!("{} exists; pass --overwrite to replace it", path.display())));
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary name next to `path` that no other process or call shares (process id and a counter).
+fn tmp_name(path: &Path) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().map_or_else(|| "out".into(), std::ffi::OsStr::to_os_string);
+    name.push(format!(".{}.{n}.mjbx-tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+fn write_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, IoError> {
+    let tmp = tmp_name(path);
+    let res = fs::File::create_new(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .map_err(|e| io_err("cannot write", &tmp, e));
+    match res {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    let tmp = path.with_extension(format!(
-        "{}.mjbx-tmp",
-        path.extension().map_or(String::new(), |e| e.to_string_lossy().into_owned())
-    ));
-    fs::write(&tmp, bytes).map_err(|e| io_err("cannot write", &tmp, e))?;
-    fs::rename(&tmp, path).map_err(|e| io_err("cannot move into place", path, e))
+}
+
+/// Write files so that either all temporary files were written completely or nothing replaced an
+/// existing file: every temporary file is written first, then the files are renamed in the order given.
+/// (A rename that fails after another one succeeded cannot be undone; the error says which files were
+/// already replaced.) Without `overwrite` an existing target is an error.
+fn write_atomic_all(files: &[(&Path, &[u8])], overwrite: bool) -> Result<(), IoError> {
+    if !overwrite && let Some((p, _)) = files.iter().find(|(p, _)| p.exists()) {
+        return Err(IoError::io(Stage::Write, format!("{} exists; pass --overwrite to replace it", p.display())));
+    }
+    let mut tmps: Vec<PathBuf> = Vec::new();
+    for (p, bytes) in files {
+        match write_tmp(p, bytes) {
+            Ok(t) => tmps.push(t),
+            Err(e) => {
+                for t in &tmps {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (i, ((p, _), t)) in files.iter().zip(&tmps).enumerate() {
+        if let Err(e) = fs::rename(t, p) {
+            for t in &tmps[i..] {
+                let _ = fs::remove_file(t);
+            }
+            let done: Vec<String> = files[..i].iter().map(|(p, _)| p.display().to_string()).collect();
+            let note =
+                if done.is_empty() { String::new() } else { format!(" (already replaced: {})", done.join(", ")) };
+            let mut err = io_err("cannot move into place", p, e);
+            err.msg.push_str(&note);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoError> {
+    write_atomic_all(&[(path, bytes)], overwrite)
+}
+
+/// The absolute form of a path that may not exist yet: the file is looked up through its parent.
+fn resolved(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match (fs::canonicalize(parent), p.file_name()) {
+        (Ok(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
+    let (x, y) = (resolved(a), resolved(b));
+    x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase() && cfg!(windows)
 }
 
-fn emit(a: &Args, text: &str) -> Result<(), Fail> {
+/// An output may never be one of the inputs, whatever the spelling of the path.
+fn refuse_inputs(outputs: &[&Path], inputs: &[&Path]) -> Result<(), Fail> {
+    for o in outputs {
+        for i in inputs {
+            if same_file(o, i) {
+                return Err(Fail::Usage(format!(
+                    "the output {} is also an input; refusing to overwrite it",
+                    o.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit(a: &Args, text: &str, inputs: &[&Path]) -> Result<(), Fail> {
     match a.opt.get("out") {
-        Some(p) => Ok(write_atomic(Path::new(p), text.as_bytes(), a.flags.iter().any(|f| f == "overwrite"))?),
+        Some(p) => {
+            refuse_inputs(&[Path::new(p)], inputs)?;
+            Ok(write_atomic(Path::new(p), text.as_bytes(), a.flags.iter().any(|f| f == "overwrite"))?)
+        }
         None => {
             print!("{text}");
             Ok(())
@@ -152,7 +234,7 @@ fn cmd_verify(args: &[String]) -> Result<i32, Fail> {
     let side = sidecar_for(npz, &a)?;
     let name = file_name(npz);
     let sname = side.as_ref().map(|(p, _)| file_name(p));
-    let doc = verify(
+    let doc = verify_checked(
         &VerifyInput {
             npz_name: &name,
             npz: &bytes,
@@ -160,8 +242,12 @@ fn cmd_verify(args: &[String]) -> Result<i32, Fail> {
             sidecar: side.as_ref().map(|(_, b)| b.as_slice()),
         },
         &lim,
-    );
-    emit(&a, &doc.to_text()?)?;
+    )?;
+    let mut inputs: Vec<&Path> = vec![npz];
+    if let Some((p, _)) = &side {
+        inputs.push(p);
+    }
+    emit(&a, &doc.to_text()?, &inputs)?;
     Ok(doc.exit_code())
 }
 
@@ -171,7 +257,7 @@ fn cmd_selftest(args: &[String]) -> Result<i32, Fail> {
         return Err(Fail::Usage("selftest takes no arguments".into()));
     }
     let doc = selftest();
-    emit(&a, &doc.to_text()?)?;
+    emit(&a, &doc.to_text()?, &[])?;
     Ok(doc.exit_code())
 }
 
@@ -247,20 +333,21 @@ fn cmd_inspect(args: &[String]) -> Result<i32, Fail> {
     }
 }
 
-fn save_clip(cf: &ClipFile, out: &Path, overwrite: bool) -> Result<(String, String), Fail> {
+fn save_clip(cf: &ClipFile, out: &Path, overwrite: bool, inputs: &[&Path]) -> Result<(String, String), Fail> {
     let (npz, text) = write_clip(cf)?;
     let side = out.with_extension("json");
     if side == out {
         return Err(Fail::Usage("the output must not end in .json".into()));
     }
+    refuse_inputs(&[out, &side], inputs)?;
     if !overwrite && (out.exists() || side.exists()) {
         return Err(Fail::Io(IoError::io(
             Stage::Write,
             format!("{} or its sidecar exists; pass --overwrite to replace", out.display()),
         )));
     }
-    write_atomic(out, &npz, true)?;
-    write_atomic(&side, text.as_bytes(), true)?;
+    // both temporary files are complete before the first rename; the arrays go first, the sidecar last
+    write_atomic_all(&[(out, &npz), (&side, text.as_bytes())], true)?;
     Ok((sha256_hex(&npz), sha256_hex(text.as_bytes())))
 }
 
@@ -276,10 +363,23 @@ fn cmd_upgrade(args: &[String]) -> Result<i32, Fail> {
     let side = sidecar_for(inp, &a)?;
     let cf = read_clip(&bytes, side.as_ref().map(|(_, b)| b.as_slice()), &lim)?;
     let (up, rep): (ClipFile, UpgradeReport) = upgrade_to_rev2(&cf)?;
-    let (n, s) = save_clip(&up, outp, a.flags.iter().any(|f| f == "overwrite"))?;
+    // keys the canonical sidecar form drops or rewrites (null, empty list, false, 30 -> 30.0) are listed
+    let normalised: Vec<String> = match side.as_ref().map(|(_, b)| std::str::from_utf8(b)) {
+        Some(Ok(t)) => match json::parse_strict(t, Stage::Sidecar)? {
+            Value::Object(o) => sidecar_normalised_keys(&o),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    let mut inputs: Vec<&Path> = vec![inp];
+    if let Some((p, _)) = &side {
+        inputs.push(p);
+    }
+    let (n, s) = save_clip(&up, outp, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
     let doc = json!({"command": "upgrade", "from_rev": cf.clip.rev, "to_rev": 2, "frames": up.clip.n(),
                      "quat_flips": rep.quat_flips, "qpos_adjusted": rep.qpos_adjusted,
-                     "had_sidecar": cf.has_sidecar, "npz_sha256": n, "sidecar_sha256": s});
+                     "had_sidecar": cf.has_sidecar, "sidecar_keys_normalised": normalised,
+                     "npz_sha256": n, "sidecar_sha256": s});
     print!("{}", json::dumps(&doc));
     Ok(0)
 }
@@ -319,7 +419,11 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
         &RecOptions { label, joint_names: names, joint_source: source, stride, name: &name, foot_flags_none: true },
         &lim,
     )?;
-    let (n, s) = save_clip(&cf, out, a.flags.iter().any(|f| f == "overwrite"))?;
+    let mut inputs: Vec<&Path> = vec![rec];
+    if let Some(m) = a.opt.get("model") {
+        inputs.push(Path::new(m));
+    }
+    let (n, s) = save_clip(&cf, out, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
     let doc = json!({"command": "import-rec", "label": label, "rec_frames": rep.rec_frames, "clip_frames": rep.clip_frames,
                      "dropped_tail": rep.dropped_tail, "quat_flips": rep.quat_flips, "qvel_imported": rep.qvel_imported,
                      "rec_sha256": rep.rec_sha256, "npz_sha256": n, "sidecar_sha256": s});
@@ -355,6 +459,7 @@ fn run(argv: Vec<String>) -> i32 {
             eprintln!("mjbx: {e}");
             match e.class {
                 Class::Io => 3,
+                Class::Internal => 4,
                 _ => 1,
             }
         }

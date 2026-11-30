@@ -342,6 +342,12 @@ pub fn clip_from_parts(
 
 /// Rules that need more than the clip's own arrays or that `Clip::validate` leaves to the file layer.
 pub fn check_io_rules(clip: &Clip) -> Result<()> {
+    if clip.n() < 2 {
+        return Err(IoError::data(
+            Stage::Rules,
+            format!("a clip needs at least 2 frames (physanim.clip.validate), this one has {}", clip.n()),
+        ));
+    }
     if clip.rev == REV_2
         && let Some(q) = &clip.qvel
         && q.cols != 6 + clip.joints.len()
@@ -415,6 +421,60 @@ pub fn arrays_of(cf: &ClipFile) -> Result<BTreeMap<String, NpyArray>> {
     Ok(m)
 }
 
+/// Sidecar keys whose absence and `null` mean the same thing.
+const NULLABLE_KEYS: [&str; 5] = ["site", "events", "model_digest", "synthetic", "sim_time_of_clip_zero_s"];
+/// Sidecar keys that are real numbers: `30` and `30.0` are the same value.
+const FLOAT_KEYS: [&str; 3] = ["fps", "duration_s", "sim_time_of_clip_zero_s"];
+
+fn as_float_number(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => n.as_f64().and_then(serde_json::Number::from_f64).map_or_else(|| v.clone(), Value::Number),
+        other => other.clone(),
+    }
+}
+
+/// The one canonical form of a sidecar object, used by the writer ([`sidecar_of`]) and by every comparison
+/// of a sidecar read from a file with a rewrite. Semantically equal sidecars have equal canonical forms:
+/// `null`, `[]` (events) and `false` (synthetic) are the same as an absent key, the real-number keys are
+/// floats (`30` is `30.0`), event times are floats. Keys this crate does not interpret are kept verbatim.
+pub fn canonical_sidecar(m: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in m {
+        let key = k.as_str();
+        if NULLABLE_KEYS.contains(&key) && v.is_null() {
+            continue;
+        }
+        let v = match (key, v) {
+            ("events", Value::Array(a)) if a.is_empty() => continue,
+            ("synthetic", Value::Bool(false)) => continue,
+            ("events", Value::Array(a)) => Value::Array(
+                a.iter()
+                    .map(|e| match e {
+                        Value::Object(o) => Value::Object(
+                            o.iter()
+                                .map(|(ek, ev)| {
+                                    (ek.clone(), if ek == "t_sim" { as_float_number(ev) } else { ev.clone() })
+                                })
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
+            (key, v) if FLOAT_KEYS.contains(&key) => as_float_number(v),
+            (_, v) => v.clone(),
+        };
+        out.insert(k.clone(), v);
+    }
+    out
+}
+
+/// Keys of `m` that the canonical form drops or changes (reported by `upgrade`, never silent).
+pub fn sidecar_normalised_keys(m: &Map<String, Value>) -> Vec<String> {
+    let c = canonical_sidecar(m);
+    m.iter().filter(|(k, v)| c.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect()
+}
+
 /// The sidecar of a clip as a JSON value (rev 2 keys, carried extras).
 pub fn sidecar_of(cf: &ClipFile) -> Result<Value> {
     let c = &cf.clip;
@@ -451,7 +511,7 @@ pub fn sidecar_of(cf: &ClipFile) -> Result<Value> {
     if let Some(o) = c.sim_time_of_clip_zero_s {
         m.insert("sim_time_of_clip_zero_s".into(), json!(o));
     }
-    Ok(Value::Object(m))
+    Ok(Value::Object(canonical_sidecar(&m)))
 }
 
 /// Write a rev 2 clip: the `.npz` image and the sidecar text. The clip is validated first; a rev 1 clip is
@@ -519,10 +579,21 @@ pub fn upgrade_to_rev2(cf: &ClipFile) -> Result<(ClipFile, UpgradeReport)> {
 pub enum Check {
     /// Checked and within tolerance; carries the largest deviation.
     Pass(f64),
+    /// Checked and within tolerance, but only `compared` of `total` elements could be compared.
+    Partial {
+        /// Largest deviation among the compared elements.
+        worst: f64,
+        /// Elements compared.
+        compared: usize,
+        /// Elements the array holds.
+        total: usize,
+    },
     /// Checked and outside tolerance.
     Fail(String),
     /// The check applies but its inputs are not in the file.
     NotMeasured(String),
+    /// The check has nothing to compare for this clip (the array is kept, not validated).
+    NotApplicable(String),
 }
 
 /// `joint_names` against the `q_<joint>` arrays: the same set, no duplicates. `None` when absent.
@@ -604,12 +675,14 @@ pub fn check_site_world(cf: &ClipFile) -> Option<Check> {
     }
     let c = &cf.clip;
     let (Some(sp), cf_idx) = (c.site_pos, c.contact_frame) else {
-        return Some(Check::NotMeasured(
-            "site_world is present but the clip has no site_pos, so it cannot be compared".into(),
+        return Some(Check::NotApplicable(
+            "site_world is present but the clip has no site_pos, so there is nothing to compare it with".into(),
         ));
     };
     if cf_idx < 0 {
-        return Some(Check::NotMeasured("site_world is present but the clip has no contact frame".into()));
+        return Some(Check::NotApplicable(
+            "site_world is present but the clip has no contact frame, so there is no row to compare".into(),
+        ));
     }
     let i = cf_idx as usize;
     let q = c.root_quat[i];
@@ -622,7 +695,9 @@ pub fn check_site_world(cf: &ClipFile) -> Option<Check> {
     if worst > SITE_TOL_M {
         return Some(Check::Fail(format!("site_world at the contact frame is {worst:e} m from root_pos + R*site_pos")));
     }
-    Some(Check::Pass(worst))
+    // Only the contact frame has a rule (the site moves relative to the root at every other frame), so
+    // one row of N was compared. The rest is reported as not compared, never as validated.
+    if w.len() == 3 { Some(Check::Pass(worst)) } else { Some(Check::Partial { worst, compared: 3, total: w.len() }) }
 }
 
 /// Parse an `Event` list helper for callers that build clips.

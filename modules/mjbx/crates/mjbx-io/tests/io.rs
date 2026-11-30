@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use mjbx_io::clipfile::{
-    Check, ClipFile, arrays_of, check_qpos, check_site_world, read_clip, sidecar_of, upgrade_to_rev2, write_clip,
+    Check, ClipFile, arrays_of, canonical_sidecar, check_io_rules, check_qpos, check_site_world, read_clip,
+    sidecar_normalised_keys, sidecar_of, upgrade_to_rev2, write_clip,
 };
 use mjbx_io::gate::{Gate, GateDoc, Status};
 use mjbx_io::json;
@@ -103,7 +104,7 @@ fn numpy_written_rev1_clip_is_read_and_checked() {
     assert_eq!(cf.clip.joints.len(), 3);
     assert_eq!(cf.site.as_deref(), Some("tip"));
     assert!(matches!(check_qpos(&cf), Some(Check::Pass(w)) if w < 1e-12));
-    assert!(matches!(check_site_world(&cf), Some(Check::Pass(w)) if w < 1e-9));
+    assert!(matches!(check_site_world(&cf), Some(Check::Partial { worst, compared: 3, total: 36 }) if worst < 1e-9));
     assert!(cf.meta_extra.contains_key("note"));
     // the same file without its sidecar reads as rev 1 with no name
     let bare = read_clip(REV1_NPZ, None, &lim()).unwrap();
@@ -663,4 +664,262 @@ fn content_hash_depends_on_name_dtype_shape_and_data() {
     let mut w = v.clone();
     w[5] = 6.0;
     assert_ne!(base, one("x", NpyArray::from_f64(&[2, 3], &w).unwrap()), "data is part of the hash");
+}
+
+// ------------------------------------------------------------ round 2 (audit of PR #56)
+
+fn run_verify_text(npz: &[u8], side: &str) -> GateDoc {
+    verify(
+        &VerifyInput { npz_name: "c.npz", npz, sidecar_name: Some("c.json"), sidecar: Some(side.as_bytes()) },
+        &lim(),
+    )
+}
+
+fn list_has(d: &GateDoc, key: &str, item: &str) -> bool {
+    d.gates[9].detail[key].as_array().is_some_and(|a| a.contains(&json!(item)))
+}
+
+// B1: an item counts as validated only when a check compared all of its elements. site_world has a rule only
+// at the contact frame, so 7 of 8 rows wrong must not come out as "validated".
+#[test]
+fn site_world_rows_without_a_rule_are_carried_never_validated() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    let a = cf.arrays_extra["site_world"].clone();
+    let mut v = a.f64s().unwrap();
+    for (i, x) in v.iter_mut().enumerate() {
+        if i / 3 != 4 {
+            *x += 5.0;
+        }
+    }
+    cf.arrays_extra.insert("site_world".into(), NpyArray::from_f64(&a.shape, &v).unwrap());
+    let (npz, js) = fixture_bytes(&cf).unwrap();
+    let d = run_verify_text(&npz, &js);
+    assert_eq!(d.gates[5].status, Status::Warn, "{}", d.to_text().unwrap());
+    let sw = &d.gates[5].detail["site_world"];
+    assert_eq!(sw["status"], json!("PARTIAL"));
+    assert_eq!(sw["elements_compared"], json!(3));
+    assert_eq!(sw["elements_total"], json!(24));
+    assert!(list_has(&d, "carried_round_trip_only", "array:site_world"), "{}", d.to_text().unwrap());
+    assert!(!list_has(&d, "not_checked", "array:site_world"));
+    assert_eq!(d.gates[9].status, Status::Warn);
+    assert_eq!(d.overall(), Status::Warn, "never a plain PASS while rows were not compared");
+    let (done, all) = (d.gates[9].detail["elements_compared"].as_u64(), d.gates[9].detail["elements_total"].as_u64());
+    assert!(done < all, "{done:?} of {all:?}");
+}
+
+// B1, the compared row still fails when it is wrong.
+#[test]
+fn site_world_wrong_at_the_contact_frame_fails() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    let a = cf.arrays_extra["site_world"].clone();
+    let mut v = a.f64s().unwrap();
+    v[4 * 3] += 1e-5;
+    cf.arrays_extra.insert("site_world".into(), NpyArray::from_f64(&a.shape, &v).unwrap());
+    assert!(matches!(check_site_world(&cf), Some(Check::Fail(_))), "tolerance is 1e-6 m");
+    let (npz, js) = fixture_bytes(&cf).unwrap();
+    assert_eq!(run_verify_text(&npz, &js).gates[5].status, Status::Fail);
+}
+
+// A clip with a site but no contact frame has nothing to compare site_world with. That is a SKIP plus a
+// carried array (WARN), not an unpassable NOTM and not a PASS.
+#[test]
+fn site_world_without_a_contact_frame_is_skipped_and_carried() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    cf.clip.contact_frame = -1;
+    assert!(matches!(check_site_world(&cf), Some(Check::NotApplicable(_))));
+    let (npz, js) = fixture_bytes(&cf).unwrap();
+    let d = run_verify_text(&npz, &js);
+    assert_eq!(d.gates[5].detail["site_world"]["status"], json!("SKIP"));
+    assert!(list_has(&d, "carried_round_trip_only", "array:site_world"));
+    assert_eq!(d.overall(), Status::Warn, "{}", d.to_text().unwrap());
+    assert_eq!(d.exit_code(), 0);
+}
+
+#[test]
+fn qpos_tolerance_is_pinned_at_1e_9() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    let a = cf.arrays_extra["qpos"].clone();
+    let mut v = a.f64s().unwrap();
+    v[3 * 10 + 8] += 1e-7;
+    cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&a.shape, &v).unwrap());
+    assert!(matches!(check_qpos(&cf), Some(Check::Fail(_))));
+}
+
+#[test]
+fn nan_in_qpos_is_a_fail() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    let a = cf.arrays_extra["qpos"].clone();
+    let mut v = a.f64s().unwrap();
+    v[2 * 10 + 9] = f64::NAN;
+    cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&a.shape, &v).unwrap());
+    assert!(matches!(check_qpos(&cf), Some(Check::Fail(_))), "{:?}", check_qpos(&cf));
+}
+
+#[test]
+fn zip_method_mismatch_between_headers_is_refused() {
+    let a = write_npy(&NpyArray::from_f64(&[2], &[1.0, 2.0]).unwrap()).unwrap();
+    let mut z = zip_stored(&[("a.npy".into(), a)]).unwrap();
+    z[8] = 8;
+    assert!(read_npz(&z, &lim()).is_err());
+}
+
+#[test]
+fn zip_end_record_count_must_match_the_central_directory() {
+    let one = write_npy(&NpyArray::from_f64(&[1], &[1.0]).unwrap()).unwrap();
+    let two = write_npy(&NpyArray::from_f64(&[1], &[2.0]).unwrap()).unwrap();
+    let mut z = zip_stored(&[("a.npy".into(), one), ("b.npy".into(), two)]).unwrap();
+    let e = z.len() - 22;
+    z[e + 8..e + 10].copy_from_slice(&1u16.to_le_bytes());
+    z[e + 10..e + 12].copy_from_slice(&1u16.to_le_bytes());
+    let err = read_npz(&z, &lim()).unwrap_err();
+    assert!(err.msg.contains("end record count"), "{err}");
+}
+
+#[test]
+fn zip_uncompressed_size_that_lies_in_both_headers_is_refused() {
+    let a = write_npy(&NpyArray::from_f64(&[2], &[1.0, 2.0]).unwrap()).unwrap();
+    let mut z = zip_stored(&[("a.npy".into(), a.clone())]).unwrap();
+    let cd = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let size = (a.len() as u32 + 1).to_le_bytes();
+    z[22..26].copy_from_slice(&size);
+    z[cd + 24..cd + 28].copy_from_slice(&size);
+    assert!(read_npz(&z, &lim()).is_err());
+}
+
+#[test]
+fn zip_bytes_after_the_end_record_are_an_error() {
+    let a = write_npy(&NpyArray::from_f64(&[2], &[1.0, 2.0]).unwrap()).unwrap();
+    let z = zip_stored(&[("a.npy".into(), a)]).unwrap();
+    assert!(read_npz(&z, &lim()).is_ok());
+    let mut junk = z.clone();
+    junk.extend_from_slice(&[0u8; 100]);
+    let e = read_npz(&junk, &lim()).unwrap_err();
+    assert!(e.msg.contains("100 bytes follow"), "{e}");
+    // a declared comment that is exactly as long as the tail is a valid (if odd) archive
+    let mut with_comment = z.clone();
+    let end = with_comment.len() - 22;
+    with_comment[end + 20..end + 22].copy_from_slice(&3u16.to_le_bytes());
+    with_comment.extend_from_slice(b"abc");
+    assert!(read_npz(&with_comment, &lim()).is_ok());
+    with_comment.push(0);
+    assert!(read_npz(&with_comment, &lim()).is_err());
+}
+
+#[test]
+fn duration_s_tolerance_is_pinned() {
+    let cf = synthetic_clip(8, 2, false, false).unwrap();
+    let (npz, js) = write_clip(&cf).unwrap();
+    let mut v: Value = serde_json::from_str(&js).unwrap();
+    v["duration_s"] = json!(7.0 / 30.0 * (1.0 + 1e-6));
+    let js = serde_json::to_string(&v).unwrap();
+    assert!(read_clip(&npz, Some(js.as_bytes()), &lim()).is_err());
+}
+
+#[test]
+fn npy_header_limit_boundary() {
+    let a = write_npy(&NpyArray::from_f64(&[2], &[1.0, 2.0]).unwrap()).unwrap();
+    let hlen = usize::from(u16::from_le_bytes([a[8], a[9]]));
+    let mut l = lim();
+    l.max_header_bytes = hlen;
+    assert!(parse_npy(&a, &l).is_ok());
+    l.max_header_bytes = hlen - 1;
+    assert!(parse_npy(&a, &l).is_err());
+}
+
+// M1: semantically equal sidecars must not fail the round trip (V07) or the upgrade (V08).
+fn edited_sidecar(js: &str, edit: impl Fn(&mut serde_json::Map<String, Value>)) -> String {
+    let Value::Object(mut m) = serde_json::from_str::<Value>(js).unwrap() else { panic!("not an object") };
+    edit(&mut m);
+    serde_json::to_string_pretty(&Value::Object(m)).unwrap()
+}
+
+#[test]
+fn equal_sidecar_spellings_pass_the_round_trip() {
+    type Edit = Box<dyn Fn(&mut serde_json::Map<String, Value>)>;
+    let ins = |k: &'static str, v: Value| -> Edit {
+        Box::new(move |m| {
+            m.insert(k.into(), v.clone());
+        })
+    };
+    let rev2_cases: Vec<(&str, Edit)> = vec![
+        ("site null", ins("site", Value::Null)),
+        ("integer fps", ins("fps", json!(30))),
+        ("empty events", ins("events", json!([]))),
+        ("synthetic false", ins("synthetic", json!(false))),
+        ("integer sim_time_of_clip_zero_s", ins("sim_time_of_clip_zero_s", json!(0))),
+        ("null model_digest", ins("model_digest", Value::Null)),
+    ];
+    // a rev 2 clip that has none of those keys set, so each edit only changes the spelling
+    let mut cf = synthetic_clip(8, 2, false, false).unwrap();
+    cf.clip.events.clear();
+    cf.clip.synthetic = false;
+    cf.clip.model_digest = None;
+    cf.clip.sim_time_of_clip_zero_s = None;
+    cf.site = None;
+    let (npz, js) = write_clip(&cf).unwrap();
+    let base = run_verify_text(&npz, &js);
+    assert_eq!(base.gates[6].status, Status::Pass, "{}", base.to_text().unwrap());
+    for (name, edit) in &rev2_cases {
+        let side = edited_sidecar(&js, edit);
+        assert_ne!(side, js);
+        let d = run_verify_text(&npz, &side);
+        assert_eq!(d.gates[6].status, Status::Pass, "{name}: {}", d.to_text().unwrap());
+        assert_eq!(d.overall(), base.overall(), "{name}");
+    }
+    // rev 1 files as the producers write them: null site, integer fps
+    for (name, edit) in [("rev1 site null", ins("site", Value::Null)), ("rev1 integer fps", ins("fps", json!(30)))] {
+        let side = edited_sidecar(std::str::from_utf8(REV1_JSON).unwrap(), edit);
+        let d = run_verify_text(REV1_NPZ, &side);
+        assert_eq!(d.gates[6].status, Status::Pass, "{name}: {}", d.to_text().unwrap());
+        assert_eq!(d.gates[7].status, Status::Pass, "{name}: {}", d.to_text().unwrap());
+    }
+}
+
+#[test]
+fn the_canonical_sidecar_form_keeps_real_differences() {
+    let mut a = serde_json::Map::new();
+    a.insert("note".into(), json!("x"));
+    a.insert("fps".into(), json!(30));
+    let mut b = a.clone();
+    b.insert("note".into(), json!("y"));
+    assert_ne!(canonical_sidecar(&a), canonical_sidecar(&b));
+    assert_eq!(canonical_sidecar(&canonical_sidecar(&a)), canonical_sidecar(&a), "idempotent");
+}
+
+#[test]
+fn upgrade_reports_the_keys_the_canonical_form_rewrote() {
+    let mut m = serde_json::Map::new();
+    for (k, v) in
+        [("site", Value::Null), ("fps", json!(30)), ("frames", json!(8)), ("events", json!([])), ("name", json!("a"))]
+    {
+        m.insert(k.into(), v);
+    }
+    assert_eq!(sidecar_normalised_keys(&m), vec!["events".to_string(), "fps".to_string(), "site".to_string()]);
+    let cf = read_clip(REV1_NPZ, Some(REV1_JSON), &lim()).unwrap();
+    let out = sidecar_of(&upgrade_to_rev2(&cf).unwrap().0).unwrap();
+    assert_eq!(Value::Object(canonical_sidecar(out.as_object().unwrap())), out, "the writer emits the canonical form");
+}
+
+#[test]
+fn a_clip_of_one_frame_is_refused_like_physanim_does() {
+    let mut cf = synthetic_clip(8, 1, false, false).unwrap();
+    assert!(check_io_rules(&cf.clip).is_ok());
+    cf.clip.t.truncate(1);
+    let e = check_io_rules(&cf.clip).unwrap_err();
+    assert!(e.msg.contains("at least 2 frames"), "{e}");
+}
+
+#[test]
+fn mjcf_scanner_skips_joint_references_in_equality_and_tendon() {
+    let xml = r#"<mujoco>
+      <worldbody><body name="pelvis"><freejoint/>
+        <body name="a"><joint name="hip" type="hinge" axis="0 1 0"/>
+          <body name="b"><joint name="knee" axis="0 1 0"/></body></body></body></worldbody>
+      <equality>
+        <joint name="couple" joint1="hip" joint2="knee"/>
+        <joint joint1="hip"/>
+      </equality>
+      <tendon><fixed name="t"><joint joint="hip" coef="1"/><joint joint="knee" coef="-1"/></fixed></tendon>
+    </mujoco>"#;
+    assert_eq!(joint_names_from_mjcf(xml).unwrap(), vec!["hip".to_string(), "knee".to_string()]);
 }

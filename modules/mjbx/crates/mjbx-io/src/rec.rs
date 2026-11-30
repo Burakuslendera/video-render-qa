@@ -272,7 +272,9 @@ pub fn joint_names_from_mjcf(xml: &str) -> Result<Vec<String>> {
         let (tag, attrs) = (&inner[..name_end], &inner[name_end..]);
         let attr = parse_attrs(attrs).map_err(unsup)?;
         let in_default = stack.iter().any(|s| s == "default");
-        if tag == "joint" || tag == "freejoint" {
+        // <joint> inside <equality> and <tendon> refers to a joint, it does not define one
+        let is_reference = stack.iter().any(|s| s == "equality" || s == "tendon");
+        if (tag == "joint" || tag == "freejoint") && !is_reference {
             if in_default {
                 if attr.contains_key("type") {
                     return Err(unsup("a <default> sets a joint type; joint types by class are not resolved".into()));

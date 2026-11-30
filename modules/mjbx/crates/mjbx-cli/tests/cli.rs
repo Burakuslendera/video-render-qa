@@ -238,3 +238,88 @@ fn a_written_clip_from_the_library_verifies_clean() {
     assert_eq!(code(&o), 1);
     assert_eq!(json_of(&o)["gates"][0]["status"], "FAIL");
 }
+
+fn copy_fixture(d: &Path, from: &str, to: &str) {
+    fs::copy(fixture(from), d.join(to)).unwrap();
+}
+
+#[test]
+fn an_output_never_replaces_an_input() {
+    let d = tmp("noclobber");
+    fs::create_dir_all(d.join("sub")).unwrap();
+    copy_fixture(&d, "rev1_physanim.npz", "a.npz");
+    copy_fixture(&d, "rev1_physanim.json", "a.json");
+    let (npz, side) = (fs::read(d.join("a.npz")).unwrap(), fs::read(d.join("a.json")).unwrap());
+    // verify --out: the .npz and the sidecar, under three spellings of the same path
+    for out in ["a.npz", "./a.npz", "sub/../a.npz", "a.json", "./a.json"] {
+        let o = run(&["verify", "a.npz", "--out", out, "--overwrite"], &d);
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("a.npz")).unwrap(), npz, "{out}");
+        assert_eq!(fs::read(d.join("a.json")).unwrap(), side, "{out}");
+    }
+    // upgrade: the output's sidecar name is the input's sidecar
+    copy_fixture(&d, "rev1_physanim.json", "b.json");
+    let o = run(&["upgrade", "a.npz", "b.npz", "--sidecar", "b.json", "--overwrite"], &d);
+    assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(fs::read(d.join("b.json")).unwrap(), side);
+    assert!(!d.join("b.npz").exists());
+    // import-rec: the record and the model
+    let n = 20usize;
+    let q: Vec<f64> = (0..n).flat_map(|i| [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.01 * i as f64]).collect();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 8], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    let rec = write_npz(&m).unwrap();
+    fs::write(d.join("rec.npz"), &rec).unwrap();
+    fs::write(
+        d.join("m.json"),
+        "<mujoco><worldbody><body><freejoint/><body><joint name='knee'/></body></body></worldbody></mujoco>",
+    )
+    .unwrap();
+    let model = fs::read(d.join("m.json")).unwrap();
+    for (out, model_arg) in [("rec.npz", "m.json"), ("m.npz", "m.json")] {
+        let o = run(
+            &[
+                "import-rec",
+                "--rec",
+                "rec.npz",
+                "--label",
+                "A",
+                "--model",
+                model_arg,
+                "--foot-flags",
+                "none",
+                "--out",
+                out,
+                "--overwrite",
+            ],
+            &d,
+        );
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("rec.npz")).unwrap(), rec);
+        assert_eq!(fs::read(d.join("m.json")).unwrap(), model);
+    }
+}
+
+#[test]
+fn a_failed_pair_write_leaves_no_temporary_files_and_names_what_was_replaced() {
+    let d = tmp("pair");
+    // the sidecar target is a directory, so the second rename cannot succeed
+    fs::create_dir_all(d.join("o.json")).unwrap();
+    let o = run(&["upgrade", &fixture("rev1_physanim.npz"), "o.npz", "--overwrite"], &d);
+    assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(err.contains("already replaced"), "{err}");
+    assert!(entries(&d).iter().all(|e| !e.contains("mjbx-tmp")), "{:?}", entries(&d));
+}
+
+#[test]
+fn bytes_after_the_end_record_exit_1() {
+    let d = tmp("trailing");
+    let mut z = fs::read(fixture("rev1_physanim.npz")).unwrap();
+    z.extend_from_slice(&[0u8; 100]);
+    fs::write(d.join("t.npz"), &z).unwrap();
+    let o = run(&["verify", "t.npz", "--no-sidecar"], &d);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("bytes follow"));
+}

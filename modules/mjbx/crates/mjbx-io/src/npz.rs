@@ -119,6 +119,13 @@ fn central_directory_names(b: &[u8]) -> Result<Vec<Vec<u8>>> {
         .rev()
         .find(|&i| u32_at(b, i) == Some(0x0605_4b50))
         .ok_or_else(|| bad("no end-of-central-directory record"))?;
+    let comment = u16_at(b, eocd + 20).ok_or_else(|| bad("truncated end record"))?;
+    if eocd + 22 + comment != b.len() {
+        return Err(bad(&format!(
+            "{} bytes follow the end-of-central-directory record and its comment",
+            b.len().saturating_sub(eocd + 22 + comment)
+        )));
+    }
     let mut count = u16_at(b, eocd + 10).ok_or_else(|| bad("truncated end record"))? as u64;
     let mut cd_size = u32_at(b, eocd + 12).ok_or_else(|| bad("truncated end record"))?;
     let mut cd_off = u32_at(b, eocd + 16).ok_or_else(|| bad("truncated end record"))?;

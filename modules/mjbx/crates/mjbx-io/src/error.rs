@@ -35,6 +35,8 @@ pub enum Class {
     Limit,
     /// Valid-looking input that this version does not support (dtype, npy version, rev).
     Unsupported,
+    /// A broken invariant of this program (a bug), never caused by the input alone.
+    Internal,
 }
 
 /// A failure of the file layer.
@@ -68,6 +70,10 @@ impl IoError {
     pub fn unsupported(stage: Stage, msg: impl Into<String>) -> IoError {
         IoError { stage, class: Class::Unsupported, msg: msg.into() }
     }
+    /// A broken invariant of this program.
+    pub fn internal(stage: Stage, msg: impl Into<String>) -> IoError {
+        IoError { stage, class: Class::Internal, msg: msg.into() }
+    }
     /// A core-crate error seen at `stage`.
     pub fn core(stage: Stage, e: CoreError) -> IoError {
         IoError { stage, class: Class::Data, msg: e.to_string() }
@@ -76,6 +82,7 @@ impl IoError {
     pub fn exit_code(&self) -> i32 {
         match self.class {
             Class::Io => 3,
+            Class::Internal => 4,
             _ => 1,
         }
     }
@@ -88,6 +95,7 @@ impl fmt::Display for IoError {
             Class::Data => "data",
             Class::Limit => "limit",
             Class::Unsupported => "unsupported",
+            Class::Internal => "internal",
         };
         write!(f, "{class} error at {:?}: {}", self.stage, self.msg)
     }
