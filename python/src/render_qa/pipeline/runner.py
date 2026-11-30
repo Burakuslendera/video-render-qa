@@ -58,6 +58,7 @@ class Options:
     from_stage: str | None = None
     only: str | None = None
     no_cache: bool = False
+    strict_cache: bool = False          # a cache hit whose observed (not keyed) inputs drifted runs again
     dry_run: bool = False
     lock_wait_s: float = 30.0           # seconds between attempts while the GPU lock is busy
     lock_max_wait_s: float = 3600.0
@@ -78,6 +79,7 @@ class StageResult:
     cacheable: bool = True
     preliminary: bool = False
     exit_code: int | None = None
+    drift: list[str] = field(default_factory=list)   # observed inputs that changed since the cached run (names only)
 
     @property
     def effective(self) -> str:
@@ -125,7 +127,10 @@ class RunResult:
             why.append("stages were skipped by --from/--only")
         if any(r.effective == "WARN" for r in self.stages):
             why.append("a stage has warnings")
-        if any(r.preliminary for r in self.stages):
+        if any(r.drift for r in self.stages):
+            why.append("inputs outside the key changed since a cached result (drift: "
+                       + ", ".join(sorted({n for r in self.stages for n in r.drift})[:12]) + ")")
+        if any(r.preliminary and not r.drift for r in self.stages):
             why.append("uncommitted changes in a repository (dirty tree)")
         if why:
             return ("partial" if any(r.status == "SKIP" for r in self.stages) else "preliminary"), why
@@ -243,6 +248,8 @@ class Runner:
         self._tools: tuple[dict, dict] | None = None
         self._dists: dict[str, str] = {}
         self._exe: dict[str, str | None] = {}
+        self._obs: dict[str, dict[str, str]] = {}
+        self._cov: dict[str, dict[str, str]] = {}
         self.roots = [r for r in (provenance.git_root(manifest.repo),
                                   provenance.git_root(manifest.studio_repo) if manifest.studio_repo else None) if r]
         self.exclude: list[Path] = [self.sdir, *[p for s in manifest.stages for p in s.outputs.values()]]
@@ -329,11 +336,13 @@ class Runner:
             self._exe[stage.name] = exe
             argv = keying.expand(stage, outputs=stage.outputs)
             declared = {norm_path(p) for p in (*stage.inputs.values(), *stage.outputs.values())}
-            implicit, reasons = keying.analyze(stage, argv, exe=exe, env=env, base=self.m.base, declared=declared,
-                                               roots=self.roots, hash_undeclared=stage.hash_undeclared,
-                                               dist_cache=self._dists)
+            implicit, reasons, cov = keying.analyze(stage, argv, exe=exe, env=env, base=self.m.base, declared=declared,
+                                                    roots=self.roots, hash_undeclared=stage.hash_undeclared,
+                                                    dist_cache=self._dists, tools=keying.merged(self.m.tools, stage.tools))
             slice_ = keying.env_slice(env, keying.merged(self.m.env_allow, stage.env_allow),
                                       keying.merged(self.m.env_ignore, stage.env_ignore), tuple(stage.env))
+            self._obs[stage.name] = keying.observed_env(env, list(slice_))
+            self._cov[stage.name] = cov
             repos = {"engine": provenance.git_state(self.m.repo, self.exclude)}
             if self.m.studio_repo:
                 repos["studio"] = provenance.git_state(self.m.studio_repo, self.exclude)
@@ -515,6 +524,10 @@ class Runner:
             rj = self._run_json(stage)
             rj.parent.mkdir(parents=True, exist_ok=True)
             provenance.write(rj, out)
+            obs = self._obs.get(stage.name)
+            if obs is not None:                 # the observed (not keyed) inputs of this run, next to run.json
+                atomic.write_atomic(rj.with_name("observed.json"), lambda f: f.write(
+                    json.dumps({"schema": "pipeline-observed/1", "env": obs}, indent=1, sort_keys=True)), binary=False)
         except (OSError, provenance.ProvenanceError) as e:
             res.status, res.detail = "NOTM", f"could not publish the outputs: {e}"
             self._discard(stage, temps, "NOTM")
@@ -640,6 +653,14 @@ class Runner:
             if r.effective in (gates.FAIL, gates.NOTM) and not self.o.dry_run:
                 blocked_by = stage.name
 
+    def _drift(self, stage: Stage) -> list[str]:
+        """Names of observed (not keyed) inputs that differ from the run that produced the cached result."""
+        try:
+            then = json.loads((self._run_json(stage).with_name("observed.json")).read_text(encoding="utf-8"))["env"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return ["(observation record missing)"]
+        return keying.drift(then, self._obs.get(stage.name, {}))
+
     def _gate_summary(self, stage: Stage) -> dict | None:
         if not stage.gate:
             return None
@@ -658,13 +679,21 @@ class Runner:
         if preliminary:
             notes.append("preliminary: uncommitted changes in a repository")
         cacheable = rec["cacheable"] and not reasons
+        keying.assert_coverage(self._cov.get(stage.name, {}), reasons)   # keyed, observed or uncacheable: nothing silent
         upstream_runs = any(d in would_run for d in stage.deps)
         hit, why = (False, "no-cache requested") if self.o.no_cache else self.is_cached(stage, rec)
+        drifted: list[str] = []
+        if hit and cacheable and not upstream_runs:
+            drifted = self._drift(stage)
+            if drifted and self.o.strict_cache:
+                hit, why = False, "drift (--strict-cache): " + ", ".join(drifted[:12])
         if hit and cacheable and not upstream_runs:
             e, _ = self._good_entry(stage)
             r = StageResult(stage.name, "WOULD-CACHE" if self.o.dry_run else "CACHE",
                             underlying=(e or {}).get("status", "PASS"), notes=notes, digest=rec["digest"],
-                            cacheable=cacheable, preliminary=preliminary)
+                            cacheable=cacheable, preliminary=preliminary or bool(drifted), drift=drifted)
+            if drifted:
+                r.notes.append("drift: " + ", ".join(drifted[:12]) + " changed outside the key; result is preliminary")
             r.gates = self._gate_summary(stage)
             return r
         if reasons:

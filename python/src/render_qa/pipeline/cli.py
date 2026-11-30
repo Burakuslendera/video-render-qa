@@ -34,6 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="continue after the last good stage: earlier stages are trusted if their recorded inputs "
                          "and outputs still hash equal (keys are not recomputed)")
     ap.add_argument("--no-cache", action="store_true", help="run every stage even if its key is cached")
+    ap.add_argument("--strict-cache", action="store_true",
+                    help="a cached stage whose observed (not keyed) inputs changed runs again instead of being "
+                         "reported as CACHE (drift: ...)")
     ap.add_argument("--from", dest="from_stage", metavar="STAGE", help="run this stage and every later one")
     ap.add_argument("--only", metavar="STAGE", help="run only this stage (its upstream stages must have good results)")
     ap.add_argument("--dry-run", action="store_true", help="show which stages would be cached or run; run nothing")
@@ -66,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         m = mf.load(x.manifest)
         opts = Options(work=Path(x.work) if x.work else None, resume=x.resume, from_stage=x.from_stage, only=x.only,
-                       no_cache=x.no_cache, dry_run=x.dry_run, lock_wait_s=x.lock_wait, lock_max_wait_s=x.lock_max_wait,
+                       no_cache=x.no_cache, strict_cache=x.strict_cache, dry_run=x.dry_run, lock_wait_s=x.lock_wait, lock_max_wait_s=x.lock_max_wait,
                        gpu_lock_path=Path(x.gpu_lock) if x.gpu_lock else None)
         res = Runner(m, opts).run()
         if x.dry_run:

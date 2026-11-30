@@ -50,9 +50,9 @@ ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\*?")
 PLACEHOLDER_RE = re.compile(r"\{(in|out):([^{}]+)\}")
 
 PIPELINE_KEYS = {"name", "repo", "studio_repo", "python", "blender", "ffmpeg", "env_allow", "env_ignore",
-                 "hash_undeclared"}
+                 "hash_undeclared", "tools"}
 STAGE_KEYS = {"name", "command", "inputs", "outputs", "gate", "lock", "timeout_s", "env", "env_allow", "env_ignore",
-              "hash_undeclared", "atomic", "after"}
+              "hash_undeclared", "atomic", "after", "tools"}
 LOCKS = ("none", "gpu")
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -80,6 +80,7 @@ class Stage:
     hash_undeclared: bool
     atomic: bool
     after: tuple[str, ...]
+    tools: tuple[str, ...] = ()           # programs looked up on PATH at run time and keyed by file hash
     deps: tuple[str, ...] = ()          # after + producers of the inputs (filled in by load)
 
     def definition(self, base: Path) -> str:
@@ -93,7 +94,8 @@ class Stage:
              "inputs": {k: rel(v) for k, v in sorted(self.inputs.items())},
              "outputs": {k: rel(v) for k, v in sorted(self.outputs.items())},
              "gate": self.gate, "lock": self.lock, "timeout_s": self.timeout_s, "env": dict(sorted(self.env.items())),
-             "env_allow": list(self.env_allow), "env_ignore": list(self.env_ignore), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic}
+             "env_allow": list(self.env_allow), "env_ignore": list(self.env_ignore), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic,
+             "tools": list(self.tools)}
         return hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -113,6 +115,7 @@ class Manifest:
     stages: tuple[Stage, ...]           # in run order (dependencies first)
     sha256: str = ""
     producers: Mapping[str, str] = field(default_factory=dict)   # normalised output path -> stage name
+    tools: tuple[str, ...] = ()
 
     def stage(self, name: str) -> Stage:
         for s in self.stages:
@@ -162,6 +165,21 @@ def _env_patterns(errors: list[str], where: str, v: Any) -> tuple[str, ...]:
         if not isinstance(x, str) or not ENV_RE.fullmatch(x):
             errors.append(f"{where}: {x!r} is not a variable name (NAME or PREFIX*)")
         else:
+            out.append(x)
+    return tuple(out)
+
+
+def _tool_names(errors: list[str], where: str, v: Any) -> tuple[str, ...]:
+    if v is None:
+        return ()
+    if not isinstance(v, list):
+        errors.append(f"{where} must be an array of program names")
+        return ()
+    out = []
+    for x in v:
+        if not isinstance(x, str) or not x or x != x.strip() or "{" in x:
+            errors.append(f"{where}: {x!r} is not a program name")
+        elif x not in out:
             out.append(x)
     return tuple(out)
 
@@ -248,6 +266,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
     pl_env = _env_patterns(errors, "[pipeline].env_ignore", pl.get("env_ignore"))
     pl_allow = _env_patterns(errors, "[pipeline].env_allow", pl.get("env_allow"))
     pl_hash = _bool(errors, "[pipeline].hash_undeclared", pl.get("hash_undeclared"), False)
+    pl_tools = _tool_names(errors, "[pipeline].tools", pl.get("tools"))
 
     stages: list[Stage] = []
     names: set[str] = set()
@@ -322,7 +341,8 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
                             dict(env), _env_patterns(errors, f"{where}: env_allow", rs.get("env_allow")),
                             _env_patterns(errors, f"{where}: env_ignore", rs.get("env_ignore")),
                             _bool(errors, f"{where}: hash_undeclared", rs.get("hash_undeclared"), pl_hash),
-                            atomic, tuple(after)))
+                            atomic, tuple(after),
+                            tools=tuple(dict.fromkeys((*pl_tools, *_tool_names(errors, f"{where}: tools", rs.get("tools")))))))
 
     producers: dict[str, str] = {}
     for s in stages:
@@ -364,7 +384,8 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
 
     return Manifest(path=path, base=base, name=name, repo=rel_repo(repo_s) or base, studio_repo=rel_repo(studio_s),
                     python=opt_str("python"), blender=opt_str("blender"), ffmpeg=opt_str("ffmpeg"),
-                    env_allow=pl_allow, env_ignore=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers)
+                    env_allow=pl_allow, env_ignore=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers,
+                    tools=pl_tools)
 
 
 def _toposort(stages: list[Stage], deps: Mapping[str, list[str]]) -> list[Stage]:

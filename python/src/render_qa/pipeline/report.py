@@ -33,7 +33,7 @@ def table_dict(res: RunResult) -> dict:
         stages.append({"stage": r.name, "status": r.status, "recorded_status": r.underlying,
                        "duration_s": round(r.duration_s, 3), "exit_code": r.exit_code, "detail": mask(r.detail),
                        "notes": [mask(n) for n in r.notes], "gates": _mask_gates(r.gates), "log": r.log, "digest": r.digest,
-                       "cacheable": r.cacheable, "preliminary": r.preliminary})
+                       "cacheable": r.cacheable, "preliminary": r.preliminary, "drift": list(r.drift)})
     return {"schema": TABLE_SCHEMA, "tool": "pipeline-run", "tool_version": __version__, "pipeline": res.manifest.name,
             "manifest_sha256": res.manifest.sha256, "selection": res.selection, "started": res.started,
             "duration_s": round(res.duration_s, 3), "overall": res.overall(), "exit_code": res.exit_code(),
@@ -55,6 +55,8 @@ def markdown(res: RunResult) -> str:
         counts = ", ".join(f"{n} {k}" for k, n in sorted((g.get("counts") or {}).items()))
         gtxt = (counts + ("; " + "; ".join(g["worst"]) if g.get("worst") else "")) if g else ""
         status = r["status"] + (f" ({r['recorded_status']})" if r["status"] == "CACHE" and r["recorded_status"] else "")
+        if r["drift"]:
+            status += " (drift: " + ", ".join(mask(n) for n in r["drift"][:8]) + (", ..." if len(r["drift"]) > 8 else "") + ")"
         if r["preliminary"] and r["status"] not in ("SKIP", "BLOCKED"):
             status += " [preliminary]"
         notes = "; ".join([x for x in [r["detail"], *r["notes"]] if x])

@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Mapping, Sequence
 
@@ -39,14 +40,30 @@ from .manifest import PLACEHOLDER_RE, Stage, norm_path
 #   2. the names or ``PREFIX*`` patterns in ``env_allow`` of the manifest and of the stage,
 #   3. BUILTIN_ENV: variables known to change what a command computes.
 # ``env_ignore`` removes names from 2 and 3 (not from 1). PATH is not keyed as a value: what it selects is keyed
-# through the resolved program and the installed packages of a Python interpreter.
+# through the resolved program, the declared ``tools`` and the installed packages of a Python interpreter.
+#
+# THE RULE: every input is either in the key, or observed and surfaced; nothing is silently ignored. The
+# environment that is not keyed is OBSERVED (hash per variable, minus OBSERVE_SKIP): on a cache hit a change is
+# reported as drift in the table and makes the run preliminary (``--strict-cache``: it re-runs the stage).
 BUILTIN_ENV = ("OMP_*", "OPENBLAS_*", "MKL_*", "NUMEXPR_*", "VECLIB_*", "MUJOCO_*", "PYOPENGL_*", "CUDA_*", "CUBLAS_*",
                "NVIDIA_TF32_*", "WARP_*", "PYTHONHASHSEED", "PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE", "PYTHONUTF8",
                "AUDIT_*", "STUDIO_*", "RENDER_*", "SDL_VIDEODRIVER", "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER",
-               "__GL_*", "VK_*", "TZ", "SOURCE_DATE_EPOCH")
+               "__GL_*", "VK_*", "TZ", "SOURCE_DATE_EPOCH", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "FFMPEG", "BLENDER_*",
+               "JAX_*", "XLA_*")
 # Never keyed even when a pattern above matches (they change per run or hold local paths or secrets).
 NEVER_KEYED = ("STUDIO_GPU_LOCK_HELD", "RENDER_QA_GPU_LOCK", "RENDER_QA_CONFIG", "RENDER_QA_WORK_DIR",
                "*TOKEN*", "*SECRET*", "*PASSWORD*", "*_API_KEY", "*CREDENTIAL*")
+# Not observed either: ids of a session, pids, prompt and terminal variables, shell identity, temp locations and
+# secrets. Kept minimal on purpose; everything else that is not keyed is observed.
+OBSERVE_SKIP = ("CLAUDE*", "*SESSION*", "*_PID", "PID", "PPID", "PWD", "OLDPWD", "SHLVL", "_", "PROMPT", "PS1", "PS2",
+                "LINES", "COLUMNS", "TERM", "TERM_*", "WT_*", "VSCODE_*", "SSH_*", "PYTEST_CURRENT_TEST",
+                "STUDIO_GPU_LOCK_HELD", "RENDER_QA_GPU_LOCK", "MSYSTEM", "SHELL", "EXEPATH", "PSMODULEPATH",
+                "ORIGINAL_PATH", "SESSIONNAME", "COMP_WORDBREAKS", "TMP", "TEMP", "TMPDIR",
+                "*TOKEN*", "*SECRET*", "*PASSWORD*", "*_API_KEY", "*CREDENTIAL*")
+# Every input category a verdict rests on; each one must be keyed, observed, or named as a reason not to cache.
+CATEGORIES = ("command", "inputs", "source_tree", "tool_versions", "env_declared", "env_other", "program", "tools",
+              "interpreter", "packages", "code_paths", "path_tokens")
+COVERAGE = ("keyed", "observed", "uncacheable")
 MAX_HASH_BYTES = 64 * 1024 * 1024   # a larger executable is fingerprinted by size and mtime instead of content
 PROBE_TIMEOUT = 60
 
@@ -98,6 +115,28 @@ def merged(manifest_names: Sequence[str], stage_names: Sequence[str]) -> tuple[s
     return tuple(dict.fromkeys((*manifest_names, *stage_names)))
 
 
+def observed_env(env: Mapping[str, str], keyed_names: Sequence[str]) -> dict[str, str]:
+    """Per-variable hash (names are shown, values never) of every variable that is neither keyed nor in
+    OBSERVE_SKIP."""
+    keyed = {_upper(k) for k in keyed_names}
+    return {_upper(k): hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+            for k, v in sorted(env.items()) if _upper(k) not in keyed and not any(_matches(k, p) for p in OBSERVE_SKIP)}
+
+
+def drift(then: Mapping[str, str], now: Mapping[str, str]) -> list[str]:
+    """Names (only) whose observed value changed, appeared or disappeared."""
+    return sorted(k for k in {*then, *now} if then.get(k) != now.get(k))
+
+
+def assert_coverage(cov: Mapping[str, str], reasons: Sequence[str]) -> None:
+    """Invariant checked right before a verdict: every input category is keyed, observed or an
+    uncacheable reason (and an ``uncacheable`` category comes with at least one reason)."""
+    missing = [c for c in CATEGORIES if c not in cov]
+    bad = {c: v for c, v in cov.items() if v not in COVERAGE or c not in CATEGORIES}
+    if missing or bad or ("uncacheable" in cov.values() and not reasons):
+        raise AssertionError(f"input coverage broken: missing={missing} invalid={bad} reasons={len(reasons)}")
+
+
 def expand(stage: Stage, *, outputs: Mapping[str, Path]) -> list[str]:
     """The command with ``{in:NAME}`` replaced by the input's absolute path and ``{out:NAME}`` by ``outputs[NAME]``
     (the final path for the key, a temp path for running)."""
@@ -120,7 +159,13 @@ def hash_tree(root: str | Path) -> str:
     (``__pycache__`` directories are skipped). Raises OSError."""
     root = Path(root)
     h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root):
+    def fail(e: OSError):                     # an unreadable subdirectory must not be skipped silently
+        try:
+            where = Path(e.filename).relative_to(root).as_posix() if e.filename else "?"
+        except ValueError:
+            where = Path(str(e.filename)).name
+        raise OSError(e.errno, f"subdirectory {where} cannot be read ({e.strerror})") from e
+    for dirpath, dirnames, filenames in os.walk(root, onerror=fail):
         dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
         for f in sorted(filenames):
             p = Path(dirpath) / f
@@ -155,18 +200,66 @@ def is_python(exe: str) -> bool:
 
 
 DIST_SCRIPT = r"""
-import hashlib, importlib.metadata as m, json, os, sys
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".")]   # the working directory must not shadow the standard library
+import csv, hashlib, importlib.metadata as m, json, os, site
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 print("V", sys.version.split()[0])
+print("S", os.path.normcase(os.path.realpath(sys.prefix)), os.path.normcase(os.path.realpath(sys.base_prefix)))
+try:
+    print("U", site.ENABLE_USER_SITE, os.path.normcase(site.getusersitepackages()) if site.ENABLE_USER_SITE else "")
+except Exception:
+    print("U", "unknown")
 paths = set()
+
+
+def tree_hash(d, h):
+    found = False
+    if os.path.isdir(d):
+        for dp, dn, fn in os.walk(d):
+            dn[:] = sorted(x for x in dn if x != "__pycache__")
+            for f in sorted(fn):
+                h.update(os.path.relpath(os.path.join(dp, f), d).encode("utf-8", "replace"))
+                h.update(open(os.path.join(dp, f), "rb").read())
+                found = True
+    elif os.path.isfile(d):
+        h.update(open(d, "rb").read())
+        found = True
+    return found
+
+
 for d in sorted(m.distributions(), key=lambda x: ((x.metadata["Name"] or "").lower(), x.version)):
+    name = (d.metadata["Name"] or "").lower() + "==" + d.version
     rec = ""
     try:
         t = d.read_text("RECORD")
-        rec = hashlib.sha256(t.encode("utf-8", "replace")).hexdigest()[:16] if t else ""
+        if t:
+            # the RECORD file plus size and mtime of every file it lists: a file patched in place is a change too
+            h, root = hashlib.sha256(t.encode("utf-8", "replace")), str(d.locate_file(""))
+            for row in csv.reader(t.splitlines()):
+                if row and not row[0].endswith(".pyc") and "__pycache__" not in row[0]:
+                    try:
+                        st = os.stat(os.path.join(root, row[0]))
+                        h.update(f"{row[0]}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8", "replace"))
+                    except OSError:
+                        h.update(row[0].encode("utf-8", "replace") + b"?")
+            rec = h.hexdigest()[:16]
     except Exception:
         pass
-    print("D", (d.metadata["Name"] or "").lower() + "==" + d.version, rec)
+    if not rec:
+        # no RECORD: hash the files of its top-level packages instead, or say that the files are not keyed
+        h, found = hashlib.sha256(), False
+        try:
+            for tn in (d.read_text("top_level.txt") or "").split():
+                for cand in (d.locate_file(tn), d.locate_file(tn + ".py")):
+                    found = tree_hash(str(cand), h) or found
+        except Exception:
+            found = False
+        if found:
+            rec = "T" + h.hexdigest()[:16]
+        else:
+            print("N", name)
+    print("D", name, rec)
     try:
         t = d.read_text("direct_url.json")
         j = json.loads(t) if t else {}
@@ -187,25 +280,33 @@ for sp in sys.path:
         print("F", f)
         for ln in lines:
             ln = ln.strip()
-            if ln and not ln.startswith(("#", "import ", "import\t")):
+            if ln and not ln.startswith(("#", "import ", "import\\t")):
                 paths.add(os.path.normpath(os.path.join(sp, ln)))
 for x in sorted(paths):
     print("P", x)
 """
 
 
-def python_probe(exe: str) -> tuple[str, list[str]]:
-    """Ask the interpreter ``exe`` (isolated mode) what it can import: ``(hash, extra_code_paths)``.
+def python_probe(exe: str, env: Mapping[str, str] | None = None) -> tuple[str, list[str], list[str]]:
+    """Ask the interpreter ``exe`` what it can import, the way the stage will run it (same user-site settings,
+    without ``PYTHONPATH``, which is keyed on its own): ``(hash, extra_code_paths, unkeyed_distributions)``.
 
-    The hash covers the version, every installed distribution as ``name==version`` plus the hash of its RECORD
-    file (so a rebuild with the same version but other file contents differs), and the ``.pth`` files found.
+    The hash covers the version, ``sys.prefix`` and ``sys.base_prefix`` (two venvs are two interpreters even when
+    their launchers are byte-identical), the user site, every installed distribution as ``name==version`` plus the
+    hash of its RECORD file (or of the files of its top-level packages when it has none), and the ``.pth`` files.
     ``extra_code_paths`` are directories outside site-packages that the interpreter imports code from: entries of
-    ``.pth`` files and editable installs (``direct_url.json``). Raises OSError / subprocess errors."""
-    r = subprocess.run([exe, "-I", "-c", DIST_SCRIPT], capture_output=True, timeout=PROBE_TIMEOUT)
+    ``.pth`` files and editable installs. ``unkeyed_distributions`` have neither RECORD nor readable top-level
+    files: their code is not in the hash. Raises OSError / subprocess errors."""
+    penv = {k: v for k, v in (os.environ if env is None else env).items() if k.upper() != "PYTHONPATH"}
+    r = subprocess.run([exe, "-c", DIST_SCRIPT], capture_output=True, timeout=PROBE_TIMEOUT, env=penv,
+                       cwd=tempfile.gettempdir())
     if r.returncode != 0:
         raise OSError(f"interpreter query failed (exit {r.returncode})")
-    extra = []
+    extra: list[str] = []
+    unkeyed: list[str] = []
     for line in r.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("N "):
+            unkeyed.append(line[2:].strip())
         if line.startswith("P "):
             v = line[2:].strip()
             if v.lower().startswith("file:"):
@@ -214,12 +315,31 @@ def python_probe(exe: str) -> tuple[str, list[str]]:
                 u = urlparse(v)
                 v = url2pathname(unquote(u.path)) if not u.netloc else v
             extra.append(v)
-    return hashlib.sha256(r.stdout).hexdigest(), extra
+    return hashlib.sha256(r.stdout).hexdigest(), extra, unkeyed
 
 
 def python_distributions(exe: str) -> str:
     """The hash part of ``python_probe``."""
     return python_probe(exe)[0]
+
+
+def fingerprint_tool(name: str, env: Mapping[str, str], cwd: Path) -> tuple[str | None, str | None]:
+    """``(value, reason)`` for a declared tool: the file the child's PATH selects (path and sha256) and, when it is
+    cheap to get, the hash of ``--version`` output. A tool that is not found is a reason not to cache."""
+    exe = resolve_program(name, env, cwd)
+    if exe is None:
+        return None, f"declared tool {name!r} is not on the stage's PATH"
+    try:
+        sha = fingerprint_file(exe)
+    except OSError as e:
+        return None, f"declared tool {name!r} cannot be read: {e}"
+    ver = ""
+    try:
+        r = subprocess.run([exe, "--version"], capture_output=True, timeout=10, env=dict(env), stdin=subprocess.DEVNULL)
+        ver = hashlib.sha256(r.stdout + r.stderr).hexdigest()[:16]
+    except (OSError, subprocess.SubprocessError):
+        pass                                  # the file hash is enough
+    return f"{norm_path(Path(exe))}|{sha}|{ver}", None
 
 
 def _covered_by_repo(path: Path, roots: Sequence[Path]) -> bool:
@@ -287,31 +407,56 @@ def _code_path(entry: str, what: str, base: Path, roots: Sequence[Path], hash_un
 
 def analyze(stage: Stage, argv: Sequence[str], *, exe: str | None, env: Mapping[str, str], base: Path,
             declared: set[str], roots: Sequence[Path], hash_undeclared: bool,
-            dist_cache: dict[str, tuple[str, list[str]]] | None = None) -> tuple[dict[str, str], list[str]]:
-    """Return ``(implicit, reasons)``: hashes of what the command reads without declaring them, and the reasons
-    (possibly none) why the stage cannot be cached. Run with the stage's working directory current."""
+            dist_cache: dict | None = None, tools: Sequence[str] = ()) -> tuple[dict[str, str], list[str], dict[str, str]]:
+    """Return ``(implicit, reasons, coverage)``: hashes of what the command reads without declaring them, the
+    reasons (possibly none) why the stage cannot be cached, and for every input category whether it is keyed,
+    observed or an uncacheable reason. Run with the stage's working directory current."""
     implicit: dict[str, str] = {}
     reasons: list[str] = []
+    cov = {"command": "keyed", "inputs": "keyed", "source_tree": "keyed", "tool_versions": "keyed",
+           "env_declared": "keyed", "env_other": "observed", "program": "keyed", "tools": "keyed",
+           "interpreter": "keyed", "packages": "keyed", "code_paths": "keyed", "path_tokens": "keyed"}
+
+    def bad(cat: str, why: str) -> None:
+        reasons.append(why)
+        cov[cat] = "uncacheable"
     if exe is not None:
         name = Path(exe).name.lower()
         if not _covered_by_repo(Path(exe), roots):
             try:
                 implicit["exe/" + name] = fingerprint_file(exe)
             except OSError as e:
-                reasons.append(f"program {name} cannot be read: {e}")
+                bad("program", f"program {name} cannot be read: {e}")
         if is_python(exe):
             cache = dist_cache if dist_cache is not None else {}
+            ckey = (exe, env.get("PYTHONUSERBASE", ""), env.get("PYTHONNOUSERSITE", ""), env.get("PYTHONHOME", ""))
             try:
-                if exe not in cache:
-                    cache[exe] = python_probe(exe)
-                implicit["pydists/" + name] = cache[exe][0]
-                for entry in cache[exe][1]:
+                if ckey not in cache:
+                    cache[ckey] = python_probe(exe, env)
+                h, extra, unkeyed = cache[ckey]
+                implicit["pydists/" + name] = h
+                for u in unkeyed:
+                    bad("packages", f"distribution {u} of {name} has no RECORD and no readable top-level files: its "
+                                    f"code is not keyed")
+                for entry in extra:
+                    before = len(reasons)
                     _code_path(entry, f"a .pth or editable-install path of {name}", base, roots, hash_undeclared,
                                implicit, reasons)
+                    if len(reasons) > before:
+                        cov["code_paths"] = "uncacheable"
             except (OSError, subprocess.SubprocessError) as e:
-                reasons.append(f"the installed packages of {name} cannot be read ({e}); package changes are not keyed")
+                bad("interpreter", f"the installed packages of {name} cannot be read ({e}); package changes are not keyed")
+    for t in dict.fromkeys(tools):
+        val, why = fingerprint_tool(t, env, base)
+        if val is not None:
+            implicit["tool/" + t] = val
+        else:
+            bad("tools", why or f"declared tool {t!r} cannot be fingerprinted")
     for entry in [e for e in env.get("PYTHONPATH", "").split(os.pathsep) if e]:
+        before = len(reasons)
         _code_path(entry, "PYTHONPATH entry", base, roots, hash_undeclared, implicit, reasons)
+        if len(reasons) > before:
+            cov["code_paths"] = "uncacheable"
     for tok in dict.fromkeys(path_tokens(argv)):
         p = _token_path(tok, base)
         shown = PurePosixPath(*Path(tok).parts[-2:]).as_posix() if Path(tok).parts else tok
@@ -337,4 +482,6 @@ def analyze(stage: Stage, argv: Sequence[str], *, exe: str | None, env: Mapping[
             continue
         why = "does not exist" if not p.exists() else "is not covered by the repository hash: outside it, or git-ignored"
         reasons.append(f"undeclared path-like token {shown} ({why}); declare it as an input or set hash_undeclared")
-    return implicit, reasons
+    if any(r.startswith(("undeclared", "undeclared path")) for r in reasons):
+        cov["path_tokens"] = "uncacheable"
+    return implicit, reasons, cov

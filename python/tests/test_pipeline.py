@@ -290,7 +290,7 @@ def test_second_run_waits_while_the_lock_is_held_then_runs(proj, capsys):
     def hold():
         with gl.gpu_lock("someone else", wait_s=0.05):
             holder_started.set()
-            time.sleep(2.0)
+            time.sleep(8.0)                      # longer than the key evaluation that precedes the first lock attempt
             released_at.append(time.time())
     t = threading.Thread(target=hold)
     t.start()

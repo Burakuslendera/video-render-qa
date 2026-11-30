@@ -52,12 +52,12 @@ def run_child(proj, env_extra=None, *args):
 
 SESSION_NOISE_A = {"CLAUDE_CODE_SESSION_ID": "aaa", "CLAUDE_PID": "111", "CLAUDE_CODE_MESSAGING_SOCKET": "sock-a",
                    "CLAUDE_CODE_MESSAGING_TOKEN": "token-a", "CLAUDE_EFFORT": "high", "TERM": "xterm", "MSYSTEM": "MINGW64",
-                   "SHELL": "/usr/bin/bash", "PSMODULEPATH": "x;y", "EXEPATH": "a", "PYTHONIOENCODING": "utf-8",
+                   "SHELL": "/usr/bin/bash", "PSMODULEPATH": "x;y", "EXEPATH": "a",
                    "MY_SERVICE_API_KEY": "key-a", "VSCODE_PID": "7"}
 SESSION_NOISE_B = {"CLAUDE_CODE_SESSION_ID": "bbb", "CLAUDE_PID": "222", "CLAUDE_CODE_MESSAGING_SOCKET": "sock-b",
                    "CLAUDE_CODE_MESSAGING_TOKEN": "token-b", "CLAUDE_EFFORT": "low", "TERM": "dumb", "MSYSTEM": "",
-                   "SHELL": "pwsh", "PSMODULEPATH": "other", "EXEPATH": "b", "PYTHONIOENCODING": "cp1252",
-                   "MY_SERVICE_API_KEY": "key-b", "VSCODE_PID": "9", "SOMETHING_NEW": "1"}
+                   "SHELL": "pwsh", "PSMODULEPATH": "other", "EXEPATH": "b",
+                   "MY_SERVICE_API_KEY": "key-b", "VSCODE_PID": "9"}
 
 
 def test_same_stage_from_two_different_sessions_and_shells_is_a_cache_hit(proj, capsys):
@@ -71,11 +71,12 @@ def test_same_stage_from_two_different_sessions_and_shells_is_a_cache_hit(proj, 
     assert [proj.runs("s1"), proj.runs("s2")] == [1, 1]
 
 
-def test_changing_the_path_value_alone_is_not_a_key_change(proj, capsys, monkeypatch):
+def test_changing_the_path_value_alone_is_not_a_key_change_but_is_surfaced_as_drift(proj, capsys, monkeypatch):
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(proj.side))
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
+    assert proj.table()["stages"][0]["drift"] == ["PATH"]
 
 
 def test_secret_looking_variables_never_enter_the_key_or_the_record(proj, capsys, monkeypatch):
@@ -159,7 +160,7 @@ def _dist(sp: Path, name="edmod", version="1.1", record="a"):
 def test_same_version_reinstall_with_other_contents_changes_the_key(tmp_path):
     py, sp = _make_venv(tmp_path)
     _dist(sp, record="build-2")
-    h1, _ = keying.python_probe(str(py))
+    h1 = keying.python_probe(str(py))[0]
     assert keying.python_probe(str(py))[0] == h1
     _dist(sp, record="build-3")                                      # same name and version, other files
     assert keying.python_probe(str(py))[0] != h1
@@ -202,7 +203,7 @@ def test_editable_distribution_without_pth_is_found_through_direct_url(tmp_path)
     _dist(sp, name="ed2mod", record="x")
     du = {"url": src.as_uri(), "dir_info": {"editable": True}}
     (sp / "ed2mod-1.1.dist-info" / "direct_url.json").write_text(json.dumps(du), encoding="utf-8")
-    _, extra = keying.python_probe(str(py))
+    extra = keying.python_probe(str(py))[1]
     assert [os.path.normcase(os.path.normpath(e)) for e in extra] == [os.path.normcase(os.path.normpath(str(src)))]
 
 

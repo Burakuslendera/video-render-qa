@@ -126,7 +126,8 @@ def _record_alive(rec: dict) -> bool:
 
 def descends_from(owner: dict) -> bool:
     """True if this process is a descendant of the lock owner or of a process recorded in its tree: the parent
-    chain of this process contains it (same pid AND same start time, so a reused pid does not count).
+    chain of this process contains it (same pid AND same start time, so a reused pid does not count; a record without a start
+    time never matches).
     A nonce copied out of the world-readable owner file by an unrelated process does not pass this."""
     import psutil
     targets = [r for r in [owner, *(owner.get("tree") or [])] if isinstance(r, dict) and "pid" in r]
@@ -142,10 +143,12 @@ def descends_from(owner: dict) -> bool:
             except (TypeError, ValueError):
                 continue
             ct = rec.get("create_time")
+            if ct is None:
+                continue                      # a pid alone proves nothing (pids are reused): not a descendant
             try:
-                if ct is None or abs(par.create_time() - float(ct)) <= 1.0:
+                if abs(par.create_time() - float(ct)) <= 1.0:
                     return True
-            except psutil.Error:
+            except (psutil.Error, TypeError, ValueError):
                 continue
     return False
 

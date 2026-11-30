@@ -21,6 +21,7 @@ env_allow = ["MY_BACKEND_*"]    # extra variables hashed into every key (NAME or
 env_ignore = ["OMP_*"]          # built-in keyed variables to leave out
 hash_undeclared = false     # default for the stages: hash undeclared files and whole directories instead of giving up caching
 # python / blender / ffmpeg = "PATH": interpreters and tools whose versions are part of every key
+tools = ["ffmpeg"]          # programs found on PATH at run time; keyed by resolved path + sha256 (+ --version output)
 
 [[stage]]
 name = "track"
@@ -46,7 +47,7 @@ env = { STUDIO_PROFILE = "final" }
 ```
 
 Stage keys: `name`, `command`, `inputs`, `outputs`, `gate`, `lock` (`none` | `gpu`), `timeout_s`, `env`,
-`env_allow`, `env_ignore`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
+`env_allow`, `env_ignore`, `tools`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
 A stage name must be a plain word (letters, digits, `_`, `-`), may not end in a dot or a space and may not be a
 Windows device name (`CON`, `NUL`, `COM1`, ...). `timeout_s` must be a finite number above 0.
 
@@ -87,16 +88,31 @@ FAIL: a crash is not a measurement. A plain `exit 1` stays FAIL.
 
 ## Cache
 
+**The rule: every input either is in the key, or is observed and surfaced; nothing is silently ignored.**
+Each stage evaluation classifies the input categories (command, declared inputs, source tree, tool versions,
+declared environment, other environment, program, declared `tools`, interpreter, packages, code paths, path-like
+tokens) as `keyed`, `observed` or `uncacheable` (with a named reason), and `keying.assert_coverage` checks that
+right before the verdict (an uncovered or unnamed category is an internal error, exit 4). Keyed inputs decide
+CACHE or RUN. Observed inputs are stored next to `run.json` (`observed.json`, per-name hashes, no values) and
+compared on a cache hit: any difference makes the stage `CACHE (drift: NAMES)` and the whole run `preliminary`
+(never a final PASS); `--strict-cache` turns the drift into a RUN. An observation record that is missing counts as
+drift. Observed: every environment variable that is not keyed, except this minimal documented volatile set
+(`keying.OBSERVE_SKIP`): ids of sessions (`CLAUDE*`, `*SESSION*`), pids, working-directory and prompt/terminal
+details (`PWD`, `OLDPWD`, `SHLVL`, `_`, `PROMPT`, `PS1`, `PS2`, `LINES`, `COLUMNS`, `TERM*`, `WT_*`, `VSCODE_*`, `SSH_*`),
+shell identity (`MSYSTEM`, `SHELL`, `EXEPATH`, `PSMODULEPATH`, `ORIGINAL_PATH`, `COMP_WORDBREAKS`), temp locations,
+the lock handoff variables and secrets. `PATH` and `HOME` are observed, so a switch between two shells shows up as
+drift; the table names the variables, never the values.
+
 The key of a stage is the `digest` of its provenance record (`collect`): sha256 of the declared inputs, the
 verbatim command, the tools (Python, numpy, MuJoCo, warp, ffmpeg, node, `render_qa`, plus `python`, `blender`,
 `ffmpeg` from `[pipeline]`), the lock files, the git state of `repo` (and `studio_repo`) **including the content of
-uncommitted changes**, the platform, and the two additions below. A stage is CACHE when all of these hold:
+uncommitted changes**, the platform, and the additions below. A stage is CACHE when all of these hold:
 
 1. `.pipeline/state.json` has a PASS or WARN entry with the same stage definition and the same digest;
 2. `.pipeline/stages/NAME/run.json` is valid (its digest is re-checked) and has the same digest;
 3. the declared outputs exist and hash to the recorded values.
 
-A hit skips the stage and never takes the GPU lock. The key is made of content hashes, so if a rebuilt stage
+A hit skips the stage and never takes the GPU lock. A hit may carry a **drift** label (rule above). The key is made of content hashes, so if a rebuilt stage
 produces identical bytes, the next stage is still a hit.
 
 Cache safety (issue #46):
@@ -112,9 +128,13 @@ Cache safety (issue #46):
 * **Program and interpreter.** The program (argv[0]) is resolved with the PATH the stage will really run with,
   from the stage's working directory, and the pipeline starts exactly that file (a bare `python` is not
   resolved by Windows from the parent's own directory first). A program outside the repository is fingerprinted
-  (sha256, or size and mtime above 64 MiB). For a Python interpreter the version and every installed distribution
-  (`name==version` plus the hash of its `RECORD` file, asked with `python -I`) are part of the key, so `pip install -U`
-  and a rebuild with the same version are a miss. Code reached through a `.pth` file or an editable install
+  (sha256, or size and mtime above 64 MiB). For a Python interpreter the version, `sys.prefix` and `sys.base_prefix`
+  (two venvs are two interpreters even with identical packages), the user site and every installed distribution
+  (`name==version` plus the hash of its `RECORD` file and the size and mtime of every file it lists, so a file patched
+  in place counts; the interpreter is asked the way the stage runs it, so the user
+  site is probed like site-packages) are part of the key, so `pip install -U` and a rebuild with the same version are a
+  miss. A distribution without a `RECORD` is keyed by the files of its top-level packages, or, if there are none,
+  the stage is not cacheable and says which distribution. Code reached through a `.pth` file or an editable install
   (`direct_url.json`) outside the repositories is treated like `PYTHONPATH`: not cacheable unless `hash_undeclared`
   hashes that tree. If the query fails the stage is not cacheable.
 * **`PYTHONPATH`.** It is part of the environment key. An entry outside the repositories makes the stage not
@@ -125,14 +145,21 @@ Cache safety (issue #46):
   `keying.BUILTIN_ENV`: `OMP_*`, `OPENBLAS_*`, `MKL_*`, `NUMEXPR_*`, `VECLIB_*`, `MUJOCO_*`, `PYOPENGL_*`, `CUDA_*`,
   `CUBLAS_*`, `WARP_*`, `PYTHONHASHSEED`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONOPTIMIZE`, `PYTHONUTF8`, `AUDIT_*`,
   `STUDIO_*`, `RENDER_*`, `SDL_VIDEODRIVER`, `LIBGL_ALWAYS_SOFTWARE`, `GALLIUM_DRIVER`, `__GL_*`, `VK_*`, `TZ`,
-  `SOURCE_DATE_EPOCH`. `env_ignore` removes names from (2) and (3). From (3), `STUDIO_GPU_LOCK_HELD`,
+  `SOURCE_DATE_EPOCH`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE`, `FFMPEG`, `BLENDER_*`, `JAX_*`, `XLA_*`. `env_ignore` removes names from (2) and (3). From (3), `STUDIO_GPU_LOCK_HELD`,
   `RENDER_QA_GPU_LOCK`, `RENDER_QA_CONFIG`, `RENDER_QA_WORK_DIR` and anything with `TOKEN`, `SECRET`, `PASSWORD`,
   `CREDENTIAL` or ending in `_API_KEY` are never keyed (name them in `env_allow` to force it).
-  **Everything else is ignored**: agent session ids, sockets, tokens, shell and terminal details differ between
-  two sessions or between Git Bash and PowerShell without changing what a command computes; keying the whole
-  environment made every GPU result miss across sessions. A stage that depends on another variable must name it
-  in `env_allow` (old manifests with `env_allow` keep working). `PATH` is not keyed as a value: what it selects is
-  keyed through the resolved program and the installed packages.
+  **Everything else is observed, not keyed** (see the rule above): agent session ids, sockets, tokens, shell and
+  terminal details differ between two sessions or between Git Bash and PowerShell without changing what a command
+  computes, and keying the whole environment made every GPU result miss across sessions. A stage that depends on
+  another variable (`LC_ALL`, `NODE_ENV`, `DEBUG_OVERLAY`, ...) must name it in `env_allow`; until then a change
+  of it is reported as drift and is never a silent CACHE.
+* **`PATH` and declared `tools`.** `PATH` is not keyed as a value. What it selects is keyed through the resolved
+  program, the installed packages of an interpreter and the manifest's `tools` list (pipeline and stage level):
+  each declared tool is resolved on the stage's PATH at run time and keyed by resolved path, file sha256 and the
+  hash of its `--version` output (when it answers). A tool that cannot be found or read makes the stage not
+  cacheable. So `ffmpeg` 6 to 7 behind the same name is a miss for a stage that lists it, and drift otherwise.
+* **Unreadable directories.** `hash_undeclared` walks fail closed: a subdirectory that cannot be read makes the
+  stage not cacheable and names it (relative to the hashed directory), instead of leaving it out of the hash.
 * **A3 verbatim command.** `-o` / `--out` values are part of a stage command's key. The dropping of the run.json
   path applies only to provenance's own argv (`provenance record -o run.json`).
 * **A4 dirty tree.** Uncommitted changes are inside the key, so a dirty run is cacheable, but its result is labelled
@@ -142,7 +169,7 @@ Cache safety (issue #46):
 
 ## `--resume`, `--from`, `--only`, `--no-cache`, `--dry-run`
 
-* Plain run: every stage is evaluated by key, so a changed environment, tool or source re-runs it.
+* Plain run: every stage is evaluated by key, so a changed keyed environment, tool or source re-runs it. `--strict-cache`: a hit with drift runs the stage too.
 * `--resume`: continue after the last good stage. It is a plain run: **every stage's key is recomputed**, so a
   stage whose source, environment, tools or inputs changed since the interrupted run re-runs. It is never weaker
   than a plain run (a stage that was killed is `RUNNING` in `state.json` and never trusted).
@@ -181,7 +208,8 @@ child environment has `STUDIO_GPU_LOCK_HELD=<absolute lock dir>|NONCE` (the cont
 held by its parent and does not wait for it. The variable is not part of the cache key.
 
 The child is believed only if it **descends from the lock holder**: the parent chain of the process must contain the
-owner (or a recorded tree process) with the same pid and start time, so a nonce copied out of the world-readable
+owner (or a recorded tree process) with the same pid and start time (a record without a start time never matches:
+pid alone is not proof), so a nonce copied out of the world-readable
 `owner.json` by an unrelated process does not bypass the lock. `gpu-run` follows the same contract in both
 directions: it puts `[nonce]` in its owner text and `STUDIO_GPU_LOCK_HELD` in its children's environment, and it
 does not take a lock that an ancestor holds (it then says so instead of "lock released"); `pipeline-run` does the

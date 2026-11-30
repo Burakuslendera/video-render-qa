@@ -345,7 +345,7 @@ def test_the_stage_runs_the_file_that_was_measured(proj, capsys):
 
 def test_package_change_in_the_stage_environment_changes_the_key(proj, capsys, monkeypatch):
     seen = {"v": "hash-1"}
-    monkeypatch.setattr(keying, "python_probe", lambda exe: (seen["v"], []))
+    monkeypatch.setattr(keying, "python_probe", lambda exe, env=None: (seen["v"], [], []))
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
@@ -358,7 +358,7 @@ def test_package_change_in_the_stage_environment_changes_the_key(proj, capsys, m
 def test_python_distributions_is_stable_and_a_failing_interpreter_query_is_not_cacheable(proj, capsys, monkeypatch):
     assert keying.python_distributions(PY) == keying.python_distributions(PY) and len(keying.python_distributions(PY)) == 64
 
-    def boom(exe):
+    def boom(exe, env=None):
         raise OSError("cannot ask")
     monkeypatch.setattr(keying, "python_probe", boom)
     proj.write(single(proj))
