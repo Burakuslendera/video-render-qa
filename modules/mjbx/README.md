@@ -1,7 +1,7 @@
 # mjbx
 
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
-the workspace; only `mjbx-core` exists so far (package D1).
+the workspace: `mjbx-core` (package D1) and `mjbx-sample` (package D3).
 
 ## mjbx-core
 
@@ -19,6 +19,46 @@ Compatibility: quaternions are `w x y z`; the hemisphere rules are the ones in
 `modules/physanim/docs/REFERENCE600.md`; clip rev 1 fields keep their names and meaning
 (`modules/physanim/docs/CLIP_FORMAT.md`). The `.npz` reader and writer and the rev 2 document are
 package D2.
+
+## mjbx-sample
+
+R8/R9 reference sampler: sparse keys to the 600 Hz `Reference600` grid
+(`modules/physanim/docs/REFERENCE600.md`). Library only (no file I/O); `sample(&SampleRequest)` returns
+`Sampled` (every `Reference600` field, events, metadata) plus a `Report` of measured properties.
+
+| part | rule |
+| --- | --- |
+| scalar channels (root position, hinges) | cubic Hermite per key interval; tangents `pchip` (Fritsch-Carlson 1980), `akima` (Akima 1970), `qvel` (recorded key velocities, optionally bounded by the Fritsch-Carlson region `alpha^2 + beta^2 <= 9`), `bessel` (three-point parabola, exact for quadratics; added after the measurement below) |
+| root orientation | Kim-Kim-Shin 1995 cumulative cubic Bezier in the quaternion log space; half-angle control vectors `b1 = h w0 / 6`, `b3 = h w1 / 6`; analytic body angular velocity and acceleration (`qacc_root_angular = exact`) |
+| phase knots | every contact-flag change is a knot exactly on its 600 Hz tick (value and tangent from the local piece, so the scalar curve does not change); orientation pieces are not split (KKS is not closed under subdivision) |
+| strict spans | listed columns copied verbatim; the seam knot takes the span's own velocity (given, or a second-order finite difference), so the seam is C1 |
+| joint range | optional clamp after interpolation, `zero_clamped` rule (velocity and acceleration exactly 0 where clamped) |
+
+Refused with an explicit `SampleError`, never smoothed: non-finite numbers, key times that do not strictly
+increase, fewer than two keys, key or span quaternions that are not unit within 1e-6 (no silent
+normalisation), consecutive orientations about a half turn apart, phase events whose kind is not
+`takeoff:<contact>` / `touchdown:<contact>` or that do not match the flags one to one, events breaking the
+contract grammar or range, spans that overlap on a column / split the quaternion / leave the grid, a grid
+reaching outside the keys (no extrapolation), malformed ranges or producer metadata. `qvel_fc_limit` has no
+default: the caller decides.
+
+Contract proof: `cargo run --release -p mjbx-sample --example sample_json -- req.json out.json`, then
+`python -I modules/mjbx/tools/sample_contract_check.py out.json [--save x.ref600.npz]` builds a
+`Reference600`, validates, saves, reloads bit for bit and compares the phase events with
+`events_from_contact` (exit 0 / 1 / 2). The example is a test bridge; the `.npz` I/O and the CLI are D2.
+
+Measured (package D3 report; flight-edge value = `physanim.kinks.com_accel_kink`, threshold 6 m/s^2):
+
+| data | natural spline (today) | pchip | akima | qvel (FC) | qvel (no FC) | bessel |
+| --- | --- | --- | --- | --- | --- | --- |
+| keys46 r1 | 21.0 | 29.2 | 24.1 | 19.1 | 21.0 | 24.8 |
+| c1_ballistic r1 | 3.06 | 28.9 | 13.5 | 20.5 | 3.06 | 3.78 |
+| rf4 r2 (A02) | 44.1 | 26.9 | 28.5 | 20.1 | 44.1 | 45.9 |
+| tracked sim, keys every 20th sample (truth 0.16) | 4.98 | 24.0 | 19.4 | 23.8 | 1.55 | 9.0 |
+
+The R8 target (flight edge <= 10 m/s^2 on keys46 r1) is not met by any rule: the authored 30 fps keys are
+the limit. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
+recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the best measured (1.55 vs 4.98).
 
 ## Commands
 
