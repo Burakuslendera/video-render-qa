@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mjbx_core::time::Fps;
 use mjbx_io::clipfile::{ClipFile, UpgradeReport, read_clip, sidecar_normalised_keys, upgrade_to_rev2, write_clip};
+use mjbx_io::fileid::same_file;
 use mjbx_io::json;
 use mjbx_io::limits::Limits;
 use mjbx_io::npz::{content_sha256, read_npz, sha256_hex};
@@ -178,36 +179,6 @@ fn write_atomic_all(files: &[(&Path, &[u8])], overwrite: bool) -> Result<(), IoE
 
 fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoError> {
     write_atomic_all(&[(path, bytes)], overwrite)
-}
-
-/// The directory part of a path, `.` for a bare file name.
-fn parent_of(p: &Path) -> &Path {
-    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-
-/// True when `a` and `b` are the same file. Compared by file identity (volume serial number and file index
-/// on Windows, device and inode on Unix), so every spelling of a path agrees: relative, `..`, junctions,
-/// `\\?\` and `\\?\UNC\` prefixes, an administrative share (`\\localhost\D$\...`), hard links. A path
-/// that does not exist yet cannot be an existing file; two paths that both do not exist are the same when
-/// their parent directories are the same file and the names are equal (ignoring case on Windows).
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.exists(), b.exists()) {
-        (true, true) => same_file::is_same_file(a, b).unwrap_or(true),
-        (false, false) => {
-            let names = match (a.file_name(), b.file_name()) {
-                (Some(x), Some(y)) => {
-                    if cfg!(windows) {
-                        x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
-                    } else {
-                        x == y
-                    }
-                }
-                _ => false,
-            };
-            names && same_file::is_same_file(parent_of(a), parent_of(b)).unwrap_or(true)
-        }
-        _ => false,
-    }
 }
 
 /// An output may never be one of the inputs, whatever the spelling of the path.

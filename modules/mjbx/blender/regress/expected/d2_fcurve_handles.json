@@ -1,0 +1,161 @@
+{
+ "bezier_default_AUTO_ANIM(auto-clamped)+update": {
+  "min": 0.0,
+  "max": 1.0,
+  "handles_k3": [
+   [
+    2.667,
+    1.0
+   ],
+   [
+    3.333,
+    1.0
+   ]
+  ],
+  "at_keys": [
+   0.0,
+   0.0,
+   0.0,
+   1.0,
+   1.0,
+   1.0,
+   0.0,
+   0.0
+  ]
+ },
+ "bezier_AUTO(no clamp)+update": {
+  "min": -0.1083,
+  "max": 1.0892,
+  "handles_k3": [
+   [
+    2.667,
+    0.804
+   ],
+   [
+    3.333,
+    1.196
+   ]
+  ],
+  "at_keys": [
+   0.0,
+   0.0,
+   0.0,
+   1.0,
+   1.0,
+   1.0,
+   0.0,
+   0.0
+  ]
+ },
+ "bezier_AUTO_ANIM+smoothing_CONT_ACCEL": {
+  "min": 0.0,
+  "max": 1.0,
+  "handles_k3": [
+   [
+    2.667,
+    1.0
+   ],
+   [
+    3.333,
+    1.0
+   ]
+  ],
+  "at_keys": [
+   0.0,
+   0.0,
+   0.0,
+   1.0,
+   1.0,
+   1.0,
+   0.0,
+   0.0
+  ]
+ },
+ "bezier_AUTO_ANIM, NO update()": {
+  "min": 0.0,
+  "max": 1.0,
+  "handles_k3": [
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ]
+  ],
+  "at_keys": [
+   0.0,
+   0.0,
+   0.0,
+   1.0,
+   1.0,
+   1.0,
+   0.0,
+   0.0
+  ]
+ },
+ "LINEAR (no update needed)": {
+  "min": 0.0,
+  "max": 1.0,
+  "handles_k3": [
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ]
+  ],
+  "at_keys": [
+   0.0,
+   0.0,
+   0.0,
+   1.0,
+   1.0,
+   1.0,
+   0.0,
+   0.0
+  ]
+ },
+ "unsorted_keys_LINEAR": {
+  "eval_before_update": [
+   30.0,
+   30.0,
+   30.0
+  ],
+  "eval_after_update": [
+   5.0,
+   15.0,
+   25.0
+  ],
+  "expected": [
+   5.0,
+   15.0,
+   25.0
+  ]
+ },
+ "extrapolation_LINEAR_keys(-1,2,5)": {
+  "CONSTANT": [
+   0.0,
+   10.0,
+   10.0
+  ],
+  "LINEAR": [
+   -10.0,
+   20.0,
+   50.0
+  ]
+ },
+ "extrapolation_LINEAR_bezier_keys0,1,2_eval(-1,3)": [
+  -14.25,
+  10.5
+ ],
+ "sin_period12frames_max_abs_err_mm(amp 0.5 m)": {
+  "LINEAR": 16.457,
+  "BEZIER_autoclamped": 2.666,
+  "BEZIER_AUTO": 3.283,
+  "BEZIER_AUTO_CONT_ACCEL": 3.283
+ }
+}

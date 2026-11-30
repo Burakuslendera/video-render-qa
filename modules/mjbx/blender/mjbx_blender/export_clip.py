@@ -1,0 +1,111 @@
+"""Export the animation on a rig to a ``physanim-clip`` rev 2 ``<name>.npz`` + ``<name>.json`` (inside Blender 5.x).
+Single source of the exporter ("bake").
+
+Usage::
+
+    blender -b <clip.blend> -P export_clip.py -- <out_dir> [clip_name] [--site NAME] [--density K]
+        [--work DIR] [--bin EXE]
+
+``--density K`` samples K times per scene frame (K = 20 on a 30 fps scene is 600 Hz); the default is 1, one
+sample per frame. The frames to sample come from ``mjbx-blender export-plan``; each sample is a
+``frame_set(frame, subframe=...)`` (``nla.bake`` has no sub-frames and is not used). The glue only reads the pose;
+``mjbx-blender finish`` makes the clip: root continuity, ``+ qpos0``, range clamp, time axis, foot flags, contact
+frame, markers, and the physanim arrays ``qpos``, ``site_world`` and ``joint_names``.
+"""
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+import bpy
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from mjbx_blender import bridge  # noqa: E402
+
+
+def _find_rig(sc):
+    for o in sc.objects:
+        if o.type == "ARMATURE" and "mjbx_rig" in o:
+            return o
+    raise RuntimeError("export_clip: no armature with an mjbx_rig property (was this file made by apply_clip?)")
+
+
+def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work=None):
+    """Sample the scene range and write the clip. Returns the parsed ``finish`` gate document."""
+    exe = bridge.find_bin(bin_path)
+    sc = bpy.context.scene
+    arm = _find_rig(sc)
+    props = json.loads(arm["mjbx_props"])
+    site = site or props.get("site")
+    site_obj = next((o for o in sc.objects if site and o.get("mujoco_site") == site), None)
+    if site and site_obj is None:
+        raise RuntimeError(f"export_clip: no empty with mujoco_site = {site!r} on the rig")
+    name = name or props.get("clip_name") or "clip"
+    os.makedirs(out_dir, exist_ok=True)
+    work = work or os.path.join(out_dir, name + ".mjbx")
+    os.makedirs(work, exist_ok=True)
+    rig_json = os.path.join(work, "rig.json")
+    with open(rig_json, "w", encoding="utf-8", newline="\n") as f:
+        f.write(arm["mjbx_rig"])
+    scene = {"fps": int(sc.render.fps), "fps_base": float(sc.render.fps_base),
+             "frame_start": int(sc.frame_start), "frame_end": int(sc.frame_end)}
+    scene_json = os.path.join(work, "scene.json")
+    with open(scene_json, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(scene, f)
+    samples_json = os.path.join(work, "samples.json")
+    bridge.run(exe, ["export-plan", "--scene", scene_json, "--density", density, "--rig", rig_json,
+                     "--out", samples_json, "--overwrite"])
+    with open(samples_json, encoding="utf-8") as f:
+        samples = json.load(f)
+    frames = np.asarray(samples["frames"], np.float64)
+    joint_order = samples["joint_order"]
+    n = len(frames)
+    root_pos = np.empty((n, 3))
+    root_quat = np.empty((n, 4))
+    hinge = np.empty((n, len(joint_order)))
+    site_world = np.empty((n, 3)) if site_obj is not None else None
+    bones = arm.pose.bones
+    pb_root = bones["root"]
+    pb_h = [bones[j] for j in joint_order]
+    saved = (sc.frame_current, sc.frame_subframe)
+    try:
+        for i in range(n):
+            fi = math.floor(frames[i])
+            sc.frame_set(fi, subframe=float(frames[i] - fi))
+            root_pos[i] = pb_root.location
+            root_quat[i] = pb_root.rotation_quaternion
+            for k, pb in enumerate(pb_h):
+                hinge[i, k] = pb.rotation_euler.x
+            if site_world is not None:
+                site_world[i] = site_obj.matrix_world.translation
+    finally:
+        sc.frame_set(saved[0], subframe=saved[1])
+    raw = {"schema": "mjbx-blender-raw/1", "blender": bpy.app.version_string, "scene": scene, "density": int(density),
+           "rig_source": str(arm.get("mujoco_source", "")), "props": props,
+           "markers": [{"name": m.name, "frame": int(m.frame)} for m in sc.timeline_markers],
+           "joint_order": joint_order, "site": site if site_obj is not None else None}
+    with open(os.path.join(work, "raw.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(raw, f, sort_keys=True)
+    arrays = dict(frames=frames, root_pos=root_pos, root_quat=root_quat, hinge=hinge)
+    if site_world is not None:
+        arrays["site_world"] = site_world
+    np.savez(os.path.join(work, "raw.npz"), **arrays)
+    out_npz = os.path.join(out_dir, name + ".npz")
+    rc, doc = bridge.run(exe, ["finish", "--rig", rig_json, "--raw-dir", work, "--out", out_npz, "--name", name,
+                               "--report", os.path.join(work, "finish_gates.json"), "--overwrite"])
+    return {"name": name, "samples": n, "gates": doc, "out": out_npz}
+
+
+def main(argv=None):
+    pos, opt, _ = bridge.split_options(bridge.script_args(argv or sys.argv), {"site", "density", "work", "bin"})
+    if not 1 <= len(pos) <= 2:
+        raise SystemExit("usage: export_clip.py -- <out_dir> [clip_name] [--site NAME] [--density K]")
+    r = export_clip(pos[0], pos[1] if len(pos) > 1 else None, site=opt.get("site"),
+                    density=int(opt.get("density", 1)), bin_path=opt.get("bin"), work=opt.get("work"))
+    print("exported", r["name"], r["samples"], "frames")
+
+
+if __name__ == "__main__":
+    main()

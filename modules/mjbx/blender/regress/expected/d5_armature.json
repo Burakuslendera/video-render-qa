@@ -1,0 +1,24 @@
+{
+ "1_rot_mode_XYZ_with_quaternion_keys: root pose rotation (deg about Z)": 0.0,
+ "1b_stored_pose_quaternion(still written)": [
+  0.707,
+  0.0,
+  0.0,
+  0.707
+ ],
+ "2_connected_bone_location_key_0.5_effect: child head offset from parent (m)": [
+  0.0,
+  0.2,
+  0.0
+ ],
+ "3_limit_rotation: keyed 3.5 rad, limit +-2.0 -> evaluated X (rad)": -2.0,
+ "3b_stored_rotation_euler.x(not clamped)": 3.5,
+ "4_limit(+-3.5 rad)_keyed_hinge_value->evaluated X (matrix->euler wraps at pi)": {
+  "-3.0": -3.0,
+  "3.0": 3.0,
+  "3.14": 3.14,
+  "3.2": -3.0832,
+  "6.0": -0.2832,
+  "-0.3": -0.3
+ }
+}

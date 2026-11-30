@@ -211,6 +211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mjbx-blender"
+version = "0.1.0"
+dependencies = [
+ "mjbx-core",
+ "mjbx-io",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mjbx-cli"
 version = "0.1.0"
 dependencies = [
@@ -236,6 +246,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "mjbx-core",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

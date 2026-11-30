@@ -1,0 +1,18 @@
+{
+ "1000": {
+  "add+foreach_set+update": 0.0004,
+  "keyframe_points.insert(FAST)+final update": 0.0058,
+  "keyframe_points.insert (handles recalc each key)": 0.0679,
+  "obj.keyframe_insert": 0.0762
+ },
+ "3000": {
+  "add+foreach_set+update": 0.001,
+  "keyframe_points.insert(FAST)+final update": 0.0438,
+  "keyframe_points.insert (handles recalc each key)": 0.5165,
+  "obj.keyframe_insert": 0.5891
+ },
+ "9000": {
+  "add+foreach_set+update": 0.0023,
+  "keyframe_points.insert(FAST)+final update": 0.2999
+ }
+}

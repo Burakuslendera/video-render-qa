@@ -3,6 +3,7 @@
 //! - [`npy`], [`npz`]: `.npy` and `.npz` reading (what NumPy writes) and one fixed byte layout for writing.
 //! - [`clipfile`]: `physanim-clip` rev 1 is read, rev 2 is written; sidecar and arrays are cross-checked.
 //! - [`json`]: strict JSON in (duplicate keys refused), deterministic ASCII JSON out.
+//! - [`fileid`]: whether an output is one of the inputs, by file identity and not by spelling.
 //! - [`gate`]: `gate-result/1` documents and the exit-code rule.
 //! - [`verify`], [`selftest`], [`rec`], [`synth`]: what the command line runs.
 //!
@@ -13,6 +14,7 @@
 
 pub mod clipfile;
 pub mod error;
+pub mod fileid;
 pub mod gate;
 pub mod json;
 pub mod limits;

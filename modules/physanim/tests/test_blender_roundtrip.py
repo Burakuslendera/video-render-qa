@@ -4,6 +4,10 @@ Blender is started through ``render_qa.blender_run`` (``blender-run``), which al
 ``-b --factory-startup -noaudio --python-exit-code 1`` and applies a timeout. Set RENDER_QA_BLENDER (or the older
 PHYSANIM_BLENDER) to the Blender executable, or put ``blender`` on PATH; with no Blender, or without the
 render-qa package (python/ in this repository), the tests are skipped; a configured but unusable Blender fails them.
+
+The scripts under ``blender/`` are thin wrappers around the one implementation in ``modules/mjbx/blender``
+(package D5); they need the ``mjbx-blender`` executable (``MJBX_BLENDER_BIN``, ``cargo build -p mjbx-blender``).
+When a Blender is configured and the executable is not, the tests fail instead of skipping.
 """
 import json
 import os
@@ -31,6 +35,9 @@ from physanim.verify import verify  # noqa: E402
 BLENDER = blender_run.resolve_blender()      # raises BlenderNotFound if a configured path is wrong: the tests fail
 SCRIPTS = Path(__file__).resolve().parents[1] / "blender"
 pytestmark = pytest.mark.skipif(not BLENDER, reason="Blender not found (set RENDER_QA_BLENDER)")
+if BLENDER and not (os.environ.get("MJBX_BLENDER_BIN") and Path(os.environ["MJBX_BLENDER_BIN"]).is_file()):
+    pytest.fail("a Blender is configured but MJBX_BLENDER_BIN does not name the mjbx-blender executable "
+                "(cargo build -p mjbx-blender)", pytrace=False)
 
 
 def blender(*args, blend=None):
@@ -51,8 +58,8 @@ def motion(m, n=24):
     return Q
 
 
-@pytest.mark.parametrize("source, ref", [("npz", 0.0), ("keys", 0.0), ("npz", 0.5), ("keys", 0.5)])
-def test_roundtrip(tmp_path, source, ref):
+@pytest.mark.parametrize("ref", [0.0, 0.5])
+def test_roundtrip(tmp_path, ref):
     """ref != 0: the shoulder rests at 0.5 rad and the spine at 0.3 rad (bone angle = q - qpos0)."""
     m = load_model(toy_model.xml(shoulder_joint_attrs=f'ref="{ref}"', spine_ref=0.6 * ref))
     rig = tmp_path / "rig.json"
@@ -60,15 +67,9 @@ def test_roundtrip(tmp_path, source, ref):
     Q = motion(m)
     n = len(Q)
     left = np.arange(n) < 12
-    if source == "npz":
-        src, _ = save_clip(tmp_path / "in" / "probe.npz",
-                           clip_from_qpos(m, Q, 30.0, site="tip", contact_frame=9, foot_contact_left=left,
-                                          foot_contact_right=~left), {"site": "tip"})
-    else:
-        src = tmp_path / "probe.keys.json"
-        src.write_text(json.dumps(dict(name="probe", fps=30, qpos=Q.tolist(), contact_frame=9,
-                                       foot_contact_left=left.tolist(), foot_contact_right=(~left).tolist(),
-                                       markers=[{"frame": 3, "name": "k1"}], meta={"site": "tip"})), encoding="utf-8")
+    src, _ = save_clip(tmp_path / "in" / "probe.npz",
+                       clip_from_qpos(m, Q, 30.0, site="tip", contact_frame=9, foot_contact_left=left,
+                                      foot_contact_right=~left), {"site": "tip"})
     blend = tmp_path / "probe.blend"
     out = blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(src), str(blend))
     assert "applied" in out
@@ -111,10 +112,10 @@ def _applied(tmp_path, n_left=12):
     Q = motion(m)
     n = len(Q)
     left = np.arange(n) < n_left
-    keys = tmp_path / "probe.keys.json"
-    keys.write_text(json.dumps(dict(name="probe", fps=30, qpos=Q.tolist(), contact_frame=9,
-                                    foot_contact_left=left.tolist(), foot_contact_right=(~left).tolist(),
-                                    markers=[{"frame": 3, "name": "k1"}], meta={"site": "tip"})), encoding="utf-8")
+    keys, _ = save_clip(tmp_path / "in" / "probe.npz",
+                        clip_from_qpos(m, Q, 30.0, site="tip", contact_frame=9, foot_contact_left=left,
+                                       foot_contact_right=~left),
+                        {"site": "tip", "markers": [{"frame": 3, "name": "k1"}]})
     blend = tmp_path / "probe.blend"
     blender("-P", str(SCRIPTS / "apply_clip.py"), "--", str(rig), str(keys), str(blend))
     return m, Q, left, blend
@@ -135,7 +136,7 @@ def test_export_offsets_frame_start_and_trimmed_end(tmp_path):
     np.testing.assert_array_equal(clip["foot_contact_right"], ~left[2:21])
     assert int(clip["contact_frame"]) == 7
     assert clip["_meta"]["markers"] == [{"frame": 1, "name": "k1"}, {"frame": 7, "name": "contact"}]
-    assert clip["_meta"]["foot_contact_padded"] == {} and clip["_meta"]["scene_frame_start"] == 2
+    assert clip["_meta"]["foot_contact_padded"] == 0 and clip["_meta"]["scene_frame_start"] == 2
     np.testing.assert_allclose(clip["q_shoulder"], Q[2:21, m.joint("shoulder").qposadr[0]], atol=1e-5)
     rep = verify(m, clip)
     assert rep["result"] == "PASS", rep
@@ -150,7 +151,7 @@ def test_export_pads_missing_flags(tmp_path):
     assert len(clip["t"]) == 30
     np.testing.assert_array_equal(clip["foot_contact_left"][:24], left)
     assert not clip["foot_contact_left"][24:].any() and not clip["foot_contact_right"][24:].any()
-    assert clip["_meta"]["foot_contact_padded"] == {"foot_contact_left": 6, "foot_contact_right": 6}
+    assert clip["_meta"]["foot_contact_padded"] == 6
 
 
 def test_export_missing_site_fails(tmp_path):
