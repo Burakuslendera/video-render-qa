@@ -99,9 +99,14 @@ FINAL result:
 2. Any reused stage is `CACHE`, marks the stage and the whole run `preliminary` with the reason
    `cache hit (best-effort reuse, not proof): STAGES`, whatever the drift; `--strict-cache` makes a drifted hit a
    RUN but a plain hit still cannot be final.
-3. The `gate-result/1` document says the same: a reused or drifted stage is a `WARN` row (never `PASS`), detail
-   `preliminary: cache hit s1; drift NAMES`, so the overall status an outside consumer reads is `WARN` (exit code
-   0, like any WARN). `--from` / `--only` rows of reused upstream stages carry their drift too.
+3. The `gate-result/1` document is derived from the run label in one place. A reused or drifted stage is a `WARN`
+   row (never `PASS`), detail `preliminary: cache hit s1; drift NAMES`. Any label other than `final` (and other than
+   `failed` / `incomplete`, which are FAIL / NOTM already) adds a **run-level** `WARN` row named `run`, whose detail
+   is the label and its reasons: `preliminary: cache hit ...; drift ...; uncommitted changes in a repository (dirty
+   tree)` or `partial: stages not run in this invocation (--from/--only): s1`. So an outside consumer (an outer
+   pipeline, CI) reads `WARN`, never `PASS`, for a cache hit, drift, a dirty tree, `--from` and `--only` (exit code
+   0, like any WARN). Before the files are written an invariant checks that the verdict is `PASS` only if the label
+   is `final` and every stage was executed in this run; a violation is an internal error (exit 4).
 4. Known gap: a *bare module* (a `.py` file or package dropped into site-packages or the user site without a
    `dist-info`) is not in the packages key. Rule 1 and 2 cover it: it can only matter on an opt-in, non-final hit.
 
@@ -109,7 +114,13 @@ FINAL result:
 Each stage evaluation classifies the input categories (command, declared inputs, source tree, tool versions,
 declared environment, other environment, program, declared `tools`, interpreter, packages, code paths, node
 dependencies, path-like tokens). The probe that looks at a category sets it (`keyed`, `observed`, `absent` = probed
-and not present for this stage, or `uncacheable` with a named reason); nothing is pre-filled. `keying.assert_coverage`
+and not present for this stage, or `uncacheable` with a named reason) together with its **evidence**: a keyed mark
+has a digest and the number of items that were hashed, an absent mark the existence check that was made, an
+observed mark the names captured. Nothing is pre-filled and nothing is assigned by hand; the categories the record
+covers (command, inputs, source tree, tool versions, declared and other environment) are read from what `collect`
+hashed and from what `observed_env` returned. `assert_coverage` also holds the marks to facts computed independently
+of the probes (a python program is never absent, node dependencies that exist are never keyed with 0 files,
+observable variables are never observed as an empty list, every declared input and tool is counted). `keying.assert_coverage`
 checks that at the end of every key evaluation, including the upstream check of `--from` / `--only` and dry runs (a
 category no probe set, or one without a reason, is an internal error, exit 4; the tests remove each probe in turn
 and expect it). Keyed inputs decide
@@ -201,14 +212,14 @@ Cache safety (issue #46):
 
 * Plain run: every stage runs. `--cache`: a stage whose key matches a recorded PASS is reused (best-effort; the run
   is then `preliminary`). `--strict-cache`: a hit with drift runs the stage too.
-* `--resume`: continue after the last good stage with the same reuse as `--cache`: **every stage's key is recomputed**, so a
+* `--resume`: continue a run in this work directory with the same reuse as `--cache`: **every stage's key is recomputed now**, so a
   stage whose source, environment, tools or inputs changed since the interrupted run re-runs. It is never weaker
   than a plain run (a stage that was killed is `RUNNING` in `state.json` and never trusted).
 * `--from S` / `--only S`: other stages are SKIP. The stages a selected stage depends on are verified by
   **recomputing their keys now**: each must still be a cache hit (same key, same outputs on disk). A stale one
   is exit 2 (`stale upstream: stage 'x': ...`) and nothing runs: run it first or run without `--from` / `--only`.
   The label is `partial`.
-* `--no-cache` runs everything (the default; it excludes `--cache`). `--dry-run` prints CACHE/RUN per stage and changes
+* `--no-cache` runs everything (the default; it cannot be combined with `--cache` or `--resume`, exit 2). `--dry-run` prints CACHE/RUN per stage and changes
   nothing.
 
 ## Atomic outputs

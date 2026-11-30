@@ -101,7 +101,7 @@ class RunResult:
     selection: str = "all"
     dry_run: bool = False
 
-    def gate_doc(self) -> dict:
+    def _stage_rows(self) -> list[dict]:
         rows = []
         for i, r in enumerate(self.stages, 1):
             st = r.effective if r.effective in gates.STATUSES else gates.NOTM
@@ -116,11 +116,43 @@ class RunResult:
                 lessons = lessons or mask(detail)
             rows.append(gates.make_gate(f"PL{i:02d}", r.name, st, round(r.duration_s, 3), None, lessons,
                                         {"status": r.status, "cached": r.status == "CACHE", "detail": mask(detail)}))
+        return rows
+
+    def _doc(self, rows: list[dict]) -> dict:
         inputs = {"manifest": self.manifest.sha256} if self.manifest.sha256 else {}
         return gates.make_result("pipeline-run", __version__, rows, inputs)
 
+    def run_row(self, label: str, why: list[str]) -> dict | None:
+        """The run-level row: any label other than ``final`` is a WARN in the gate document, with the reasons,
+        so that whoever reads gate-result/1 (an outer pipeline, CI) cannot take a preliminary or partial run for
+        a final PASS. (failed / incomplete are already FAIL / NOTM rows.)"""
+        if label in ("final", "failed", "incomplete"):
+            return None
+        detail = f"{label}: " + "; ".join(why)
+        return gates.make_gate(f"PL{len(self.stages) + 1:02d}", "run", gates.WARN, None, None, mask(detail),
+                               {"status": label, "cached": False, "detail": mask(detail)})
+
+    def gate_doc(self) -> dict:
+        rows = self._stage_rows()
+        label, why = self.label()
+        extra = self.run_row(label, why)
+        if extra is not None:
+            rows.append(extra)
+        return self._doc(rows)
+
     def overall(self) -> str:
         return gates.overall(self.gate_doc())
+
+    def assert_gate(self) -> None:
+        """Invariant checked before the files are written: the gate verdict is PASS only if the label is final and
+        every stage was executed in this run. A violation is an internal error (exit 4)."""
+        if gates.overall(self.gate_doc()) != gates.PASS:
+            return
+        label, why = self.label()
+        not_run = [r.name for r in self.stages if r.status not in ("PASS", "WARN", "FAIL", "NOTM")]
+        if label != "final" or not_run:
+            raise AssertionError(f"gate-result says PASS but the run is {label!r} ({'; '.join(why)}); "
+                                 f"stages not executed: {not_run}")
 
     def exit_code(self) -> int:
         return gates.exit_code(self.gate_doc())
@@ -128,13 +160,14 @@ class RunResult:
     def label(self) -> tuple[str, list[str]]:
         """``final`` only when every stage ran or was cached with PASS and no tree was dirty."""
         why: list[str] = []
-        ov = self.overall()
+        ov = gates.overall(self._doc(self._stage_rows()))      # the stage rows only: the run row derives from this
         if ov == gates.FAIL:
             return "failed", ["a stage failed"]
         if ov == gates.NOTM or self.interrupted:
             return "incomplete", ["a stage was not measured or the run was interrupted"]
-        if any(r.status == "SKIP" for r in self.stages):
-            why.append("stages were skipped by --from/--only")
+        skipped = [r.name for r in self.stages if r.status == "SKIP"]
+        if skipped:
+            why.append("stages not run in this invocation (--from/--only): " + ", ".join(skipped))
         if any(r.effective == "WARN" for r in self.stages):
             why.append("a stage has warnings")
         if any(r.drift for r in self.stages):
@@ -396,9 +429,8 @@ class Runner:
             self._save_versions(nver)
             ignore = keying.merged(self.m.env_ignore, stage.env_ignore)
             slice_ = keying.env_slice(env, keying.merged(self.m.env_allow, stage.env_allow), ignore, tuple(stage.env))
-            cov["env_declared"] = "keyed"
-            self._obs[stage.name] = keying.observed_env(env, list(slice_), ignore, self._salt())
-            cov["env_other"] = "observed"
+            obs = keying.observed_env(env, list(slice_), ignore, self._salt())
+            self._obs[stage.name] = obs
             self._cov[stage.name] = cov
             repos = {"engine": provenance.git_state(self.m.repo, self.exclude)}
             if self.m.studio_repo:
@@ -408,11 +440,13 @@ class Runner:
             rec = provenance.collect(self._file_names("in", stage.inputs), command=argv, repo=self.m.repo,
                                      studio_repo=self.m.studio_repo, exclude=self.exclude, verbatim_command=True,
                                      env=slice_, implicit=implicit, running=running)
-        cov.update(command="keyed", inputs="keyed", tool_versions="keyed",
-                   source_tree="keyed" if rec["cacheable"] else "uncacheable")
+        cov.update(keying.record_evidence(rec, stage, argv, slice_, obs))     # read from what collect hashed
         if not rec["cacheable"]:
             reasons = [*reasons, "not inside a git repository with a readable source tree: results are never cached"]
-        keying.assert_coverage(cov, reasons)      # every input is keyed, observed, absent or named: on every path
+        expect = keying.expectations(stage, argv, exe, env, self.m.base, list(slice_), ignore,
+                                     keying.merged(self.m.tools, stage.tools), len(rec["repos"]))
+        expect["tool_versions"] = bool(tools)
+        keying.assert_coverage(cov, reasons, expect)    # marks must match the work done: on every path
         return rec, reasons
 
     def _run_json(self, stage: Stage) -> Path:
@@ -658,6 +692,8 @@ class Runner:
                 self._finish(RunResult(self.m, results, started, time.monotonic() - t0, True, selection))
                 raise
         res = RunResult(self.m, results, started, time.monotonic() - t0, interrupted, selection, self.o.dry_run)
+        if not self.o.dry_run:
+            res.assert_gate()
         self._finish(res)
         return res
 

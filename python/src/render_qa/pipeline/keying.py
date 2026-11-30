@@ -20,6 +20,7 @@ A stage is NOT cacheable (it always runs, the table says why) when:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -125,10 +126,17 @@ def observed_env(env: Mapping[str, str], keyed_names: Sequence[str], ignore: Seq
                  salt: str = "") -> dict[str, str]:
     """Per-variable hash (names are shown, values never; salted per work directory) of every variable that is
     neither keyed, nor in OBSERVE_SKIP, nor named by ``env_ignore`` (which silences the observation too)."""
-    keyed = {_upper(k) for k in keyed_names}
+    names = set(observable_names(env, keyed_names, ignore))
     return {_upper(k): hashlib.sha256((salt + "\0" + _upper(k) + "\0" + v).encode("utf-8", "surrogateescape")).hexdigest()[:16]
-            for k, v in sorted(env.items())
-            if _upper(k) not in keyed and not any(_matches(k, p) for p in (*OBSERVE_SKIP, *ignore))}
+            for k, v in sorted(env.items()) if _upper(k) in names}
+
+
+def observable_names(env: Mapping[str, str], keyed_names: Sequence[str], ignore: Sequence[str] = ()) -> list[str]:
+    """Names of the variables that ought to be observed: neither keyed, nor volatile, nor ``env_ignore``d.
+    ``assert_coverage`` uses it as the independent count of what ``observed_env`` has to return."""
+    keyed = {_upper(k) for k in keyed_names}
+    return sorted(_upper(k) for k in env
+                  if _upper(k) not in keyed and not any(_matches(k, p) for p in (*OBSERVE_SKIP, *ignore)))
 
 
 def drift(then: Mapping[str, str], now: Mapping[str, str]) -> list[str]:
@@ -136,13 +144,117 @@ def drift(then: Mapping[str, str], now: Mapping[str, str]) -> list[str]:
     return sorted(k for k in {*then, *now} if then.get(k) != now.get(k))
 
 
-def assert_coverage(cov: Mapping[str, str], reasons: Sequence[str]) -> None:
-    """Invariant checked right before a verdict: every input category is keyed, observed or an
-    uncacheable reason (and an ``uncacheable`` category comes with at least one reason)."""
-    missing = [c for c in CATEGORIES if c not in cov]       # a probe that never ran
-    bad = {c: v for c, v in cov.items() if v not in COVERAGE or c not in CATEGORIES}
-    if missing or bad or ("uncacheable" in cov.values() and not reasons):
-        raise AssertionError(f"input coverage broken: missing={missing} invalid={bad} reasons={len(reasons)}")
+def evidence(status: str, *, digest: str = "", items: int = 0, check: str = "", names: Sequence[str] = ()) -> dict:
+    """What a probe found, next to its mark. ``keyed``: a digest and how many items went into it. ``absent``: the
+    existence check that was made. ``observed``: the names captured. ``uncacheable``: the reason is in the list."""
+    return {"status": status, "digest": digest, "items": items, "check": check, "names": list(names)}
+
+
+def digest_of(*parts: object) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(str(p).encode("utf-8", "surrogateescape") + b"\0")
+    return h.hexdigest()[:24]
+
+
+def assert_coverage(cov: Mapping[str, Mapping], reasons: Sequence[str], expect: Mapping | None = None) -> None:
+    """Invariant checked at the end of every key evaluation. Every category must carry the evidence of the work
+    that was done (a keyed one: a digest and at least one item; an absent one: the existence check; an observed
+    one: the names) and, with ``expect`` (facts computed independently of the probes), the evidence must fit
+    the stage: a python program is never "absent", node dependencies that exist are never "keyed" with 0 files,
+    observable variables are never "observed" as an empty list. Raises AssertionError (exit 4)."""
+    problems: list[str] = []
+    for c in CATEGORIES:
+        if c not in cov:
+            problems.append(f"{c}: no probe set it")
+    for c, e in cov.items():
+        if c not in CATEGORIES:
+            problems.append(f"{c}: unknown category")
+            continue
+        if not isinstance(e, Mapping) or e.get("status") not in COVERAGE:
+            problems.append(f"{c}: invalid mark {e!r}")
+            continue
+        st = e["status"]
+        if st == "keyed" and not (e.get("digest") and int(e.get("items") or 0) >= 1):
+            problems.append(f"{c}: keyed without a digest and at least one hashed item")
+        if st == "absent" and not e.get("check"):
+            problems.append(f"{c}: absent without the existence check that was made")
+        if st == "observed" and not e.get("names"):
+            problems.append(f"{c}: observed without captured names")
+    if any(isinstance(e, Mapping) and e.get("status") == "uncacheable" for e in cov.values()) and not reasons:
+        problems.append("an uncacheable category without a reason")
+    ex = expect or {}
+
+    def st(c: str) -> str:
+        e = cov.get(c)
+        return e.get("status", "") if isinstance(e, Mapping) else ""
+
+    def n(c: str) -> int:
+        e = cov.get(c)
+        return int(e.get("items") or 0) if isinstance(e, Mapping) else 0
+    if ex.get("python") and (st("interpreter") == "absent" or st("packages") == "absent"):
+        problems.append("interpreter/packages: a python program was marked absent")
+    if ex.get("program") and st("program") == "absent":
+        problems.append("program: the program resolved but was marked absent")
+    if ex.get("node_dirs") and st("node_deps") in ("absent", "observed", "") or \
+            (ex.get("node_dirs") and st("node_deps") == "keyed" and n("node_deps") < 1):
+        problems.append("node_deps: node_modules exists but nothing was hashed")
+    if ex.get("tools") and (st("tools") == "absent" or (st("tools") == "keyed" and n("tools") < ex["tools"])):
+        problems.append("tools: declared tools were not all keyed")
+    if ex.get("tokens") and st("path_tokens") == "absent":
+        problems.append("path_tokens: the command has path-like arguments but none were examined")
+    if ex.get("pythonpath") and st("code_paths") == "absent":
+        problems.append("code_paths: PYTHONPATH is set but marked absent")
+    if ex.get("inputs") and (st("inputs") != "keyed" or n("inputs") != ex["inputs"]):
+        problems.append("inputs: not every declared input was hashed")
+    if ex.get("argv") and (st("command") != "keyed" or n("command") != ex["argv"]):
+        problems.append("command: the command was not hashed whole")
+    if ex.get("repos") and (st("source_tree") not in ("keyed", "uncacheable") or
+                            (st("source_tree") == "keyed" and n("source_tree") != ex["repos"])):
+        problems.append("source_tree: a repository is missing from the key")
+    if ex.get("declared_env") and (st("env_declared") != "keyed" or n("env_declared") < ex["declared_env"]):
+        problems.append("env_declared: declared variables are missing from the key")
+    if ex.get("observable") and (st("env_other") != "observed" or len(cov["env_other"].get("names") or []) < ex["observable"]):
+        problems.append("env_other: observable variables exist but fewer were captured")
+    if ex.get("tool_versions") and st("tool_versions") != "keyed":
+        problems.append("tool_versions: the tool versions were not keyed")
+    if problems:
+        raise AssertionError("input coverage broken: " + "; ".join(problems))
+
+
+def record_evidence(rec: Mapping, stage: Stage, argv: Sequence[str], slice_: Mapping[str, str],
+                    observed: Mapping[str, str]) -> dict[str, dict]:
+    """The evidence of the categories that the provenance record itself covers, read from the record (not
+    assigned): what ``collect`` actually hashed."""
+    ev: dict[str, dict] = {}
+    ev["command"] = evidence("keyed", digest=rec.get("command_sha256", ""), items=len(argv))
+    ins = rec.get("inputs") or {}
+    ev["inputs"] = evidence("keyed", digest=digest_of(sorted(ins.items())), items=len(ins)) if ins else \
+        evidence("absent", check="the stage declares no input")
+    repos = rec.get("repos") or {}
+    ev["source_tree"] = evidence("keyed" if rec.get("cacheable") else "uncacheable",
+                                 digest=digest_of(json.dumps(repos, sort_keys=True, default=str)), items=len(repos))
+    tv = rec.get("tools") or {}
+    ev["tool_versions"] = evidence("keyed", digest=digest_of(json.dumps(tv, sort_keys=True, default=str)), items=len(tv)) \
+        if tv else evidence("absent", check="no tool versions were recorded")
+    ev["env_declared"] = evidence("keyed", digest=str(rec.get("env_sha256") or ""), items=len(slice_)) if slice_ else \
+        evidence("absent", check="no declared, allowed or built-in variable is set")
+    ev["env_other"] = evidence("observed", names=sorted(observed)) if observed else \
+        evidence("absent", check="every variable is keyed, volatile or ignored")
+    return ev
+
+
+def expectations(stage: Stage, argv: Sequence[str], exe: str | None, env: Mapping[str, str], base: Path,
+                 keyed_names: Sequence[str], ignore: Sequence[str], tools: Sequence[str], repos: int) -> dict:
+    """Facts about the stage that do not come from the probes, for ``assert_coverage`` to hold them to."""
+    return {"python": exe is not None and is_python(exe), "program": exe is not None,
+            "node_dirs": bool(uses_node(exe, argv)) and bool(find_node_dirs(argv, base)),
+            "tools": len(set(tools)), "tokens": len(set(path_tokens(argv))),
+            "pythonpath": len([e for e in env.get("PYTHONPATH", "").split(os.pathsep) if e]),
+            "inputs": len(stage.inputs), "argv": len(argv), "repos": repos,
+            "declared_env": len([k for k in stage.env if _upper(k) in {_upper(x) for x in env}]),
+            "observable": len(observable_names(env, keyed_names, ignore)),
+            "tool_versions": True}
 
 
 def expand(stage: Stage, *, outputs: Mapping[str, Path]) -> list[str]:
@@ -360,9 +472,15 @@ def fingerprint_tool(name: str, env: Mapping[str, str], cwd: Path, versions: dic
 
 
 def node_modules_signature(d: Path) -> str:
+    """The hash part of ``node_modules_stats``."""
+    return node_modules_stats(d)[0]
+
+
+def node_modules_stats(d: Path) -> tuple[str, int]:
     """sha256 over relative name, size and mtime of every file below ``d`` (links are not followed). Cheap
     enough to run on every key (measured), and it sees an ignored dependency that was installed or patched.
-    Raises OSError (also for an unreadable subdirectory or more than NODE_MAX_FILES files)."""
+    Returns ``(hash, number of files)``. Raises OSError (also for an unreadable subdirectory or more than
+    NODE_MAX_FILES files)."""
     entries: list[str] = []
     stack = [d]
     while stack:
@@ -383,7 +501,7 @@ def node_modules_signature(d: Path) -> str:
     h = hashlib.sha256()
     for x in entries:
         h.update(x.encode("utf-8", "surrogateescape") + b"\n")
-    return h.hexdigest()
+    return h.hexdigest(), len(entries)
 
 
 def _covered_by_repo(path: Path, roots: Sequence[Path]) -> bool:
@@ -450,7 +568,7 @@ def _code_path(entry: str, what: str, base: Path, roots: Sequence[Path], hash_un
 
 
 class _Probe:
-    """What one analysis of a stage collects; every ``_probe_*`` sets its own category through ``mark``."""
+    """What one analysis of a stage collects; every ``_probe_*`` sets its own category, with its evidence."""
 
     def __init__(self, stage, argv, exe, env, base, declared, roots, hash_undeclared, dist_cache, tools, versions,
                  allow_run):
@@ -460,35 +578,39 @@ class _Probe:
         self.tools, self.versions, self.allow_run = tools, versions, allow_run
         self.implicit: dict[str, str] = {}
         self.reasons: list[str] = []
-        self.cov: dict[str, str] = {}
+        self.cov: dict[str, dict] = {}
         self.extra: list[str] = []          # code directories the interpreter reported (.pth, editable)
 
-    def mark(self, cat: str, status: str, why: str | None = None) -> None:
-        if status == "uncacheable":
+    def mark(self, cat: str, status: str, why: str | None = None, *, noted: bool = False, **ev) -> None:
+        if status == "uncacheable" and not noted:
             self.reasons.append(why or f"{cat} cannot be keyed")
-        if self.cov.get(cat) != "uncacheable":
-            self.cov[cat] = status
+        old = self.cov.get(cat)
+        if old is not None and old["status"] == "uncacheable":
+            return
+        self.cov[cat] = {**(old or {}), **evidence(status, **ev)} if status == "uncacheable" else evidence(status, **ev)
 
 
 def _probe_program(pc: _Probe) -> None:
     if pc.exe is None:
-        pc.mark("program", "absent")                    # not found: the stage will not start (NOTM)
+        pc.mark("program", "absent", check="the command's program was not found on its PATH (the stage will not start)")
         return
     name = Path(pc.exe).name.lower()
     if _covered_by_repo(Path(pc.exe), pc.roots):
-        pc.mark("program", "keyed")                     # in the source-tree hash
+        pc.mark("program", "keyed", digest=digest_of("source-tree", norm_path(pc.exe)), items=1)
         return
     try:
-        pc.implicit["exe/" + name] = fingerprint_file(pc.exe)
-        pc.mark("program", "keyed")
+        fp = fingerprint_file(pc.exe)
+        pc.implicit["exe/" + name] = fp
+        pc.mark("program", "keyed", digest=fp, items=1)
     except OSError as e:
         pc.mark("program", "uncacheable", f"program {name} cannot be read: {e}")
 
 
 def _probe_python(pc: _Probe) -> None:
     if pc.exe is None or not is_python(pc.exe):
-        pc.mark("interpreter", "absent")
-        pc.mark("packages", "absent")
+        why = "the program is not a python interpreter" if pc.exe else "no program"
+        pc.mark("interpreter", "absent", check=why)
+        pc.mark("packages", "absent", check=why)
         return
     name = Path(pc.exe).name.lower()
     env = pc.env
@@ -504,8 +626,8 @@ def _probe_python(pc: _Probe) -> None:
         return
     pc.implicit["pydists/" + name] = h
     pc.extra = list(extra)
-    pc.mark("interpreter", "keyed")
-    pc.mark("packages", "keyed")
+    pc.mark("interpreter", "keyed", digest=h, items=1)
+    pc.mark("packages", "keyed", digest=h, items=1)
     for u in unkeyed:
         pc.mark("packages", "uncacheable", f"distribution {u} of {name} has no RECORD and no readable top-level "
                                            f"files: its code is not keyed")
@@ -515,36 +637,41 @@ def _probe_code_paths(pc: _Probe) -> None:
     entries = [(e, "PYTHONPATH entry") for e in pc.env.get("PYTHONPATH", "").split(os.pathsep) if e]
     entries += [(e, "a .pth or editable-install path of the interpreter") for e in pc.extra]
     if not entries:
-        pc.mark("code_paths", "absent")
+        pc.mark("code_paths", "absent", check="no PYTHONPATH entry, no .pth or editable path reported by the interpreter")
         return
-    pc.mark("code_paths", "keyed")
+    bad_before = len(pc.reasons)
     for entry, what in entries:
-        before = len(pc.reasons)
         _code_path(entry, what, pc.base, pc.roots, pc.hash_undeclared, pc.implicit, pc.reasons)
-        if len(pc.reasons) > before:
-            pc.cov["code_paths"] = "uncacheable"
+    d = digest_of(*[e for e, _ in entries], *[v for k, v in sorted(pc.implicit.items()) if k.startswith("code/")])
+    if len(pc.reasons) > bad_before:
+        pc.mark("code_paths", "uncacheable", noted=True, digest=d, items=len(entries))   # _code_path gave the reason
+    else:
+        pc.mark("code_paths", "keyed", digest=d, items=len(entries))
 
 
 def _probe_tools(pc: _Probe) -> None:
     if not pc.tools:
-        pc.mark("tools", "absent")
+        pc.mark("tools", "absent", check="the manifest declares no tools")
         return
-    pc.mark("tools", "keyed")
+    got = []
     for t in dict.fromkeys(pc.tools):
         val, why = fingerprint_tool(t, pc.env, pc.base, pc.versions, pc.allow_run)
         if val is not None:
             pc.implicit["tool/" + t] = val
+            got.append(val)
         else:
             pc.mark("tools", "uncacheable", why or f"declared tool {t!r} cannot be fingerprinted")
+    if got:
+        pc.mark("tools", "keyed", digest=digest_of(*got), items=len(got))
 
 
-def _node_dirs(pc: _Probe) -> list[Path]:
+def find_node_dirs(argv: Sequence[str], base: Path) -> list[Path]:
     """``node_modules`` directories a node program would resolve: upwards from the stage directory and from the
     directory of every script argument."""
-    starts = [pc.base]
-    for a in pc.argv[1:]:
+    starts = [base]
+    for a in argv[1:]:
         if str(a).lower().endswith(NODE_SCRIPT_SUFFIXES):
-            starts.append(_token_path(str(a), pc.base).parent)
+            starts.append(_token_path(str(a), base).parent)
     found: dict[str, Path] = {}
     for s in starts:
         for d in (s, *s.parents):
@@ -554,27 +681,41 @@ def _node_dirs(pc: _Probe) -> list[Path]:
     return list(found.values())
 
 
+def uses_node(exe: str | None, argv: Sequence[str]) -> bool:
+    return (exe is not None and re.sub(r"\.(exe|cmd|bat)$", "", Path(exe).name.lower()) in NODE_PROGRAMS) \
+        or any(str(a).lower().endswith(NODE_SCRIPT_SUFFIXES) for a in argv[1:])
+
+
 def _probe_node(pc: _Probe) -> None:
-    uses_node = (pc.exe is not None and re.sub(r"\.(exe|cmd|bat)$", "", Path(pc.exe).name.lower()) in NODE_PROGRAMS) \
-        or any(str(a).lower().endswith(NODE_SCRIPT_SUFFIXES) for a in pc.argv[1:])
-    dirs = _node_dirs(pc) if uses_node else []
-    if not dirs:
-        pc.mark("node_deps", "absent")
+    if not uses_node(pc.exe, pc.argv):
+        pc.mark("node_deps", "absent", check="the command runs no node program and has no script argument")
         return
-    pc.mark("node_deps", "keyed")
+    dirs = find_node_dirs(pc.argv, pc.base)
+    if not dirs:
+        pc.mark("node_deps", "absent", check="no node_modules directory above the stage or script directory")
+        return
+    sigs, files = [], 0
     for d in dirs:
         try:
-            pc.implicit["node/" + _short(d)] = node_modules_signature(d)
+            h, n = node_modules_stats(d)
         except OSError as e:
             pc.mark("node_deps", "uncacheable", f"node_modules {d.parent.name}/node_modules cannot be keyed: {e}")
+            continue
+        pc.implicit["node/" + _short(d)] = h
+        sigs.append(h)
+        files += n
+    if sigs:
+        pc.mark("node_deps", "keyed", digest=digest_of(*sigs), items=files)
 
 
 def _probe_tokens(pc: _Probe) -> None:
     argv, base, declared, roots = pc.argv, pc.base, pc.declared, pc.roots
     hash_undeclared, implicit, reasons = pc.hash_undeclared, pc.implicit, pc.reasons
     toks = list(dict.fromkeys(path_tokens(argv)))
+    if not toks:
+        pc.mark("path_tokens", "absent", check="the command has no path-like argument")
+        return
     before = len(reasons)
-    pc.mark("path_tokens", "keyed" if toks else "absent")
     for tok in toks:
         p = _token_path(tok, base)
         shown = PurePosixPath(*Path(tok).parts[-2:]).as_posix() if Path(tok).parts else tok
@@ -600,8 +741,11 @@ def _probe_tokens(pc: _Probe) -> None:
             continue
         why = "does not exist" if not p.exists() else "is not covered by the repository hash: outside it, or git-ignored"
         reasons.append(f"undeclared path-like token {shown} ({why}); declare it as an input or set hash_undeclared")
+    d = digest_of(*toks, *[v for k, v in sorted(implicit.items()) if k.startswith(("dir/", "file/"))])
     if len(reasons) > before:
-        pc.cov["path_tokens"] = "uncacheable"
+        pc.mark("path_tokens", "uncacheable", noted=True, digest=d, items=len(toks))
+    else:
+        pc.mark("path_tokens", "keyed", digest=d, items=len(toks))
 
 
 PROBES = ("_probe_program", "_probe_python", "_probe_code_paths", "_probe_tools", "_probe_node", "_probe_tokens")

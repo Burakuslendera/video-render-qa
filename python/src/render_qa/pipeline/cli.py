@@ -31,12 +31,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("manifest", help="pipeline manifest (TOML)")
     ap.add_argument("--work", help="directory for .pipeline/ (state, logs, table); default: the manifest directory")
     ap.add_argument("--resume", action="store_true",
-                    help="continue after the last good stage: earlier stages are trusted if their recorded inputs "
-                         "and outputs still hash equal (keys are not recomputed)")
+                    help="continue a run in this work directory: like --cache, a stage whose key (recomputed now) "
+                         "matches a recorded PASS is reused, so the run is preliminary, never final. Cannot be "
+                         "combined with --no-cache, --from or --only")
     ap.add_argument("--cache", action="store_true",
                     help="opt in: reuse a stage whose key matches a recorded PASS (best-effort, not proof; a run with a "
                          "cache hit is never final). Default: every stage runs")
-    ap.add_argument("--no-cache", action="store_true", help="run every stage (this is the default; with --resume it overrides)")
+    ap.add_argument("--no-cache", action="store_true", help="run every stage (this is the default); cannot be combined with --cache or --resume")
     ap.add_argument("--strict-cache", action="store_true",
                     help="a cached stage whose observed (not keyed) inputs changed runs again instead of being "
                          "reported as CACHE (drift: ...)")
@@ -66,8 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         x = build_parser().parse_args(args)
     except SystemExit as e:
         return gates.EXIT_USAGE if e.code not in (0, None) else gates.EXIT_OK
-    if x.cache and x.no_cache:
-        print("pipeline-run: --cache and --no-cache exclude each other", file=sys.stderr)
+    if x.no_cache and (x.cache or x.resume):
+        print("pipeline-run: --no-cache cannot be combined with --cache or --resume", file=sys.stderr)
         return gates.EXIT_USAGE
     if x.lock_wait < 0 or x.lock_max_wait < 0:
         print("pipeline-run: --lock-wait and --lock-max-wait must not be negative", file=sys.stderr)

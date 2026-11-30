@@ -242,18 +242,18 @@ def test_every_stage_covers_every_input_category(proj, capsys):
                       runner.Options())
     r.evaluate(r.m.stages[0])
     cov = r._cov["s1"]
-    assert set(cov) == set(keying.CATEGORIES) and set(cov.values()) <= set(keying.COVERAGE)
+    assert set(cov) == set(keying.CATEGORIES) and {e["status"] for e in cov.values()} <= set(keying.COVERAGE)
 
 
 def test_the_invariant_rejects_an_uncovered_or_unexplained_category():
-    ok = {c: "keyed" for c in keying.CATEGORIES}
+    ok = {c: keying.evidence("keyed", digest="d", items=1) for c in keying.CATEGORIES}
     keying.assert_coverage(ok, [])
     with pytest.raises(AssertionError):
         keying.assert_coverage({k: v for k, v in ok.items() if k != "env_other"}, [])     # a category nobody handled
     with pytest.raises(AssertionError):
-        keying.assert_coverage({**ok, "tools": "ignored"}, [])                          # neither keyed nor observed
+        keying.assert_coverage({**ok, "tools": keying.evidence("ignored")}, [])         # neither keyed nor observed
     with pytest.raises(AssertionError):
-        keying.assert_coverage({**ok, "tools": "uncacheable"}, [])                      # no reason given
+        keying.assert_coverage({**ok, "tools": keying.evidence("uncacheable")}, [])     # no reason given
 
 
 def test_the_rule_is_documented():

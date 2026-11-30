@@ -59,7 +59,8 @@ def test_resume_reuses_a_completed_stage_but_is_labelled_preliminary(proj, capsy
 
 def test_cache_and_no_cache_exclude_each_other(proj, capsys):
     proj.write(single(proj))
-    assert proj.run_plain(capsys, "--cache", "--no-cache")[0] == 2
+    assert proj.run_plain(capsys, "--cache")[0] == 0                       # the flag itself works ...
+    assert proj.run_plain(capsys, "--cache", "--no-cache")[0] == 2         # ... and excludes --no-cache
 
 
 # ---------------------------------------------------------------- 3: preliminary reaches gate-result/1
@@ -160,7 +161,7 @@ def test_a_node_dependency_tree_that_cannot_be_keyed_makes_the_stage_not_cacheab
 
     def boom(d):
         raise OSError(5, "subdirectory x cannot be read (Access is denied)")
-    monkeypatch.setattr(keying, "node_modules_signature", boom)
+    monkeypatch.setattr(keying, "node_modules_stats", boom)
     assert proj.run(capsys)[0] == 0 and proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "PASS"}
     assert any("node_modules" in n and "cannot be keyed" in n for n in stage_of(proj)["notes"])
 
@@ -171,10 +172,13 @@ def test_a_stage_without_node_has_no_node_deps(proj, capsys):
     from render_qa.pipeline import manifest as mf
     run = r.Runner(mf.load(proj.manifest_path), r.Options())
     run.evaluate(run.m.stages[0])
-    assert run._cov["s1"]["node_deps"] == "absent"
+    assert run._cov["s1"]["node_deps"]["status"] == "absent" and run._cov["s1"]["node_deps"]["check"]
 
 
-@pytest.mark.parametrize("probe", keying.PROBES)
+PROBE_NAMES = ("_probe_program", "_probe_python", "_probe_code_paths", "_probe_tools", "_probe_node", "_probe_tokens")
+
+
+@pytest.mark.parametrize("probe", PROBE_NAMES)
 def test_a_probe_that_is_skipped_is_an_internal_error_not_a_silent_key(proj, capsys, monkeypatch, probe):
     proj.write(proj.chain(2))
     assert proj.run(capsys)[0] == 0
@@ -195,6 +199,7 @@ def test_every_probe_of_a_real_stage_sets_its_own_category(proj):
     run = runner.Runner(mf.load(proj.manifest_path), runner.Options())
     run.evaluate(run.m.stages[0])
     assert set(run._cov["s1"]) == set(keying.CATEGORIES)
+    assert all(e["status"] in keying.COVERAGE for e in run._cov["s1"].values())
 
 
 # ---------------------------------------------------------------- 6: minors
