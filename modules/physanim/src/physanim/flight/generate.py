@@ -182,6 +182,9 @@ class FlightGenerator:
     def __init__(self, model, base: Reference600, feet, cfg: SolverConfig, *, crouch_dofs, arm_dofs,
                  span: tuple[int, int] | None = None, axes: list[Axis] | None = None, max_batch: int | None = None):
         base.validate()
+        if not flights(base.contact_flags, cfg.min_air_samples):
+            # every variant would be a solver "skip": nothing solved can never be an output that passes
+            raise ValueError(f"base reference has no flight of >= {cfg.min_air_samples} samples: nothing to solve")
         self.m, self.base, self.feet, self.cfg = model, base, tuple(feet), cfg
         self.crouch_dofs, self.arm_dofs = tuple(crouch_dofs), tuple(arm_dofs)
         _dof_cols(model, self.crouch_dofs)
@@ -254,7 +257,7 @@ class FlightGenerator:
                 ref = output_reference(self.m, self.base, r.q, flags=c.flags, provenance=prov)
                 l1 = d / "ref600.npz"
                 ref.save(l1)
-                doc = measure(self.m, ref, self.feet, result=r, span=self.span,
+                doc = measure(self.m, ref, self.feet, result=r, span=self.span, input_q=c.q,
                               inputs={"l1": l1.name, "params_sha256": params_sha256(ps)})
                 (d / "gates.json").write_text(json.dumps(doc, indent=1, default=str))
                 rec["gates"] = {g["id"]: g["status"] for g in doc["gates"]}

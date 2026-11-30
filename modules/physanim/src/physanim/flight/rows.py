@@ -15,8 +15,8 @@ from .kin import diff_pos, fd_vel_acc, quat_conj, quat_log, quat_mul, sample_kin
 
 H = 1.0 / 600.0
 P_BAND = 4
-GROUPS = ("prior", "jerk", "com", "L", "cxy", "zmp", "fz", "foot", "sole", "limit")
-DEFAULT_GROUPS = ("prior", "jerk", "com", "L", "cxy", "fz", "foot", "sole", "limit")
+GROUPS = ("prior", "jerk", "com", "L", "cxy", "zmp", "fz", "edge", "foot", "sole", "limit")
+DEFAULT_GROUPS = ("prior", "jerk", "com", "L", "cxy", "fz", "edge", "foot", "sole", "limit")
 FIXED_W = 1e12
 
 
@@ -34,6 +34,7 @@ class Problem:
     tgt_pos: np.ndarray     # (Bc, K, F, 3) stance-foot targets (kinematics index)
     tgt_quat: np.ndarray    # (Bc, K, F, 4)
     Q0: np.ndarray          # (Bc, n, nq) input motion (prior)
+    com0: np.ndarray | None = None      # (Bc, K, 3) CoM of the input motion (kinematics index), "edge" rows
     cxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal CoM path (stage 1), tracked by "cxy" rows
     Lxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal angular momentum about the CoM
 
@@ -107,10 +108,13 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
     if "jerk" in groups:
         cj = {-1: -1.0, 0: 3.0, 1: -3.0, 2: 1.0}
         ks = np.arange(1, nW - 2)
-        inside = fr[:, ks - 1] & fr[:, ks + 2]
-        # the cut at a flag edge applies to the root translation only: it carries the jump of the CoM acceleration
-        # (contact force on / off); rotation and hinges stay smooth, else single-sample joint kinks appear whose
-        # analytic CoM acceleration (mj_inverse) differs from the sampled one
+        # a stencil with at least one free sample: the stencils that reach into the fixed edge samples tie the
+        # free motion to them (without them the deviation could step at the window boundary in one sample)
+        inside = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1] | fr[:, ks + 2]
+        # the cut at a flag edge applies to the root translation only, and to the one stencil that carries an
+        # acceleration step (contact force on / off), so that a one-sample impulse is not free; rotation and
+        # hinges stay smooth, else single-sample joint kinks appear whose analytic CoM acceleration (mj_inverse)
+        # differs from the sampled one
         jok = np.repeat(inside[..., None], nvs, -1)
         jok[..., 0:3] &= pb.jerk_ok[idx][:, ks, None]
         js = np.r_[[cfg.jerk_lin_mps3] * 3, [cfg.jerk_ang_rps3] * (nvs - 3)] * H ** 3
@@ -219,13 +223,30 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
     e = ks + 2
     Aa = (com[:, e + 1] - 2 * com[:, e] + com[:, e - 1]) / H ** 2
     F = M * (Aa + np.array([0.0, 0.0, st.g]))                         # (R, Kz, 3)
-    ok = stance[:, ks] & fr[:, ks]
+    # rows on every anchor whose stencil (ks-1 .. ks+1) has a free sample, as the jerk rows: the anchor next to
+    # the fixed edge samples (stencil free, fixed, fixed) carries the force of the step into them, and without
+    # its row a pull there was free (fast lane: -1.5 .. -3.6 BW on the sample hi-2)
+    anyfree = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1]
+    ok = stance[:, ks] & anyfree
     s_f = 1.0 / (cfg.fz_scale_bw * bw)
     xf = np.where(ok, (cfg.fz_min_bw * bw - F[..., 2]) * s_f, np.nan)[..., None]
     Gf = {1: -M * Jc[:, e + 1, 2:3] / H ** 2 * s_f, 0: 2 * M * Jc[:, e, 2:3] / H ** 2 * s_f,
           -1: -M * Jc[:, e - 1, 2:3] / H ** 2 * s_f}
     if "fz" in groups:
         ineqs.append(Ineq("fz", 2, Gf, xf, scale=1.0))
+    # ---- C2 continuity at the window edges: on the anchors whose stencil holds both free and fixed samples the
+    # CoM acceleration (force) of the output equals the input's, so the free motion meets the fixed samples
+    # without a force step (displacement maps that vanish smoothly at the edit boundary: Witkin and Popovic
+    # 1995, Lee and Shin 1999). Scale as the Fz rows; a stiffer scale (0.002 BW) removed the step but broke the
+    # convergence of the flight equalities (fast-lane seeds 0, 8, 12), see FLIGHT_SOLVER.md
+    if "edge" in groups and pb.com0 is not None:
+        strad = anyfree & ~(fr[:, ks - 1] & fr[:, ks] & fr[:, ks + 1])
+        c0 = pb.com0[idx]
+        Ain = (c0[:, e + 1] - 2 * c0[:, e] + c0[:, e - 1]) / H ** 2
+        s_e = 1.0 / (cfg.edge_acc_bw * bw)
+        we = np.repeat(strad[..., None].astype(float), 3, -1)
+        _add(A, rhs, parts["edge"], {-1: M * Jc[:, e - 1] / H ** 2 * s_e, 0: -2 * M * Jc[:, e] / H ** 2 * s_e,
+                                     1: M * Jc[:, e + 1] / H ** 2 * s_e}, we, M * (Aa - Ain) * s_e, 2)
     if "zmp" in groups or "cxy" in groups:
         # Moment form (no division): with F = M_tot (A + g e_z) and Ld the rate of L about the CoM, the CoP is
         # p = Mxy / Fz with Mxy = Fz c_xy - (Ld_y + c_z F_x, -(Ld_x - c_z F_y)). A half-plane n.x <= b of the hull

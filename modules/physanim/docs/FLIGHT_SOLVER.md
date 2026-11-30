@@ -43,13 +43,21 @@ full-kinematics decomposition (Dai, Valenzuela and Tedrake 2014) in rounds:
 2. **Track** (whole-body Levenberg-Marquardt on an augmented Lagrangian; `rows.evaluate`).
    - Rows:
      - prior: deviation from the input;
-     - jerk of the deviation: physical scales, cut at flag edges for the root translation only;
+     - jerk of the deviation, on every stencil with at least one free sample, so the stencils that reach into the
+       fixed edge samples tie the solution to them (no step at the window boundary). At each flag edge, for the
+       root translation only, the one stencil that carries the acceleration step (contact on / off) is cut;
+       its neighbours stay, so there is no velocity step (one-sample impulse);
      - J2: `com[k+1] - 2 com[k] + com[k-1] + g h^2 = 0` (`mj_jacSubtreeCom`);
      - J3: `L[k+1] = L[k]`, with `L = H v` and `H` from `mj_angmomMat`;
      - stance-foot pose;
-     - tracking of the planned `c_xy`, its second difference, and the planned `L_xy`.
+     - tracking of the planned `c_xy`, its second difference, and the planned `L_xy`;
+     - `edge`: on the anchors whose stencil holds both free and fixed samples, the CoM acceleration of the output
+       equals the input's (scale `edge_acc_bw`, 0.02 BW), so the free motion meets the fixed edge samples without
+       a force step (displacement maps that vanish smoothly at the edit boundary: Witkin and Popovic 1995, Lee
+       and Shin 1999).
    - The one-sided sets (`Fz >= fz_min`, unflagged sole `>= sole_min`, joint limits) are solved as an active set
-     inside the linear model.
+     inside the linear model. The Fz and CoP rows sit on every anchor whose stencil has a free sample, as the
+     jerk rows do: the anchor next to the fixed samples (stencil free, fixed, fixed) has its row.
    - A step is accepted only if it lowers the merit. Before the damping grows, a backtracking line search runs
      along the damped step (`ls_alphas`).
    - Multipliers move when the inner problem has settled.
@@ -67,7 +75,23 @@ to make the result worse (see below), so the safeguard is part of the method, no
   limit.
 
 `L_tol_nms` (0.002 N m s) is only the J3 row scale. Anything else is `not_converged`, `stalled` or `diverged`,
-and the F04 gate is then FAIL. A record without a flight is `skip` (`converged = False`).
+and the F04 gate is then FAIL. A record without a flight is `skip` (`converged = False`), and F04 is then NOTM:
+nothing was solved, so the document cannot pass.
+
+**Whole-output plausibility** (`physanim.flight.plaus`). Before an `ok` is returned, the solver checks its own
+result against its input on every sample, window boundaries and flag edges included:
+
+| check | rule [T] |
+| --- | --- |
+| `com_force` | peak whole-body CoM force from `q` alone (`|c'' + g| / g`) <= 2 x the input's peak |
+| `stance_fz` | vertical CoM force >= -0.05 BW on every flagged sample (a support does not pull) |
+| `dof_accel` | per velocity dof, peak `|q''|` <= 2 x the input's peak + 10 m/s^2 (root translation) / 100 rad/s^2 |
+
+- The limits were fixed before the fast lane was re-run, not fitted to it.
+- A violation turns `ok` into `implausible`, with the reasons in `SolveResult.plausibility`; F04 then fails.
+- The same check is the gate F06, measured from the output and the input motion.
+- The check is relative to the input. An input that itself carries a one-sample impulse allows an output impulse
+  of up to twice its size.
 
 **Joint limits.** The limit rows are soft one-sided rows on `range -/+ limit_margin_rad`. The returned motion is
 still clipped to the true range, as a last guard. A clip changes the motion after the solve, so when it cuts
@@ -88,6 +112,7 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   the pose of the stance sample it continues.
 - Every input is boundary-checked: finite, unit root quaternion, bool flags of the right shape, closed flights,
   config numbers finite and in range. A bad input raises `SolveError` before anything is solved.
+- A failed block factorisation (planner or LM step) makes the candidates of that chunk `diverged`, never `ok`.
 
 ### Generator and sweep (motion-archive contract, AKIS section 4)
 
@@ -101,6 +126,7 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   - `arm_phase`: delay of the caller's arm dofs;
   - `seed`.
 - The engine knows no model or sport names; the dof groups are arguments.
+- A base reference without a flight is rejected (`ValueError`): every variant would be a solver `skip`.
 - `run_batch` solves all of its params in one `solve_batch` call. It returns each index exactly once; a
   candidate that cannot be built or solved has `l1 = None`.
 - It writes per candidate `ref600.npz` (the L1), `gates.json` (gate-result/1) and `run.json`.
@@ -112,11 +138,24 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 - descriptors normalised by median / IQR (an IQR = 0 dimension is dropped and recorded);
 - MAP-Elites style elites per niche cell (Mouret and Clune 2015; elite-per-cell only, no mutation loop);
 - Gonzalez (1985) farthest-point order of the elites, starting from the best quality, ties to the smaller index.
+- After the elites, the farthest-point order continues over the other survivors until `n_show`. So when there
+  are no more survivors than `n_show`, every survivor is shown, whatever its niche cell (AKIS 4.5), and fewer
+  niche cells than `n_show` never shorten the selection.
+- The selection is always reported (`selection`: `n_requested`, `n_survivors`, `n_shown`, `shortfall`), so the
+  owner can use the shown ones, generate more or stop.
 
-The rest of the sweep is kept only as the `sweep/1` recipe: generator name, version and file sha256, engine
-commit and dirty flag, slot sha256, axes, seed, `k`, `max_batch`, backend, normalisation, dropped dims, niche,
-diversity, and rows `{i, params_sha256, verdict, gates, descriptors, niche_cell, rank, compute_s}`. Floats are
-repr strings.
+The rest of the sweep is kept only as the `sweep/1` recipe:
+
+- generator name, version, file sha256 and its own checkout state;
+- the engine commit and dirty flag, read from the engine's own checkout. When git cannot tell, `dirty` is
+  `"unknown"`, never `false`;
+- slot sha256;
+- `params_source`: with explicit params, the params themselves (`params`) and no grid (`axes` / `seed` null);
+  otherwise the grid axes and seed;
+- `k`, `max_batch`, backend, normalisation, dropped dims, niche, diversity, `selection`;
+- rows `{i, params_sha256, verdict, gates, descriptors, niche_cell, rank, compute_s}`.
+
+Floats are repr strings.
 
 ## Gates (`physanim.flight.measure`, gate-result/1)
 
@@ -125,8 +164,9 @@ repr strings.
 | F01 | air force residual: `max |qfrc_inverse[0:3]| / BW` over airborne samples (contacts disabled) | <= 0.3 BW |
 | F02 | CoP more than 0.02 m outside the hull of the flagged soles, among stance samples with `Fz >= 0.3 BW` | <= 5 % |
 | F03 | lowest point of an unflagged sole | >= -5 mm |
-| F04 | solver converged (see above) | status ok |
+| F04 | solver converged and plausible (see above); `skip` is NOTM | status ok |
 | F05 | hinge samples beyond range + 1e-6 rad | 0 |
+| F06 | whole-output plausibility against the input motion (NOTM without it) | see above |
 | C33 | `physanim.flight_metrics` + `check_limits`, enforce semantics (PASS only if every row is ok) | defaults |
 | C35 | `physanim.kinks.com_accel_kink_from_reference` | defaults |
 
@@ -179,3 +219,40 @@ Fast lane (20 seeded perturbations, `fast_lane_params(20, 0)`):
 | hypothesis: zero_clamped velocities | refuted: plain central differences give the same 113.4 N m |
 | hypothesis: final hinge clip (up to 1.8 mrad, a step in q) | confirmed: without the clip, air moment 0.008 / 0.012 BW m and F01 0.002 / 0.001 BW |
 | limit margin 2 mrad / 5 mrad | clip 0 on seeds 0, 3, 5; C33 PASS on all three; F01 0.001-0.002 BW |
+
+Audit of PR #52 (window boundary and gate coverage):
+
+| finding | measured cause | fix | result (keys46 r1) |
+| --- | --- | --- | --- |
+| position step at the solve-window boundary: root 12-15 mm, hinges 23-28 mrad in one sample; stance CoM force up to 401 BW | jerk rows only where both stencil ends were free: nothing tied the free motion to the fixed edge samples | jerk rows on every stencil with a free sample | CoM force peak 3.18 BW (input 3.47); stance Fz >= +0.03 BW |
+| take-off / landing: the last stance sample already flies, the push moves into one sample (5-17 BW) | root-translation jerk cut three stencils wide at a flag edge | cut only the stencil that carries the acceleration step | toy sin4: edge sample keeps pushing (2.6 BW), step at the flag edge |
+| no gate saw either defect | gates judge airborne samples, a fraction of supported stance, flight interiors | whole-output plausibility in the solver (status `implausible`) and gate F06 | F06 PASS |
+
+Fast lane after the audit fixes (the plausibility check is new, so this is the first time it is measured there):
+
+| attempt | result (seeds 8, 12 unless noted) |
+| --- | --- |
+| audit fixes only (fast lane v4) | C33 20 / 20; 14 implausible. Every large violation sits on the sample `hi - 2` (stencil free, fixed, fixed): a stance pull of -1.5 .. -3.6 BW (seeds 1, 4, 8, 12) or a one-sample peak of 6.4 .. 8.8 BW (seeds 0, 3, 6, 10, 17, 19, inside 2x the input) |
+| inputs | 19 of 20 perturbed inputs pull in stance themselves (-0.17 .. -1.88 BW; base +0.10): the flags move, the motion does not |
+| pad 0.15 -> 0.30 s | refuted: the pull moves with the boundary (-4.14 / -3.42 BW) |
+| jerk scale / 4 | refuted: not converged, CoP 19 %, pull unchanged |
+| profile of the pad | the output keeps the CoM 30-36 mm off the input for 70 samples after landing and returns it in the last 40, braking at free fall (Fz -0.1 BW): it arrives at the fixed samples still moving (0.08 m/s) |
+| Fz / CoP rows on the edge anchor | pull -3.30 -> -1.48 / -3.64 -> -2.08 BW, still converged |
+| + `edge` rows, 0.02 BW (adopted) | pull -0.79 / -0.99 BW; seed 0 peak at `hi - 2` gone; still converged |
+| + `edge` rows, 0.002 BW | pull gone, but not converged on seeds 0, 8, 12 (CoP 15-19 %, seed 0 C33 FAIL): rejected |
+| + pad 0.3 s / + prior taper towards the edges | no gain (-1.38 BW; taper identical to 3 decimals: the prior is too weak to shape the return) |
+| fast lane with the adopted rows (all 20) | C33 20 / 20; ok 7 (was 5), implausible 9 (was 14), not_converged 4 (was 1); worst stance pull -0.99 BW (was -3.64); all gates 3 / 20 (2, 11, 13; was 4: seed 5 is now not_converged with F03 -5.45 mm) |
+
+The rest of the pull is a formulation limit, not a tuning one: the vertical CoM in the stance pad is not planned,
+so nothing asks for an early, gentle return. A planned `c_z` for the pads (with `Fz >= 0` and C1 / C2 boundary
+conditions, as the horizontal planner) is the next step. Until then the plausibility check reports these
+results as `implausible` and they never pass.
+
+## Follow-ups
+
+- The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35
+  NOTM (`KeyError: 't'`). The C35 verdicts above are the engine's `physanim.kinks`. An adapter belongs to the
+  studio integration (C7).
+- Vertical CoM planning in the stance pads (see the fast-lane table above).
+- The fast-lane generator moves flags without moving the motion, so its inputs already pull in stance; a
+  generator-side plausibility screen of the inputs would separate input defects from solver defects.

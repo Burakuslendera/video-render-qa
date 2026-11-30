@@ -70,11 +70,11 @@ class _Stub:
     name, version, needs_gpu, max_batch, budget_s = "stub", "0", False, 3, 10
     niche = [("x", 2), ("y", 2)]
 
-    def __init__(self, verdicts, drop=None):
-        self.verdicts, self.drop = verdicts, drop
+    def __init__(self, verdicts, drop=None, no_gates=(), desc=None, axes=None):
+        self.verdicts, self.drop, self.no_gates, self.desc, self._axes = verdicts, drop, set(no_gates), desc, axes
 
     def axes(self, slot):
-        return [G.Axis("x", [0, 1, 2, 3]), G.Axis("y", [0, 1])]
+        return self._axes or [G.Axis("x", [0, 1, 2, 3]), G.Axis("y", [0, 1])]
 
     def run_batch(self, params, out_dir):
         out = []
@@ -85,13 +85,16 @@ class _Stub:
             d.mkdir(parents=True, exist_ok=True)
             st = self.verdicts.get(p.index, "PASS")
             doc = {"gates": [gate(i, i, st if i == "F02" else "PASS", 1.0) for i in GATE_IDS]}
-            (d / "gates.json").write_text(json.dumps(doc))
+            if p.index not in self.no_gates:
+                (d / "gates.json").write_text(json.dumps(doc))
             (d / "l1.json").write_text(json.dumps(p.values))
             out.append(G.Generated(p.index, d / "l1.json", {}, None, [], "0.1"))
         return out
 
     def descriptors(self, l1):
         v = json.loads(Path(l1).read_text())
+        if self.desc is not None:
+            return self.desc(v)
         return {"x": float(v["x"]), "y": float(v["y"]), "const": 1.0}
 
     def quality(self, l1, gates):
@@ -126,3 +129,57 @@ def test_run_batch_failures_are_reported_not_dropped(model, tmp_path):
     assert [g.index for g in out] == [0, 1] and all(g.l1 is None for g in out)
     with pytest.raises(ValueError):
         gen.run_batch(ps + [G.ParamSet(2, {}, 0)], tmp_path)          # above max_batch
+
+
+def test_sweep_without_gate_document_is_notm(tmp_path):
+    """An L1 without its gates.json is not measured: NOTM, never a survivor (audit M4)."""
+    res = SW.run_sweep(_Stub({}, no_gates=(3,)), None, tmp_path, k=8, n_show=4)
+    row = {r["i"]: r for r in res["recipe"]["rows"]}[3]
+    assert row["verdict"] == "NOTM" and 3 not in res["survivors"]
+
+
+def test_sweep_shows_every_survivor_when_fewer_than_requested(tmp_path):
+    """AKIS 4.5: with no more survivors than n_show every survivor is shown, even in one niche cell, and the
+    shortfall is reported (audit M3)."""
+    axes = [G.Axis("x", [0, 1, 2]), G.Axis("y", [0])]
+    stub = _Stub({}, axes=axes, desc=lambda v: {"x": 0.0, "y": 0.0, "z": float(v["x"])})   # one niche cell
+    res = SW.run_sweep(stub, None, tmp_path, k=3, n_show=5)
+    assert sorted(res["shown"]) == sorted(res["survivors"]) == [0, 1, 2]
+    sel = res["selection"]
+    assert sel == {"n_requested": 5, "n_survivors": 3, "n_shown": 3, "shortfall": 2}
+    assert res["recipe"]["selection"] == sel
+
+
+def test_sweep_fills_from_other_survivors_when_cells_are_few(tmp_path):
+    """More survivors than n_show but fewer niche cells: still n_show shown, no shortfall."""
+    stub = _Stub({}, desc=lambda v: {"x": 0.0, "y": float(v["y"]), "z": float(v["x"])})       # two cells
+    res = SW.run_sweep(stub, None, tmp_path, k=8, n_show=4)
+    assert len(res["shown"]) == 4 and res["selection"]["shortfall"] == 0
+    assert len(set(res["shown"])) == 4 and set(res["shown"]) <= set(res["survivors"])
+
+
+def test_sweep_recipe_records_explicit_params_and_unknown_provenance(tmp_path, monkeypatch):
+    ps = [G.ParamSet(0, {"x": 2, "y": 1}, 7), G.ParamSet(1, {"x": 3, "y": 0}, 7)]
+    rec = SW.run_sweep(_Stub({}), None, tmp_path, n_show=2, params=ps)["recipe"]
+    assert rec["params_source"] == "explicit" and rec["axes"] is None and rec["seed"] is None
+    assert rec["params"] == [{"i": 0, "values": {"x": 2, "y": 1}, "seed": 7}, {"i": 1, "values": {"x": 3, "y": 0}, "seed": 7}]
+    rec_grid = SW.run_sweep(_Stub({}), None, tmp_path / "g", k=8, n_show=2)["recipe"]
+    assert rec_grid["params_source"] == "grid" and rec_grid["params"] is None and rec_grid["axes"]
+    # git cannot tell: the state is "unknown", never a guessed clean checkout
+    assert SW._engine_rev(tmp_path / "nofile.py") == {"commit": None, "dirty": "unknown"}
+    import subprocess
+
+    def fail(*a, **k):
+        raise OSError("no git")
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert SW._engine_rev(Path(SW.__file__)) == {"commit": None, "dirty": "unknown"}
+
+
+def test_generator_rejects_a_flightless_base(model):
+    """No flight in the base: every variant would be a solver skip, so the generator refuses it (audit M2)."""
+    from physanim.flight import SolverConfig
+    Q, _ = jump(model, hump=0.0)
+    flags = np.ones((len(Q), 2), bool)
+    with pytest.raises(ValueError, match="no flight"):
+        G.FlightGenerator(model, reference(model, Q, flags), feet(), SolverConfig(feet=feet()),
+                          crouch_dofs=("knee_r",), arm_dofs=("shoulder",))

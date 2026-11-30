@@ -9,7 +9,10 @@
 4. :func:`niche_elites`: MAP-Elites style cells (Mouret and Clune 2015) over the generator's two niche descriptors,
    the best-quality survivor per cell. This is the elite-per-cell part only, not the iterative mutation loop.
 5. :func:`gonzalez`: farthest-point order of the elites (Gonzalez 1985), starting from the best quality, ties to
-   the smaller index; the first ``n_show`` are the representatives.
+   the smaller index; the first ``n_show`` are the representatives. When there are no more survivors than
+   ``n_show``, every survivor is shown (AKIS 4.5), niche or not; when there are more survivors but fewer niche
+   cells than ``n_show``, the order continues over the other survivors. The selection is always reported:
+   requested, survivors, shown and the shortfall, so the owner can use them, generate more or stop.
 6. The rest is kept only as the ``sweep/1`` recipe (no arrays).
 """
 from __future__ import annotations
@@ -88,26 +91,39 @@ def gonzalez(Z: dict, elites: list[int], key, n: int) -> list[int]:
     order = [first]
     left.remove(first)
     while left and len(order) < n:
-        dist = [min(float(np.linalg.norm(Z[i] - Z[j])) for j in order) for i in left]
+        dist = [_dist(Z, i, order) for i in left]
         best = max(range(len(left)), key=lambda t: (dist[t], -left[t]))
         order.append(left.pop(best))
     return order
 
 
+def _dist(Z, i, order):
+    """Distance of ``i`` to the chosen set; an unknown (non-finite) distance counts as farthest."""
+    d = min(float(np.linalg.norm(Z[i] - Z[j])) for j in order)
+    return d if np.isfinite(d) else np.inf
+
+
 def _engine_rev(path: Path):
+    """Commit and dirty flag of the git checkout holding ``path``; ``"unknown"`` when git cannot tell (never a
+    guessed clean state)."""
     try:
         root = Path(path).resolve().parent
         c = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10)
         d = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, timeout=10)
-        return {"commit": c.stdout.strip() or None, "dirty": bool(d.stdout.strip())}
     except (OSError, subprocess.SubprocessError):
-        return {"commit": None, "dirty": None}
+        return {"commit": None, "dirty": "unknown"}
+    if c.returncode != 0 or d.returncode != 0 or not c.stdout.strip():
+        return {"commit": None, "dirty": "unknown"}
+    return {"commit": c.stdout.strip(), "dirty": bool(d.stdout.strip())}
 
 
 def run_sweep(gen, slot, out_dir, *, k: int = 64, seed: int = 0, n_show: int = 5, params=None) -> dict:
     """Sweep, filter and select. Returns ``{"recipe": sweep/1 dict, "shown": [i], "survivors": [i], "l1": {i: path}}``."""
     out_dir = Path(out_dir)
+    explicit = params is not None
     params = grid(gen.axes(slot), k, seed) if params is None else list(params)
+    if n_show < 1:
+        raise ValueError("n_show must be >= 1")
     gens = {}
     for b in range(0, len(params), gen.max_batch):
         chunk = params[b:b + gen.max_batch]
@@ -153,23 +169,40 @@ def run_sweep(gen, slot, out_dir, *, k: int = 64, seed: int = 0, n_show: int = 5
             Z[r["i"]] = np.array([(M[t, j] - float(norm[names[j]]["median"])) / float(norm[names[j]]["iqr"]) for j in keep])
     cells = niche_elites(surv, gen.niche, raw) if surv else {}
     byi = rows_by_i(rows)
-    order = gonzalez(Z, list(cells.values()), lambda i: _quality(byi[i]), n_show)
+    key = lambda i: _quality(byi[i])                # noqa: E731
+    # the niche elites first (farthest-point order), then the order continues over the other survivors until
+    # n_show; so with no more survivors than n_show every survivor is shown (AKIS 4.5), niche or not
+    order = gonzalez(Z, list(cells.values()), key, n_show)
+    rest = sorted(r["i"] for r in surv if r["i"] not in order)
+    while len(order) < n_show and rest:
+        best = max(range(len(rest)), key=lambda t: (_dist(Z, rest[t], order), -rest[t]))
+        order.append(rest.pop(best))
+    if len(order) != min(n_show, len(surv)):
+        raise AssertionError("sweep accounting: shown must be min(n_show, survivors)")
+    selection = {"n_requested": n_show, "n_survivors": len(surv), "n_shown": len(order),
+                 "shortfall": n_show - len(order)}
     for rank, i in enumerate(order):
         byi[i]["rank"] = rank
     gfile = Path(sys.modules[type(gen).__module__].__file__)
+    val = lambda v: v if isinstance(v, int) else str(v)                 # noqa: E731
     recipe = {
         "schema": SWEEP_SCHEMA,
         "generator": {"name": gen.name, "version": gen.version,
-                      "file_sha256": hashlib.sha256(gfile.read_bytes()).hexdigest()},
-        "engine": _engine_rev(gfile),
+                      "file_sha256": hashlib.sha256(gfile.read_bytes()).hexdigest(), "rev": _engine_rev(gfile)},
+        "engine": _engine_rev(Path(__file__)),
         "slot_sha256": sha256_text(canon(slot.__dict__ if slot is not None else {})),
-        "axes": [{"name": a.name, "values": [v if isinstance(v, int) else str(v) for v in a.values]} for a in gen.axes(slot)],
-        "seed": seed, "k": len(params), "max_batch": gen.max_batch,
+        "params_source": "explicit" if explicit else "grid",
+        # the grid (axes, seed) is what the params came from only when no explicit params were given
+        "axes": None if explicit else [{"name": a.name, "values": [val(v) for v in a.values]} for a in gen.axes(slot)],
+        "seed": None if explicit else seed,
+        "params": [{"i": p.index, "values": {kk: val(v) for kk, v in p.values.items()}, "seed": val(p.seed)}
+                   for p in params] if explicit else None,
+        "k": len(params), "max_batch": gen.max_batch, "selection": selection,
         "backend": "cpu-numpy" if not gen.needs_gpu else "gpu",
         "normalisation": norm, "dropped_dims": dropped,
         "niche": [[n_, int(b_)] for n_, b_ in gen.niche], "diversity": "gonzalez",
         "rows": [{kk: r[kk] for kk in ("i", "params_sha256", "verdict", "gates", "descriptors", "niche_cell", "rank",
                                          "compute_s")} for r in rows],
     }
-    return {"recipe": recipe, "shown": order, "survivors": [r["i"] for r in surv],
+    return {"recipe": recipe, "shown": order, "survivors": [r["i"] for r in surv], "selection": selection,
             "l1": {i: (str(gens[i].l1) if gens[i].l1 else None) for i in gens}}

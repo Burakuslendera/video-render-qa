@@ -30,11 +30,13 @@ from dataclasses import dataclass, field
 import mujoco
 import numpy as np
 
+from ..kinks import com_trajectory
 from ..model import ModelError, layout
 from . import band
 from .centroidal import half_planes, plan
 from .kin import FootGeom, capsule_ok, fd_vel_acc, integrate_pos, sample_kinematics
 from .phases import PhaseError, flights, windows
+from .plaus import plausibility
 from .rows import DEFAULT_GROUPS, GROUPS, H, Ineq, Problem, _add, evaluate, hull_dist
 
 
@@ -86,6 +88,7 @@ class SolverConfig:
                                                  # form n.Mxy <= b Fz is meaningful for any Fz >= 0)
     fz_min_bw: float = 0.05
     fz_scale_bw: float = 0.02
+    edge_acc_bw: float = 0.02                    # row scale of the CoM force continuity at the window edges
     sole_min_m: float = 0.0
     sole_scale_m: float = 0.0005
     foot_pos_scale_m: float = 0.0005
@@ -110,7 +113,7 @@ class SolverConfig:
                                              "max_step_rad", "step_tol", "lm_lambda0", "lm_lambda_max", "inner_tol",
                                              "zmp_inside_w", "cxy_track_m", "cxy_track_acc_mps2", "cxy_sigma_m",
                                              "cxy_acc_sigma_mps2", "cxy_sigma_L_nms", "cxy_Ld_sigma_nm",
-                                             "cxy_track_L_nms", "cxy_margin_m")}
+                                             "cxy_track_L_nms", "cxy_margin_m", "edge_acc_bw")}
         for k, v in num.items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
                 raise SolveError(f"config.{k} must be a finite number > 0, got {v!r}")
@@ -154,13 +157,15 @@ class SolveResult:
     qacc: np.ndarray | None
     converged: bool
     iterations: int
-    status: str                   # "ok", "not_converged", "diverged" (non-finite), "skip" (no flight)
+    status: str                   # "ok", "not_converged", "stalled", "implausible", "diverged" (non-finite), "skip"
+                                  # (no flight)
     flights: list
     windows: list
     residuals: dict               # final solver-side residuals (diagnostics, never a verdict)
     compute_s: float
     clip_rad: float               # largest final joint-range clip applied (0 when the solve stayed inside)
     history: list = field(default_factory=list)
+    plausibility: dict | None = None  # physanim.flight.plaus.plausibility of the returned motion (None: not run)
 
 
 # ------------------------------------------------------------------------------------------ setup
@@ -270,15 +275,20 @@ def _problem(st: _Setup, cands: list[Candidate], cfg: SolverConfig, fls, wins, i
     tgt_quat = np.zeros((Bc, K, F, 4))
     tgt_quat[..., 0] = 1.0
     d = mujoco.MjData(st.m)
+    com0 = np.zeros((Bc, K, 3))
     for i in idx:
+        com0[i] = com_trajectory(st.m, cands[i].q[lo - 2:lo - 2 + K])
         for (a0, a1) in wins[i]:
             free[i, a0 + cfg.edge - lo:a1 - cfg.edge - lo + 1] = True
         flags[i] = cands[i].flags[lo:hi + 1]
         for f in fls[i]:
             com_anchor[i, f.a - lo:f.b - lo + 1] = True
             L_anchor[i, f.a - lo:f.b - lo] = True
-            for edge_k in (f.a, f.b + 1):          # a jerk stencil k-1..k+2 must not straddle (edge-1, edge)
-                jerk_ok[i, max(0, edge_k - 2 - lo):edge_k - lo + 1] = False
+            for edge_k in (f.a, f.b + 1):
+                # the acceleration steps between samples edge-1 and edge: only the stencil edge-2 .. edge+1
+                # (third difference s[edge] - s[edge-1]) carries it; its neighbours stay, so no velocity step
+                if 0 <= edge_k - 1 - lo < nW:
+                    jerk_ok[i, edge_k - 1 - lo] = False
         qf = cands[i].q_feet
         if qf.ndim == 2:
             kf = sample_kinematics(st.m, d, qf[lo - 2:lo - 2 + K], st.sel, st.root, st.feet)
@@ -289,7 +299,7 @@ def _problem(st: _Setup, cands: list[Candidate], cfg: SolverConfig, fls, wins, i
                 tgt_pos[i, :, fi], tgt_quat[i, :, fi] = kf.foot_pos[:, fi], kf.foot_quat[:, fi]
     return Problem(lo=lo, hi=hi, free=free, stance=flags.any(axis=2), flags=flags, jerk_ok=jerk_ok,
                    com_anchor=com_anchor, L_anchor=L_anchor, tgt_pos=tgt_pos, tgt_quat=tgt_quat,
-                   Q0=np.stack([c.q for c in cands]))
+                   Q0=np.stack([c.q for c in cands]), com0=com0)
 
 
 
@@ -487,7 +497,12 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             live = [i for i in active if status[i] != "diverged"]
             if not live:
                 break
-            info = _plan_targets(st, cfg, pb, live, Q)
+            try:
+                info = _plan_targets(st, cfg, pb, live, Q)
+            except band.BandError:
+                for i in live:                     # as in the LM step: a failed factorisation is never a result
+                    status[i] = "diverged"
+                break
             ev = evaluate(st, cfg, pb, live, Q, mu_c, mu_L, cfg.groups)
             for j, i in enumerate(live):
                 if not ev.finite[j]:
@@ -610,7 +625,15 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             if s == "ok" and not (a2["com"] <= cfg.com_tol_mps2 and a2["L"] <= L_conv):
                 s = "not_converged"
         v, a_ = fd_vel_acc(q[lo - 1:hi + 2], H)
+        # whole-output plausibility against the input (every sample, window boundaries and flag edges
+        # included): the gates do not see a defect on single stance samples, so an ok must pass this too
+        t_pl = time.perf_counter()
+        pl = plausibility(m, q, pb.Q0[i], cands[i].flags, rate_hz=1.0 / H)
+        res["plausibility"] = pl
+        if s == "ok" and not pl["ok"]:
+            s = "implausible"
         results[i] = SolveResult(q=q, qvel=v, qacc=a_, converged=(s == "ok"), iterations=iters[i], status=s,
-                                 flights=fls[i], windows=[(lo, hi)], residuals=res, compute_s=elapsed / len(active),
-                                 clip_rad=clip, history=hist[i])
+                                 flights=fls[i], windows=[(lo, hi)], residuals=res,
+                                 compute_s=elapsed / len(active) + (time.perf_counter() - t_pl),
+                                 clip_rad=clip, history=hist[i], plausibility=pl)
     return results

@@ -11,11 +11,19 @@ N = 420
 A, B = 180, 239            # flight samples (60)
 
 
-def jump(m, hump: float = 0.04):
+def jump(m, hump: float = 0.04, shape: str = "sin2"):
+    """``shape="sin2"``: the hump leaves and meets the stance with zero velocity (not a parabola, about 8 g peak
+    deviation, but no impulse). ``shape="sin"``: the hump starts with a velocity step, a one-sample impulse of
+    about 77 BW at take-off and landing that no support can give (an implausible input). ``shape="sin4"``: no
+    velocity or acceleration step at the flag edges (the input's edge force is about 1 BW)."""
     Q = pose_table(m, N, hip_pitch_r=-0.3, hip_pitch_l=-0.3, knee_r=0.6, knee_l=0.6, ankle_r=-0.3, ankle_l=-0.3)
     Q = grounded(m, Q)
     k = np.arange(A, B + 1)
-    Q[k, 2] += hump * np.sin(np.pi * (k - A + 1) / (B - A + 2))      # not a parabola: about 4 g peak deviation
+    u = np.sin(np.pi * (k - A + 1) / (B - A + 2))
+    powers = {"sin": 1, "sin2": 2, "sin4": 4}
+    if shape not in powers:
+        raise ValueError(shape)
+    Q[k, 2] += hump * u ** powers[shape]
     flags = np.ones((N, 2), bool)
     flags[A:B + 1] = False
     return np.ascontiguousarray(Q), flags

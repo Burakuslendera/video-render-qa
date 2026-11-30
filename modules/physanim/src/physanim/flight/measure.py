@@ -7,9 +7,13 @@ Gates (namespace F = flight solver; C33 / C35 are the studio audit add-ons, meas
 * ``F02`` CoP outside the support polygon: fraction of stance samples with ``Fz >= 0.3 BW`` whose CoP (from the
   inverse-dynamics root wrench) lies more than 0.02 m outside the hull of the flagged soles. Limit 5 %.
 * ``F03`` unflagged sole height: lowest point of an unflagged foot's sole capsules. Limit >= -5 mm.
-* ``F04`` solver converged (equality residuals within tolerance and the iteration settled). Not converged,
-  diverged or stalled is FAIL, never PASS.
+* ``F04`` solver converged (equality residuals within tolerance and the iteration settled) and its own
+  whole-output plausibility check passed. Not converged, diverged, stalled or implausible is FAIL, never PASS;
+  ``skip`` (no flight was solved) is NOTM.
 * ``F05`` joint range: hinge samples beyond their range by more than 1e-6 rad. Limit 0.
+* ``F06`` whole-output plausibility against the solver input (:mod:`physanim.flight.plaus`): every sample,
+  window boundaries and flag edges included (CoM force peak, stance Fz, per-dof acceleration). NOTM without the
+  input motion.
 * ``C33`` flight metrics (``physanim.flight_metrics``, enforce semantics: PASS only when every row is ok).
 * ``C35`` CoM acceleration kink at flight edges (``physanim.kinks``).
 
@@ -28,14 +32,14 @@ from ..reference import Reference600, ReferenceError, events_from_contact
 
 SCHEMA = "gate-result/1"
 TOOL = "physanim.flight"
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 AIR_LIMIT_BW = 0.3
 COP_LIMIT_FRAC = 0.05
 COP_OUT_M = 0.02
 COP_MIN_FZ_BW = 0.3
 SOLE_LIMIT_M = -0.005
 RANGE_TOL_RAD = 1e-6
-GATE_IDS = ("F01", "F02", "F03", "F04", "F05", "C33", "C35")
+GATE_IDS = ("F01", "F02", "F03", "F04", "F05", "F06", "C33", "C35")
 PASS, FAIL, WARN, SKIP, NOTM = "PASS", "FAIL", "WARN", "SKIP", "NOTM"
 
 
@@ -218,9 +222,10 @@ def _finite(*xs) -> bool:
 
 
 def measure(m: mujoco.MjModel, ref: Reference600, feet, *, result=None, span: tuple[int, int] | None = None,
-            inputs: dict | None = None) -> dict:
+            inputs: dict | None = None, input_q: np.ndarray | None = None) -> dict:
     """The ``gate-result/1`` document of the solved reference ``ref``; ``result`` is its
-    :class:`physanim.flight.SolveResult` (F04), ``span`` the judged sample range (default the whole record)."""
+    :class:`physanim.flight.SolveResult` (F04), ``span`` the judged sample range of F01 - F03 / F05 (default the
+    whole record), ``input_q`` the motion the solver started from (F06, always over the whole record)."""
     gates = []
     try:
         arr = physics_arrays(m, ref, feet, span)
@@ -264,9 +269,12 @@ def measure(m: mujoco.MjModel, ref: Reference600, feet, *, result=None, span: tu
         gates.append(gate("F04", "solver converged", NOTM, None, "status ok", detail={"reason": "no solve result"}))
     else:
         s = result.status
-        st = PASS if s == "ok" else (SKIP if s == "skip" else FAIL)
+        # a skip solved nothing: never a pass, and never a SKIP that an overall PASS could hide
+        st = PASS if s == "ok" else (NOTM if s == "skip" else FAIL)
+        pl = getattr(result, "plausibility", None)
         gates.append(gate("F04", "solver converged", st, s, "status ok",
-                          detail={"iterations": result.iterations, "residuals": _jsonable(result.residuals)}))
+                          detail={"iterations": result.iterations, "residuals": _jsonable(result.residuals),
+                                  "plausibility_reasons": list(pl["reasons"]) if pl else None}))
     # F05 joint range
     try:
         a0, a1 = (0, ref.n - 1) if span is None else span
@@ -280,6 +288,7 @@ def measure(m: mujoco.MjModel, ref: Reference600, feet, *, result=None, span: tu
                           detail={"max_excess_rad": worst}))
     except Exception as ex:                      # noqa: BLE001
         gates.append(gate("F05", "joint range", NOTM, detail={"error": f"{type(ex).__name__}: {ex}"}))
+    gates.append(_f06(m, ref, input_q))
     gates.append(_c33(m, ref))
     gates.append(_c35(m, ref))
     doc = {"schema": SCHEMA, "tool": TOOL, "tool_version": TOOL_VERSION, "inputs": dict(inputs or {}), "gates": gates}
@@ -305,6 +314,24 @@ def _c33(m, ref):
     val = {r["name"]: r["value"] for r in rows}
     return gate("C33", "flight metrics", st, _jsonable(val), "; ".join(f"{r['name']} <= {r['limit']:g}" for r in rows),
                 lesson="flight J2,J3,J7,J8", detail={"rows": _jsonable(rows), "mode": "enforce"})
+
+
+def _f06(m, ref, input_q):
+    from . import plaus as P
+    from .plaus import plausibility
+    name = "output plausibility"
+    if input_q is None:
+        return gate("F06", name, NOTM, detail={"reason": "no input motion"})
+    try:
+        p = plausibility(m, ref.q, input_q, ref.contact_flags, rate_hz=float(ref.rate_hz))
+    except Exception as ex:                      # noqa: BLE001
+        return gate("F06", name, NOTM, detail={"error": f"{type(ex).__name__}: {ex}"})
+    if not p["checks"]:
+        return gate("F06", name, NOTM, detail={"reasons": p["reasons"]})
+    return gate("F06", name, PASS if p["ok"] else FAIL, _jsonable({k: c["value"] for k, c in p["checks"].items()}),
+                f"com force <= {P.K_FORCE:g} x input peak; stance Fz >= -{P.FZ_TOL_BW:g} BW; "
+                f"dof accel <= {P.K_ACC:g} x input peak + floor",
+                detail={"checks": _jsonable(p["checks"]), "reasons": p["reasons"]})
 
 
 def _c35(m, ref):

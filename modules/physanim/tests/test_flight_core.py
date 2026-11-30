@@ -138,3 +138,30 @@ def test_plan_rejects_nonfinite():
         centroidal.plan(np.full((1, n, 2), np.nan), np.zeros((1, n, 2)), z, z, np.zeros((1, n), bool),
                         np.zeros((1, n, 1, 2)), np.ones((1, n, 1)), np.zeros((1, n), bool), np.zeros((1, n), bool),
                         np.zeros((1, n), bool), h=1 / 600, mass=1.0)
+
+
+# ------------------------------------------------------------------ whole-output plausibility
+
+def test_plausibility_identity_step_pull_and_nonfinite(model):
+    from flight_toy import jump
+    from physanim.flight.plaus import plausibility
+    Q, flags = jump(model)
+    assert plausibility(model, Q, Q, flags)["ok"]
+    # a 12 mm root step and a 25 mrad hinge step between two stance samples (the audit's window-boundary defect)
+    S = Q.copy()
+    S[100:, 0] += 0.012
+    S[100:, 11] += 0.025
+    p = plausibility(model, S, Q, flags)
+    assert not p["ok"] and not p["checks"]["com_force"]["ok"] and not p["checks"]["dof_accel"]["ok"]
+    assert p["checks"]["com_force"]["at"] in (99, 100) and p["reasons"]
+    # a support that pulls: the root sinks faster than free fall over a few stance samples
+    D = Q.copy()
+    t = np.arange(10) / 600.0
+    D[60:70, 2] -= 0.5 * 30.0 * t ** 2              # 30 m/s^2 downward over ten stance samples
+    D[70:, 2] = D[69, 2]
+    p = plausibility(model, D, Q, flags)
+    assert not p["checks"]["stance_fz"]["ok"]
+    bad = Q.copy()
+    bad[5, 3] = np.nan
+    assert not plausibility(model, bad, Q, flags)["ok"]
+    assert not plausibility(model, Q[:-1], Q, flags)["ok"]
