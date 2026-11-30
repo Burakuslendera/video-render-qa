@@ -3,211 +3,25 @@
 //! physanim, and strict-input tests. Each test names the guard it protects; the mutation record of the D4
 //! report shows that removing the guard turns a test red.
 
+mod check_common;
+
 use std::collections::BTreeMap;
 
+use check_common::*;
 use mjbx_core::clipdata::{FlagMatrix, ModelDigest};
 use mjbx_core::quat::Quat;
+use mjbx_io::Class;
 use mjbx_io::check::digest::Digest3;
 use mjbx_io::check::kink::{self, KinkStatus};
 use mjbx_io::check::mjcf::Model;
 use mjbx_io::check::scene::Scene;
 use mjbx_io::check::{CheckInput, NamedBytes, check};
-use mjbx_io::clipfile::{ClipFile, write_clip};
+use mjbx_io::clipfile::write_clip;
 use mjbx_io::gate::{GateDoc, Status};
 use mjbx_io::limits::Limits;
 use mjbx_io::npy::{NpyArray, write_npy};
 use mjbx_io::npz::sha256_hex;
-use mjbx_io::synth::synthetic_clip;
-use mjbx_io::{Class, IoError};
 use serde_json::{Value, json};
-
-const GOLDEN: &str = include_str!("golden/check_golden.json");
-const KINKS_GOLDEN: &str = include_str!("../../../../physanim/tests/golden/kinks_golden.json");
-const N: usize = 31;
-const ROWS: usize = (N - 1) * 20 + 1;
-const SOURCE: &[u8] = b"a source record, any bytes";
-
-fn golden() -> Value {
-    serde_json::from_str(GOLDEN).unwrap()
-}
-
-/// Every input of one consistent check, as owned data a test can edit before it is encoded.
-struct Fx {
-    cf: ClipFile,
-    model: String,
-    digest: Value,
-    scene: Value,
-    com: Vec<[f64; 3]>,
-    source: Vec<u8>,
-    bin_name: String,
-    bin: Vec<u8>,
-    bin_json: Value,
-    axis: Value,
-    sidecar_override: Option<String>,
-    npz_override: Option<Vec<u8>>,
-    drop: Vec<&'static str>,
-    allow_synthetic: bool,
-}
-
-/// CoM track of a clean hop: stance, a ballistic flight of 220 samples, stance.
-fn clean_com() -> Vec<[f64; 3]> {
-    (0..ROWS)
-        .map(|k| {
-            let t = (k.clamp(200, 419) - 200) as f64 / 600.0;
-            [0.0, 0.0, 0.9 + 2.0 * t - 0.5 * 9.81 * t * t]
-        })
-        .collect()
-}
-
-fn hop_flags() -> FlagMatrix {
-    let data: Vec<bool> = (0..ROWS).flat_map(|k| [!(200..420).contains(&k); 2]).collect();
-    FlagMatrix { rows: ROWS, cols: 2, data }
-}
-
-impl Fx {
-    fn good() -> Fx {
-        let g = golden();
-        let model = g["fk"]["xml"].as_str().unwrap().to_string();
-        let m = Model::parse(&model).unwrap();
-        let mut cf = synthetic_clip(N, 2, false, true).unwrap();
-        cf.clip.synthetic = false;
-        cf.clip.contact_flags = Some(hop_flags());
-        cf.clip.model_digest = Some(ModelDigest {
-            format: "physanim-model-digest".into(),
-            rev: 1,
-            hash: g["digest"]["hash"].as_str().unwrap().into(),
-            json: None,
-        });
-        // site_world from the model for every frame, site_pos from the contact frame
-        let c = cf.clip.contact_frame as usize;
-        let mut sw = Vec::new();
-        for i in 0..N {
-            let q = |n: &str| cf.clip.joints.get(n).map(|v| v[i]);
-            let p = m.site_world("tip", cf.clip.root_pos[i], cf.clip.root_quat[i], &q).unwrap();
-            if i == c {
-                let (rq, rp) = (cf.clip.root_quat[i], cf.clip.root_pos[i]);
-                let d = Quat::new(0.0, p[0] - rp[0], p[1] - rp[1], p[2] - rp[2]);
-                let l = rq.conj().mul(d).mul(rq);
-                cf.clip.site_pos = Some([l.0[1], l.0[2], l.0[3]]);
-            }
-            sw.extend_from_slice(&p);
-        }
-        cf.arrays_extra.insert("site_world".into(), NpyArray::from_f64(&[N, 3], &sw).unwrap());
-        cf.meta_extra.insert(
-            "joints".into(),
-            json!({"elbow": {"qposadr": 7, "range_rad": [-1.5, 1.5]}, "hip": {"qposadr": 8, "range_rad": [-1.0, 1.0]},
-                   "knee": {"qposadr": 9, "range_rad": [-1.0, 1.0]}}),
-        );
-        cf.meta_extra.insert("scene_frame_start".into(), json!(1));
-        cf.meta_extra.insert("source_sha256".into(), json!(sha256_hex(SOURCE)));
-        let (npz, _) = write_clip(&cf).unwrap();
-        cf.meta_extra.insert("clip_npz_sha256".into(), json!(sha256_hex(&npz)));
-        let bone = |n: &str, lo: f64, hi: f64, q0: f64| {
-            json!({"name": n, "range_rad": [lo, hi], "qpos0": q0, "rotation_mode": "XYZ", "key_paths": ["rotation_euler"],
-                   "connected": false, "location_keyed": false})
-        };
-        let scene = json!({"schema": "mjbx-scene/1", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": N,
-            "frame_map_old": 1, "frame_map_new": 1,
-            "flags": {"foot_contact_left": cf.clip.foot_contact_left, "foot_contact_right": cf.clip.foot_contact_right},
-            "bones": [bone("elbow", -1.5, 1.5, 0.0), bone("hip", -1.0, 1.0, 0.0), bone("knee", -1.0, 1.0, 0.5)]});
-        let sha8 = &sha256_hex(SOURCE)[..8];
-        let bin_name = format!("scene.{sha8}.bin");
-        let bin_json = json!({"schema": "match-rec-bin", "rev": 1, "source_sha256": sha256_hex(SOURCE),
-                              "arrays": {"a": {"offset": 0, "shape": [2, 3]}}});
-        Fx {
-            cf,
-            model,
-            digest: g["digest"]["digest"].clone(),
-            scene,
-            com: clean_com(),
-            source: SOURCE.to_vec(),
-            bin_name,
-            bin: vec![0u8; 24],
-            bin_json,
-            axis: json!({"tool": "axis-test", "criterion": "marker centroid vs independent projection <= 1 px",
-                         "data": {}, "worst_px": 0.4, "result": "PASS"}),
-            sidecar_override: None,
-            npz_override: None,
-            drop: vec![],
-            allow_synthetic: false,
-        }
-    }
-
-    fn run(&self, checks: &[&str]) -> Result<GateDoc, IoError> {
-        let (npz, side) = match (&self.npz_override, &self.sidecar_override) {
-            (Some(n), Some(s)) => (n.clone(), s.clone()),
-            (n, s) => {
-                // the sidecar hash follows the npz unless a test keeps an older sidecar on purpose
-                let mut cf = self.cf.clone();
-                let (n0, _) = write_clip(&cf).unwrap();
-                cf.meta_extra.insert("clip_npz_sha256".into(), json!(sha256_hex(&n0)));
-                let (wn, ws) = write_clip(&cf).unwrap();
-                (n.clone().unwrap_or(wn), s.clone().unwrap_or(ws))
-            }
-        };
-        let com_npy = write_npy(&NpyArray::from_f64(&[self.com.len(), 3], &self.com.concat()).unwrap()).unwrap();
-        let digest = self.digest.to_string();
-        let scene = self.scene.to_string();
-        let bin_json = self.bin_json.to_string();
-        let axis = self.axis.to_string();
-        let has = |k: &str| !self.drop.contains(&k);
-        let has_bin_json = has("bin_json") && has("bin");
-        let nb =
-            |name: &'static str, bytes: &[u8]| NamedBytes { name, bytes: Box::leak(bytes.to_vec().into_boxed_slice()) };
-        let bin_name: &'static str = Box::leak(self.bin_name.clone().into_boxed_str());
-        let input = CheckInput {
-            npz: Some(nb("clip.npz", &npz)),
-            sidecar: has("sidecar").then(|| nb("clip.json", side.as_bytes())),
-            model: has("model").then(|| nb("model.xml", self.model.as_bytes())),
-            model_digest: has("digest").then(|| nb("digest.json", digest.as_bytes())),
-            model_digest_hash: None,
-            scene: has("scene").then(|| nb("scene.json", scene.as_bytes())),
-            com: has("com").then(|| nb("com.npy", &com_npy)),
-            source: has("source").then(|| nb("rec.npz", &self.source)),
-            bin: has("bin").then(|| nb(bin_name, &self.bin)),
-            bin_json: has_bin_json.then(|| nb("scene.bin.json", bin_json.as_bytes())),
-            axis_test: has("axis").then(|| nb("axis.json", axis.as_bytes())),
-            allow_synthetic: self.allow_synthetic,
-            checks: checks.iter().map(|s| (*s).to_string()).collect(),
-        };
-        check(&input, &Limits::default())
-    }
-
-    fn doc(&self) -> GateDoc {
-        self.run(&[]).expect("check runs")
-    }
-}
-
-fn gate<'a>(d: &'a GateDoc, id: &str) -> &'a mjbx_io::gate::Gate {
-    d.gates.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("no gate {id}"))
-}
-
-fn st(d: &GateDoc, id: &str) -> Status {
-    gate(d, id).status
-}
-
-fn cov(d: &GateDoc, id: &str) -> (u64, u64) {
-    let c = &gate(d, id).detail["coverage"];
-    (c["compared"].as_u64().unwrap(), c["total"].as_u64().unwrap())
-}
-
-fn only_fails(d: &GateDoc, id: &str) {
-    assert_eq!(st(d, id), Status::Fail, "{id}: {:?}", gate(d, id).detail);
-    for g in &d.gates {
-        if g.id != id {
-            assert_ne!(g.status, Status::Fail, "{} should not fail: {:?}", g.id, g.detail);
-        }
-    }
-    assert_eq!(d.exit_code(), 1);
-}
-
-fn set_bone(fx: &mut Fx, name: &str, key: &str, v: Value) {
-    for b in fx.scene["bones"].as_array_mut().unwrap() {
-        if b["name"] == name {
-            b[key] = v.clone();
-        }
-    }
-}
 
 // ------------------------------------------------------------------------------------------ positive
 
