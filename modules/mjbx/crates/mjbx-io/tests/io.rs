@@ -932,3 +932,19 @@ fn the_writer_emits_the_canonical_form_for_carried_real_numbers() {
     let text = json::dumps(&sidecar_of(&cf).unwrap());
     assert!(text.contains("\"duration_s\": 2.0"), "{text}");
 }
+
+// L08: when the only optional array is a site_world with nothing to compare it with, V06 measured
+// nothing and must say SKIP, never PASS; the array is carried (V10 WARN).
+#[test]
+fn v06_is_skip_when_every_optional_check_is_not_applicable() {
+    let mut cf = synthetic_clip(8, 1, false, true).unwrap();
+    cf.arrays_extra.remove("qpos");
+    cf.arrays_extra.remove("joint_names");
+    cf.clip.contact_frame = -1;
+    let (npz, js) = fixture_bytes(&cf).unwrap();
+    let d = run_verify_text(&npz, &js);
+    assert_eq!(d.gates[5].status, Status::Skip, "{}", d.to_text().unwrap());
+    assert_eq!(d.gates[5].detail["site_world"]["status"], json!("SKIP"));
+    assert_eq!(d.gates[9].status, Status::Warn);
+    assert!(list_has(&d, "carried_round_trip_only", "array:site_world"));
+}

@@ -180,21 +180,34 @@ fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoErro
     write_atomic_all(&[(path, bytes)], overwrite)
 }
 
-/// The absolute form of a path that may not exist yet: the file is looked up through its parent.
-fn resolved(p: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(p) {
-        return c;
-    }
-    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    match (fs::canonicalize(parent), p.file_name()) {
-        (Ok(d), Some(n)) => d.join(n),
-        _ => p.to_path_buf(),
-    }
+/// The directory part of a path, `.` for a bare file name.
+fn parent_of(p: &Path) -> &Path {
+    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+/// True when `a` and `b` are the same file. Compared by file identity (volume serial number and file index
+/// on Windows, device and inode on Unix), so every spelling of a path agrees: relative, `..`, junctions,
+/// `\\?\` and `\\?\UNC\` prefixes, an administrative share (`\\localhost\D$\...`), hard links. A path
+/// that does not exist yet cannot be an existing file; two paths that both do not exist are the same when
+/// their parent directories are the same file and the names are equal (ignoring case on Windows).
 fn same_file(a: &Path, b: &Path) -> bool {
-    let (x, y) = (resolved(a), resolved(b));
-    x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase() && cfg!(windows)
+    match (a.exists(), b.exists()) {
+        (true, true) => same_file::is_same_file(a, b).unwrap_or(true),
+        (false, false) => {
+            let names = match (a.file_name(), b.file_name()) {
+                (Some(x), Some(y)) => {
+                    if cfg!(windows) {
+                        x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+                    } else {
+                        x == y
+                    }
+                }
+                _ => false,
+            };
+            names && same_file::is_same_file(parent_of(a), parent_of(b)).unwrap_or(true)
+        }
+        _ => false,
+    }
 }
 
 /// An output may never be one of the inputs, whatever the spelling of the path.
@@ -473,6 +486,57 @@ fn main() -> ExitCode {
         Err(_) => {
             eprintln!("mjbx: internal error");
             ExitCode::from(4)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mjbx-main-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn same_file_is_decided_by_identity_not_by_spelling() {
+        let d = scratch("same");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let f = d.join("a.npz");
+        fs::write(&f, b"x").unwrap();
+        fs::write(d.join("b.npz"), b"x").unwrap();
+        assert!(same_file(&f, &f));
+        assert!(same_file(&f, &d.join("sub").join("..").join("a.npz")));
+        assert!(!same_file(&f, &d.join("b.npz")), "equal content is not the same file");
+        // paths that do not exist yet: same parent and name
+        assert!(same_file(&d.join("new.npz"), &d.join("sub").join("..").join("new.npz")));
+        assert!(!same_file(&d.join("new.npz"), &d.join("other.npz")));
+        assert!(!same_file(&d.join("new.npz"), &f), "a new output is not an existing input");
+        fs::hard_link(&f, d.join("link.npz")).unwrap();
+        assert!(same_file(&f, &d.join("link.npz")), "a hard link is the same file");
+        #[cfg(windows)]
+        {
+            assert!(
+                same_file(&f, &PathBuf::from(f.to_string_lossy().to_uppercase()))
+                    || !PathBuf::from(f.to_string_lossy().to_uppercase()).exists()
+            );
+            let s = f.to_string_lossy().into_owned();
+            let drive = s.chars().next().unwrap();
+            let rest = &s[2..];
+            for unc in [
+                format!(r"\\localhost\{drive}${rest}"),
+                format!(r"\\?\UNC\localhost\{drive}${rest}"),
+                format!(r"\\?\{s}"),
+            ] {
+                if !Path::new(&unc).exists() {
+                    eprintln!("skipped {unc}: not reachable on this machine");
+                    continue;
+                }
+                assert!(same_file(&f, Path::new(&unc)), "{unc}");
+            }
         }
     }
 }

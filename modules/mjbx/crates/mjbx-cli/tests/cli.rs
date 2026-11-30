@@ -323,3 +323,57 @@ fn bytes_after_the_end_record_exit_1() {
     assert_eq!(code(&o), 1);
     assert!(String::from_utf8_lossy(&o.stdout).contains("bytes follow"));
 }
+
+#[cfg(windows)]
+#[test]
+fn an_output_spelled_through_the_admin_share_never_replaces_an_input() {
+    let d = tmp("unc");
+    let n = 20usize;
+    let q: Vec<f64> = (0..n).flat_map(|i| [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.01 * i as f64]).collect();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 8], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    let rec = write_npz(&m).unwrap();
+    fs::write(d.join("rec.npz"), &rec).unwrap();
+    fs::write(
+        d.join("model.xml"),
+        "<mujoco><worldbody><body><freejoint/><body><joint name='knee'/></body></body></worldbody></mujoco>",
+    )
+    .unwrap();
+    let s = d.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let drive = s.chars().next().unwrap();
+    let rest = &s[2..];
+    let spellings = [
+        format!(r"\\localhost\{drive}${rest}\rec.npz"),
+        format!(r"\\?\UNC\localhost\{drive}${rest}\rec.npz"),
+        format!(r"\\?\{s}\rec.npz"),
+    ];
+    let mut tried = 0;
+    for out in &spellings {
+        if !Path::new(out).exists() {
+            eprintln!("skipped {out}: the share is not reachable on this machine");
+            continue;
+        }
+        tried += 1;
+        let o = run(
+            &[
+                "import-rec",
+                "--rec",
+                "rec.npz",
+                "--label",
+                "A",
+                "--model",
+                "model.xml",
+                "--foot-flags",
+                "none",
+                "--out",
+                out,
+                "--overwrite",
+            ],
+            &d,
+        );
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("rec.npz")).unwrap(), rec, "{out}");
+    }
+    eprintln!("{tried} of {} spellings were reachable", spellings.len());
+}
