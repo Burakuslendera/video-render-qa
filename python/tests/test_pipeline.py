@@ -34,7 +34,7 @@ def test_second_run_is_all_cache_and_runs_nothing(proj, capsys):
     assert proj.statuses() == {"s1": "CACHE", "s2": "CACHE", "s3": "CACHE"}
     assert [proj.runs(s) for s in ("s1", "s2", "s3")] == [1, 1, 1]      # nothing ran again
     assert proj.out("s3.txt").read_text() == first
-    assert proj.table()["label"] == "final"
+    assert proj.table()["label"] == "preliminary"                    # a cache hit is never final
 
 
 def test_changed_input_reruns_the_stage_and_everything_after_it(proj, capsys):

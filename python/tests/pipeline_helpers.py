@@ -18,7 +18,18 @@ PY = sys.executable
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
 
+def with_cache(args) -> tuple[str, ...]:
+    """Most tests are about the cache, which is opt-in now: add ``--cache`` unless the test chose a mode itself.
+    ``run_plain`` / ``start_plain`` pass the arguments untouched."""
+    a = tuple(args)
+    return a if {"--cache", "--no-cache", "--resume"} & set(a) else ("--cache", *a)
+
+
 def start(proj, *args, env=None):
+    return start_plain(proj, *with_cache(args), env=env)
+
+
+def start_plain(proj, *args, env=None):
     """pipeline-run in a child process (so a test can kill it); the sources are put on sys.path inside the child,
     and PYTHONPATH is NOT set (it would be part of every stage's key and, outside the repository, uncacheable)."""
     e = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
@@ -159,6 +170,9 @@ class Proj:
 
     # -- running
     def run(self, capsys, *args: str) -> tuple[int, str, str]:
+        return self.run_plain(capsys, *with_cache(args))
+
+    def run_plain(self, capsys, *args: str) -> tuple[int, str, str]:
         capsys.readouterr()
         code = cli.main([str(self.manifest_path), *args])
         cap = capsys.readouterr()

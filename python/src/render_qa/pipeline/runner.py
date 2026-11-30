@@ -58,6 +58,7 @@ class Options:
     from_stage: str | None = None
     only: str | None = None
     no_cache: bool = False
+    cache: bool = False                 # opt in to reusing results: best-effort, never final
     strict_cache: bool = False          # a cache hit whose observed (not keyed) inputs drifted runs again
     dry_run: bool = False
     lock_wait_s: float = 30.0           # seconds between attempts while the GPU lock is busy
@@ -79,6 +80,7 @@ class StageResult:
     cacheable: bool = True
     preliminary: bool = False
     exit_code: int | None = None
+    dirty: bool = False                 # uncommitted changes in a repository at the time
     drift: list[str] = field(default_factory=list)   # observed inputs that changed since the cached run (names only)
 
     @property
@@ -103,9 +105,17 @@ class RunResult:
         rows = []
         for i, r in enumerate(self.stages, 1):
             st = r.effective if r.effective in gates.STATUSES else gates.NOTM
-            rows.append(gates.make_gate(f"PL{i:02d}", r.name, st, round(r.duration_s, 3), None,
-                                        mask((r.gates or {}).get("lessons") or "") or None,
-                                        {"status": r.status, "cached": r.status == "CACHE", "detail": mask(r.detail)}))
+            detail = r.detail
+            lessons = mask((r.gates or {}).get("lessons") or "") or None
+            if r.status in ("CACHE", "WOULD-CACHE") or r.drift:
+                # reused or drifted: an outside consumer must not read this as a final PASS
+                if st == gates.PASS:
+                    st = gates.WARN
+                detail = (f"preliminary: cache hit {r.name}" if r.status in ("CACHE", "WOULD-CACHE") else
+                          f"preliminary: stage {r.name}") + (f"; drift {', '.join(r.drift)}" if r.drift else "")
+                lessons = lessons or mask(detail)
+            rows.append(gates.make_gate(f"PL{i:02d}", r.name, st, round(r.duration_s, 3), None, lessons,
+                                        {"status": r.status, "cached": r.status == "CACHE", "detail": mask(detail)}))
         inputs = {"manifest": self.manifest.sha256} if self.manifest.sha256 else {}
         return gates.make_result("pipeline-run", __version__, rows, inputs)
 
@@ -130,7 +140,10 @@ class RunResult:
         if any(r.drift for r in self.stages):
             why.append("inputs outside the key changed since a cached result (drift: "
                        + ", ".join(sorted({n for r in self.stages for n in r.drift})[:12]) + ")")
-        if any(r.preliminary and not r.drift for r in self.stages):
+        hits = [r.name for r in self.stages if r.status in ("CACHE", "WOULD-CACHE")]
+        if hits:
+            why.append("cache hit (best-effort reuse, not proof): " + ", ".join(hits))
+        if any(r.dirty for r in self.stages):
             why.append("uncommitted changes in a repository (dirty tree)")
         if why:
             return ("partial" if any(r.status == "SKIP" for r in self.stages) else "preliminary"), why
@@ -249,6 +262,10 @@ class Runner:
         self._dists: dict[str, str] = {}
         self._exe: dict[str, str | None] = {}
         self._obs: dict[str, dict[str, str]] = {}
+        self._versions: dict[str, str] | None = None
+        self._versions_dirty = False
+        self._salt_v: str | None = None
+        self._up_drift: dict[str, list[str]] = {}
         self._cov: dict[str, dict[str, str]] = {}
         self.roots = [r for r in (provenance.git_root(manifest.repo),
                                   provenance.git_root(manifest.studio_repo) if manifest.studio_repo else None) if r]
@@ -324,6 +341,40 @@ class Runner:
     def _file_names(self, kind: str, files: Mapping[str, Path]) -> dict[str, Path]:
         return {f"{kind}.{k}": v for k, v in files.items()}
 
+    def _tool_versions(self) -> dict[str, str]:
+        """``--version`` hashes by file sha256 (a tool is asked once per content), kept in the work directory."""
+        if self._versions is None:
+            try:
+                self._versions = json.loads((self.sdir / "tool_versions.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._versions = {}
+            self._versions_dirty = False
+        return self._versions
+
+    def _save_versions(self, before: int) -> None:
+        if self._versions is not None and len(self._versions) != before and not self.o.dry_run:
+            try:
+                atomic.write_atomic(self.sdir / "tool_versions.json", lambda f: f.write(
+                    json.dumps(self._versions, indent=1, sort_keys=True)), binary=False)
+            except OSError:
+                pass
+
+    def _salt(self) -> str:
+        """Per work directory random salt for the observed hashes (so a low-entropy value cannot be looked up)."""
+        if self._salt_v is None:
+            f = self.sdir / "observed.salt"
+            try:
+                self._salt_v = f.read_text(encoding="utf-8").strip()
+            except OSError:
+                self._salt_v = ""
+            if not self._salt_v and not self.o.dry_run:
+                self._salt_v = secrets.token_hex(16)
+                try:
+                    atomic.write_atomic(f, lambda fh: fh.write(self._salt_v), binary=False)
+                except OSError:
+                    pass
+        return self._salt_v or ""
+
     def evaluate(self, stage: Stage) -> tuple[dict, list[str]]:
         """Provenance record (key) of the stage now, and the reasons it is not cacheable."""
         missing = [nm for nm, p in stage.inputs.items() if not p.is_file()]
@@ -336,12 +387,18 @@ class Runner:
             self._exe[stage.name] = exe
             argv = keying.expand(stage, outputs=stage.outputs)
             declared = {norm_path(p) for p in (*stage.inputs.values(), *stage.outputs.values())}
+            versions = self._tool_versions()
+            nver = len(versions)
             implicit, reasons, cov = keying.analyze(stage, argv, exe=exe, env=env, base=self.m.base, declared=declared,
                                                     roots=self.roots, hash_undeclared=stage.hash_undeclared,
-                                                    dist_cache=self._dists, tools=keying.merged(self.m.tools, stage.tools))
-            slice_ = keying.env_slice(env, keying.merged(self.m.env_allow, stage.env_allow),
-                                      keying.merged(self.m.env_ignore, stage.env_ignore), tuple(stage.env))
-            self._obs[stage.name] = keying.observed_env(env, list(slice_))
+                                                    dist_cache=self._dists, tools=keying.merged(self.m.tools, stage.tools),
+                                                    versions=versions, allow_run=not self.o.dry_run)
+            self._save_versions(nver)
+            ignore = keying.merged(self.m.env_ignore, stage.env_ignore)
+            slice_ = keying.env_slice(env, keying.merged(self.m.env_allow, stage.env_allow), ignore, tuple(stage.env))
+            cov["env_declared"] = "keyed"
+            self._obs[stage.name] = keying.observed_env(env, list(slice_), ignore, self._salt())
+            cov["env_other"] = "observed"
             self._cov[stage.name] = cov
             repos = {"engine": provenance.git_state(self.m.repo, self.exclude)}
             if self.m.studio_repo:
@@ -351,8 +408,11 @@ class Runner:
             rec = provenance.collect(self._file_names("in", stage.inputs), command=argv, repo=self.m.repo,
                                      studio_repo=self.m.studio_repo, exclude=self.exclude, verbatim_command=True,
                                      env=slice_, implicit=implicit, running=running)
+        cov.update(command="keyed", inputs="keyed", tool_versions="keyed",
+                   source_tree="keyed" if rec["cacheable"] else "uncacheable")
         if not rec["cacheable"]:
             reasons = [*reasons, "not inside a git repository with a readable source tree: results are never cached"]
+        keying.assert_coverage(cov, reasons)      # every input is keyed, observed, absent or named: on every path
         return rec, reasons
 
     def _run_json(self, stage: Stage) -> Path:
@@ -632,6 +692,7 @@ class Runner:
                 raise UsageProblem(f"stale upstream: stage {s.name!r}: {why}; run it first "
                                    f"(or run without --from/--only)")
             prelim[s.name] = any(r.get("dirty") is not False for r in rec["repos"].values())
+            self._up_drift[s.name] = self._drift(s)
         return prelim
 
     def _loop(self, selected: set[str], results: list[StageResult]) -> None:
@@ -642,7 +703,9 @@ class Runner:
         for stage in stages:
             if stage.name not in selected:
                 r = StageResult(stage.name, "SKIP", detail="not selected")
-                r.preliminary = prelim.get(stage.name, False)
+                r.dirty = prelim.get(stage.name, False)
+                r.drift = self._up_drift.get(stage.name, [])
+                r.preliminary = r.dirty or bool(r.drift) or stage.name in prelim   # reused, not run in this run
                 results.append(r)
                 continue
             if blocked_by:
@@ -679,9 +742,13 @@ class Runner:
         if preliminary:
             notes.append("preliminary: uncommitted changes in a repository")
         cacheable = rec["cacheable"] and not reasons
-        keying.assert_coverage(self._cov.get(stage.name, {}), reasons)   # keyed, observed or uncacheable: nothing silent
         upstream_runs = any(d in would_run for d in stage.deps)
-        hit, why = (False, "no-cache requested") if self.o.no_cache else self.is_cached(stage, rec)
+        if self.o.no_cache:
+            hit, why = False, "no-cache requested"
+        elif not (self.o.cache or self.o.resume):
+            hit, why = False, "cache is off (default); --cache or --resume reuses results"
+        else:
+            hit, why = self.is_cached(stage, rec)
         drifted: list[str] = []
         if hit and cacheable and not upstream_runs:
             drifted = self._drift(stage)
@@ -691,9 +758,10 @@ class Runner:
             e, _ = self._good_entry(stage)
             r = StageResult(stage.name, "WOULD-CACHE" if self.o.dry_run else "CACHE",
                             underlying=(e or {}).get("status", "PASS"), notes=notes, digest=rec["digest"],
-                            cacheable=cacheable, preliminary=preliminary or bool(drifted), drift=drifted)
+                            cacheable=cacheable, preliminary=True, dirty=preliminary, drift=drifted)
+            r.notes.append("cache hit: reused result, best-effort and not proof; the run cannot be final")
             if drifted:
-                r.notes.append("drift: " + ", ".join(drifted[:12]) + " changed outside the key; result is preliminary")
+                r.notes.append("drift: " + ", ".join(drifted[:12]) + " changed outside the key")
             r.gates = self._gate_summary(stage)
             return r
         if reasons:
@@ -702,12 +770,13 @@ class Runner:
             would_run.add(stage.name)
             if self._exe.get(stage.name) is None:
                 return StageResult(stage.name, "WOULD-NOTM", detail=f"program {stage.command[0]!r} not found",
-                                   notes=notes, digest=rec["digest"], cacheable=cacheable, preliminary=preliminary)
+                                   notes=notes, digest=rec["digest"], cacheable=cacheable, preliminary=preliminary,
+                                   dirty=preliminary)
             return StageResult(stage.name, "WOULD-RUN", detail=why, notes=notes, digest=rec["digest"],
-                               cacheable=cacheable, preliminary=preliminary)
+                               cacheable=cacheable, preliminary=preliminary, dirty=preliminary)
         self.say(f"[pipeline] {stage.name}: run ({why})")
         r = self._execute(stage, rec, self.sdir / "logs" / f"{stage.name}.log")
         r.notes = [*notes, *r.notes]
-        r.cacheable, r.preliminary = cacheable, preliminary
+        r.cacheable, r.preliminary, r.dirty = cacheable, preliminary, preliminary
         self.say(f"[pipeline] {stage.name}: {r.status} in {r.duration_s:.2f} s" + (f" ({r.detail})" if r.detail else ""))
         return r

@@ -1,9 +1,9 @@
 """pipeline-run: run the stages of a manifest with a provenance cache, the GPU lock and atomic outputs.
 
-Usage: pipeline-run MANIFEST.toml [--work DIR] [--resume | --no-cache] [--from STAGE | --only STAGE]
+Usage: pipeline-run MANIFEST.toml [--work DIR] [--cache | --resume | --no-cache] [--from STAGE | --only STAGE]
                     [--dry-run] [--format md|json] [--lock-wait S] [--lock-max-wait S] [--gpu-lock DIR]
 
-Exit codes (same as every render_qa tool): 0 every stage PASS, WARN or CACHE; 1 a stage FAIL or NOTM (or nothing
+Exit codes (same as every render_qa tool): 0 every stage PASS, WARN or CACHE (a cache hit is reported as WARN, never PASS); 1 a stage FAIL or NOTM (or nothing
 measured); 2 bad command line or manifest; 3 unreadable or missing file, tool or input; 4 internal error;
 130 interrupted by Ctrl+C. A stage that was not measured never counts as a pass.
 """
@@ -33,7 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--resume", action="store_true",
                     help="continue after the last good stage: earlier stages are trusted if their recorded inputs "
                          "and outputs still hash equal (keys are not recomputed)")
-    ap.add_argument("--no-cache", action="store_true", help="run every stage even if its key is cached")
+    ap.add_argument("--cache", action="store_true",
+                    help="opt in: reuse a stage whose key matches a recorded PASS (best-effort, not proof; a run with a "
+                         "cache hit is never final). Default: every stage runs")
+    ap.add_argument("--no-cache", action="store_true", help="run every stage (this is the default; with --resume it overrides)")
     ap.add_argument("--strict-cache", action="store_true",
                     help="a cached stage whose observed (not keyed) inputs changed runs again instead of being "
                          "reported as CACHE (drift: ...)")
@@ -63,13 +66,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         x = build_parser().parse_args(args)
     except SystemExit as e:
         return gates.EXIT_USAGE if e.code not in (0, None) else gates.EXIT_OK
+    if x.cache and x.no_cache:
+        print("pipeline-run: --cache and --no-cache exclude each other", file=sys.stderr)
+        return gates.EXIT_USAGE
     if x.lock_wait < 0 or x.lock_max_wait < 0:
         print("pipeline-run: --lock-wait and --lock-max-wait must not be negative", file=sys.stderr)
         return gates.EXIT_USAGE
     try:
         m = mf.load(x.manifest)
         opts = Options(work=Path(x.work) if x.work else None, resume=x.resume, from_stage=x.from_stage, only=x.only,
-                       no_cache=x.no_cache, strict_cache=x.strict_cache, dry_run=x.dry_run, lock_wait_s=x.lock_wait, lock_max_wait_s=x.lock_max_wait,
+                       no_cache=x.no_cache, cache=x.cache, strict_cache=x.strict_cache, dry_run=x.dry_run, lock_wait_s=x.lock_wait, lock_max_wait_s=x.lock_max_wait,
                        gpu_lock_path=Path(x.gpu_lock) if x.gpu_lock else None)
         res = Runner(m, opts).run()
         if x.dry_run:

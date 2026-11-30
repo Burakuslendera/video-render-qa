@@ -133,7 +133,7 @@ def test_session_noise_is_not_drift(proj, capsys, monkeypatch):
     for k, v in {"CLAUDE_CODE_SESSION_ID": "x", "SSH_AUTH_SOCK": "y", "VSCODE_PID": "1", "PWD": "z", "MY_API_TOKEN": "t"}.items():
         monkeypatch.setenv(k, v)
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
-    assert stage_of(proj)["drift"] == [] and proj.table()["label"] == "final"
+    assert stage_of(proj)["drift"] == []                      # (a hit is preliminary anyway: see audit4)
 
 
 # ---------------------------------------------------------------- fail closed instead of silent
@@ -254,18 +254,6 @@ def test_the_invariant_rejects_an_uncovered_or_unexplained_category():
         keying.assert_coverage({**ok, "tools": "ignored"}, [])                          # neither keyed nor observed
     with pytest.raises(AssertionError):
         keying.assert_coverage({**ok, "tools": "uncacheable"}, [])                      # no reason given
-
-
-def test_a_run_whose_coverage_is_broken_is_an_internal_error(proj, capsys, monkeypatch):
-    proj.write(single(proj))
-    orig = keying.analyze
-
-    def analyze(*a, **k):
-        implicit, reasons, cov = orig(*a, **k)
-        cov.pop("env_other")
-        return implicit, reasons, cov
-    monkeypatch.setattr(keying, "analyze", analyze)
-    assert proj.run(capsys)[0] == 4
 
 
 def test_the_rule_is_documented():

@@ -1,7 +1,7 @@
 # pipeline-run
 
 ```sh
-pipeline-run pipeline.toml [--work DIR] [--resume | --no-cache] [--from STAGE | --only STAGE] [--dry-run]
+pipeline-run pipeline.toml [--work DIR] [--cache | --resume | --no-cache] [--from STAGE | --only STAGE] [--dry-run]
                            [--format md|json] [--lock-wait S] [--lock-max-wait S] [--gpu-lock DIR]
 ```
 
@@ -88,19 +88,43 @@ FAIL: a crash is not a measurement. A plain `exit 1` stays FAIL.
 
 ## Cache
 
+**The contract (round 4): the cache is opt-in, best-effort, not proof, and a cache hit is never final.** Which
+files a command really reads cannot be proven complete without access tracing or a sandbox (Mokhov et al., *Build
+Systems a la Carte*, ICFP 2018; Bazel's hermeticity rules say the same), and every audit round found one more
+implicit input. So the key is a best effort, and the design makes an incomplete key unable to produce a wrong
+FINAL result:
+
+1. By default **every stage runs**. Reuse is requested with `--cache` (or `--resume`, which continues a run in the
+   same work directory). The label `final` is possible only when every stage ran in this run.
+2. Any reused stage is `CACHE`, marks the stage and the whole run `preliminary` with the reason
+   `cache hit (best-effort reuse, not proof): STAGES`, whatever the drift; `--strict-cache` makes a drifted hit a
+   RUN but a plain hit still cannot be final.
+3. The `gate-result/1` document says the same: a reused or drifted stage is a `WARN` row (never `PASS`), detail
+   `preliminary: cache hit s1; drift NAMES`, so the overall status an outside consumer reads is `WARN` (exit code
+   0, like any WARN). `--from` / `--only` rows of reused upstream stages carry their drift too.
+4. Known gap: a *bare module* (a `.py` file or package dropped into site-packages or the user site without a
+   `dist-info`) is not in the packages key. Rule 1 and 2 cover it: it can only matter on an opt-in, non-final hit.
+
 **The rule: every input either is in the key, or is observed and surfaced; nothing is silently ignored.**
 Each stage evaluation classifies the input categories (command, declared inputs, source tree, tool versions,
-declared environment, other environment, program, declared `tools`, interpreter, packages, code paths, path-like
-tokens) as `keyed`, `observed` or `uncacheable` (with a named reason), and `keying.assert_coverage` checks that
-right before the verdict (an uncovered or unnamed category is an internal error, exit 4). Keyed inputs decide
+declared environment, other environment, program, declared `tools`, interpreter, packages, code paths, node
+dependencies, path-like tokens). The probe that looks at a category sets it (`keyed`, `observed`, `absent` = probed
+and not present for this stage, or `uncacheable` with a named reason); nothing is pre-filled. `keying.assert_coverage`
+checks that at the end of every key evaluation, including the upstream check of `--from` / `--only` and dry runs (a
+category no probe set, or one without a reason, is an internal error, exit 4; the tests remove each probe in turn
+and expect it). Keyed inputs decide
 CACHE or RUN. Observed inputs are stored next to `run.json` (`observed.json`, per-name hashes, no values) and
 compared on a cache hit: any difference makes the stage `CACHE (drift: NAMES)` and the whole run `preliminary`
 (never a final PASS); `--strict-cache` turns the drift into a RUN. An observation record that is missing counts as
 drift. Observed: every environment variable that is not keyed, except this minimal documented volatile set
 (`keying.OBSERVE_SKIP`): ids of sessions (`CLAUDE*`, `*SESSION*`), pids, working-directory and prompt/terminal
 details (`PWD`, `OLDPWD`, `SHLVL`, `_`, `PROMPT`, `PS1`, `PS2`, `LINES`, `COLUMNS`, `TERM*`, `WT_*`, `VSCODE_*`, `SSH_*`),
-shell identity (`MSYSTEM`, `SHELL`, `EXEPATH`, `PSMODULEPATH`, `ORIGINAL_PATH`, `COMP_WORDBREAKS`), temp locations,
-the lock handoff variables and secrets. `PATH` and `HOME` are observed, so a switch between two shells shows up as
+shell identity (`MSYSTEM`, `SHELL`, `EXEPATH`, `PSMODULEPATH`, `ORIGINAL_PATH`, `COMP_WORDBREAKS`, and the measured
+Git Bash / PowerShell noise `GCM_INTERACTIVE`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, `NO_COLOR`, `PATHEXT`,
+`PLINK_PROTOCOL`, `PSEXECUTIONPOLICYPREFERENCE`), temp locations, the lock handoff variables and secrets.
+**`env_ignore` silences the observation as well as the key** (an explicit, documented choice). Observed hashes are
+salted with a random per-work-directory salt (`.pipeline/observed.salt`). A clean RUN re-records the observation, so
+drift is not sticky. `PATH` and `HOME` are observed, so a switch between two shells shows up as
 drift; the table names the variables, never the values.
 
 The key of a stage is the `digest` of its provenance record (`collect`): sha256 of the declared inputs, the
@@ -156,10 +180,16 @@ Cache safety (issue #46):
 * **`PATH` and declared `tools`.** `PATH` is not keyed as a value. What it selects is keyed through the resolved
   program, the installed packages of an interpreter and the manifest's `tools` list (pipeline and stage level):
   each declared tool is resolved on the stage's PATH at run time and keyed by resolved path, file sha256 and the
-  hash of its `--version` output (when it answers). A tool that cannot be found or read makes the stage not
+  hash of its `--version` output (when it answers). The version is asked once per file content
+  (`.pipeline/tool_versions.json`) and never in a dry run. A tool that cannot be found or read makes the stage not
   cacheable. So `ffmpeg` 6 to 7 behind the same name is a miss for a stage that lists it, and drift otherwise.
 * **Unreadable directories.** `hash_undeclared` walks fail closed: a subdirectory that cannot be read makes the
   stage not cacheable and names it (relative to the hashed directory), instead of leaving it out of the hash.
+* **Node dependencies.** A command that runs a node program (`node`, `npx`, `npm`, `bun`, ...) or has a script
+  argument (`.mjs`, `.cjs`, `.js`, `.ts`, ...) is probed for `node_modules` directories upwards from the stage
+  directory and from each script's directory. Their content is keyed by relative name, size and mtime of every file
+  (a git-ignored dependency counts; measured on a studio tree of 18k files: 0.3 s warm, about 3 s with a cold disk cache). A tree that cannot be
+  read or has more than 400,000 files makes the stage not cacheable and says so.
 * **A3 verbatim command.** `-o` / `--out` values are part of a stage command's key. The dropping of the run.json
   path applies only to provenance's own argv (`provenance record -o run.json`).
 * **A4 dirty tree.** Uncommitted changes are inside the key, so a dirty run is cacheable, but its result is labelled
@@ -167,17 +197,19 @@ Cache safety (issue #46):
   Files that a stage writes into the repository must be declared outputs (they are excluded from the tree hash;
   undeclared ones make the tree dirty and change the next key). Outside a git repository nothing is cached.
 
-## `--resume`, `--from`, `--only`, `--no-cache`, `--dry-run`
+## `--cache`, `--resume`, `--from`, `--only`, `--no-cache`, `--dry-run`
 
-* Plain run: every stage is evaluated by key, so a changed keyed environment, tool or source re-runs it. `--strict-cache`: a hit with drift runs the stage too.
-* `--resume`: continue after the last good stage. It is a plain run: **every stage's key is recomputed**, so a
+* Plain run: every stage runs. `--cache`: a stage whose key matches a recorded PASS is reused (best-effort; the run
+  is then `preliminary`). `--strict-cache`: a hit with drift runs the stage too.
+* `--resume`: continue after the last good stage with the same reuse as `--cache`: **every stage's key is recomputed**, so a
   stage whose source, environment, tools or inputs changed since the interrupted run re-runs. It is never weaker
   than a plain run (a stage that was killed is `RUNNING` in `state.json` and never trusted).
 * `--from S` / `--only S`: other stages are SKIP. The stages a selected stage depends on are verified by
   **recomputing their keys now**: each must still be a cache hit (same key, same outputs on disk). A stale one
   is exit 2 (`stale upstream: stage 'x': ...`) and nothing runs: run it first or run without `--from` / `--only`.
   The label is `partial`.
-* `--no-cache` runs everything. `--dry-run` prints CACHE/RUN per stage and changes nothing.
+* `--no-cache` runs everything (the default; it excludes `--cache`). `--dry-run` prints CACHE/RUN per stage and changes
+  nothing.
 
 ## Atomic outputs
 
