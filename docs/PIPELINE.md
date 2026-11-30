@@ -256,7 +256,11 @@ pid alone is not proof), so a nonce copied out of the world-readable
 `owner.json` by an unrelated process does not bypass the lock. `gpu-run` follows the same contract in both
 directions: it puts `[nonce]` in its owner text and `STUDIO_GPU_LOCK_HELD` in its children's environment, and it
 does not take a lock that an ancestor holds (it then says so instead of "lock released"); `pipeline-run` does the
-same for a GPU stage. The studio wrapper's own check is separate (see the follow-up issue).
+same for a GPU stage. `blender-run --gpu-lock` honours it too: under a lock held by an ancestor it takes nothing and runs Blender with no lock
+record (the ancestor records the process tree). `held_by_ancestor(require_ancestor=False)` skips the descent check and is
+for compatibility and tests only; if the ancestor chain cannot be read (access denied, process gone, no start time
+recorded) the lock counts as not inherited and the process waits normally. The studio wrapper's own check is separate
+(see the follow-up issue).
 
 ## Files
 
