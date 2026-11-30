@@ -1,0 +1,19 @@
+[package]
+name = "mjbx-sample"
+description = "R8/R9 reference sampler of mjbx: local C1 Hermite (PCHIP / Akima / qvel tangents), KKS orientation, phase knots, strict spans, Reference600 output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mjbx-core = { path = "../mjbx-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
