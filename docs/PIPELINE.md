@@ -17,7 +17,8 @@ outputs atomically and prints one table.
 name = "clip"
 repo = "."                  # a directory inside the git repository whose source tree is part of every key
 studio_repo = "../engine"   # optional second repository
-env_ignore = ["MY_SESSION_*"]  # variables left OUT of every key (NAME or PREFIX*); the rest of the environment is in
+env_allow = ["MY_BACKEND_*"]    # extra variables hashed into every key (NAME or PREFIX*)
+env_ignore = ["OMP_*"]          # built-in keyed variables to leave out
 hash_undeclared = false     # default for the stages: hash undeclared files and whole directories instead of giving up caching
 # python / blender / ffmpeg = "PATH": interpreters and tools whose versions are part of every key
 
@@ -45,7 +46,7 @@ env = { STUDIO_PROFILE = "final" }
 ```
 
 Stage keys: `name`, `command`, `inputs`, `outputs`, `gate`, `lock` (`none` | `gpu`), `timeout_s`, `env`,
-`env_ignore`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
+`env_allow`, `env_ignore`, `hash_undeclared`, `atomic` (default true), `after` (explicit order). Unknown keys are an error.
 A stage name must be a plain word (letters, digits, `_`, `-`), may not end in a dot or a space and may not be a
 Windows device name (`CON`, `NUL`, `COM1`, ...). `timeout_s` must be a finite number above 0.
 
@@ -112,19 +113,26 @@ Cache safety (issue #46):
   from the stage's working directory, and the pipeline starts exactly that file (a bare `python` is not
   resolved by Windows from the parent's own directory first). A program outside the repository is fingerprinted
   (sha256, or size and mtime above 64 MiB). For a Python interpreter the version and every installed distribution
-  (`name==version`, asked with `python -I`) are part of the key, so `pip install -U` in the stage's venv is a miss.
-  If the query fails the stage is not cacheable.
+  (`name==version` plus the hash of its `RECORD` file, asked with `python -I`) are part of the key, so `pip install -U`
+  and a rebuild with the same version are a miss. Code reached through a `.pth` file or an editable install
+  (`direct_url.json`) outside the repositories is treated like `PYTHONPATH`: not cacheable unless `hash_undeclared`
+  hashes that tree. If the query fails the stage is not cacheable.
 * **`PYTHONPATH`.** It is part of the environment key. An entry outside the repositories makes the stage not
   cacheable (its module code is not keyed) unless `hash_undeclared = true`, which hashes the entry's tree.
-* **A2 environment.** The WHOLE environment of the command (the parent's plus the stage's `env` table) is hashed
-  with the values into `env_sha256` (unset differs from empty; only the hash is stored), minus a small deny-list of
-  variables that change on every run or session without changing what a command computes (`PWD`, `OLDPWD`,
-  `SHLVL`, `_`, `TMP`, `TEMP`, `TMPDIR`, `PROMPT`, `LINES`, `COLUMNS`, `PYTEST_CURRENT_TEST`,
-  `STUDIO_GPU_LOCK_HELD`, `WT_SESSION`, `WT_PROFILE_ID`, `TERM_SESSION_ID`, `SESSIONNAME`, `COMP_WORDBREAKS`,
-  `SSH_AUTH_SOCK`) and the pipeline's and stage's `env_ignore` patterns. **Why the whole environment**: an
-  allow-list silently hides every backend selector nobody thought of (`RENDER_BACKEND`, `MUJOCO_GL`, `CUDA_*`);
-  a spurious miss costs one re-run, a stale hit costs a wrong result. The price is a miss when an unrelated
-  variable changes: put such variables in `env_ignore`.
+* **A2 environment: an explicit allow set.** Only these variables are keyed, hashed with their values into
+  `env_sha256` (unset differs from empty; only the hash is stored): (1) every variable of the stage's own `env`
+  table; (2) the names or `PREFIX*` patterns in `env_allow` (pipeline and stage level); (3) the built-in list
+  `keying.BUILTIN_ENV`: `OMP_*`, `OPENBLAS_*`, `MKL_*`, `NUMEXPR_*`, `VECLIB_*`, `MUJOCO_*`, `PYOPENGL_*`, `CUDA_*`,
+  `CUBLAS_*`, `WARP_*`, `PYTHONHASHSEED`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONOPTIMIZE`, `PYTHONUTF8`, `AUDIT_*`,
+  `STUDIO_*`, `RENDER_*`, `SDL_VIDEODRIVER`, `LIBGL_ALWAYS_SOFTWARE`, `GALLIUM_DRIVER`, `__GL_*`, `VK_*`, `TZ`,
+  `SOURCE_DATE_EPOCH`. `env_ignore` removes names from (2) and (3). From (3), `STUDIO_GPU_LOCK_HELD`,
+  `RENDER_QA_GPU_LOCK`, `RENDER_QA_CONFIG`, `RENDER_QA_WORK_DIR` and anything with `TOKEN`, `SECRET`, `PASSWORD`,
+  `CREDENTIAL` or ending in `_API_KEY` are never keyed (name them in `env_allow` to force it).
+  **Everything else is ignored**: agent session ids, sockets, tokens, shell and terminal details differ between
+  two sessions or between Git Bash and PowerShell without changing what a command computes; keying the whole
+  environment made every GPU result miss across sessions. A stage that depends on another variable must name it
+  in `env_allow` (old manifests with `env_allow` keep working). `PATH` is not keyed as a value: what it selects is
+  keyed through the resolved program and the installed packages.
 * **A3 verbatim command.** `-o` / `--out` values are part of a stage command's key. The dropping of the run.json
   path applies only to provenance's own argv (`provenance record -o run.json`).
 * **A4 dirty tree.** Uncommitted changes are inside the key, so a dirty run is cacheable, but its result is labelled
@@ -155,8 +163,8 @@ Cache safety (issue #46):
 * `atomic = false` lets a command write the final path itself. The old file is moved to `.pipeline/stale/NAME/`
   before the run and again if the stage does not pass; the table notes it. Use it only for tools that cannot write
   elsewhere.
-* The pipeline deletes only its own `*.<12 hex>.partial.*` files (and its own `.pipeline/stale/NAME` leftovers
-  when that stage runs again).
+* The pipeline deletes only its own `*.<12 hex>.partial.*` files. Everything else is moved: stale outputs to
+  `.pipeline/stale/NAME/`, and that folder's leftovers to `.pipeline/_eski/NAME-<id>/` when the stage runs again.
 * A stage that is killed is recorded as `RUNNING` in `state.json` and is never trusted.
 
 ## GPU lock
@@ -172,14 +180,22 @@ child environment has `STUDIO_GPU_LOCK_HELD=<absolute lock dir>|NONCE` (the cont
 `gpu_lock_run.py` and `gpu_lock.mjs`). `gpu-run` (and so `gpu_lock_run.py`) inside a stage sees that the lock is
 held by its parent and does not wait for it. The variable is not part of the cache key.
 
+The child is believed only if it **descends from the lock holder**: the parent chain of the process must contain the
+owner (or a recorded tree process) with the same pid and start time, so a nonce copied out of the world-readable
+`owner.json` by an unrelated process does not bypass the lock. `gpu-run` follows the same contract in both
+directions: it puts `[nonce]` in its owner text and `STUDIO_GPU_LOCK_HELD` in its children's environment, and it
+does not take a lock that an ancestor holds (it then says so instead of "lock released"); `pipeline-run` does the
+same for a GPU stage. The studio wrapper's own check is separate (see the follow-up issue).
+
 ## Files
 
 `.pipeline/` in the work directory (default: the manifest directory; add it to `.gitignore` or leave it: it is
 excluded from the source-tree hash): `state.json`, `stages/NAME/run.json`, `stages/NAME/gate.json` (failed
 stages), `logs/NAME.log`, `table.md`, `table.json` (`pipeline-table/1`), `gate-result.json` (`gate-result/1`, ids
-`PL01...`), `pipeline.lock` (one run per work directory), `stale/NAME/` (outputs moved aside).
+`PL01...`), `pipeline.lock` (one run per work directory), `stale/NAME/` (outputs moved aside; leftovers of an earlier run are moved to `_eski/`, never deleted).
 A second OS lock on the manifest and on every output path (under the engine's state directory) refuses two runs
-with different `--work` directories on the same files (exit 3).
+with different `--work` directories on the same files (exit 3). Those lock files live in `pipeline-locks/` next to the GPU lock; ones untouched for 30 days and not held are
+moved to `pipeline-locks/_eski/`.
 
 ## Privacy of the table files
 

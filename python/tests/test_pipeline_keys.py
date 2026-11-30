@@ -62,8 +62,8 @@ def test_old_records_keep_their_digest():
 
 # ---------------------------------------------------------------- A2: environment
 
-def test_any_variable_changes_the_key_and_env_ignore_opts_out(proj, capsys, monkeypatch):
-    proj.write(proj.chain(2))
+def test_declared_variable_changes_the_key_and_env_ignore_opts_out(proj, capsys, monkeypatch):
+    proj.write(proj.chain(2, pipeline_extra='env_allow = ["VARIANT"]'))
     assert proj.run(capsys)[0] == 0
     first = proj.out("s2.txt").read_text()
     monkeypatch.setenv("VARIANT", "v2")
@@ -75,7 +75,7 @@ def test_any_variable_changes_the_key_and_env_ignore_opts_out(proj, capsys, monk
     assert proj.run(capsys)[0] == 0 and proj.statuses()["s1"] == "PASS"
     monkeypatch.delenv("VARIANT")
     assert proj.run(capsys)[0] == 0 and proj.statuses()["s1"] == "PASS"
-    proj.write(proj.chain(2, pipeline_extra='env_ignore = ["VARIANT"]'))
+    proj.write(proj.chain(2, pipeline_extra='env_allow = ["VARIANT"]\nenv_ignore = ["VARIANT"]'))
     assert proj.run(capsys)[0] == 0                                 # the manifest changed: one more run
     monkeypatch.setenv("VARIANT", "v3")
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE", "s2": "CACHE"}   # opted out
@@ -112,7 +112,7 @@ def test_two_stages_that_differ_only_in_an_env_var_have_different_digests(proj, 
     d = {r["stage"]: r["digest"] for r in proj.table()["stages"]}
     # the commands differ in their output file name too, so compare through the environment slice alone
     from render_qa.pipeline import keying
-    assert keying.env_slice({"VARIANT": "1"}, []) != keying.env_slice({"VARIANT": "2"}, [])
+    assert keying.env_slice({"VARIANT": "1"}, (), (), ("VARIANT",)) != keying.env_slice({"VARIANT": "2"}, (), (), ("VARIANT",))
     assert len(set(d.values())) == 3
 
 

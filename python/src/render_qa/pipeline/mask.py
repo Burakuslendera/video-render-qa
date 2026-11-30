@@ -33,12 +33,20 @@ def _reduce(p: str) -> str:
     return provenance._display_value(p)
 
 
+def _under_home(m: re.Match) -> str:
+    """``HOME`` alone -> ``~``; ``HOME/a/b/c.txt`` -> ``~/c.txt``."""
+    parts = [p for p in re.split(r"[\\/]", m.group("rest") or "") if p]
+    return "~/" + parts[-1] if parts else "~"
+
+
 def mask(text: object) -> str:
     s = str(text)
     home = str(Path.home())
     for form in {home, home.replace("\\", "/"), os.path.realpath(home)}:
         if form and len(form) > 3:
-            s = re.sub(re.escape(form), "~", s, flags=re.I)
+            # the whole subtree below home is hidden: only the last name is kept (session ids, project and
+            # user folder names in between do not appear in a shared file)
+            s = re.sub(re.escape(form) + r"(?P<rest>[\\/][^\s'\"<>|*?,;)]*)?", _under_home, s, flags=re.I)
     s = _QUOTED.sub(lambda m: m.group(1) + _reduce(m.group(2)) + m.group(1), s)
     s = _BARE.sub(lambda m: _reduce(m.group(1)), s)
     for n in _user_names():

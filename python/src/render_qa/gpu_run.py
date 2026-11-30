@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
+import re
+import secrets
 import sys
 import time
 
-from .gpu_lock import gpu_lock, held_by_ancestor
+from .gpu_lock import HELD_ENV, gpu_lock, held_by_ancestor
 from .proctree import run_tracked
 
 SEPARATOR = "--next--"
@@ -70,10 +73,19 @@ def main(argv=None) -> int:
         print(f"gpu-run: {e}", file=sys.stderr)
         return RC_USAGE
     rc = 0
+    taken = False
+    # Nesting contract (shared with the studio scripts and pipeline-run): the owner text carries [nonce] and the
+    # children get STUDIO_GPU_LOCK_HELD=<abs lock dir>|<nonce>, so a wrapper below this process does not wait for it.
+    m = re.search(r"\[([0-9a-f]{12})\]\s*$", a.owner)
+    nonce = m.group(1) if m else secrets.token_hex(6)
+    owner_text = a.owner if m else f"{a.owner} [{nonce}]"
+    saved = os.environ.get(HELD_ENV)
     try:
         held = held_by_ancestor()  # a parent (pipeline-run, gpu_lock_run.py) holds this very lock for us
-        with (contextlib.nullcontext(None) if held else gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait)) as lock:
+        with (contextlib.nullcontext(None) if held else gpu_lock(owner_text, wait_s=a.wait, max_s=a.max_wait)) as lock:
             if lock is not None:
+                taken = True
+                os.environ[HELD_ENV] = f"{os.path.abspath(lock.path)}|{nonce}"
                 print(f"[gpu-run] lock acquired after {lock.waited_s:.1f} s: {lock.path}", file=sys.stderr, flush=True)
             else:
                 print("[gpu-run] the lock is held by a parent process; not taking it again", file=sys.stderr, flush=True)
@@ -94,7 +106,13 @@ def main(argv=None) -> int:
             raise
         print(f"gpu-run: {e.code}", file=sys.stderr, flush=True)
         return RC_LOCK_TIMEOUT
-    print("[gpu-run] lock released", file=sys.stderr, flush=True)
+    finally:
+        if saved is None:
+            os.environ.pop(HELD_ENV, None)
+        else:
+            os.environ[HELD_ENV] = saved
+    print("[gpu-run] lock released" if taken else "[gpu-run] done (the lock stays with the parent process)",
+          file=sys.stderr, flush=True)
     return rc
 
 

@@ -92,9 +92,9 @@ def test_resume_is_never_weaker_than_a_plain_run(proj, capsys, monkeypatch):
     proj.write(proj.chain(3))
     assert proj.run(capsys)[0] == 0
     assert proj.run(capsys, "--resume")[0] == 0 and proj.statuses() == {"s1": "CACHE", "s2": "CACHE", "s3": "CACHE"}
-    monkeypatch.setenv("SOME_BACKEND", "x")
+    monkeypatch.setenv("RENDER_BACKEND", "x")
     resumed = proj.run(capsys, "--resume")[0], proj.statuses()
-    monkeypatch.setenv("SOME_BACKEND", "y")
+    monkeypatch.setenv("RENDER_BACKEND", "y")
     plain = proj.run(capsys)[0], proj.statuses()
     assert resumed == plain == (0, {"s1": "PASS", "s2": "PASS", "s3": "PASS"})
 
@@ -269,7 +269,8 @@ def test_without_the_contract_a_nested_child_would_still_wait(proj, capsys, monk
     monkeypatch.setenv("STUDIO_GPU_LOCK_HELD", f"{gl.gpu_lock_dir()}|abc")
     assert gl.held_by_ancestor() is False                              # nobody holds it
     with gl.gpu_lock("tester [abc]", wait_s=0.05):
-        assert gl.held_by_ancestor() is True
+        # the holder itself is not its own descendant; the child cases are in test_pipeline_audit2.py
+        assert gl.held_by_ancestor() is False
         monkeypatch.setenv("STUDIO_GPU_LOCK_HELD", f"{gl.gpu_lock_dir()}|zzz")
         assert gl.held_by_ancestor() is False                          # wrong nonce
 
@@ -289,7 +290,7 @@ def test_real_studio_gpu_lock_run_as_a_stage_child(proj, capsys, monkeypatch):
 
 # ---------------------------------------------------------------- major: the whole environment is keyed
 
-def test_unlisted_environment_variable_changes_the_key(proj, capsys, monkeypatch):
+def test_built_in_backend_variable_changes_the_key(proj, capsys, monkeypatch):
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     monkeypatch.setenv("RENDER_BACKEND", "cuda")
@@ -297,20 +298,22 @@ def test_unlisted_environment_variable_changes_the_key(proj, capsys, monkeypatch
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
 
 
-def test_volatile_variables_are_not_keyed_and_env_ignore_opts_out(proj, capsys, monkeypatch):
-    proj.write(single(proj, 'env_ignore = ["MY_SESSION_*"]'))
+def test_env_ignore_removes_a_built_in_variable_from_the_key(proj, capsys, monkeypatch):
+    proj.write(single(proj, 'env_ignore = ["MUJOCO_*"]'))
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
     assert proj.run(capsys)[0] == 0
-    monkeypatch.setenv("SHLVL", "9")
-    monkeypatch.setenv("MY_SESSION_ID", "abc")
+    monkeypatch.setenv("MUJOCO_GL", "egl")
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
-    monkeypatch.setenv("OTHER_SESSION_ID", "abc")
+    monkeypatch.setenv("OMP_NUM_THREADS", "9")
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "PASS"}
 
 
 def test_the_env_slice_hashes_values_and_distinguishes_unset_from_empty():
-    a = keying.env_slice({"A": "1"}, [])
-    assert a == keying.env_slice({"A": "1", "SHLVL": "3", "PWD": "x"}, [])
-    assert a != keying.env_slice({"A": "2"}, []) and a != keying.env_slice({"A": ""}, []) and a != keying.env_slice({}, [])
+    d = ("A",)
+    a = keying.env_slice({"A": "1"}, (), (), d)
+    assert a == keying.env_slice({"A": "1", "SHLVL": "3", "PWD": "x"}, (), (), d)
+    assert a != keying.env_slice({"A": "2"}, (), (), d) and a != keying.env_slice({"A": ""}, (), (), d)
+    assert a != keying.env_slice({}, (), (), d)
 
 
 # ---------------------------------------------------------------- major: the interpreter as it will actually run
@@ -342,7 +345,7 @@ def test_the_stage_runs_the_file_that_was_measured(proj, capsys):
 
 def test_package_change_in_the_stage_environment_changes_the_key(proj, capsys, monkeypatch):
     seen = {"v": "hash-1"}
-    monkeypatch.setattr(keying, "python_distributions", lambda exe: seen["v"])
+    monkeypatch.setattr(keying, "python_probe", lambda exe: (seen["v"], []))
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
@@ -357,7 +360,7 @@ def test_python_distributions_is_stable_and_a_failing_interpreter_query_is_not_c
 
     def boom(exe):
         raise OSError("cannot ask")
-    monkeypatch.setattr(keying, "python_distributions", boom)
+    monkeypatch.setattr(keying, "python_probe", boom)
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     row = proj.table()["stages"][0]
@@ -537,7 +540,8 @@ def test_a_plain_exit_1_is_still_a_fail(proj, capsys):
 
 
 def test_two_work_directories_cannot_run_the_same_manifest_at_once(proj, capsys):
-    proj.write('[pipeline]\nrepo = "."\n' + proj.stage("s1", ["--out", "{out:o}"], outputs={"o": "out/s1.txt"}, hold=True))
+    proj.write('[pipeline]\nrepo = "."\n' + proj.stage("s1", ["--out", "{out:o}"], outputs={"o": "out/s1.txt"}, hold=True,
+                                                       extra="timeout_s = 90"))
     proj.hold.write_text("x")
     p = start(proj, "--work", str(proj.side / "w1"))
     try:

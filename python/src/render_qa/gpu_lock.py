@@ -124,8 +124,35 @@ def _record_alive(rec: dict) -> bool:
         return True
 
 
+def descends_from(owner: dict) -> bool:
+    """True if this process is a descendant of the lock owner or of a process recorded in its tree: the parent
+    chain of this process contains it (same pid AND same start time, so a reused pid does not count).
+    A nonce copied out of the world-readable owner file by an unrelated process does not pass this."""
+    import psutil
+    targets = [r for r in [owner, *(owner.get("tree") or [])] if isinstance(r, dict) and "pid" in r]
+    try:
+        parents = psutil.Process().parents()
+    except psutil.Error:
+        return False
+    for par in parents:
+        for rec in targets:
+            try:
+                if int(rec["pid"]) != par.pid:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            ct = rec.get("create_time")
+            try:
+                if ct is None or abs(par.create_time() - float(ct)) <= 1.0:
+                    return True
+            except psutil.Error:
+                continue
+    return False
+
+
 def held_by_ancestor(lock: Path | None = None) -> bool:
-    """True if ``HELD_ENV`` names this lock and the lock is held right now by the process that set it.
+    """True if ``HELD_ENV`` names this lock, the lock is held right now by the process that set it, AND this
+    process descends from that holder (parent-pid walk with a start-time check).
     Contract shared with the studio scripts: the holder puts ``[nonce]`` in the owner text of the lock and
     ``<abs lock dir>|<nonce>`` in the environment of its children, so a child does not wait for its parent."""
     v = os.environ.get(HELD_ENV, "")
@@ -142,7 +169,7 @@ def held_by_ancestor(lock: Path | None = None) -> bool:
     owner = read_lock_owner(lock)
     if not isinstance(owner, dict) or f"[{nonce}]" not in str(owner.get("owner", "")):
         return False
-    return _record_alive(owner)
+    return _record_alive(owner) and descends_from(owner)
 
 
 def alive_holders(owner: dict) -> list[str]:

@@ -6,7 +6,8 @@ Example::
     [pipeline]
     name = "clip"
     repo = "."                      # directory inside the git repository whose source tree is part of every key
-    env_ignore = ["MY_SESSION_ID"]  # variables left out of every key (the rest of the environment is keyed)
+    env_allow = ["MY_BACKEND_*"]    # extra variables hashed into every key (NAME or PREFIX*); see keying.BUILTIN_ENV
+    env_ignore = ["OMP_*"]          # built-in keyed variables to leave out
 
     [[stage]]
     name = "track"
@@ -48,8 +49,9 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\*?")
 PLACEHOLDER_RE = re.compile(r"\{(in|out):([^{}]+)\}")
 
-PIPELINE_KEYS = {"name", "repo", "studio_repo", "python", "blender", "ffmpeg", "env_ignore", "hash_undeclared"}
-STAGE_KEYS = {"name", "command", "inputs", "outputs", "gate", "lock", "timeout_s", "env", "env_ignore",
+PIPELINE_KEYS = {"name", "repo", "studio_repo", "python", "blender", "ffmpeg", "env_allow", "env_ignore",
+                 "hash_undeclared"}
+STAGE_KEYS = {"name", "command", "inputs", "outputs", "gate", "lock", "timeout_s", "env", "env_allow", "env_ignore",
               "hash_undeclared", "atomic", "after"}
 LOCKS = ("none", "gpu")
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -73,6 +75,7 @@ class Stage:
     lock: str
     timeout_s: float | None
     env: Mapping[str, str]
+    env_allow: tuple[str, ...]
     env_ignore: tuple[str, ...]
     hash_undeclared: bool
     atomic: bool
@@ -90,7 +93,7 @@ class Stage:
              "inputs": {k: rel(v) for k, v in sorted(self.inputs.items())},
              "outputs": {k: rel(v) for k, v in sorted(self.outputs.items())},
              "gate": self.gate, "lock": self.lock, "timeout_s": self.timeout_s, "env": dict(sorted(self.env.items())),
-             "env_ignore": list(self.env_ignore), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic}
+             "env_allow": list(self.env_allow), "env_ignore": list(self.env_ignore), "hash_undeclared": self.hash_undeclared, "atomic": self.atomic}
         return hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -104,6 +107,7 @@ class Manifest:
     python: str | None
     blender: str | None
     ffmpeg: str | None
+    env_allow: tuple[str, ...]
     env_ignore: tuple[str, ...]
     hash_undeclared: bool
     stages: tuple[Stage, ...]           # in run order (dependencies first)
@@ -242,6 +246,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
     name = opt_str("name") or path.stem
     repo_s, studio_s = opt_str("repo"), opt_str("studio_repo")
     pl_env = _env_patterns(errors, "[pipeline].env_ignore", pl.get("env_ignore"))
+    pl_allow = _env_patterns(errors, "[pipeline].env_allow", pl.get("env_allow"))
     pl_hash = _bool(errors, "[pipeline].hash_undeclared", pl.get("hash_undeclared"), False)
 
     stages: list[Stage] = []
@@ -314,7 +319,8 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
         if n is None:
             continue
         stages.append(Stage(n, cmd, ins, outs, gate, lock, None if timeout is None else float(timeout),
-                            dict(env), _env_patterns(errors, f"{where}: env_ignore", rs.get("env_ignore")),
+                            dict(env), _env_patterns(errors, f"{where}: env_allow", rs.get("env_allow")),
+                            _env_patterns(errors, f"{where}: env_ignore", rs.get("env_ignore")),
                             _bool(errors, f"{where}: hash_undeclared", rs.get("hash_undeclared"), pl_hash),
                             atomic, tuple(after)))
 
@@ -358,7 +364,7 @@ def parse(text: str, path: Path, sha256: str = "") -> Manifest:
 
     return Manifest(path=path, base=base, name=name, repo=rel_repo(repo_s) or base, studio_repo=rel_repo(studio_s),
                     python=opt_str("python"), blender=opt_str("blender"), ffmpeg=opt_str("ffmpeg"),
-                    env_ignore=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers)
+                    env_allow=pl_allow, env_ignore=pl_env, hash_undeclared=pl_hash, stages=ordered, sha256=sha256, producers=producers)
 
 
 def _toposort(stages: list[Stage], deps: Mapping[str, list[str]]) -> list[Stage]:

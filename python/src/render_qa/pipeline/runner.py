@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .. import __version__, config, gates, provenance
-from ..gpu_lock import HELD_ENV, _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock
+from ..gpu_lock import HELD_ENV, _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock, held_by_ancestor
 from ..proctree import run_tracked
 from . import atomic, keying
 from .manifest import Manifest, Stage, norm_path
@@ -182,6 +182,35 @@ def _file_locks(paths: list[Path], what: str):
                 os.close(fd)
 
 
+LOCK_FILE_MAX_AGE_S = 30 * 86400
+
+
+def _prune_lock_files(ldir: Path) -> None:
+    """Move lock files that nobody has touched for 30 days (and that nobody holds) to ``_eski/``; nothing is
+    deleted. A lock file that is held is never touched."""
+    try:
+        files = [f for f in ldir.glob("*.lock") if time.time() - f.stat().st_mtime > LOCK_FILE_MAX_AGE_S]
+    except OSError:
+        return
+    for f in files:
+        try:
+            fd = os.open(f, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            free = _try_lock_fd(fd)
+            if free:
+                _unlock_fd(fd)
+        finally:
+            os.close(fd)                    # an open file cannot be moved on Windows
+        if free:
+            try:
+                (ldir / "_eski").mkdir(exist_ok=True)
+                shutil.move(str(f), str(ldir / "_eski" / f"{f.name}.{atomic.new_token()}"))
+            except OSError:
+                pass                        # taken by a run in the meantime: leave it
+
+
 def _now() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -303,7 +332,8 @@ class Runner:
             implicit, reasons = keying.analyze(stage, argv, exe=exe, env=env, base=self.m.base, declared=declared,
                                                roots=self.roots, hash_undeclared=stage.hash_undeclared,
                                                dist_cache=self._dists)
-            slice_ = keying.env_slice(env, keying.ignore_patterns(self.m.env_ignore, stage))
+            slice_ = keying.env_slice(env, keying.merged(self.m.env_allow, stage.env_allow),
+                                      keying.merged(self.m.env_ignore, stage.env_ignore), tuple(stage.env))
             repos = {"engine": provenance.git_state(self.m.repo, self.exclude)}
             if self.m.studio_repo:
                 repos["studio"] = provenance.git_state(self.m.studio_repo, self.exclude)
@@ -369,7 +399,11 @@ class Runner:
         finals = dict(stage.outputs)
         token = atomic.new_token()
         temps = {nm: (atomic.partial_path(p, token) if stage.atomic else p) for nm, p in finals.items()}
-        shutil.rmtree(self.sdir / "stale" / stage.name, ignore_errors=True)   # the pipeline's own leftovers
+        old = self.sdir / "stale" / stage.name           # leftovers of an earlier failed run: moved, never deleted
+        if old.exists():
+            aside = self.sdir / "_eski" / f"{stage.name}-{atomic.new_token()}"
+            aside.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(aside))
         for p in finals.values():
             p.parent.mkdir(parents=True, exist_ok=True)
             atomic.sweep_partials(p)
@@ -391,7 +425,12 @@ class Runner:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(log_path, "wb") as logf:
                 try:
-                    if stage.lock == "gpu":
+                    if stage.lock == "gpu" and held_by_ancestor(self.o.gpu_lock_path):
+                        # a wrapper above pipeline-run (studio gpu_lock_run.py, gpu-run) already holds this very
+                        # lock for us: do not wait for our own ancestor
+                        self.say(f"[pipeline] {stage.name}: the GPU lock is held by a parent process; not taking it again")
+                        rc = run_tracked(argv, cwd=str(self.m.base), stdout=logf, env=env, timeout_s=stage.timeout_s)
+                    elif stage.lock == "gpu":
                         nonce = secrets.token_hex(6)
                         with gpu_lock(f"pipeline-run:{stage.name} [{nonce}]", wait_s=self.o.lock_wait_s,
                                       max_s=self.o.lock_max_wait_s, lock=self.o.gpu_lock_path) as lk:
@@ -520,6 +559,7 @@ class Runner:
         with contextlib.ExitStack() as locks, _exit_on_termination_signals():
             if not self.o.dry_run:
                 ldir = config.gpu_lock_dir().parent / "pipeline-locks"
+                _prune_lock_files(ldir)
                 keys = {hashlib.sha256(norm_path(p).encode("utf-8", "surrogateescape")).hexdigest()[:32]
                         for p in (self.m.path, *[q for s in self.m.stages for q in s.outputs.values()])}
                 locks.enter_context(_file_locks([self.sdir / "pipeline.lock"], "work directory"))
