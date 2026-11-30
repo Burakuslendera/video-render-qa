@@ -20,12 +20,15 @@ os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (_SRC, os.environ.get("PYT
 
 
 @pytest.fixture(autouse=True)
-def isolated_config(tmp_path, monkeypatch):
+def isolated_config(tmp_path, monkeypatch, request):
     """No test reads a real config file or touches the real GPU lock."""
     from render_qa import config
     (tmp_path / ".git").mkdir()  # the upward config search stops here
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(tmp_path / "state" / "gpu.lock"))
+    if request.module.__name__.startswith("test_pipeline"):
+        # a PYTHONPATH outside the repositories makes a stage uncacheable by design (its code is not keyed)
+        monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.delenv("RENDER_QA_CONFIG", raising=False)
     monkeypatch.delenv("RENDER_QA_WORK_DIR", raising=False)
     monkeypatch.delenv("RENDER_QA_FONT_DIR", raising=False)

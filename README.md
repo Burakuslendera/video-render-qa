@@ -24,6 +24,8 @@ Available now:
   `summary`, `machine-idle`. See [python/README.md](python/README.md).
 - **GPU lock**: one GPU job at a time across agents and checkouts, with process-tree tracking; `gpu-run`
   runs any command (for example a Blender or Remotion render) while holding it.
+- **Pipeline runner**: `pipeline-run` runs a TOML list of stages with a provenance-keyed cache, `--resume`, the GPU
+  lock for GPU stages, atomic outputs and one result table. See [docs/PIPELINE.md](docs/PIPELINE.md).
 - **Physics-based animation** ([modules/physanim](modules/physanim/README.md)): a clip format for MuJoCo
   joint coordinates, Blender scripts that build a rig from a MuJoCo model and move clips in and out of
   Blender, a round-trip verifier, and feasibility metrics (torque ratio, stance force, air residuals, centre

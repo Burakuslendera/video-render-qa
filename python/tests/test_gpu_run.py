@@ -31,7 +31,7 @@ def test_runs_all_commands_under_the_lock(tmp_path):
     rc = main(["--owner", "test job", "--", *probe(out), "--next--", *probe(out)])
     assert rc == 0
     rows = [json.loads(x) for x in out.read_text().splitlines()]
-    assert len(rows) == 2 and all(r["owner"] == "test job" for r in rows)
+    assert len(rows) == 2 and all(r["owner"].startswith("test job [") for r in rows)  # the nonce of the nesting contract is appended
     assert not gl.gpu_lock_dir().exists()
 
 

@@ -1,0 +1,379 @@
+//! Process-level tests of the `mjbx` command line: exit codes, no partial output, determinism across
+//! processes, working directories and wall-clock time.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use mjbx_io::clipfile::write_clip;
+use mjbx_io::npy::NpyArray;
+use mjbx_io::npz::{sha256_hex, write_npz};
+use mjbx_io::synth::synthetic_clip;
+use serde_json::Value;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../mjbx-io/tests/fixtures");
+
+fn exe() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_mjbx"))
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("mjbx-cli-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(args: &[&str], cwd: &Path) -> Output {
+    exe().args(args).current_dir(cwd).output().unwrap()
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn json_of(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON: {e}\n{}", String::from_utf8_lossy(&o.stdout)))
+}
+
+fn fixture(name: &str) -> String {
+    format!("{FIXTURES}/{name}")
+}
+
+fn entries(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let d = tmp("usage");
+    assert_eq!(code(&run(&[], &d)), 2);
+    assert_eq!(code(&run(&["frobnicate"], &d)), 2);
+    assert_eq!(code(&run(&["verify"], &d)), 2);
+    assert_eq!(code(&run(&["verify", "a.npz", "--nope"], &d)), 2);
+    assert_eq!(code(&run(&["verify", "a.npz", "--sidecar"], &d)), 2);
+    assert_eq!(code(&run(&["selftest", "extra"], &d)), 2);
+    assert_eq!(code(&run(&["import-rec", "--rec", "x"], &d)), 2);
+    assert_eq!(code(&run(&["help"], &d)), 0);
+}
+
+#[test]
+fn missing_file_exits_3_and_malformed_exits_1() {
+    let d = tmp("missing");
+    for cmd in ["inspect", "verify"] {
+        let o = run(&[cmd, "nope.npz"], &d);
+        assert_eq!(code(&o), 3, "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.stdout.is_empty(), "{cmd} printed a result for a file it could not read");
+    }
+    fs::write(d.join("bad.npz"), b"this is not a zip file at all").unwrap();
+    let o = run(&["inspect", "bad.npz"], &d);
+    assert_eq!(code(&o), 1);
+    assert_eq!(json_of(&o)["valid"], false);
+    let o = run(&["verify", "bad.npz"], &d);
+    assert_eq!(code(&o), 1);
+    let v = json_of(&o);
+    assert_eq!(v["gates"][0]["status"], "FAIL");
+    assert!(v["gates"].as_array().unwrap().iter().skip(1).all(|g| g["status"] == "NOTM"));
+}
+
+#[test]
+fn selftest_exits_0_and_prints_a_valid_gate_result() {
+    let d = tmp("selftest");
+    let o = run(&["selftest"], &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    let v = json_of(&o);
+    assert_eq!(v["schema"], "gate-result/1");
+    assert!(v["gates"].as_array().unwrap().iter().all(|g| g["status"] == "PASS"));
+    assert_eq!(o.stdout, run(&["selftest"], &d).stdout, "self test output is deterministic");
+}
+
+#[test]
+fn verify_exit_codes_follow_the_verdict() {
+    let d = tmp("verify");
+    let npz = fixture("rev1_physanim.npz");
+    let o = run(&["verify", &npz], &d);
+    assert_eq!(code(&o), 0, "WARN (carried keys) is exit 0");
+    assert_eq!(json_of(&o)["gates"][9]["status"], "WARN");
+    let o = run(&["verify", &npz, "--no-sidecar"], &d);
+    assert_eq!(code(&o), 1, "without the sidecar parts of the file were not checked");
+    let v = json_of(&o);
+    assert_eq!(v["gates"][1]["status"], "NOTM");
+    assert_eq!(code(&run(&["verify", &npz, "--sidecar", &fixture("rev1_physanim.json"), "--no-sidecar"], &d)), 2);
+    assert_eq!(code(&run(&["verify", &fixture("object_array.npz")], &d)), 1);
+    let o = run(&["inspect", &npz], &d);
+    assert_eq!(code(&o), 0);
+    let v = json_of(&o);
+    assert_eq!((v["valid"].clone(), v["rev"].clone(), v["frames"].clone()), (true.into(), 1.into(), 12.into()));
+}
+
+#[test]
+fn upgrade_writes_rev2_refuses_overwrite_and_leaves_nothing_on_failure() {
+    let d = tmp("upgrade");
+    let inp = fixture("rev1_physanim.npz");
+    let o = run(&["upgrade", &inp, "out.npz"], &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(entries(&d), ["out.json", "out.npz"], "no temporary file is left behind");
+    let r = json_of(&o);
+    assert_eq!((r["from_rev"].clone(), r["to_rev"].clone(), r["quat_flips"].clone()), (1.into(), 2.into(), 3.into()));
+    assert_eq!(code(&run(&["verify", "out.npz"], &d)), 0);
+    // the result is a fixed point: upgrading it again gives the same bytes
+    let first = (sha256_hex(&fs::read(d.join("out.npz")).unwrap()), sha256_hex(&fs::read(d.join("out.json")).unwrap()));
+    assert_eq!(code(&run(&["upgrade", "out.npz", "again.npz"], &d)), 0);
+    assert_eq!(
+        (sha256_hex(&fs::read(d.join("again.npz")).unwrap()), sha256_hex(&fs::read(d.join("again.json")).unwrap())),
+        first
+    );
+    // overwrite protection
+    let o = run(&["upgrade", &inp, "out.npz"], &d);
+    assert_eq!(code(&o), 3);
+    assert_eq!(code(&run(&["upgrade", &inp, "out.npz", "--overwrite"], &d)), 0);
+    // input and output must differ
+    assert_eq!(code(&run(&["upgrade", "out.npz", "out.npz", "--overwrite"], &d)), 2);
+    // a bad input produces no output files
+    fs::write(d.join("bad.npz"), b"nope").unwrap();
+    let before = entries(&d);
+    let o = run(&["upgrade", "bad.npz", "bad_out.npz"], &d);
+    assert_eq!(code(&o), 1);
+    assert_eq!(entries(&d), before, "a failed upgrade must not create or change files");
+    // a broken sidecar gives no output either
+    fs::write(d.join("bad2.json"), b"{\"format\": \"physanim-clip\", \"rev\": 7, \"fps\": 30}").unwrap();
+    let o = run(&["upgrade", &inp, "bad2_out.npz", "--sidecar", "bad2.json"], &d);
+    assert_eq!(code(&o), 1);
+    assert!(!d.join("bad2_out.npz").exists() && !d.join("bad2_out.json").exists());
+}
+
+#[test]
+fn output_is_byte_identical_across_processes_directories_and_time() {
+    let (a, b) = (tmp("det_a"), tmp("det_b"));
+    let inp = fixture("rev1_physanim.npz");
+    assert_eq!(code(&run(&["upgrade", &inp, "o.npz"], &a)), 0);
+    // more than the 2 s resolution of a zip time stamp, so a clock-dependent writer would differ
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    assert_eq!(code(&run(&["upgrade", &inp, "o.npz"], &b)), 0);
+    assert_eq!(fs::read(a.join("o.npz")).unwrap(), fs::read(b.join("o.npz")).unwrap(), "npz differs between processes");
+    assert_eq!(
+        fs::read(a.join("o.json")).unwrap(),
+        fs::read(b.join("o.json")).unwrap(),
+        "sidecar differs between processes"
+    );
+    // the deflated NumPy input gives the same output bytes as the stored one
+    let c = tmp("det_c");
+    fs::copy(fixture("rev1_physanim.json"), c.join("rev1_compressed.json")).unwrap();
+    assert_eq!(code(&run(&["upgrade", &fixture("rev1_compressed.npz"), "o.npz"], &c)), 0);
+    assert_eq!(fs::read(a.join("o.npz")).unwrap(), fs::read(c.join("o.npz")).unwrap());
+    // selftest and verify output do not depend on the directory either
+    assert_eq!(run(&["selftest"], &a).stdout, run(&["selftest"], &b).stdout);
+    assert_eq!(run(&["verify", "o.npz"], &a).stdout, run(&["verify", "o.npz"], &b).stdout);
+}
+
+#[test]
+fn import_rec_needs_the_foot_flag_decision_and_writes_a_verifiable_clip() {
+    let d = tmp("rec");
+    let n = 61usize;
+    let mut q = Vec::new();
+    for i in 0..n {
+        let a = 0.05 * i as f64;
+        q.extend_from_slice(&[0.01 * i as f64, 0.0, 0.9, a.cos(), 0.0, 0.0, a.sin(), 0.1 * a, 0.2 * a]);
+    }
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 9], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    fs::write(d.join("rec.npz"), write_npz(&m).unwrap()).unwrap();
+    fs::write(
+        d.join("model.xml"),
+        "<mujoco><worldbody><body><joint name='root' type='free'/><body><joint name='knee' axis='0 1 0'/><body><joint name='ankle'/></body></body></body></worldbody></mujoco>",
+    )
+    .unwrap();
+    let base = ["import-rec", "--rec", "rec.npz", "--label", "A", "--model", "model.xml", "--out", "clip.npz"];
+    assert_eq!(code(&run(&base, &d)), 2, "--foot-flags is required");
+    let mut args = base.to_vec();
+    args.extend(["--foot-flags", "none", "--stride", "20"]);
+    let o = run(&args, &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(json_of(&o)["clip_frames"], 4);
+    assert_eq!(code(&run(&["verify", "clip.npz"], &d)), 0);
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(side["import"]["foot_contact_flags"], "none");
+    assert_eq!(side["rev"], 2);
+    // wrong joint count is rejected and leaves no output
+    let o = run(
+        &[
+            "import-rec",
+            "--rec",
+            "rec.npz",
+            "--label",
+            "A",
+            "--joints",
+            "knee",
+            "--foot-flags",
+            "none",
+            "--out",
+            "x.npz",
+        ],
+        &d,
+    );
+    assert_eq!(code(&o), 1);
+    assert!(!d.join("x.npz").exists());
+}
+
+#[test]
+fn a_written_clip_from_the_library_verifies_clean() {
+    let d = tmp("lib");
+    let (npz, js) = write_clip(&synthetic_clip(8, 2, false, false).unwrap()).unwrap();
+    fs::write(d.join("c.npz"), &npz).unwrap();
+    fs::write(d.join("c.json"), &js).unwrap();
+    let o = run(&["verify", "c.npz"], &d);
+    assert_eq!(code(&o), 0);
+    assert_eq!(json_of(&o)["gates"][9]["status"], "PASS");
+    // flip one payload byte: exit 1 and V01 names the container
+    let mut bad = npz.clone();
+    bad[200] ^= 0x10;
+    fs::write(d.join("bad.npz"), &bad).unwrap();
+    fs::copy(d.join("c.json"), d.join("bad.json")).unwrap();
+    let o = run(&["verify", "bad.npz"], &d);
+    assert_eq!(code(&o), 1);
+    assert_eq!(json_of(&o)["gates"][0]["status"], "FAIL");
+}
+
+fn copy_fixture(d: &Path, from: &str, to: &str) {
+    fs::copy(fixture(from), d.join(to)).unwrap();
+}
+
+#[test]
+fn an_output_never_replaces_an_input() {
+    let d = tmp("noclobber");
+    fs::create_dir_all(d.join("sub")).unwrap();
+    copy_fixture(&d, "rev1_physanim.npz", "a.npz");
+    copy_fixture(&d, "rev1_physanim.json", "a.json");
+    let (npz, side) = (fs::read(d.join("a.npz")).unwrap(), fs::read(d.join("a.json")).unwrap());
+    // verify --out: the .npz and the sidecar, under three spellings of the same path
+    for out in ["a.npz", "./a.npz", "sub/../a.npz", "a.json", "./a.json"] {
+        let o = run(&["verify", "a.npz", "--out", out, "--overwrite"], &d);
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("a.npz")).unwrap(), npz, "{out}");
+        assert_eq!(fs::read(d.join("a.json")).unwrap(), side, "{out}");
+    }
+    // upgrade: the output's sidecar name is the input's sidecar
+    copy_fixture(&d, "rev1_physanim.json", "b.json");
+    let o = run(&["upgrade", "a.npz", "b.npz", "--sidecar", "b.json", "--overwrite"], &d);
+    assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(fs::read(d.join("b.json")).unwrap(), side);
+    assert!(!d.join("b.npz").exists());
+    // import-rec: the record and the model
+    let n = 20usize;
+    let q: Vec<f64> = (0..n).flat_map(|i| [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.01 * i as f64]).collect();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 8], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    let rec = write_npz(&m).unwrap();
+    fs::write(d.join("rec.npz"), &rec).unwrap();
+    fs::write(
+        d.join("m.json"),
+        "<mujoco><worldbody><body><freejoint/><body><joint name='knee'/></body></body></worldbody></mujoco>",
+    )
+    .unwrap();
+    let model = fs::read(d.join("m.json")).unwrap();
+    for (out, model_arg) in [("rec.npz", "m.json"), ("m.npz", "m.json")] {
+        let o = run(
+            &[
+                "import-rec",
+                "--rec",
+                "rec.npz",
+                "--label",
+                "A",
+                "--model",
+                model_arg,
+                "--foot-flags",
+                "none",
+                "--out",
+                out,
+                "--overwrite",
+            ],
+            &d,
+        );
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("rec.npz")).unwrap(), rec);
+        assert_eq!(fs::read(d.join("m.json")).unwrap(), model);
+    }
+}
+
+#[test]
+fn a_failed_pair_write_leaves_no_temporary_files_and_names_what_was_replaced() {
+    let d = tmp("pair");
+    // the sidecar target is a directory, so the second rename cannot succeed
+    fs::create_dir_all(d.join("o.json")).unwrap();
+    let o = run(&["upgrade", &fixture("rev1_physanim.npz"), "o.npz", "--overwrite"], &d);
+    assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(err.contains("already replaced"), "{err}");
+    assert!(entries(&d).iter().all(|e| !e.contains("mjbx-tmp")), "{:?}", entries(&d));
+}
+
+#[test]
+fn bytes_after_the_end_record_exit_1() {
+    let d = tmp("trailing");
+    let mut z = fs::read(fixture("rev1_physanim.npz")).unwrap();
+    z.extend_from_slice(&[0u8; 100]);
+    fs::write(d.join("t.npz"), &z).unwrap();
+    let o = run(&["verify", "t.npz", "--no-sidecar"], &d);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("bytes follow"));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_output_spelled_through_the_admin_share_never_replaces_an_input() {
+    let d = tmp("unc");
+    let n = 20usize;
+    let q: Vec<f64> = (0..n).flat_map(|i| [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.01 * i as f64]).collect();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 8], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    let rec = write_npz(&m).unwrap();
+    fs::write(d.join("rec.npz"), &rec).unwrap();
+    fs::write(
+        d.join("model.xml"),
+        "<mujoco><worldbody><body><freejoint/><body><joint name='knee'/></body></body></worldbody></mujoco>",
+    )
+    .unwrap();
+    let s = d.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let drive = s.chars().next().unwrap();
+    let rest = &s[2..];
+    let spellings = [
+        format!(r"\\localhost\{drive}${rest}\rec.npz"),
+        format!(r"\\?\UNC\localhost\{drive}${rest}\rec.npz"),
+        format!(r"\\?\{s}\rec.npz"),
+    ];
+    let mut tried = 0;
+    for out in &spellings {
+        if !Path::new(out).exists() {
+            eprintln!("skipped {out}: the share is not reachable on this machine");
+            continue;
+        }
+        tried += 1;
+        let o = run(
+            &[
+                "import-rec",
+                "--rec",
+                "rec.npz",
+                "--label",
+                "A",
+                "--model",
+                "model.xml",
+                "--foot-flags",
+                "none",
+                "--out",
+                out,
+                "--overwrite",
+            ],
+            &d,
+        );
+        assert_eq!(code(&o), 2, "{out}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(fs::read(d.join("rec.npz")).unwrap(), rec, "{out}");
+    }
+    eprintln!("{tried} of {} spellings were reachable", spellings.len());
+}
