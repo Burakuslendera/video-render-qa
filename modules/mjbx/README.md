@@ -105,7 +105,8 @@ mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <
 ```
 
 Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
-exit 0 only for PASS or WARN. See [CHECK.md](CHECK.md).
+exit 0 only for PASS or WARN. See [CHECK.md](CHECK.md). The scene document `mjbx-scene/1` has one shape, owned by
+`mjbx-io` and described in [SCENE.md](SCENE.md); the Blender reader of package D5 writes it directly.
 
 ## Commands
 

@@ -31,16 +31,16 @@ mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>]
 
 | id | what it compares | needs besides the clip |
 |----|------------------|------------------------|
-| X01 | sidecar `joints[].range_rad` equals the rig range, 1e-6 rad | `--model` or `--scene` |
-| X02 | `clip_npz_sha256` equals sha256 of the `.npz`; `source_sha256` equals sha256 of `--source` | `--source` for the second part |
+| X01 | sidecar `joints[].range_rad` equals the rig range, 1e-6 rad | `--model` or `--scene`; a producer that writes `joints[].range_rad` (see below) |
+| X02 | `clip_npz_sha256` equals sha256 of the `.npz`; `source_sha256` (or `import.rec_sha256`, which `import-rec` writes) equals sha256 of `--source`; both present must agree | `--source` for the second part |
 | X03 | clip `model_digest.hash` equals the given digest hash; the clip's digest JSON hashes to its hash; with two full digests a hash difference is judged by tolerance (1e-12 + 1e-9 relative, quaternions sign-aware) and is a WARN when within it | `--model-digest` or `--model-digest-hash` |
-| X04 | scene frame count equals the clip's, starts at `scene_frame_start`; stance flags equal frame by frame (a shift of up to 3 frames is named) | `--scene` |
-| X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm | `--model`, `--scene`; `site_world` in the clip |
+| X04 | scene frame count equals the clip's, starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal frame by frame (a shift of up to 3 frames is named) | `--scene` |
+| X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm (a non-finite row is not measured); every hinge of the model is in the clip (else NOTM: forward kinematics would hold it at `ref`) | `--model`, `--scene`; `site_world` in the clip |
 | X06 | every value inside its range (1e-6 rad); no limit within 0.1 rad of a half turn from `qpos0` | a range from sidecar, model or scene |
-| X07 | rotation key path matches the bone's rotation mode; no position keys on a connected bone | `--scene` |
+| X07 | every key path (`pose.bones["name"].property`, from the action bound to the armature) is readable; its rotation property matches the bone's rotation mode; no position keys on a connected bone | `--scene` |
 | X08 | CoM acceleration kink in flights (accel 6 m/s^2, dv 0.3 m/s, spike 0.5 m/s; the `physanim.kinks` rule, window 5, flight at least 12 samples, edge guard 13) | rev 2 `contact_flags`, `--com` |
 | X09 | `frame_map_old == frame_map_new`; scene fps and fps_base equal the clip's frame rate | `--scene` |
-| X10 | clip not synthetic (WARN with `--allow-synthetic`); f32 frame quantisation within half a 600 Hz tick; axis test within 1 px (recomputed from `worst_px`); `.bin` name sha8 equals the source hash, `.bin` JSON source and size agree | `--scene`, `--axis-test`, `--bin`, `--bin-json`, `--source` |
+| X10 | clip not synthetic (WARN with `--allow-synthetic`); f32 frame quantisation within half a 600 Hz tick; axis test within 1 px (recomputed from `worst_px`); `.bin` name sha8 equals the source hash, `.bin` JSON has schema `match-rec-bin` rev 1, the source hash, and arrays that tile the `.bin` from offset 0 without gap or overlap (whole-number shapes, checked arithmetic) | `--scene`, `--axis-test`, `--bin`, `--bin-json`, `--source` |
 
 Thresholds are the Python ones: the 6 decimal rounding of the exporter (range 1e-6), `physanim.verify`
 (`site_world` 1 mm), `physanim.kinks` (C3) and `physanim.model` (C4). X08 has a golden file shared with
@@ -55,34 +55,41 @@ There is no MuJoCo in Rust. `check/mjcf.rs` reads the part of an MJCF file that 
 and follows `mj_kinematics`: the free root joint replaces the body frame, a hinge turns the body by
 `q - ref` about its anchor, then the body origin is moved so the anchor stays fixed. Default classes and
 `childclass` are resolved; `<compiler angle>` defaults to degrees. It is checked against MuJoCo 4.0.1
-(`tools/gen_check_golden.py`, 1e-9 m) and against the real P1 model over 6601 frames (3.7e-12 mm).
+(`tools/gen_check_golden.py`, 1e-9 m), against eight random models that use every supported construct
+(`tools/gen_fk_random_golden.py`, `tests/golden/fk_random_golden.json`) and against the real P1 model over 6601
+frames (3.7e-12 mm).
 Constructs that would change the geometry and are not read (`euler`, `axisangle`, `xyaxes`, `zaxis`,
 `fromto` on sites, include, frame, replicate, attach, composite, flexcomp, non-hinge joints after the
 root) are errors, not silent approximations.
 
 ## Scene document `mjbx-scene/1`
 
-Written by the Blender side (package D5). Strict: unknown keys are errors.
+One shape, owned by `crates/mjbx-io/src/check/scene.rs`, written by the Blender reader of package D5
+(`scene_to_dict`) and read as it is. The field list, what each gate takes from it and what D5 still has to
+add are in [SCENE.md](SCENE.md). Strict: unknown keys are errors; a missing optional field makes the gates
+that need it NOTM.
 
-```
-{"schema": "mjbx-scene/1", "fps": 30, "fps_base": 1.0,
- "frame_start": 1, "frame_end": 250, "frame_map_old": 100, "frame_map_new": 100,
- "flags": {"foot_contact_left": [true, ...], "foot_contact_right": [false, ...]},
- "bones": [{"name": "knee", "range_rad": [-1.0, 1.0], "qpos0": 0.5, "rotation_mode": "XYZ",
-            "key_paths": ["rotation_euler"], "connected": true, "location_keyed": false}]}
-```
+## Sidecar keys the gates read
 
-Everything but `schema`, `fps`, `fps_base`, `frame_start`, `frame_end` and `bones[].name` is optional; a
-missing field makes the gates that need it NOTM.
+`joints[name].range_rad`, `clip_npz_sha256`, `source_sha256` (or `import.rec_sha256`), `scene_frame_start`.
+A sidecar key in the `scene_` namespace that is not `scene_frame_start`, or one that is one or two edits away
+from a key above (a typo), is an error: the comparison it was meant for would silently not happen.
+
+Producers today: `mjbx import-rec` writes `import.rec_sha256` (read by X02 as the source hash) and no
+`joints[].range_rad` and no `clip_npz_sha256`; X01 and the clip hash part of X02 are therefore NOTM on an
+`import-rec` clip until a producer writes those keys. That is stated, not worked around.
 
 ## CoM track
 
 `--com` is a `.npy`, float64, shape (n, 3), on the 600 Hz grid of the clip's `contact_flags`. The Rust side
-has no mass model, so it does not compute the CoM; without `--com` X08 is NOTM.
+has no mass model, so it does not compute the CoM; without `--com` X08 is NOTM. The CoM is not bound to
+the clip: any `.npy` of the right length is judged (only the `inputs` hash records which one).
 
 ## Tests
 
 `tests/check.rs` holds one negative fixture per gate (each must FAIL its own gate and no other), one
 positive fixture (PASS on all ten), a table of inputs whose absence must give NOTM, strict-input tests and
-golden tests (forward kinematics, digest hash, kink). `tools/check_gate_result.py` validates dumped
-documents with `render_qa.gates`.
+golden tests (forward kinematics, digest hash, kink). `tests/check_hardening.rs` holds the round 1 review
+fixes (X07 data paths, the X10 `.bin` JSON, sidecar keys, NaN rows, hinges the clip lacks, the single scene
+shape read from a real Blender scene dump) and the boundary tests. `tools/check_gate_result.py` validates
+dumped documents with `render_qa.gates`.

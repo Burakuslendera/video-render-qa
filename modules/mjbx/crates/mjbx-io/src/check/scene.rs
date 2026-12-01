@@ -3,7 +3,7 @@
 //!
 //! This module is the single owner of the shape. The Blender scene reader (`scene_probe.py`,
 //! `scene_to_dict`, package D5) writes exactly these types; the gates in `gates.rs` read them. There is no
-//! adapter and no second shape under the same name. The field list is documented in `docs/SCENE.md`.
+//! adapter and no second shape under the same name. The field list is documented in `SCENE.md`.
 //!
 //! Strict: a key this reader does not know is an error, as is a duplicate key, a wrong type or a value
 //! that cannot be a frame range. A field that is `Option` may be absent or `null`; a gate that needs it
