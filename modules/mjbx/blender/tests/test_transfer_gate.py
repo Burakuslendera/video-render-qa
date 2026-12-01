@@ -300,3 +300,13 @@ def test_require_measured_never_lets_an_unmeasured_or_failed_transfer_pass():
                 _doc3("PASS", None, "PASS", 0.01, "PASS", 0.01)):                       # a PASS without a number
         with pytest.raises((bridge.BridgeError, ValueError)):
             transfer.require_measured(bad)
+
+
+def test_ticks_per_frame_is_none_unless_the_ratio_is_a_whole_number():
+    from mjbx_blender import transfer
+    assert transfer.ticks_per_frame(600, 30) == 20
+    assert transfer.ticks_per_frame(30, 30) == 1
+    assert transfer.ticks_per_frame(30000 / 1001, 30000 / 1001) == 1
+    assert transfer.ticks_per_frame(24, 30) is None        # clip slower than the scene
+    assert transfer.ticks_per_frame(45, 30) is None        # 1.5 ticks per frame: no regular whole-tick grid
+    assert transfer.ticks_per_frame(601, 30) is None
