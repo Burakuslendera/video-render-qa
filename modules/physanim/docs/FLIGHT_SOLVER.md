@@ -119,17 +119,54 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 `physanim.flight.generate.FlightGenerator` has the `Generator` shape: `name`, `version`, `needs_gpu = False`,
 `max_batch`, `budget_s`, `niche`, `axes()`, `run_batch()`, `descriptors()`, `quality()`.
 
-- Its axes perturb the base reference:
-  - `takeoff_shift`: flag edges in samples;
-  - `flight_scale`: flight duration;
-  - `crouch`: the caller's crouch dofs over stance, with a raised-cosine blend;
-  - `arm_phase`: delay of the caller's arm dofs;
+- Its axes perturb the base reference (`physanim.flight.generate.perturb` + `physanim.flight.warp`):
+  - `takeoff_shift`: flight take-off timing shift in samples (re-times motion and flags together via `tau(t)`);
+  - `flight_scale`: flight duration scale (re-times motion and flags together via `tau(t)`);
+  - `crouch`: the caller's crouch dofs over stance, with a quintic `C^2` smootherstep blend;
+  - `arm_phase`: smooth cubic time-delay of the caller's arm dofs, with a quintic `C^2` window envelope;
   - `seed`.
 - The engine knows no model or sport names; the dof groups are arguments.
 - A base reference without a flight is rejected (`ValueError`): every variant would be a solver `skip`.
 - `run_batch` solves all of its params in one `solve_batch` call. It returns each index exactly once; a
   candidate that cannot be built or solved has `l1 = None`.
 - It writes per candidate `ref600.npz` (the L1), `gates.json` (gate-result/1) and `run.json`.
+
+#### Perturbation design (`warp.py` + `generate.py`)
+
+The perturbation pipeline addresses three measured input-pull root causes in `perturb` (issue #53 item 1b) without
+changing any solver or gate thresholds; vertical CoM stance-pad planning (issue #53 item 1a) remains a separate
+follow-up.
+
+Measured input-pull root causes fixed in `perturb`:
+
+1. **Shifting contact flags without re-timing the motion**: moving flags while leaving `q` unwarped exposed airborne
+   samples inside newly flagged stance and misaligned mid-stance foot switches.
+2. **`C^1` raised-cosine `crouch` ramp curvature jump**: the raised-cosine envelope had a discontinuous second
+   derivative at ramp endpoints, injecting acceleration steps into stance.
+3. **`C^1` raised-cosine window envelope (`arm_phase` / `ww`) curvature jump on the frozen boundary**: the window
+   envelope placed a second-derivative discontinuity directly on `hi - edge` (the frozen solve-window boundary),
+   where the solver cannot edit samples.
+
+Algorithm:
+
+- **Identity short-circuit**: when `takeoff_shift = 0`, `flight_scale = 1.0`, `crouch = 1.0` and `arm_phase = 0`,
+  `perturb` returns a bit-for-bit no-op of the base reference without resampling or modifying flags.
+- **Globally-`C^2` monotone time-warp `tau(t)`** (`physanim.flight.warp`): over each solve-window interior
+  `[lo + edge + inset, hi - edge - inset]` with `inset = 2` (staying strictly inside the free region, away from the
+  frozen `edge` stencils), a zero-boundary-curvature monotone cubic B-spline maps output sample time `t` to base
+  time. Two outer-pad interior knots enforce `tau' = 1` and `tau'' = 0` at both ends of the warped span; if the
+  cubic B-spline is not monotone, it falls back to monotone PCHIP interpolation (Witkin & Popovic 1995; Fritsch &
+  Carlson 1980).
+- **Resampling, contact sync and `q_feet`**: `pos` and `hinges` are resampled along `tau(t)` with cubic splines,
+  and root quaternions are hemisphere-aligned, cubic-spline resampled and renormalized, followed by joint-limit
+  clamping. Mid-stance per-foot contact flags are synchronized along `tau(t)` so foot switches stay aligned with the
+  warped kinematics, and `q_feet` is taken from the warped motion.
+- **Quintic `C^2` smootherstep envelopes**: both `crouch` and `arm_phase` use the quintic `C^2` smootherstep
+  `10u^3 - 15u^4 + 6u^5` (Perlin 2002) with `inset = 2`, so value, velocity and curvature all vanish smoothly before
+  the frozen solve-window boundary. `crouch` is stance-scoped with `crouch_blend = 60` samples (clamped to hinge
+  limits); `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples.
+
+#### Sweep
 
 `physanim.flight.sweep.run_sweep` implements the selection side for a test or a caller without the archive:
 
@@ -253,6 +290,7 @@ results as `implausible` and they never pass.
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35
   NOTM (`KeyError: 't'`). The C35 verdicts above are the engine's `physanim.kinks`. An adapter belongs to the
   studio integration (C7).
-- Vertical CoM planning in the stance pads (see the fast-lane table above).
-- The fast-lane generator moves flags without moving the motion, so its inputs already pull in stance; a
-  generator-side plausibility screen of the inputs would separate input defects from solver defects.
+- Vertical CoM stance-pad planning (issue #53 item 1a; see the fast-lane table above) remains a separate follow-up.
+- Generator-side input-pull root causes (issue #53 item 1b) are now fixed in `warp.py` + `generate.py` with no
+  changes to solver or gate thresholds; an optional generator-side input plausibility screen remains a separate
+  diagnostic enhancement if needed.

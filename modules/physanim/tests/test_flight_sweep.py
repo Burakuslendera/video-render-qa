@@ -8,8 +8,9 @@ import pytest
 from flight_toy import feet, jump, reference
 from physanim.flight import generate as G
 from physanim.flight import sweep as SW
+from physanim.flight import warp as W
 from physanim.flight.measure import GATE_IDS, gate
-from physanim.flight.phases import flights
+from physanim.flight.phases import flights, windows
 
 
 # ------------------------------------------------------------------ perturbations
@@ -22,15 +23,22 @@ def test_perturb_shift_scale_and_feet(model):
     (f0,), (f1,) = flights(flags), flights(fl)
     assert f1.n_air == round(f0.n_air * 0.8)
     assert f1.a == f0.a + 5 - (f1.n_air - f0.n_air) // 2
-    # a sample that became stance holds the foot pose of the stance sample it continues
+    wins = windows([f1], base.n, 90, 3)
+    tau = W.build_time_warp(base.n, [f0], [f1], wins, edge=3, inset=2)
+    q_warped = W.resample_q(model, base.q, tau)
+    # a sample that became stance tracks the time-warped motion and exact flight-end knot
     k = f1.b + 1
     assert not flags[k].any() and fl[k].all()
-    assert np.array_equal(qf[0, k], base.q[f0.b + 1])
-    # crouch scales the knee in mid stance, not at the run ends next to the flight
+    assert np.allclose(qf[0, f1.b], base.q[f0.b], atol=1e-12)
+    assert np.allclose(qf[0, k], q_warped[k], atol=1e-12)
+    assert np.allclose(qf[0, k], base.q[f0.b + 1], atol=5e-3)
+    # crouch scales the warped knee in mid stance via smootherstep envelopes, not at flight edges
     kn = 7 + [model.joint(j).name for j in range(1, model.njnt)].index("knee_r")
-    km = f1.a - 40                                # inside the window, away from both ramps
-    assert q[km, kn] == pytest.approx(Q[km, kn] * 1.1)
-    assert q[f1.a - 1, kn] == pytest.approx(Q[f1.a - 1, kn], rel=0.02)
+    w = W.stance_envelope(base.n, fl, 60) * W.window_envelope(base.n, wins, 60, edge=3, inset=2)
+    km = f1.a - 40
+    assert w[km] > 0.1
+    assert q[km, kn] == pytest.approx(q_warped[km, kn] * (1.0 + 0.1 * w[km]))
+    assert q[f1.a - 1, kn] == pytest.approx(q_warped[f1.a - 1, kn], rel=0.02)
     # outside the solve window the motion is the base motion
     lo = f1.a - 1 - 90
     assert np.array_equal(q[:lo + 3], Q[:lo + 3])

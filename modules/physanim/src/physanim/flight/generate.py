@@ -7,9 +7,10 @@ kinematic, so no physics rollout and no GPU):
 * ``takeoff_shift`` (samples): every flight's take-off flag edge moves by this much (the flight keeps its centre
   offset by the same amount);
 * ``flight_scale``: every flight's duration is scaled (rounded to whole samples);
-* ``crouch``: the given crouch dofs are scaled by this factor over each stance run (raised-cosine blend, zero at
-  the run ends) and clipped to their range;
-* ``arm_phase`` (samples): the given arm dofs are delayed by this many samples (negative = earlier).
+* ``crouch``: the given crouch dofs are scaled by this factor over each stance run (C2 smootherstep blend, zero at
+  the run and solve-window ends) and clipped to their range;
+* ``arm_phase`` (samples): the given arm dofs are smoothly delayed by this many samples (negative = earlier) via
+  C2 smootherstep phase warp inside each solve window.
 
 The engine knows no model or sport names: the caller passes the dof names of the crouch and arm groups.
 ``run_batch`` returns one :class:`Generated` per input index, exactly once; a candidate that cannot be built or
@@ -31,6 +32,15 @@ from ..reference import Reference600
 from .measure import TOOL_VERSION, measure, output_reference
 from .phases import PhaseError, flights, shift_flags, windows
 from .solver import Candidate, SolveError, SolverConfig, _check_candidate, solve_batch
+from .warp import (
+    build_time_warp,
+    clamp_joint_limits,
+    delay_arm_dofs,
+    resample_q,
+    stance_envelope,
+    warp_stance_flags,
+    window_envelope,
+)
 
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")
 
@@ -111,54 +121,80 @@ def _runs(mask):
     return list(zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0] - 1))
 
 
-def perturb(m, base: Reference600, p: Perturbation, *, crouch_dofs, arm_dofs, min_air: int = 6, blend: int = 30,
-            pad: int = 90, edge: int = 3):
-    """``(q, flags, q_feet)`` of the perturbed candidate. ``q_feet`` is per foot (F, n, nq): a sample that became
-    stance holds the foot pose of the stance sample it continues (the nearest flagged sample of that foot).
+def perturb(
+    m,
+    base: Reference600,
+    p: Perturbation,
+    *,
+    crouch_dofs,
+    arm_dofs,
+    min_air: int = 6,
+    blend: int = 30,
+    pad: int = 90,
+    edge: int = 3,
+    crouch_blend: int = 60,
+    arm_blend: int = 80,
+    inset: int = 2,
+):
+    """``(q, flags, q_feet)`` of the perturbed candidate.
 
-    The crouch and arm changes are confined to the solve windows of the shifted flags (``pad`` / ``edge`` as the
-    solver uses them), ramped to zero over ``blend`` samples at the window ends: outside the windows the motion is
-    the base motion, which the solver does not touch."""
-    q = base.q.copy()
-    fl0 = base.contact_flags
-    fls = flights(fl0, min_air)
+    Inside each solve window ``[lo + edge + inset, hi - edge - inset]``, the base trajectory and mid-stance
+    contact flags are smoothly time-warped via a globally C2 cubic B-spline warp (``physanim.flight.warp``) so
+    that shifted flight edges align with the kinematic motion and ``q_feet`` tracks the warped pose without
+    stale-pose snaps. Crouch scaling and ``arm_phase`` delay use C2 quintic smootherstep envelopes confined to
+    the solve windows (ramped over ``crouch_blend`` and ``arm_blend`` samples, inset by ``inset`` samples from
+    the frozen window boundaries). Outside the solve windows the motion is bit-for-bit identical to ``base.q``;
+    a zero perturbation short-circuits to an exact copy of ``base``. ``blend`` is accepted for backward
+    compatibility with older callers.
+    """
+    _ = blend
+    fl0_arr = base.contact_flags
+    F = fl0_arr.shape[1]
+    if p.takeoff_shift == 0 and p.flight_scale == 1.0 and p.crouch == 1.0 and p.arm_phase == 0:
+        return (
+            np.ascontiguousarray(base.q.copy()),
+            np.ascontiguousarray(fl0_arr.copy()),
+            np.ascontiguousarray(np.repeat(base.q[None], F, axis=0)),
+        )
+
+    fl0 = flights(fl0_arr, min_air)
     shifts = []
-    for f in fls:
+    for f in fl0:
         L = f.n_air
         L2 = int(round(L * p.flight_scale))
         s_off = p.takeoff_shift - (L2 - L) // 2
         shifts.append((int(s_off), int(s_off + L2 - L)))
-    flags = shift_flags(fl0, shifts, min_air) if fls else fl0.copy()
-    ww = np.zeros(base.n)
-    for lo, hi in (windows(flights(flags, min_air), base.n, pad, edge) if fls else []):
-        a, b = lo + edge, hi - edge
-        k = np.arange(a, b + 1)
-        ramp = np.minimum(np.minimum(k - a, b - k) / max(blend, 1), 1.0)
-        ww[k] = 0.5 - 0.5 * np.cos(np.pi * ramp)
-    # crouch: scale the crouch dofs over each stance run (both feet or one), blended to zero at the run ends
-    st = flags.any(1)
-    w = np.zeros(base.n)
-    for a, b in _runs(st):
-        k = np.arange(a, b + 1)
-        ramp = np.minimum(np.minimum(k - a, b - k) / max(blend, 1), 1.0)
-        w[k] = 0.5 - 0.5 * np.cos(np.pi * ramp)
-    w *= ww
-    for qa, lo, hi, lim in _dof_cols(m, crouch_dofs):
-        x = q[:, qa] * (1.0 + (p.crouch - 1.0) * w)
-        q[:, qa] = np.clip(x, lo, hi) if lim else x
-    # arm phase: delay the arm dofs
-    if p.arm_phase:
-        idx = np.clip(np.arange(base.n) - p.arm_phase, 0, base.n - 1)
-        for qa, *_ in _dof_cols(m, arm_dofs):
-            q[:, qa] = base.q[:, qa] + ww * (base.q[idx, qa] - base.q[:, qa])
-    F = fl0.shape[1]
-    q_feet = np.repeat(base.q[None], F, axis=0)
-    for fi in range(F):
-        was = np.nonzero(fl0[:, fi])[0]
-        new = np.nonzero(flags[:, fi] & ~fl0[:, fi])[0]
-        if len(new) and len(was):
-            near = was[np.abs(was[None, :] - new[:, None]).argmin(1)]
-            q_feet[fi, new] = base.q[near]
+    flags = shift_flags(fl0_arr, shifts, min_air) if fl0 else fl0_arr.copy()
+    fl1 = flights(flags, min_air) if fl0 else []
+    wins1 = windows(fl1, base.n, pad, edge) if fl1 else []
+
+    # Root A: C2 time-warp base trajectory, mid-stance flags, and stance foot targets
+    tau = build_time_warp(base.n, fl0, fl1, wins1, edge=edge, inset=inset)
+    q_warped = resample_q(m, base.q, tau, clamp_limits=True)
+    flags = warp_stance_flags(fl0_arr, flags, fl0, fl1, wins1, tau, edge=edge, inset=inset)
+    q_feet = np.repeat(q_warped[None], F, axis=0)
+    q = q_warped.copy()
+
+    # Root B: C2 smootherstep stance-scoped crouch perturbation
+    if p.crouch != 1.0 and crouch_dofs:
+        w_s = stance_envelope(base.n, flags, crouch_blend)
+        ww_c = window_envelope(base.n, wins1, crouch_blend, edge=edge, inset=inset)
+        w = w_s * ww_c
+        cols = [qa for qa, *_ in _dof_cols(m, crouch_dofs)]
+        nz = w > 0.0
+        if np.any(nz):
+            scale = 1.0 + (p.crouch - 1.0) * w[nz]
+            for qa in cols:
+                q[nz, qa] = q[nz, qa] * scale
+            clamped = clamp_joint_limits(m, q)
+            if clamped is not None:
+                q = clamped
+
+    # Root C: C2 smootherstep smooth arm_phase delay
+    if p.arm_phase != 0 and arm_dofs:
+        ww_a = window_envelope(base.n, wins1, arm_blend, edge=edge, inset=inset)
+        q = delay_arm_dofs(m, base.q, q, tau, ww_a, arm_dofs, p.arm_phase, clamp_limits=True)
+
     return np.ascontiguousarray(q), np.ascontiguousarray(flags), np.ascontiguousarray(q_feet)
 
 
