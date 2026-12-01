@@ -276,3 +276,27 @@ def test_format_transfer_summary_formats_values_and_notm():
 def test_format_transfer_summary_rejects_bare_pass_and_invalid_values(bad_rows):
     with pytest.raises(ValueError):
         bridge.format_transfer_summary(_synthetic_doc(bad_rows))
+
+
+def _doc3(s1, v1, s2, v2, s3, v3):
+    return _synthetic_doc([
+        {"id": "DT01", "name": "all ticks max", "status": s1, "value": v1},
+        {"id": "DT02", "name": "half frames max", "status": s2, "value": v2},
+        {"id": "DT03", "name": "on frame max", "status": s3, "value": v3},
+    ])
+
+
+def test_require_measured_never_lets_an_unmeasured_or_failed_transfer_pass():
+    from mjbx_blender import transfer
+    transfer.require_measured(_doc3("PASS", 0.01, "PASS", 0.01, "PASS", 0.01))
+    transfer.require_measured(_doc3("WARN", 0.05, "SKIP", None, "PASS", 0.01))          # a slice may be SKIP
+    transfer.require_measured(_doc3("PASS", 0.01, "SKIP", None, "SKIP", None))
+    for bad in (_doc3("FAIL", 2.0, "PASS", 0.01, "PASS", 0.01),                         # over 1 mm
+                _doc3("PASS", 0.01, "FAIL", 2.0, "PASS", 0.01),
+                _doc3("NOTM", None, "PASS", 0.01, "PASS", 0.01),                        # DT01 not measured
+                _doc3("SKIP", None, "PASS", 0.01, "PASS", 0.01),                        # DT01 may never be skipped
+                _doc3("PASS", 0.01, "NOTM", None, "PASS", 0.01),                        # an applicable slice, unmeasured
+                _doc3("PASS", 0.01, "PASS", 0.01, "NOTM", None),
+                _doc3("PASS", None, "PASS", 0.01, "PASS", 0.01)):                       # a PASS without a number
+        with pytest.raises((bridge.BridgeError, ValueError)):
+            transfer.require_measured(bad)

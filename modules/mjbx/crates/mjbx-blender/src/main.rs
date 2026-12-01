@@ -428,6 +428,8 @@ fn real_main() -> Result<i32, Fail> {
         "export-plan" => cmd_export_plan(rest),
         "finish" => cmd_finish(rest),
         "check-transfer" => cmd_check_transfer(rest),
+        // proves the panic mapping: a panic is exit 4, not 101 (see `main`)
+        "selftest-panic" => panic!("selftest-panic"),
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(0)

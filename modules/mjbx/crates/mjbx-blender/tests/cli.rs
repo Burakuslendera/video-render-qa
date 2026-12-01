@@ -284,3 +284,10 @@ fn the_plan_clamp_is_a_p03_warn_with_exit_0() {
     let p03 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "P03").unwrap();
     assert_eq!(p03["status"], "WARN");
 }
+
+#[test]
+fn a_panic_is_exit_4_the_internal_error_code_never_101() {
+    let o = run(&["selftest-panic"]);
+    assert_eq!(code(&o), 4);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("internal error"));
+}
