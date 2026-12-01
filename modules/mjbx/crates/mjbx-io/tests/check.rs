@@ -41,7 +41,7 @@ fn the_consistent_fixture_passes_every_gate_over_its_full_extent() {
     let text = d.to_text().unwrap();
     assert!(text.contains("\"schema\": \"gate-result/1\"") && text.contains("\"lesson\": \"R7,B12\""));
     // site_world was compared at every frame, X08 saw the whole flight
-    assert_eq!(cov(&d, "X05").1, 3 + N as u64);
+    assert_eq!(cov(&d, "X05").1, 4 + N as u64);
     assert_eq!(gate(&d, "X08").detail["flights"][0]["measured"], json!(194));
 }
 
@@ -107,16 +107,16 @@ fn x03_a_model_with_a_mass_moved_by_1e6_fails() {
 #[test]
 fn x04_a_cropped_frame_end_fails() {
     let mut fx = Fx::good();
-    fx.scene["frame_end"] = json!(N - 1);
-    fx.scene["flags"]["foot_contact_left"].as_array_mut().unwrap().pop();
-    fx.scene["flags"]["foot_contact_right"].as_array_mut().unwrap().pop();
+    info_mut(&mut fx)["frame_end"] = json!(N - 1);
+    flags_mut(&mut fx)["foot_contact_left"].as_array_mut().unwrap().pop();
+    flags_mut(&mut fx)["foot_contact_right"].as_array_mut().unwrap().pop();
     only_fails(&fx.doc(), "X04");
 }
 
 #[test]
 fn x04_a_stance_flag_shifted_by_one_frame_fails_and_reports_the_shift() {
     let mut fx = Fx::good();
-    let l = fx.scene["flags"]["foot_contact_left"].as_array_mut().unwrap();
+    let l = flags_mut(&mut fx)["foot_contact_left"].as_array_mut().unwrap();
     l.rotate_right(1);
     let d = fx.doc();
     only_fails(&d, "X04");
@@ -145,7 +145,7 @@ fn x05_site_world_is_checked_at_every_frame_not_only_at_the_contact_frame() {
     only_fails(&d, "X05");
     let err = gate(&d, "X05").detail["site_world_err_max_mm"].as_f64().unwrap();
     assert!((err - 5.0).abs() < 1e-6, "{err}");
-    assert_eq!(cov(&d, "X05"), (3 + N as u64, 3 + N as u64));
+    assert_eq!(cov(&d, "X05"), (4 + N as u64, 4 + N as u64));
 }
 
 #[test]
@@ -166,8 +166,8 @@ fn x06_a_value_beyond_the_range_fails() {
     fx.cf.clip.joints.get_mut("hip").unwrap()[5] = 3.5;
     // keep the clip arrays consistent with the carried qpos so only the range gate has a finding
     let mut q = fx.cf.arrays_extra["qpos"].f64s().unwrap();
-    q[5 * 10 + 8] = 3.5;
-    fx.cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&[N, 10], &q).unwrap());
+    q[5 * 11 + 8] = 3.5;
+    fx.cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&[N, 11], &q).unwrap());
     let d = fx.doc();
     assert_eq!(st(&d, "X06"), Status::Fail, "{:?}", gate(&d, "X06").detail);
     assert!(gate(&d, "X06").value.as_ref().unwrap().as_f64().unwrap() > 2.4);
@@ -190,15 +190,15 @@ fn x06_a_limit_near_a_half_turn_from_qpos0_fails() {
 #[test]
 fn x07_a_key_path_that_does_not_match_the_rotation_mode_fails() {
     let mut fx = Fx::good();
-    set_bone(&mut fx, "elbow", "key_paths", json!(["rotation_quaternion"]));
+    set_keys(&mut fx, "elbow", &["pose.bones[\"elbow\"].rotation_quaternion"]);
     only_fails(&fx.doc(), "X07");
 }
 
 #[test]
 fn x07_position_keys_on_a_connected_bone_fail() {
     let mut fx = Fx::good();
-    set_bone(&mut fx, "knee", "connected", json!(true));
-    set_bone(&mut fx, "knee", "location_keyed", json!(true));
+    set_bone(&mut fx, "knee", "use_connect", json!(true));
+    set_keys(&mut fx, "knee", &["pose.bones[\"knee\"].rotation_euler", "pose.bones[\"knee\"].location"]);
     only_fails(&fx.doc(), "X07");
 }
 
@@ -216,17 +216,17 @@ fn x08_a_velocity_step_in_flight_fails() {
 #[test]
 fn x09_a_retimed_frame_map_fails() {
     let mut fx = Fx::good();
-    fx.scene["frame_map_new"] = json!(2);
+    info_mut(&mut fx)["frame_map_new"] = json!(2);
     only_fails(&fx.doc(), "X09");
 }
 
 #[test]
 fn x09_a_scene_at_another_rate_fails() {
     let mut fx = Fx::good();
-    fx.scene["fps"] = json!(24);
+    info_mut(&mut fx)["fps"] = json!(24);
     only_fails(&fx.doc(), "X09");
     let mut fx = Fx::good();
-    fx.scene["fps_base"] = json!(1.001);
+    info_mut(&mut fx)["fps_base"] = json!(1.001);
     only_fails(&fx.doc(), "X09");
 }
 
@@ -268,8 +268,8 @@ fn x10_an_axis_error_above_one_pixel_fails_even_if_the_tool_said_pass() {
 #[test]
 fn x10_f32_frame_numbers_too_large_for_the_600hz_grid_fail() {
     let mut fx = Fx::good();
-    fx.scene["frame_start"] = json!(2_000_000);
-    fx.scene["frame_end"] = json!(2_000_000 + N as i64 - 1);
+    info_mut(&mut fx)["frame_start"] = json!(2_000_000);
+    info_mut(&mut fx)["frame_end"] = json!(2_000_000 + N as i64 - 1);
     fx.cf.meta_extra.insert("scene_frame_start".into(), json!(2_000_000));
     let d = fx.doc();
     assert_eq!(st(&d, "X10"), Status::Fail, "{:?}", gate(&d, "X10").detail);
@@ -441,10 +441,10 @@ fn x01_a_model_joint_without_a_range_cannot_match_a_clip_range() {
 #[test]
 fn unknown_and_duplicate_json_keys_are_errors() {
     let mut fx = Fx::good();
-    fx.scene["frame_stat"] = json!(1);
+    info_mut(&mut fx)["frame_stat"] = json!(1);
     assert!(fx.run(&[]).unwrap_err().msg.contains("unknown field"));
     let mut fx = Fx::good();
-    fx.scene["bones"][0]["rotation_mod"] = json!("XYZ");
+    fx.scene["armatures"][0]["bones"][0]["rotation_mod"] = json!("XYZ");
     assert!(fx.run(&[]).is_err());
     let mut fx = Fx::good();
     fx.axis["extra"] = json!(1);
@@ -454,7 +454,7 @@ fn unknown_and_duplicate_json_keys_are_errors() {
     assert!(fx.run(&[]).is_err());
     assert!(Scene::parse(r#"{"schema":"mjbx-scene/1","schema":"mjbx-scene/1"}"#).is_err());
     let mut fx = Fx::good();
-    fx.scene["bones"][0]["rotation_mode"] = json!("BANANA");
+    fx.scene["armatures"][0]["bones"][0]["rotation_mode"] = json!("BANANA");
     assert!(fx.run(&[]).is_err());
 }
 
@@ -464,12 +464,16 @@ fn scene_values_that_cannot_be_a_scene_are_errors() {
         [("schema", json!("mjbx-scene/2")), ("fps", json!(0)), ("fps_base", json!(-1.0)), ("frame_end", json!(0))]
     {
         let mut fx = Fx::good();
-        fx.scene[k] = v;
+        if k == "schema" {
+            fx.scene[k] = v;
+        } else {
+            info_mut(&mut fx)[k] = v;
+        }
         assert!(fx.run(&[]).is_err(), "{k}");
     }
     let mut fx = Fx::good();
-    fx.scene["frame_map_new"] = Value::Null;
-    fx.scene.as_object_mut().unwrap().remove("frame_map_new");
+    info_mut(&mut fx)["frame_map_new"] = Value::Null;
+    info_mut(&mut fx).as_object_mut().unwrap().remove("frame_map_new");
     assert!(fx.run(&[]).is_err(), "frame_map_old without frame_map_new");
 }
 
@@ -680,19 +684,19 @@ fn negative(id: &str) -> Fx {
         }
         "X03" => fx.digest = golden()["digest"]["digest_moved"].clone(),
         "X04" => {
-            fx.scene["flags"]["foot_contact_left"].as_array_mut().unwrap().rotate_right(1);
+            flags_mut(&mut fx)["foot_contact_left"].as_array_mut().unwrap().rotate_right(1);
         }
         "X05" => set_bone(&mut fx, "knee", "qpos0", json!(0.0)),
         "X06" => {
             fx.cf.clip.joints.get_mut("hip").unwrap()[5] = 3.5;
         }
-        "X07" => set_bone(&mut fx, "elbow", "key_paths", json!(["rotation_quaternion"])),
+        "X07" => set_keys(&mut fx, "elbow", &["pose.bones[\"elbow\"].rotation_quaternion"]),
         "X08" => {
             for (k, p) in fx.com.iter_mut().enumerate() {
                 p[0] += 3.0 * (k.max(300) - 300) as f64 / 600.0;
             }
         }
-        "X09" => fx.scene["frame_map_new"] = json!(2),
+        "X09" => info_mut(&mut fx)["frame_map_new"] = json!(2),
         "X10" => fx.cf.clip.synthetic = true,
         _ => unreachable!(),
     }

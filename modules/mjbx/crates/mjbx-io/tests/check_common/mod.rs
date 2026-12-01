@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use mjbx_core::clipdata::{FlagMatrix, ModelDigest};
+use mjbx_core::clipdata::{FlagMatrix, Matrix, ModelDigest};
 use mjbx_core::quat::Quat;
 use mjbx_io::IoError;
 use mjbx_io::check::mjcf::Model;
@@ -80,6 +80,7 @@ impl Fx {
         let m = Model::parse(&model).unwrap();
         let mut cf = synthetic_clip(N, 2, false, true).unwrap();
         cf.clip.synthetic = false;
+        add_wrist(&mut cf);
         cf.clip.contact_flags = Some(hop_flags());
         cf.clip.model_digest = Some(ModelDigest {
             format: "physanim-model-digest".into(),
@@ -105,20 +106,13 @@ impl Fx {
         cf.meta_extra.insert(
             "joints".into(),
             json!({"elbow": {"qposadr": 7, "range_rad": [-1.5, 1.5]}, "hip": {"qposadr": 8, "range_rad": [-1.0, 1.0]},
-                   "knee": {"qposadr": 9, "range_rad": [-1.0, 1.0]}}),
+                   "knee": {"qposadr": 9, "range_rad": [-1.0, 1.0]}, "wrist": {"qposadr": 10, "range_rad": [-1.2, 1.2]}}),
         );
         cf.meta_extra.insert("scene_frame_start".into(), json!(1));
         cf.meta_extra.insert("source_sha256".into(), json!(sha256_hex(SOURCE)));
         let (npz, _) = write_clip(&cf).unwrap();
         cf.meta_extra.insert("clip_npz_sha256".into(), json!(sha256_hex(&npz)));
-        let bone = |n: &str, lo: f64, hi: f64, q0: f64| {
-            json!({"name": n, "range_rad": [lo, hi], "qpos0": q0, "rotation_mode": "XYZ", "key_paths": ["rotation_euler"],
-                   "connected": false, "location_keyed": false})
-        };
-        let scene = json!({"schema": "mjbx-scene/1", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": N,
-            "frame_map_old": 1, "frame_map_new": 1,
-            "flags": {"foot_contact_left": cf.clip.foot_contact_left, "foot_contact_right": cf.clip.foot_contact_right},
-            "bones": [bone("elbow", -1.5, 1.5, 0.0), bone("hip", -1.0, 1.0, 0.0), bone("knee", -1.0, 1.0, 0.5)]});
+        let scene = scene_doc(&cf);
         let sha8 = &sha256_hex(SOURCE)[..8];
         let bin_name = format!("scene.{sha8}.bin");
         let bin_json = json!({"schema": "match-rec-bin", "rev": 1, "source_sha256": sha256_hex(SOURCE),
@@ -236,11 +230,113 @@ pub fn only_fails(d: &GateDoc, id: &str) {
     assert_eq!(d.exit_code(), 1);
 }
 
-/// Mutate field `key` on the bone named `name` inside `fx.scene["bones"]`.
+/// Mutate field `key` on the bone named `name` of the fixture scene.
 pub fn set_bone(fx: &mut Fx, name: &str, key: &str, v: Value) {
-    for b in fx.scene["bones"].as_array_mut().unwrap() {
+    let mut found = false;
+    for b in bones_mut(fx) {
         if b["name"] == name {
             b[key] = v.clone();
+            found = true;
         }
     }
+    assert!(found, "scene had no bone {name}");
+}
+
+/// Remove field `key` from the bone named `name` of the fixture scene.
+pub fn remove_bone_field(fx: &mut Fx, name: &str, key: &str) {
+    let mut removed = false;
+    for b in bones_mut(fx) {
+        if b["name"] == name {
+            assert!(b.as_object_mut().unwrap().remove(key).is_some(), "bone {name} had no field {key}");
+            removed = true;
+        }
+    }
+    assert!(removed, "scene had no bone {name}");
+}
+
+/// The pose bones of the fixture armature.
+pub fn bones_mut(fx: &mut Fx) -> &mut Vec<Value> {
+    fx.scene["armatures"][0]["bones"].as_array_mut().unwrap()
+}
+
+/// The scene settings object of the fixture scene.
+pub fn info_mut(fx: &mut Fx) -> &mut Value {
+    &mut fx.scene["scene"]
+}
+
+/// The stance flag object of the fixture scene.
+pub fn flags_mut(fx: &mut Fx) -> &mut Value {
+    &mut fx.scene["scene"]["flags"]
+}
+
+/// The curves of the fixture action slot.
+pub fn curves_mut(fx: &mut Fx) -> &mut Vec<Value> {
+    fx.scene["actions"][0]["slots"][0]["curves"].as_array_mut().unwrap()
+}
+
+/// One F-curve as the Blender reader writes it.
+pub fn curve(data_path: &str, array_index: i64) -> Value {
+    json!({"data_path": data_path, "array_index": array_index, "n_keys": N, "interpolation": ["BEZIER"],
+           "extrapolation": "CONSTANT", "mute": false, "frame_range": [1.0, N as f64]})
+}
+
+/// Replace every curve of bone `name` by one curve per data path given.
+pub fn set_keys(fx: &mut Fx, name: &str, paths: &[&str]) {
+    let own = format!("pose.bones[\"{name}\"].");
+    let cv = curves_mut(fx);
+    cv.retain(|c| !c["data_path"].as_str().unwrap().starts_with(&own));
+    for p in paths {
+        cv.push(curve(p, 0));
+    }
+}
+
+/// Remove bone `name` and its curves from the fixture scene.
+pub fn drop_bone(fx: &mut Fx, name: &str) {
+    set_keys(fx, name, &[]);
+    bones_mut(fx).retain(|b| b["name"] != name);
+}
+
+/// Put `wrist` (a fourth hinge of the golden model) into the clip, with `qpos` and `joint_names`.
+fn add_wrist(cf: &mut ClipFile) {
+    cf.clip.joints.insert("wrist".into(), (0..N).map(|i| 0.4 * i as f64 / N as f64).collect());
+    let names: Vec<String> = cf.clip.joints.keys().cloned().collect();
+    let nq = 7 + names.len();
+    let mut qpos = Vec::with_capacity(N * nq);
+    for i in 0..N {
+        qpos.extend_from_slice(&cf.clip.root_pos[i]);
+        qpos.extend_from_slice(&cf.clip.root_quat[i].0);
+        for nm in &names {
+            qpos.push(cf.clip.joints[nm][i]);
+        }
+    }
+    cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&[N, nq], &qpos).unwrap());
+    let nv = 6 + names.len();
+    cf.clip.qvel = Some(Matrix { rows: N, cols: nv, data: (0..N * nv).map(|i| 0.001 * i as f64).collect() });
+    cf.arrays_extra.insert("joint_names".into(), NpyArray::from_strings(&names).unwrap());
+}
+
+/// The positive fixture scene in the `mjbx-scene/1` shape: one armature `rig` with the four hinges of the
+/// golden model, one action with Euler curves for every bone, bound to the armature.
+pub fn scene_doc(cf: &ClipFile) -> Value {
+    let bone = |n: &str, lo: f64, hi: f64, q0: f64| {
+        json!({"name": n, "parent": null, "rotation_mode": "XYZ", "use_connect": false,
+               "lock_location": [false, false, false], "lock_rotation": [false, false, false],
+               "constraints": [], "range_rad": [lo, hi], "qpos0": q0})
+    };
+    let mut curves = Vec::new();
+    for n in ["elbow", "hip", "knee", "wrist"] {
+        for i in 0..3 {
+            curves.push(curve(&format!("pose.bones[\"{n}\"].rotation_euler"), i));
+        }
+    }
+    json!({"schema": "mjbx-scene/1", "blender": "5.0.0",
+           "scene": {"name": "Scene", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": N, "frame_current": 1,
+                     "frame_map_old": 1, "frame_map_new": 1,
+                     "flags": {"foot_contact_left": cf.clip.foot_contact_left, "foot_contact_right": cf.clip.foot_contact_right}},
+           "markers": [],
+           "armatures": [{"name": "rig", "properties": {}, "bones": [bone("elbow", -1.5, 1.5, 0.0),
+               bone("hip", -1.0, 1.0, 0.0), bone("knee", -1.0, 1.0, 0.5), bone("wrist", -1.2, 1.2, 0.0)]}],
+           "empties": [],
+           "animation_data": [{"object": "rig", "action": "Act", "slot": "OBrig"}],
+           "actions": [{"name": "Act", "slots": [{"identifier": "OBrig", "name_display": "rig", "curves": curves}]}]})
 }

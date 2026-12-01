@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::digest::{Digest3, is_hash};
 use super::kink::{self, KinkStatus};
 use super::mjcf::Model;
-use super::scene::Scene;
+use super::scene::{Armature, Curves, Prop, Scene, Target, parse_data_path};
 use super::{AXIS_TOL_PX, CheckInput, FLIP_MARGIN, RANGE_TOL, Record, SITE_TOL_MM, Tally, close};
 use crate::clipfile::{ClipFile, read_clip};
 use crate::error::{IoError, Result, Stage};
@@ -48,6 +48,44 @@ fn text(f: &super::NamedBytes<'_>) -> Result<String> {
     String::from_utf8(f.bytes.to_vec()).map_err(|_| data(format!("{} is not UTF-8", f.name)))
 }
 
+/// Sidecar keys the gates read.
+const SIDECAR_KEYS: [&str; 4] = ["joints", "clip_npz_sha256", "source_sha256", "scene_frame_start"];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// A sidecar key that is not one the gates read but looks like one (a typo), or that sits in the `scene_`
+/// namespace the scene comparison owns, is an error: the comparison it was meant for would silently not
+/// happen. Other keys belong to other tools and are left alone.
+fn check_sidecar_keys(o: &Map<String, Value>) -> Result<()> {
+    for k in o.keys() {
+        if SIDECAR_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        let near = SIDECAR_KEYS.iter().find(|w| edit_distance(k, w) <= if w.len() >= 8 { 2 } else { 1 });
+        if let Some(w) = near {
+            return Err(IoError::data(Stage::Sidecar, format!("sidecar key {k:?} is not known; did you mean {w:?}?")));
+        }
+        if k.starts_with("scene_") {
+            return Err(IoError::data(
+                Stage::Sidecar,
+                format!("sidecar key {k:?} is not known; the only scene_ key is \"scene_frame_start\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
 const AXIS_KEYS: [&str; 8] = ["tool", "criterion", "data", "worst_px", "result", "markers", "camera", "reason"];
 
 impl Ctx {
@@ -58,7 +96,10 @@ impl Ctx {
         let mut sidecar = Map::new();
         if let Some(s) = sc {
             match json::parse_strict(&text(s)?, Stage::Sidecar)? {
-                Value::Object(o) => sidecar = o,
+                Value::Object(o) => {
+                    check_sidecar_keys(&o)?;
+                    sidecar = o;
+                }
                 _ => return Err(IoError::data(Stage::Sidecar, "the sidecar must be a JSON object")),
             }
         }
@@ -203,7 +244,7 @@ fn x01(c: &Ctx) -> Tally {
             }
         };
         let model = c.model.as_ref().map(|m| m.hinge(h).map(|x| x.range));
-        let scene = c.scene.as_ref().map(|s| s.bones.iter().find(|b| &b.name == h).map(|b| b.range_rad));
+        let scene = c.scene.as_ref().map(|s| s.bone(h).map(|b| b.range_rad));
         if model.is_none() && scene.is_none() {
             t.gap(1, format!("{h}: no rig range given (--model or --scene)"));
             continue;
@@ -252,9 +293,21 @@ fn hash_of(v: Option<&Value>) -> std::result::Result<Option<&str>, String> {
     }
 }
 
+/// The source hash the sidecar states: `source_sha256`, or `import.rec_sha256`, which `mjbx import-rec`
+/// writes. Both present must agree.
+fn source_hash_of_sidecar(c: &Ctx) -> std::result::Result<Option<&str>, String> {
+    let direct = hash_of(c.sidecar.get("source_sha256")).map_err(|e| format!("source_sha256 {e}"))?;
+    let imported = hash_of(c.sidecar.get("import").and_then(|i| i.get("rec_sha256")))
+        .map_err(|e| format!("import.rec_sha256 {e}"))?;
+    match (direct, imported) {
+        (Some(a), Some(b)) if a != b => Err("source_sha256 and import.rec_sha256 of the sidecar differ".into()),
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
 fn x02(c: &Ctx) -> Tally {
     let mut t = Tally::new(
-        "sidecar clip_npz_sha256 equals sha256 of the .npz; source_sha256 equals sha256 of the source record",
+        "sidecar clip_npz_sha256 equals sha256 of the .npz; source_sha256 (or import.rec_sha256) equals sha256 of the source record",
     );
     match hash_of(c.sidecar.get("clip_npz_sha256")) {
         Err(e) => t.fail(1, format!("clip_npz_sha256 {e}")),
@@ -266,11 +319,15 @@ fn x02(c: &Ctx) -> Tally {
             t.fail(1, "the .npz does not match clip_npz_sha256 of the sidecar");
         }
     }
-    match (hash_of(c.sidecar.get("source_sha256")), &c.source_sha) {
-        (Err(e), _) => t.fail(1, format!("source_sha256 {e}")),
+    match (source_hash_of_sidecar(c), &c.source_sha) {
+        (Err(e), _) => t.fail(1, e),
         (Ok(None), None) => {}
-        (Ok(None), Some(_)) => t.gap(1, format!("source_sha256: a source was given but {} it", why_no_sidecar(c))),
-        (Ok(Some(_)), None) => t.gap(1, "source_sha256: the sidecar names a source but --source was not given"),
+        (Ok(None), Some(_)) => {
+            t.gap(1, format!("source_sha256 / import.rec_sha256: a source was given but {} it", why_no_sidecar(c)))
+        }
+        (Ok(Some(_)), None) => {
+            t.gap(1, "source_sha256 / import.rec_sha256: the sidecar names a source but --source was not given")
+        }
         (Ok(Some(h)), Some(s)) if h == s => t.ok(1),
         (Ok(Some(h)), Some(s)) => {
             t.note("source_sha256_sidecar", json!(h));
@@ -344,27 +401,32 @@ fn x04(c: &Ctx) -> Tally {
     let n = n_frames(c);
     let meta_start = c.sidecar.get("scene_frame_start");
     let Some(s) = &c.scene else {
-        t.gap(1 + u64::from(meta_start.is_some()) + 2 * n, "no scene was given (--scene)");
+        t.gap(2 + 2 * n, "no scene was given (--scene)");
         return t;
     };
+    let info = &s.scene;
     let count = s.frame_count();
-    if count == n as i64 {
+    if count == i128::from(n) {
         t.ok(1);
     } else {
-        t.note("scene_frames", json!(count));
+        t.note("scene_frames", i64::try_from(count).map_or_else(|_| json!(count.to_string()), |v| json!(v)));
         t.note("clip_frames", json!(n));
         t.fail(1, format!("the scene exports {count} frames, the clip has {n}"));
     }
-    if let Some(v) = meta_start {
-        match v.as_i64() {
-            Some(m) if m == s.frame_start => t.ok(1),
+    match meta_start {
+        None => t.gap(
+            1,
+            format!("the sidecar has no scene_frame_start: {}, so the scene start was not compared", why_no_sidecar(c)),
+        ),
+        Some(v) => match v.as_i64() {
+            Some(m) if m == info.frame_start => t.ok(1),
             Some(m) => {
-                t.fail(1, format!("scene_frame_start of the sidecar is {m}, the scene starts at {}", s.frame_start))
+                t.fail(1, format!("scene_frame_start of the sidecar is {m}, the scene starts at {}", info.frame_start))
             }
             None => t.fail(1, "scene_frame_start of the sidecar is not an integer"),
-        }
+        },
     }
-    let Some(f) = &s.flags else {
+    let Some(f) = &info.flags else {
         t.gap(2 * n, "the scene reports no stance flags");
         return t;
     };
@@ -422,7 +484,7 @@ fn x05(c: &Ctx) -> Tally {
             t.gap(1, format!("{h}: no scene was given (--scene)"));
             continue;
         };
-        match sc.bones.iter().find(|b| &b.name == h).map(|b| b.qpos0) {
+        match sc.bone(h).map(|b| b.qpos0) {
             None => t.fail(1, format!("{h}: the scene has no such bone")),
             Some(None) => t.gap(1, format!("{h}: the scene bone carries no qpos0")),
             Some(Some(q0)) => {
@@ -433,6 +495,20 @@ fn x05(c: &Ctx) -> Tally {
                 } else {
                     t.ok(1);
                 }
+            }
+        }
+    }
+    // a model hinge the clip does not carry: forward kinematics holds it at ref, nothing compares it
+    if let Some(m) = &c.model {
+        for mh in m.hinges() {
+            if !clip.joints.contains_key(&mh.name) {
+                t.gap(
+                    1,
+                    format!(
+                        "{}: the model has this hinge and the clip does not carry it; forward kinematics holds it at ref {}",
+                        mh.name, mh.reference
+                    ),
+                );
             }
         }
     }
@@ -465,7 +541,7 @@ fn x05(c: &Ctx) -> Tally {
             return t;
         }
     };
-    let (mut worst, mut bad) = (0.0f64, 0u64);
+    let (mut worst, mut bad, mut unmeasured) = (None::<f64>, 0u64, 0u64);
     for i in 0..n as usize {
         let q = |name: &str| clip.joints.get(name).map(|v| v[i]);
         let p = match m.site_world(site, clip.root_pos[i], clip.root_quat[i], &q) {
@@ -476,17 +552,32 @@ fn x05(c: &Ctx) -> Tally {
             }
         };
         let e = (0..3).map(|k| (p[k] - sw[i * 3 + k]).powi(2)).sum::<f64>().sqrt() * 1000.0;
-        if !e.is_finite() || e > SITE_TOL_MM {
+        if !e.is_finite() {
+            unmeasured += 1;
+            continue;
+        }
+        if e > SITE_TOL_MM {
             bad += 1;
         }
-        worst = worst.max(e);
+        worst = Some(worst.map_or(e, |w| w.max(e)));
     }
-    t.note("site_world_err_max_mm", json!(worst));
+    // no finite error at all is "null", never 0.0
+    t.note("site_world_err_max_mm", worst.map_or(Value::Null, |w| json!(w)));
     t.note("site_world_frames", json!(n));
+    let measured = n - unmeasured;
     if bad > 0 {
-        t.fail(n, format!("site_world differs from the model by more than {SITE_TOL_MM} mm at {bad} of {n} frames (worst {worst:.4} mm)"));
-    } else {
-        t.ok(n);
+        t.fail(
+            measured,
+            format!(
+                "site_world differs from the model by more than {SITE_TOL_MM} mm at {bad} of {n} frames (worst {:.4} mm)",
+                worst.unwrap_or(f64::NAN)
+            ),
+        );
+    } else if measured > 0 {
+        t.ok(measured);
+    }
+    if unmeasured > 0 {
+        t.gap(unmeasured, format!("site_world or the forward kinematics is not finite at {unmeasured} of {n} frames"));
     }
     t
 }
@@ -519,7 +610,7 @@ fn x06(c: &Ctx) -> Tally {
                 None => unlimited = true,
             }
         }
-        if let Some(b) = c.scene.as_ref().and_then(|s| s.bones.iter().find(|b| &b.name == h)) {
+        if let Some(b) = c.scene.as_ref().and_then(|s| s.bone(h)) {
             if qpos0.is_none() {
                 qpos0 = b.qpos0;
             }
@@ -544,7 +635,7 @@ fn x06(c: &Ctx) -> Tally {
             }
             t.value(worst);
             if count > 0 {
-                t.fail(n, format!("{h}: {count} value(s) outside the range, worst by {worst:.4} rad"));
+                t.fail(n, format!("{h}: {count} value(s) outside the range, worst by {worst:.3e} rad"));
             } else {
                 t.ok(n);
             }
@@ -568,12 +659,62 @@ fn x06(c: &Ctx) -> Tally {
 
 // ---------------------------------------------------------------------------------------------- X07
 
+/// The properties of a pose bone X07 can place; any other key path is "not measured", never a pass.
+const KNOWN_PROPS: &str = "rotation_euler, rotation_quaternion, rotation_axis_angle, location, scale";
+
+/// The keyed curves of one armature, placed on its bones.
+struct Keys<'a> {
+    /// Why the curves are unknown (no animation data for the armature, an unbound slot, ...).
+    unknown: Option<String>,
+    /// `bone -> [(data_path, property)]`.
+    by_bone: std::collections::BTreeMap<String, Vec<(&'a str, Prop)>>,
+    /// Curves that address a bone the armature does not have.
+    fails: Vec<String>,
+    /// Curves whose path this reader cannot place.
+    gaps: Vec<String>,
+    /// Transform curves of the armature object itself.
+    object_curves: u64,
+}
+
+fn keys_of<'a>(s: &'a Scene, a: &Armature) -> Keys<'a> {
+    let mut k =
+        Keys { unknown: None, by_bone: Default::default(), fails: Vec::new(), gaps: Vec::new(), object_curves: 0 };
+    let curves = match s.curves_of(a) {
+        Curves::Found(c) => c,
+        Curves::Unknown(why) => {
+            k.unknown = Some(why);
+            return k;
+        }
+    };
+    for cv in curves {
+        match parse_data_path(&cv.data_path) {
+            Target::Bone { bone, prop } => {
+                if a.bones.iter().any(|b| b.name == bone) {
+                    k.by_bone.entry(bone).or_default().push((cv.data_path.as_str(), prop));
+                } else {
+                    k.fails.push(format!(
+                        "key path `{}` addresses the bone `{bone}`, which the armature `{}` does not have",
+                        cv.data_path, a.name
+                    ));
+                }
+            }
+            Target::Object => k.object_curves += 1,
+            Target::Unreadable => k.gaps.push(format!(
+                "key path `{}` of the armature `{}` is not a pose bone path X07 can read (pose.bones[\"<name>\"].<property>)",
+                cv.data_path, a.name
+            )),
+        }
+    }
+    k
+}
+
 fn x07(c: &Ctx) -> Tally {
-    let mut t =
-        Tally::new("every rotation key path matches the bone's rotation mode; no position keys on a connected bone");
+    let mut t = Tally::new(
+        "every key path of a bone is readable and its rotation property matches the bone's rotation mode; no position keys on a connected bone",
+    );
     let mut names: Vec<&str> = c.cf.clip.joints.keys().map(String::as_str).collect();
     if let Some(s) = &c.scene {
-        for b in &s.bones {
+        for b in s.bones() {
             if !names.contains(&b.name.as_str()) {
                 names.push(&b.name);
             }
@@ -587,34 +728,72 @@ fn x07(c: &Ctx) -> Tally {
         t.gap(names.len() as u64, "no scene was given (--scene)");
         return t;
     };
+    let keys: Vec<Keys<'_>> = s.armatures.iter().map(|a| keys_of(s, a)).collect();
     for name in names {
-        let Some(b) = s.bones.iter().find(|b| b.name == name) else {
+        let Some((ai, b)) =
+            s.armatures.iter().enumerate().find_map(|(i, a)| a.bones.iter().find(|b| b.name == name).map(|b| (i, b)))
+        else {
             t.gap(1, format!("{name}: the scene has no such bone"));
             continue;
         };
-        let (Some(mode), Some(paths)) = (b.rotation_mode, &b.key_paths) else {
-            t.gap(1, format!("{name}: the scene bone carries no rotation_mode or key_paths"));
+        let Some(mode) = b.rotation_mode else {
+            t.gap(1, format!("{name}: the scene bone carries no rotation_mode"));
             continue;
         };
-        let mut fail = Vec::new();
-        for p in paths.iter().filter(|p| p.starts_with("rotation_")) {
-            if p != mode.path() {
-                fail.push(format!("{name}: key path {p} in rotation mode {:?}, which uses {}", mode, mode.path()));
+        let k = &keys[ai];
+        if let Some(why) = &k.unknown {
+            t.gap(1, format!("{name}: the key paths are unknown: {why}"));
+            continue;
+        }
+        let paths = k.by_bone.get(name).map_or(&[][..], Vec::as_slice);
+        if paths.is_empty() && c.cf.clip.joints.contains_key(name) {
+            t.gap(1, format!("{name}: the clip animates this hinge and the scene has no keyed curve for the bone"));
+            continue;
+        }
+        let (mut fail, mut gap, mut loc) = (Vec::new(), Vec::new(), false);
+        for (path, prop) in paths {
+            match prop {
+                Prop::Euler | Prop::Quaternion | Prop::AxisAngle => {
+                    if prop.rotation_path() != Some(mode.path()) {
+                        fail.push(format!(
+                            "{name}: key path {path} in rotation mode {mode:?}, which uses {}",
+                            mode.path()
+                        ));
+                    }
+                }
+                Prop::Location => loc = true,
+                Prop::Scale => {}
+                Prop::Other(_) => gap.push(format!("{name}: key path {path} is not one X07 reads ({KNOWN_PROPS})")),
             }
         }
-        let loc = b.location_keyed.unwrap_or_else(|| paths.iter().any(|p| p == "location"));
-        match (loc, b.connected) {
-            (true, Some(true)) => fail.push(format!("{name}: position keys on a connected bone")),
-            (true, None) => {
-                t.gap(
-                    1,
-                    format!("{name}: position keys exist and the scene does not say whether the bone is connected"),
-                );
-                continue;
+        if loc {
+            match b.use_connect {
+                Some(true) => fail.push(format!("{name}: position keys on a connected bone")),
+                Some(false) => {}
+                None => gap.push(format!(
+                    "{name}: position keys exist and the scene does not say whether the bone is connected"
+                )),
             }
-            _ => {}
         }
-        if fail.is_empty() { t.ok(1) } else { t.fail(1, fail.join("; ")) }
+        if !fail.is_empty() {
+            t.fail(1, fail.join("; "));
+        } else if !gap.is_empty() {
+            t.gap(1, gap.join("; "));
+        } else {
+            t.ok(1);
+        }
+    }
+    // curves that belong to no listed bone, or whose path cannot be read, are findings of their own
+    for (a, k) in s.armatures.iter().zip(&keys) {
+        for f in &k.fails {
+            t.fail(1, f.clone());
+        }
+        for g in &k.gaps {
+            t.gap(1, g.clone());
+        }
+        if k.object_curves > 0 {
+            t.note(&format!("object_curves_ignored_{}", a.name), json!(k.object_curves));
+        }
     }
     t
 }
@@ -692,15 +871,15 @@ fn x09(c: &Ctx) -> Tally {
         t.gap(2, "no scene was given (--scene)");
         return t;
     };
-    match (s.frame_map_old, s.frame_map_new) {
+    match (s.scene.frame_map_old, s.scene.frame_map_new) {
         (Some(o), Some(n)) if o == n => t.ok(1),
         (Some(o), Some(n)) => {
             t.fail(1, format!("frame_map_old {o} differs from frame_map_new {n}: Blender retimes the clip"))
         }
         _ => t.gap(1, "the scene does not report frame_map_old and frame_map_new"),
     }
-    match Fps::from_blender(s.fps, s.fps_base) {
-        Err(e) => t.fail(1, format!("scene fps {} / fps_base {}: {e}", s.fps, s.fps_base)),
+    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+        Err(e) => t.fail(1, format!("scene fps {} / fps_base {}: {e}", s.scene.fps, s.scene.fps_base)),
         Ok((f, approx)) => {
             t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
             t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
@@ -741,9 +920,9 @@ fn x10(c: &Ctx) -> Tally {
     match &c.scene {
         None => t.gap(1, "no scene was given (--scene), so the frame range for the f32 quantisation is unknown"),
         Some(s) => {
-            let top = s.frame_start.unsigned_abs().max(s.frame_end.unsigned_abs()) as f64;
+            let top = s.scene.frame_start.unsigned_abs().max(s.scene.frame_end.unsigned_abs()) as f64;
             let ulp = if top < 1.0 { 0.0 } else { 2f64.powi(top.log2().floor() as i32 - 23) };
-            let bound_s = 0.5 * ulp * f64::from(s.fps_base as f32) / f64::from(s.fps);
+            let bound_s = 0.5 * ulp * f64::from(s.scene.fps_base as f32) / f64::from(s.scene.fps);
             t.note("quantisation_bound_s", json!(bound_s));
             if bound_s > 1.0 / 1200.0 {
                 t.fail(
@@ -821,36 +1000,65 @@ fn bin_part(c: &Ctx, t: &mut Tally) {
         }
         return;
     };
+    for (key, want) in [("schema", json!("match-rec-bin")), ("rev", json!(1))] {
+        if j.get(key) != Some(&want) {
+            fail.push(format!(
+                "the .bin JSON has {key} {}, expected {want}",
+                j.get(key).map_or("nothing".into(), |v| v.to_string())
+            ));
+        }
+    }
     match j.get("source_sha256").and_then(Value::as_str) {
         Some(h) if h == src => {}
-        Some(h) => fail.push(format!(
-            "the .bin JSON says source_sha256 {} but the source hashes to {}",
-            &h[..h.len().min(12)],
-            &src[..12]
-        )),
+        Some(h) if !is_hash(h) => fail.push("the .bin JSON source_sha256 is not 64 lowercase hex characters".into()),
+        Some(h) => {
+            fail.push(format!("the .bin JSON says source_sha256 {} but the source hashes to {}", &h[..12], &src[..12]))
+        }
         None => fail.push("the .bin JSON has no source_sha256".into()),
     }
     match j.get("arrays").and_then(Value::as_object) {
         None => fail.push("the .bin JSON has no arrays table".into()),
         Some(arrays) => {
-            let mut sum = 0u64;
+            // every array is 4 bytes per element; arrays tile the .bin from offset 0 without gap or overlap
+            let mut spans: Vec<(u64, u64, &str)> = Vec::new();
             for (k, a) in arrays {
                 let off = a.get("offset").and_then(Value::as_u64);
-                let shape: Option<Vec<u64>> =
-                    a.get("shape").and_then(Value::as_array).map(|s| s.iter().filter_map(Value::as_u64).collect());
+                let shape = a
+                    .get("shape")
+                    .and_then(Value::as_array)
+                    .map(|s| s.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>());
                 match (off, shape) {
-                    (Some(o), Some(s)) => {
-                        let size = 4 * s.iter().product::<u64>();
-                        sum += size;
-                        if o + size > *len as u64 {
-                            fail.push(format!("array {k} ends beyond the .bin"));
+                    (Some(o), Some(Some(s))) => {
+                        let end =
+                            s.iter().try_fold(4u64, |acc, d| acc.checked_mul(*d)).and_then(|size| o.checked_add(size));
+                        match end {
+                            Some(e) => spans.push((o, e, k)),
+                            None => fail.push(format!("array {k}: offset and shape overflow 64 bits")),
                         }
+                    }
+                    (Some(_), Some(None)) => {
+                        fail.push(format!("array {k}: a shape entry is not a non-negative integer"))
                     }
                     _ => fail.push(format!("array {k} has no offset or shape")),
                 }
             }
-            if sum != *len as u64 {
-                fail.push(format!("the arrays of the JSON hold {sum} bytes, the .bin has {len}"));
+            spans.sort_by_key(|s| (s.0, s.1));
+            let mut cursor = 0u64;
+            let mut held = 0u64;
+            for (o, e, k) in &spans {
+                if *e > *len as u64 {
+                    fail.push(format!("array {k} ends beyond the .bin"));
+                }
+                match (*o).cmp(&cursor) {
+                    std::cmp::Ordering::Less => fail.push(format!("array {k} overlaps the array before it")),
+                    std::cmp::Ordering::Greater => fail.push(format!("array {k} leaves a gap before it in the .bin")),
+                    std::cmp::Ordering::Equal => {}
+                }
+                held = held.saturating_add(e - o);
+                cursor = cursor.max(*e);
+            }
+            if held != *len as u64 {
+                fail.push(format!("the arrays of the JSON hold {held} bytes, the .bin has {len}"));
             }
         }
     }

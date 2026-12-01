@@ -15,14 +15,14 @@ fn x01_missing_sidecar_range_is_not_measured() {
     fx.cf.meta_extra.get_mut("joints").unwrap()["hip"].as_object_mut().unwrap().remove("range_rad");
     let d = fx.doc();
     assert_eq!(st(&d, "X01"), Status::Notm, "{:?}", gate(&d, "X01").detail);
-    assert_eq!(cov(&d, "X01"), (2, 3));
+    assert_eq!(cov(&d, "X01"), (3, 4));
 }
 
 #[test]
 fn x01_unknown_hinge_in_rig_fails() {
     // Missing bone in scene.
     let mut fx = Fx::good();
-    fx.scene["bones"].as_array_mut().unwrap().retain(|b| b["name"] != "hip");
+    drop_bone(&mut fx, "hip");
     let d = fx.doc();
     assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
     assert!(gate(&d, "X01").detail["failed"].to_string().contains("scene has no such joint"));
@@ -41,7 +41,7 @@ fn x01_non_increasing_sidecar_range_fails() {
     fx.cf.meta_extra.get_mut("joints").unwrap()["hip"]["range_rad"] = json!([1.0, -1.0]);
     let d = fx.doc();
     assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
-    assert_eq!(cov(&d, "X01"), (3, 3));
+    assert_eq!(cov(&d, "X01"), (4, 4));
     assert!(gate(&d, "X01").detail["failed"].to_string().contains("increasing"));
 }
 

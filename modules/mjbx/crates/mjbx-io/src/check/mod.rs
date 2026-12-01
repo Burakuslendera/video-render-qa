@@ -302,6 +302,15 @@ mod tests {
         let mut t = Tally::new("r");
         t.warn(2, "w");
         assert_eq!(close("X01", t).status, Status::Warn);
+        // a warning never hides a gap: what was not compared is NOTM, whatever else was found
+        let mut t = Tally::new("r");
+        t.warn(2, "w");
+        t.gap(1, "g");
+        assert_eq!(close("X01", t).status, Status::Notm);
+        let mut t = Tally::new("r");
+        t.warn(2, "w");
+        t.fail(1, "f");
+        assert_eq!(close("X01", t).status, Status::Fail);
     }
 
     #[test]

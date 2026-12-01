@@ -382,8 +382,10 @@ fn an_output_spelled_through_the_admin_share_never_replaces_an_input() {
 
 fn scene_text(map_new: i64) -> String {
     format!(
-        r#"{{"schema": "mjbx-scene/1", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": 8,
-            "frame_map_old": 1, "frame_map_new": {map_new}, "bones": []}}"#
+        r#"{{"schema": "mjbx-scene/1", "blender": "5.0.0",
+            "scene": {{"name": "S", "fps": 30, "fps_base": 1.0, "frame_start": 1, "frame_end": 8,
+                       "frame_current": 1, "frame_map_old": 1, "frame_map_new": {map_new}}},
+            "markers": [], "armatures": [], "empties": [], "animation_data": [], "actions": []}}"#
     )
 }
 

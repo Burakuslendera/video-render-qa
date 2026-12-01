@@ -8,17 +8,6 @@ use mjbx_io::gate::Status;
 use mjbx_io::npy::NpyArray;
 use serde_json::json;
 
-fn remove_bone_field(fx: &mut Fx, name: &str, key: &str) {
-    let mut removed = false;
-    for b in fx.scene["bones"].as_array_mut().unwrap() {
-        if b["name"] == name {
-            assert!(b.as_object_mut().unwrap().remove(key).is_some(), "bone {name} had no field {key}");
-            removed = true;
-        }
-    }
-    assert!(removed, "scene had no bone {name}");
-}
-
 // ---------------------------------------------------------------------------------------------- X06
 
 #[test]
@@ -43,7 +32,7 @@ fn x06_missing_range_from_all_sources_records_sample_and_flip_gaps() {
     // Three hinges each contribute N sample checks plus 1 flip-margin check.
     // With hip missing every range source, both its N sample checks and its 1 flip check are gaps.
     let (comp, tot) = cov(&d, "X06");
-    assert_eq!(tot, 3 * (N as u64 + 1));
+    assert_eq!(tot, 4 * (N as u64 + 1));
     assert_eq!(tot - comp, N as u64 + 1, "expected N+1 gaps for hip, got compared={comp} total={tot}");
     assert_eq!(d.exit_code(), 1);
 }
@@ -54,8 +43,8 @@ fn x06_small_range_overshoot_above_tolerance_fails() {
     let sample = 1.0 + 1e-3;
     fx.cf.clip.joints.get_mut("hip").unwrap()[5] = sample;
     let mut q = fx.cf.arrays_extra["qpos"].f64s().unwrap();
-    q[5 * 10 + 8] = sample;
-    fx.cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&[N, 10], &q).unwrap());
+    q[5 * 11 + 8] = sample;
+    fx.cf.arrays_extra.insert("qpos".into(), NpyArray::from_f64(&[N, 11], &q).unwrap());
 
     let d = fx.doc();
     assert_eq!(st(&d, "X06"), Status::Fail, "{:?}", gate(&d, "X06").detail);
@@ -82,11 +71,11 @@ fn x06_checks_every_range_source_not_only_first() {
 #[test]
 fn x07_missing_scene_bone_is_not_measured() {
     let mut fx = Fx::good();
-    fx.scene["bones"].as_array_mut().unwrap().retain(|b| b["name"] != "elbow");
+    drop_bone(&mut fx, "elbow");
 
     let d = fx.doc();
     assert_eq!(st(&d, "X07"), Status::Notm, "{:?}", gate(&d, "X07").detail);
-    assert_eq!(cov(&d, "X07"), (2, 3));
+    assert_eq!(cov(&d, "X07"), (3, 4));
     assert_eq!(d.exit_code(), 1);
 }
 
@@ -96,25 +85,25 @@ fn x07_missing_rotation_mode_or_key_paths_is_not_measured() {
     remove_bone_field(&mut fx, "elbow", "rotation_mode");
     let d = fx.doc();
     assert_eq!(st(&d, "X07"), Status::Notm, "{:?}", gate(&d, "X07").detail);
-    assert_eq!(cov(&d, "X07"), (2, 3));
+    assert_eq!(cov(&d, "X07"), (3, 4));
     assert_eq!(d.exit_code(), 1);
 
     let mut fx = Fx::good();
-    remove_bone_field(&mut fx, "hip", "key_paths");
+    set_keys(&mut fx, "hip", &[]);
     let d = fx.doc();
     assert_eq!(st(&d, "X07"), Status::Notm, "{:?}", gate(&d, "X07").detail);
-    assert_eq!(cov(&d, "X07"), (2, 3));
+    assert_eq!(cov(&d, "X07"), (3, 4));
     assert_eq!(d.exit_code(), 1);
 }
 
 #[test]
 fn x07_location_keyed_with_unknown_connected_flag_is_not_measured() {
     let mut fx = Fx::good();
-    set_bone(&mut fx, "knee", "location_keyed", json!(true));
-    remove_bone_field(&mut fx, "knee", "connected");
+    set_keys(&mut fx, "knee", &["pose.bones[\"knee\"].rotation_euler", "pose.bones[\"knee\"].location"]);
+    remove_bone_field(&mut fx, "knee", "use_connect");
 
     let d = fx.doc();
     assert_eq!(st(&d, "X07"), Status::Notm, "{:?}", gate(&d, "X07").detail);
-    assert_eq!(cov(&d, "X07"), (2, 3));
+    assert_eq!(cov(&d, "X07"), (3, 4));
     assert_eq!(d.exit_code(), 1);
 }

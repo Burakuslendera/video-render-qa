@@ -64,7 +64,7 @@ fn x08_sub_min_flight_airborne_run_is_skipped() {
 #[test]
 fn x09_missing_frame_map_pair_is_not_measured() {
     let mut fx = Fx::good();
-    let obj = fx.scene.as_object_mut().expect("scene is a JSON object");
+    let obj = info_mut(&mut fx).as_object_mut().expect("scene info is a JSON object");
     assert!(obj.remove("frame_map_old").is_some());
     assert!(obj.remove("frame_map_new").is_some());
 

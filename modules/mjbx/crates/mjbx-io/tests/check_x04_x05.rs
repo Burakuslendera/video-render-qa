@@ -13,7 +13,7 @@ use serde_json::json;
 #[test]
 fn x04_cropped_frame_end_with_full_flags_fails() {
     let mut fx = Fx::good();
-    fx.scene["frame_end"] = json!(N - 1);
+    info_mut(&mut fx)["frame_end"] = json!(N - 1);
     let d = fx.doc();
     only_fails(&d, "X04");
     let detail = &gate(&d, "X04").detail;
@@ -24,7 +24,7 @@ fn x04_cropped_frame_end_with_full_flags_fails() {
 #[test]
 fn x04_missing_scene_flags_is_not_measured() {
     let mut fx = Fx::good();
-    fx.scene.as_object_mut().unwrap().remove("flags");
+    info_mut(&mut fx).as_object_mut().unwrap().remove("flags");
     let d = fx.doc();
     assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
     assert_eq!(cov(&d, "X04"), (2, 2 + 2 * N as u64));
@@ -36,8 +36,8 @@ fn x04_missing_scene_flags_is_not_measured() {
 fn x04_short_scene_flags_with_matching_frame_end_fails() {
     let mut fx = Fx::good();
     // Both arrays must have equal length so Scene::parse passes and X04 checks them against the clip.
-    fx.scene["flags"]["foot_contact_left"].as_array_mut().unwrap().pop();
-    fx.scene["flags"]["foot_contact_right"].as_array_mut().unwrap().pop();
+    flags_mut(&mut fx)["foot_contact_left"].as_array_mut().unwrap().pop();
+    flags_mut(&mut fx)["foot_contact_right"].as_array_mut().unwrap().pop();
     let d = fx.doc();
     only_fails(&d, "X04");
     let failed = gate(&d, "X04").detail["failed"].to_string();
@@ -50,14 +50,14 @@ fn x04_short_scene_flags_with_matching_frame_end_fails() {
 #[test]
 fn x05_missing_bone_qpos0_is_not_measured() {
     let mut fx = Fx::good();
-    for b in fx.scene["bones"].as_array_mut().unwrap() {
+    for b in bones_mut(&mut fx) {
         if b["name"] == "hip" {
             b.as_object_mut().unwrap().remove("qpos0");
         }
     }
     let d = fx.doc();
     assert_eq!(st(&d, "X05"), Status::Notm, "{:?}", gate(&d, "X05").detail);
-    assert_eq!(cov(&d, "X05"), (2 + N as u64, 3 + N as u64));
+    assert_eq!(cov(&d, "X05"), (3 + N as u64, 4 + N as u64));
     assert!(gate(&d, "X05").detail["not_measured"].to_string().contains("no qpos0"));
     assert_eq!(d.exit_code(), 1);
 }
@@ -70,7 +70,7 @@ fn x05_clip_hinge_unknown_to_model_fails() {
     fx.cf.arrays_extra.remove("site_world");
     let d = fx.doc();
     assert_eq!(st(&d, "X05"), Status::Fail, "{:?}", gate(&d, "X05").detail);
-    assert_eq!(cov(&d, "X05"), (3, 3));
+    assert_eq!(cov(&d, "X05"), (4, 5));
     assert!(gate(&d, "X05").detail["failed"].to_string().contains("model does not have"));
     assert_eq!(d.exit_code(), 1);
 }
@@ -82,7 +82,7 @@ fn x05_site_world_without_sidecar_site_is_not_measured() {
     fx.cf.clip.site_pos = None;
     let d = fx.doc();
     assert_eq!(st(&d, "X05"), Status::Notm, "{:?}", gate(&d, "X05").detail);
-    assert_eq!(cov(&d, "X05"), (3, 3 + N as u64));
+    assert_eq!(cov(&d, "X05"), (4, 4 + N as u64));
     assert!(gate(&d, "X05").detail["not_measured"].to_string().contains("names no site"));
     assert_eq!(d.exit_code(), 1);
 }
@@ -115,16 +115,16 @@ fn x05_site_world_z_only_perturbation_fails() {
     only_fails(&d, "X05");
     let err = gate(&d, "X05").detail["site_world_err_max_mm"].as_f64().unwrap();
     assert!((err - 5.0).abs() < 1e-6, "{err}");
-    assert_eq!(cov(&d, "X05"), (3 + N as u64, 3 + N as u64));
+    assert_eq!(cov(&d, "X05"), (4 + N as u64, 4 + N as u64));
 }
 
 #[test]
 fn x05_clip_hinge_missing_from_scene_bones_fails() {
     let mut fx = Fx::good();
-    fx.scene["bones"].as_array_mut().unwrap().retain(|b| b["name"] != "elbow");
+    drop_bone(&mut fx, "elbow");
     let d = fx.doc();
     assert_eq!(st(&d, "X05"), Status::Fail, "{:?}", gate(&d, "X05").detail);
-    assert_eq!(cov(&d, "X05"), (3 + N as u64, 3 + N as u64));
+    assert_eq!(cov(&d, "X05"), (4 + N as u64, 4 + N as u64));
     assert!(gate(&d, "X05").detail["failed"].to_string().contains("no such bone"));
     assert_eq!(d.exit_code(), 1);
 }
