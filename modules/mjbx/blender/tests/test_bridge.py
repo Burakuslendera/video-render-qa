@@ -30,11 +30,12 @@ def _py_files(*roots):
         yield from (p for p in Path(r).rglob("*.py") if "__pycache__" not in p.parts)
 
 
-R1_DEF = {name: re.compile(rf"^def {name}\(", re.M) for name in ("apply_clip", "export_clip")}
+R1_DEF = {name: re.compile(rf"^def\s+{name}\s*\(", re.M) for name in ("apply_clip", "export_clip")}
 R1_ALIAS = re.compile(r"^\s*(apply|export)_clip\s*=", re.M)
 R1_LEGACY = re.compile(r"action\.fcurves|channelbags\[[^\]]*\]")
-R1_CREATE = re.compile(r"\.fcurves\.new\(|\.fcurves\.ensure\(|\.foreach_set\(|keyframe_insert\(|"
-                       r"keyframe_points\.(insert|add)\(")
+R1_CREATE = re.compile(r"\.fcurves\.new\(|\.fcurves\.ensure\(|\.foreach_set\(|keyframe_insert\w*\(|"
+                       r"keyframe_points\.(insert|add)\(|fcurve_ensure\w*\(|=\s*[\w.]*\.fcurves\s*$|"
+                       r"getattr\([^)]*['\"](fcurves|keyframe_points)['\"]", re.M)
 
 
 def r1_hits(text):
@@ -53,6 +54,12 @@ def test_the_one_source_gate_catches_the_known_bypasses():
         assert r1_hits(bad)["create"], bad
     for bad in ("obj.animation_data.action.fcurves", "ly.channelbags[0]", "ly.channelbags[1]", "ly.channelbags[i]"):
         assert r1_hits(bad)["legacy"], bad
+    # the bypasses of the round-2 audit
+    for bad in ("fcs = bag.fcurves" + chr(10) + "fcs.new('a')", "act.fcurve_ensure_for_datablock(x)",
+                "bpy.ops.anim.keyframe_insert_by_name(a)",
+                "getattr(fc,'keyframe_points').insert(1, 2)", "getattr(bag,'fcurves').new('a')"):
+        assert r1_hits(bad)["create"], bad
+    assert r1_hits("def apply_clip (a):" + chr(10) + "  pass" + chr(10))["defs"] == ["apply_clip"]
     clean = r1_hits("from mjbx_blender import apply_clip\nx = apply_clip.main()\n")
     assert clean == {"defs": [], "alias": False, "legacy": False, "create": False}
 
@@ -363,3 +370,179 @@ def test_every_gate_id_the_bridge_emits_is_registered_once_and_none_belongs_to_a
     # the ids that other tools own are not emitted here
     foreign = {f"S0{i}" for i in range(1, 8)} | {f"P0{i}" for i in range(1, 7)} | {f"X{i:02d}" for i in range(1, 11)}
     assert not (emitted & foreign), emitted & foreign
+
+
+# --- round-2 audit: the export is measured against the keyed source, not against itself -----------------------
+
+def _applied_toy(bl, tmp_path, apply_script, *, meta=None, **kw):
+    xml = toy_model.xml()
+    m = load_model(xml)
+    Q = _motion(m)
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m, source="toy")), encoding="utf-8")
+    src, _ = save_clip(tmp_path / "in" / "probe.npz", clip_from_qpos(m, Q, 30.0, site="tip", **kw),
+                       {"site": "tip", **(meta or {})})
+    blend = tmp_path / "probe.blend"
+    bl("-P", apply_script, "--", str(rig), str(src), str(blend))
+    return m, Q, rig, src, blend
+
+
+def test_a_density_4_export_equals_the_source_clip_with_no_env_gate(bl, tmp_path, apply_script, export_script):
+    """The exported hinges and root equal the keyed source (linear keys) at every tick, sub-frames included.
+
+    A sub-frame lost by the exporter (``frame_set(frame)`` without ``subframe``) makes every tick between two
+    frames equal the earlier frame and turns this red without ``MJBX_REAL_REC_DIR``.
+    """
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script)
+    bl("-P", export_script, "--", str(tmp_path / "out"), "probe", "--density", "4", blend=blend)
+    clip = load_clip(tmp_path / "out" / "probe.npz")
+    n = len(Q)
+    ticks = np.arange((n - 1) * 4 + 1) / 4.0
+    assert len(clip["t"]) == len(ticks)
+    worst = {}
+    for j in ("shoulder", "spine", "hip_pitch_r", "knee_r"):
+        adr = m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, j)]
+        want = np.interp(ticks, np.arange(n), Q[:, adr])
+        worst[j] = float(np.abs(clip["q_" + j] - want).max())
+    for k in range(3):
+        worst[f"root{k}"] = float(np.abs(clip["root_pos"][:, k] - np.interp(ticks, np.arange(n), Q[:, k])).max())
+    record("export_density4_vs_source_toy", worst)
+    assert max(worst.values()) <= 1e-5, worst
+    assert float(np.abs(clip["q_shoulder"][1] - clip["q_shoulder"][0])) > 1e-3, "the toy motion must move between frames"
+
+
+def test_a_mistimed_export_fails_dt_and_leaves_no_output(bl, tmp_path, apply_script):
+    """The auditor's repro on the toy rig: the sub-frame is dropped at read time. The pose and the world positions
+    are then consistent with each other (the old, circular check passed), but not with the keyed source."""
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script)
+    out = tmp_path / "out"
+    r = bl("-P", str(PROBES / "export_probe.py"), "--", str(BRIDGE), str(out), "mistimed", "4", blend=blend, check=False)
+    text = r.stdout + r.stderr
+    assert r.exit_code != 0 and "export_probe finished without an error" not in text, text[-2000:]
+    assert "exported clip against the keyed source pose" in text and "FAIL" in text, text[-2000:]
+    leftovers = sorted(p.name for p in out.iterdir() if p.is_file()) if out.exists() else []
+    assert leftovers == [], leftovers          # no clip, no sidecar, and no ".stale" of a clip that was moved early
+    sdoc = json.loads((out / "probe.mjbx" / "source_check" / "transfer_gates.json").read_text(encoding="utf-8"))
+    dt01 = next(g for g in sdoc["gates"] if g["id"] == "DT01")
+    assert dt01["status"] == "FAIL" and dt01["value"] > 1.0, dt01
+    record("mistimed_export_toy", {"dt01_mm": dt01["value"]})
+
+
+def test_a_failed_export_marks_the_earlier_clip_stale_and_a_failed_apply_the_earlier_blend(
+        bl, tmp_path, apply_script, export_script):
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script)
+    out = tmp_path / "out"
+    bl("-P", export_script, "--", str(out), "probe", "--density", "4", blend=blend)
+    assert (out / "probe.npz").is_file()
+    r = bl("-P", str(PROBES / "export_probe.py"), "--", str(BRIDGE), str(out), "mistimed", "4", blend=blend, check=False)
+    assert r.exit_code != 0
+    assert not (out / "probe.npz").exists() and not (out / "probe.json").exists()
+    assert (out / "probe.npz.stale").is_file() and (out / "probe.json.stale").is_file()
+    # apply: a second run that fails the transfer check (sparse keys) must not leave the first .blend looking current
+    assert blend.is_file()
+    r = bl("-P", apply_script, "--", str(rig), str(src), str(blend), "--stride", "4", check=False)
+    # the toy clip is 30 Hz, so stride 4 on a moving clip fails DT01
+    assert r.exit_code != 0, (r.stdout + r.stderr)[-1500:]
+    assert not blend.exists() and Path(str(blend) + ".stale").is_file()
+
+
+def test_a_missing_rig_object_stops_the_export_and_names_it(bl, tmp_path, apply_script):
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script)
+    r = bl("-P", str(PROBES / "export_probe.py"), "--", str(BRIDGE), str(tmp_path / "out"), "delete-geom", "1",
+           blend=blend, check=False)
+    text = r.stdout + r.stderr
+    assert r.exit_code != 0 and "rig objects are missing from the scene" in text, text[-2000:]
+    victim = next(l for l in text.splitlines() if l.startswith("deleted ")).split()[1]
+    assert victim in text.split("cannot be measured: ")[-1], text[-1500:]
+    assert not (tmp_path / "out" / "probe.npz").exists()
+
+
+def test_every_measured_object_is_the_whole_rig(bl, tmp_path, apply_script):
+    """The apply run measures every geom and site of the rig description, not a subset."""
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script)
+    sys.path.insert(0, str(BRIDGE))
+    from mjbx_blender import transfer
+    desc = json.loads(rig.read_text(encoding="utf-8"))
+    table, _ = transfer.object_table(desc)
+    d = np.load(tmp_path / "probe.blend.mjbx" / "transfer_blender.npz")
+    assert sorted(d["names"].tolist()) == sorted(table) and d["pos"].shape[1] == len(table) >= 3
+
+
+def test_unknown_foot_flags_stay_unknown_and_the_provenance_survives_the_export(bl, tmp_path, apply_script, export_script):
+    rec = "ab" * 32
+    imp = {"source": "match-rec", "rec_sha256": rec, "foot_contact_flags": "none"}
+    m, Q, rig, src, blend = _applied_toy(bl, tmp_path, apply_script, meta={"import": imp})
+    bl("-P", export_script, "--", str(tmp_path / "out"), "probe", blend=blend)
+    side = json.loads((tmp_path / "out" / "probe.json").read_text(encoding="utf-8"))
+    assert side["import"] == imp and side["foot_contact_known"] is False
+    fin = json.loads((tmp_path / "out" / "probe.mjbx" / "finish_gates.json").read_text(encoding="utf-8"))
+    e05 = next(g for g in fin["gates"] if g["id"] == "E05")
+    assert e05["status"] == "WARN" and e05["detail"]["foot_flags_known"] is False
+    # the scene dump carries no flags for them either (unknown is not "no contact")
+    scene = tmp_path / "scene.json"
+    bl("-P", str(PROBES / "scene_probe_run.py"), "--", str(BRIDGE), str(scene), blend=blend)
+    assert "flags" not in json.loads(scene.read_text(encoding="utf-8"))["scene"]
+
+
+def test_scene_probe_ignores_a_muted_limit_and_gives_no_flag_outside_the_stored_span(
+        bl, tmp_path, apply_script, export_script):
+    _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    blend = tmp_path / "probe.blend"
+    out = tmp_path / "muted.json"
+    bl("-P", str(PROBES / "scene_probe_edit.py"), "--", str(BRIDGE), str(out), "mute", blend=blend)
+    bones = {b["name"]: b for a in json.loads(out.read_text(encoding="utf-8"))["armatures"] for b in a["bones"]}
+    assert bones["shoulder"]["range_rad"] is None, "a muted LIMIT_ROTATION is not the joint range"
+    assert bones["spine"]["range_rad"] is not None
+    out = tmp_path / "unknown.json"
+    bl("-P", str(PROBES / "scene_probe_edit.py"), "--", str(BRIDGE), str(out), "unknown", blend=blend)
+    assert "flags" not in json.loads(out.read_text(encoding="utf-8"))["scene"], "unknown flags are not 'no contact'"
+    out = tmp_path / "span.json"
+    bl("-P", str(PROBES / "scene_probe_edit.py"), "--", str(BRIDGE), str(out), "span", blend=blend)
+    d = json.loads(out.read_text(encoding="utf-8"))
+    f0 = d["scene"]["frame_start"]
+    for side in ("foot_contact_left", "foot_contact_right"):
+        got = d["scene"]["flags"][side]
+        assert got == [13 <= f0 + i < 21 for i in range(len(got))], (side, got)
+
+
+def _gate_ids_in(root):
+    ids = set()
+    for p in Path(root).rglob("*.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("schema") == "gate-result/1":
+            ids |= {g["id"] for g in d["gates"]}
+    return ids
+
+
+def test_the_gate_ids_of_a_real_run_are_all_registered_even_when_built_at_run_time(
+        bl, tmp_path, apply_script, export_script):
+    """The static scan reads literal ids only; this one reads the ids that the tool printed in a full run."""
+    _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    ran = _gate_ids_in(tmp_path)
+    assert {"IP01", "W01", "E01", "DT01"} <= ran, ran
+    claimed = _table_ids()
+    assert all(claimed.get(i) == 1 for i in ran), {i: claimed.get(i) for i in ran}
+    src = REPO / "modules" / "mjbx" / "crates" / "mjbx-blender" / "src"
+    literal = set()
+    for f in src.glob("*.rs"):
+        literal |= set(re.findall(r'(?:Gate::new|Gate::measured|build_gate|g)\(\s*"([A-Z]{1,3}\d{2,3})"', f.read_text(encoding="utf-8")))
+    assert ran <= literal, f"ids made at run time that no literal declares: {ran - literal}"
+
+
+def test_a_nan_in_the_positions_reports_the_reason_not_a_missing_document(tmp_path):
+    """check-transfer refuses non-finite data with exit 1 and no document; the error must carry its stderr."""
+    import os
+    exe = os.environ.get("MJBX_BLENDER_BIN")
+    if not exe:
+        pytest.skip("MJBX_BLENDER_BIN not set")
+    sys.path.insert(0, str(BRIDGE))
+    from mjbx_blender import bridge, transfer
+    pos = np.zeros((5, 2, 3))
+    bad = pos.copy()
+    bad[2, 1, 0] = np.nan
+    with pytest.raises(bridge.BridgeError) as e:
+        transfer.check_positions(exe, str(tmp_path), ["a", "b"], bad, pos, 1)
+    assert "non-finite" in str(e.value) or "NaN" in str(e.value), str(e.value)

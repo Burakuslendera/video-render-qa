@@ -99,6 +99,17 @@ pub struct Props {
     pub clamped_at_import: BTreeMap<String, usize>,
     /// Hinges the clip has no array for (they keep their rest value).
     pub missing_joints: Vec<String>,
+    /// `false` when the source clip says its foot flags were never measured (`import.foot_contact_flags` is
+    /// `"none"`): its flag arrays are all `false` and mean "unknown", not "no contact".
+    #[serde(default = "flags_known_default")]
+    pub foot_flags_known: bool,
+    /// The source clip's sidecar `import` block (record hash, source), verbatim, so an export keeps its provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<Value>,
+}
+
+fn flags_known_default() -> bool {
+    true
 }
 
 /// An import plan.
@@ -343,6 +354,7 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
     let nc = curves.len();
     let mut values = vec![0.0; m * nc];
     let mut clamped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut clamp_excess: BTreeMap<String, f64> = BTreeMap::new();
     let mut missing = Vec::new();
     for (row, &k) in idx.iter().enumerate() {
         let r = &mut values[row * nc..(row + 1) * nc];
@@ -361,6 +373,11 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
             let cl = v.clamp(lo, hi_v);
             if (v - cl).abs() > CLAMP_COUNT_TOL {
                 *clamped.entry(h.name.clone()).or_insert(0) += 1;
+            }
+            let ex = (v - cl).abs();
+            if ex > CLAMP_COUNT_TOL {
+                let e = clamp_excess.entry(h.name.clone()).or_insert(0.0);
+                *e = e.max(ex);
             }
             values[row * nc + 7 + hi] = cl - rest;
         }
@@ -415,6 +432,9 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
         foot_span: [frames[0], span_end],
         clamped_at_import: clamped,
         missing_joints: missing,
+        foot_flags_known: cf.meta_extra.get("import").and_then(|i| i.get("foot_contact_flags")).and_then(Value::as_str)
+            != Some("none"),
+        import: cf.meta_extra.get("import").cloned(),
     };
     let mut plan = Plan {
         name: props.clip_name.clone(),
@@ -440,6 +460,7 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
         "clip_fps": c.fps.as_f64(), "scene_fps": opt.scene_fps.as_f64(),
         "quaternion_sign_flips": flips,
         "clamped_samples_total": plan.props.clamped_at_import.values().sum::<usize>(),
+        "clamp_max_excess_rad": clamp_excess,
         "contact_frame_snapped_to_key": contact_snapped,
         "f32_frame_max_abs_frames": st.frame_max_abs,
         "f32_frame_max_abs_seconds": st.frame_max_abs * f64::from(opt.scene_fps.den()) / f64::from(opt.scene_fps.num()),

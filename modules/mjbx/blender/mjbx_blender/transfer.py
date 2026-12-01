@@ -114,7 +114,11 @@ def fk_truth(desc, root_pos, root_quat, hinge, keys):
 
 
 def blender_objects(scene, desc):
-    """``[(key, object)]`` of the rig's geoms and site empties present in the scene, sorted by key."""
+    """``[(key, object)]`` of every geom and site empty of the rig, sorted by key.
+
+    Every object of the rig description must be in the scene: a missing one raises (naming it) instead of being
+    left out of the measurement.
+    """
     table, _ = object_table(desc)
     found = {}
     for o in scene.objects:
@@ -126,9 +130,21 @@ def blender_objects(scene, desc):
             continue
         if key in table:
             found[key] = o
-    if not found:
-        raise bridge.BridgeError("transfer check: the scene holds no mujoco_geom / mujoco_site object")
+    missing = sorted(set(table) - set(found))
+    if missing:
+        shown = ", ".join(missing[:8]) + (f" and {len(missing) - 8} more" if len(missing) > 8 else "")
+        raise bridge.BridgeError(f"transfer check: {len(missing)} of {len(table)} rig objects are missing from the "
+                                 f"scene and cannot be measured: {shown}")
     return [(k, found[k]) for k in sorted(found)]
+
+
+def require_all_objects(names, desc):
+    """Raise unless ``names`` are exactly the geoms and sites of the rig description (object coverage)."""
+    table, _ = object_table(desc)
+    short = sorted(set(table) - set(names))
+    if short or len(names) != len(table):
+        raise bridge.BridgeError(f"transfer check: {len(names)} objects measured, the rig has {len(table)}"
+                                 + (f"; not measured: {', '.join(short[:8])}" if short else ""))
 
 
 def read_world(objs):
@@ -199,6 +215,7 @@ def measure_apply(exe, work, scene, desc, clip_npz, head):
     frames = start + np.arange(n) * (scene_fps / clip_fps)
     objs = blender_objects(scene, desc)
     names = [k for k, _ in objs]
+    require_all_objects(names, desc)
     blender_pos = sample_world(scene, frames, objs)
     truth_pos = fk_truth(desc, root_pos, root_quat, hinge, names)
     stride = ticks_per_frame(clip_fps, scene_fps)
@@ -207,14 +224,84 @@ def measure_apply(exe, work, scene, desc, clip_npz, head):
     return doc
 
 
-def measure_export(exe, work, names, blender_pos, desc, clip_npz, density):
-    """After finish: Blender positions at the export samples against FK of the exported clip."""
+def _fcurve_lookup(arm):
+    """``{(data_path, index): fcurve}`` of the action keyed on ``arm`` (layered action, its slot's channelbags)."""
+    ad = arm.animation_data
+    if ad is None or ad.action is None or ad.action_slot is None:
+        raise bridge.BridgeError("transfer check: the rig has no keyed action to take the source pose from")
+    found = {}
+    for layer in ad.action.layers:
+        for strip in layer.strips:
+            if strip.type != "KEYFRAME":
+                continue
+            bag = strip.channelbag(ad.action_slot)
+            if bag is None:
+                continue
+            for fc in bag.fcurves:
+                found[(fc.data_path, int(fc.array_index))] = fc
+    return found
+
+
+def fcurve_pose(arm, desc, frames, joint_order):
+    """The pose of the keyed action at ``frames``, from ``fcurve.evaluate`` only (no ``frame_set``, no depsgraph).
+
+    Returns ``(root_pos, root_quat, hinge)`` in the form ``fk_truth`` takes: a hinge value is the keyed Euler x
+    plus the hinge rest (``qpos0``), clamped to the joint range as the import and the export do. A channel with no
+    F-curve keeps the value the pose bone holds. This is what the exporter is measured against: it does not depend on
+    when the exporter read the pose, so a mistimed read shows.
+    """
+    curves = _fcurve_lookup(arm)
+    frames = np.asarray(frames, float)
+    bones = arm.pose.bones
+
+    def channel(bone, prop, size, idx_attr=None):
+        out = np.empty((len(frames), size))
+        for i in range(size):
+            fc = curves.get((f'pose.bones["{bone}"].{prop}', i))
+            if fc is None:
+                out[:, i] = float(getattr(bones[bone], prop)[i])
+            else:
+                out[:, i] = [fc.evaluate(float(f)) for f in frames]
+        return out
+    joints = {j["name"]: j for j in desc["joints"]}
+    root_pos = channel("root", "location", 3)
+    root_quat = channel("root", "rotation_quaternion", 4)
+    hinge = {}
+    for name in joint_order:
+        j = joints[name]
+        q0 = float(j.get("qpos0") or 0.0)
+        v = channel(name, "rotation_euler", 3)[:, 0] + q0
+        hinge[name] = np.clip(v, j["range"][0], j["range"][1])
+    return root_pos, root_quat, hinge
+
+
+def measure_export(exe, work, names, blender_pos, desc, clip_npz, density, source_pose):
+    """After finish, two measurements; both must be made and neither may fail.
+
+    1. ``DT01``-``DT03``: Blender positions at the export samples against FK of the exported clip.
+    2. The same gates on the exported clip against FK of the source pose (``source_pose`` = ``fcurve_pose`` at the
+       planned frames). The pose and the Blender positions of (1) are read at the same ``frame_set``, so (1) alone
+       cannot see a mistimed read; (2) takes its truth from the F-curves at the frames the plan asked for.
+
+    Returns ``(doc, source_doc)``.
+    """
+    require_all_objects(names, desc)
     with np.load(clip_npz, allow_pickle=False) as z:
         root_pos, root_quat, hinge = qpos_from_clip(z, desc)
     if len(root_pos) != len(blender_pos):
         raise bridge.BridgeError(
             f"transfer check: the exported clip has {len(root_pos)} frames, {len(blender_pos)} were sampled")
-    truth_pos = fk_truth(desc, root_pos, root_quat, hinge, names)
-    doc = check_positions(exe, work, names, blender_pos, truth_pos, int(density))
+    clip_pos = fk_truth(desc, root_pos, root_quat, hinge, names)
+    doc = check_positions(exe, work, names, blender_pos, clip_pos, int(density))
     require_measured(doc)
-    return doc
+    src_root, src_quat, src_hinge = source_pose
+    if len(src_root) != len(root_pos):
+        raise bridge.BridgeError(
+            f"transfer check: the exported clip has {len(root_pos)} frames, the source pose {len(src_root)}")
+    src_pos = fk_truth(desc, src_root, src_quat, src_hinge, names)
+    sdoc = check_positions(exe, os.path.join(work, "source_check"), names, clip_pos, src_pos, int(density))
+    try:
+        require_measured(sdoc)
+    except bridge.BridgeError as e:
+        raise bridge.BridgeError("exported clip against the keyed source pose: " + str(e)) from e
+    return doc, sdoc

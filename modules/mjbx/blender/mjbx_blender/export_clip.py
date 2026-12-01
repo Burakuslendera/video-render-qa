@@ -10,13 +10,14 @@ Usage::
 sample per frame. The frames to sample come from ``mjbx-blender export-plan``; each sample is a
 ``frame_set(frame, subframe=...)`` (``nla.bake`` has no sub-frames and is not used). The glue only reads the pose;
 ``mjbx-blender finish`` makes the clip (staged, and moved to ``out_dir`` only after the dense transfer gates
-DT01-DT03 of this run passed): root continuity, ``+ qpos0``, range clamp, time axis, foot flags, contact
+DT01-DT03 of this run passed, against the clip and against the keyed source pose): root continuity, ``+ qpos0``, range clamp, time axis, foot flags, contact
 frame, markers, and the physanim arrays ``qpos``, ``site_world`` and ``joint_names``.
 """
 import json
 import math
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -34,7 +35,25 @@ def _find_rig(sc):
 
 
 def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work=None):
-    """Sample the scene range and write the clip. Returns the parsed ``finish`` gate document."""
+    """Sample the scene range and write the clip. Returns the parsed ``finish`` gate document.
+
+    A run that fails leaves no output that looks current: a clip of an earlier run in ``out_dir`` is renamed to
+    ``<name>.npz.stale`` / ``<name>.json.stale`` (``bridge.mark_stale``).
+    """
+    name = name or _rig_prop_name()
+    try:
+        return _export_clip(out_dir, name, site=site, density=density, bin_path=bin_path, work=work)
+    except BaseException:
+        bridge.mark_stale([os.path.join(out_dir, name + ext) for ext in (".npz", ".json")])
+        raise
+
+
+def _rig_prop_name():
+    props = json.loads(_find_rig(bpy.context.scene)["mjbx_props"])
+    return props.get("clip_name") or "clip"
+
+
+def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=None):
     exe = bridge.find_bin(bin_path)
     sc = bpy.context.scene
     arm = _find_rig(sc)
@@ -43,7 +62,6 @@ def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work
     site_obj = next((o for o in sc.objects if site and o.get("mujoco_site") == site), None)
     if site and site_obj is None:
         raise RuntimeError(f"export_clip: no empty with mujoco_site = {site!r} on the rig")
-    name = name or props.get("clip_name") or "clip"
     os.makedirs(out_dir, exist_ok=True)
     work = work or os.path.join(out_dir, name + ".mjbx")
     os.makedirs(work, exist_ok=True)
@@ -104,11 +122,20 @@ def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work
     staged_npz = os.path.join(stage, name + ".npz")
     rc, doc = bridge.run(exe, ["finish", "--rig", rig_json, "--raw-dir", work, "--out", staged_npz, "--name", name,
                                "--report", os.path.join(work, "finish_gates.json"), "--overwrite"])
-    tdoc = transfer.measure_export(exe, work, [k for k, _ in t_objs], t_pos, desc, staged_npz, density)
+    # the truth of the export is the keyed action evaluated at the planned frames (fcurve.evaluate), not the pose
+    # read back at the same frame_set as the world positions
+    t0 = time.perf_counter()
+    source_pose = transfer.fcurve_pose(arm, desc, frames, joint_order)
+    pose_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    tdoc, sdoc = transfer.measure_export(exe, work, [k for k, _ in t_objs], t_pos, desc, staged_npz, density,
+                                         source_pose)
+    transfer_s = time.perf_counter() - t0
     out_npz = os.path.join(out_dir, name + ".npz")
     for ext in (".npz", ".json"):
         os.replace(os.path.join(stage, name + ext), os.path.join(out_dir, name + ext))
-    return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "out": out_npz}
+    return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "transfer_source": sdoc, "out": out_npz,
+            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s}
 
 
 def main(argv=None):
@@ -117,8 +144,10 @@ def main(argv=None):
         raise SystemExit("usage: export_clip.py -- <out_dir> [clip_name] [--site NAME] [--density K]")
     r = export_clip(pos[0], pos[1] if len(pos) > 1 else None, site=opt.get("site"),
                     density=int(opt.get("density", 1)), bin_path=opt.get("bin"), work=opt.get("work"))
-    print("exported", r["name"], r["samples"], "frames")
+    print("exported", r["name"], r["samples"], "frames",
+          json.dumps({"source_pose_s": round(r["source_pose_seconds"], 4), "transfer_s": round(r["transfer_seconds"], 4)}))
     print("transfer", bridge.format_transfer_summary(r["transfer"]))
+    print("transfer-source", bridge.format_transfer_summary(r["transfer_source"]))
 
 
 if __name__ == "__main__":

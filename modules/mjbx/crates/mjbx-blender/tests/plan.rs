@@ -166,3 +166,19 @@ fn the_rig_is_read_strictly() {
     let dup = r#"{"format": "physanim-rig", "format": "physanim-rig"}"#;
     assert!(RigDesc::from_json(dup).is_err(), "duplicate key");
 }
+
+#[test]
+fn the_import_block_and_unknown_foot_flags_are_carried_into_the_plan_props() {
+    let mut c = clip(12, REV2, false);
+    let imp = json!({"source": "match-rec", "rec_sha256": "cd".repeat(32), "foot_contact_flags": "none"});
+    c.meta_extra.insert("import".to_string(), imp.clone());
+    let p = plan_import(&c, &rig(), &opts()).unwrap();
+    assert!(!p.props.foot_flags_known);
+    assert_eq!(p.props.import, Some(imp));
+    // a clip with no import block, or one that measured its flags, is "known"
+    let q = plan(12);
+    assert!(q.props.foot_flags_known && q.props.import.is_none());
+    let mut c2 = clip(12, REV2, false);
+    c2.meta_extra.insert("import".to_string(), json!({"foot_contact_flags": "measured"}));
+    assert!(plan_import(&c2, &rig(), &opts()).unwrap().props.foot_flags_known);
+}

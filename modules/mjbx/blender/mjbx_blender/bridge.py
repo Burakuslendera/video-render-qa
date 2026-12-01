@@ -43,6 +43,17 @@ def run(exe, args, *, ok_codes=(0,)):
     return r.returncode, doc
 
 
+def mark_stale(paths):
+    """Rename every existing file of ``paths`` to ``<path>.stale`` (replacing an older ``.stale``), so a failed run
+    does not leave the output of an earlier run looking current. Returns the renamed paths."""
+    moved = []
+    for p in paths:
+        if os.path.isfile(p):
+            os.replace(p, p + ".stale")
+            moved.append(p)
+    return moved
+
+
 def script_args(argv):
     return argv[argv.index("--") + 1:] if "--" in argv else []
 

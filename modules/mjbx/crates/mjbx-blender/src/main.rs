@@ -232,7 +232,13 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
     let r = &plan.report;
-    let clamped = r["clamped_samples_total"].as_u64().unwrap_or(0);
+    let clamped = r["clamped_samples_total"]
+        .as_u64()
+        .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamped_samples_total"))?;
+    let clamp_excess = r
+        .get("clamp_max_excess_rad")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamp_max_excess_rad"))?;
     let gates = vec![
         Gate::new("IP01", "clip and rig accepted", Status::Pass)
             .rule("clip rev 1 or 2 valid, every clip joint is a hinge of the rig")
@@ -245,6 +251,7 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
         Gate::new("IP03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
             .rule("samples outside the MuJoCo range are written at the range edge and counted")
             .with("clamped", json!(plan.props.clamped_at_import))
+            .with("max_excess_rad", clamp_excess.clone())
             .with("compared", json!(plan.frames.len() * rig.hinges().len()))
             .with("total", json!(plan.frames.len() * rig.hinges().len())),
         Gate::new("IP04", "root quaternion hemisphere", Status::Pass)
@@ -350,8 +357,15 @@ fn cmd_finish(args: &[String]) -> Result<i32, Fail> {
     let rtext = read_text(&rd.join("raw.json"))?;
     let raw = parse_raw(&rtext)?;
     let arrays = read_dir_npz(&rd, "raw.npz")?;
-    let ex = finish_export(&raw, &arrays, &rig, &ExportOpts { name: a.opt.get("name").cloned() })?;
+    let mut ex = finish_export(&raw, &arrays, &rig, &ExportOpts { name: a.opt.get("name").cloned() })?;
+    // the sidecar states the hash of the .npz it describes (gate X02 of `mjbx check` measures it); the .npz does
+    // not depend on the sidecar, so the second write must give the same bytes
+    let (npz0, _) = write_clip(&ex.clip)?;
+    ex.clip.meta_extra.insert("clip_npz_sha256".to_string(), json!(sha256_hex(&npz0)));
     let (npz, side) = write_clip(&ex.clip)?;
+    if npz != npz0 {
+        return Err(IoError::data(Stage::Write, "the clip arrays changed when the sidecar hash was added").into());
+    }
     let mut inputs = BTreeMap::new();
     inputs.insert("raw.json".into(), sha256_hex(rtext.as_bytes()));
     inputs.insert("clip.npz".into(), sha256_hex(&npz));
@@ -362,6 +376,15 @@ fn cmd_finish(args: &[String]) -> Result<i32, Fail> {
     if doc.exit_code() == 0 {
         files.push((out.clone(), npz));
         files.push((side_out.clone(), side.into_bytes()));
+    } else {
+        // a clip of an earlier run must not stay in place looking current: it is renamed to <name>.stale
+        for p in [&out, &side_out] {
+            if p.is_file() {
+                let mut stale = p.clone().into_os_string();
+                stale.push(".stale");
+                fs::rename(p, PathBuf::from(stale)).map_err(|e| io_err("cannot mark stale", p, e))?;
+            }
+        }
     }
     if let Some(r) = &report_p {
         files.push((r.clone(), doc.to_text()?.into_bytes()));

@@ -325,6 +325,11 @@ pub fn finish_export(
     meta_extra.insert("contact_frame_outside_range".to_string(), json!(contact_outside));
     meta_extra.insert("contact_frame_off_sample_grid".to_string(), json!(contact_off_grid));
     meta_extra.insert("rig_source".to_string(), json!(raw.rig_source));
+    // provenance of the source clip survives the round trip; unknown foot flags stay unknown (the arrays are False)
+    meta_extra.insert("foot_contact_known".to_string(), json!(p.foot_flags_known));
+    if let Some(i) = &p.import {
+        meta_extra.insert("import".to_string(), i.clone());
+    }
     meta_extra.insert("joint_ranges".to_string(), Value::Object(ranges));
     meta_extra.insert("exporter".to_string(), json!("mjbx-blender"));
     meta_extra.insert("blender".to_string(), json!(raw.blender));
@@ -372,8 +377,9 @@ pub fn finish_export(
             .value(json!(tick_dev))
             .with("compared", json!(n))
             .with("total", json!(n)),
-        g("E05", "foot flag coverage", if padded > 0 { Status::Warn } else { Status::Pass })
-            .rule("samples outside the stored flag span get False and are counted")
+        g("E05", "foot flag coverage", if padded > 0 || !p.foot_flags_known { Status::Warn } else { Status::Pass })
+            .rule("samples outside the stored flag span get False and are counted; flags the source never measured stay unknown (WARN)")
+            .with("foot_flags_known", json!(p.foot_flags_known))
             .with("padded", json!(padded))
             .with("compared", json!(n - padded))
             .with("total", json!(n)),

@@ -217,6 +217,9 @@ fn export_plan_then_finish_makes_a_clip_and_never_writes_over_its_inputs() {
     )
     .unwrap();
     assert_eq!(back.clip.n(), 21);
+    // the sidecar states the hash of the .npz next to it (what gate X02 of `mjbx check` compares)
+    let side: Value = serde_json::from_str(&fs::read_to_string(d.join("still.json")).unwrap()).unwrap();
+    assert_eq!(side["clip_npz_sha256"], json!(mjbx_io::npz::sha256_hex(&fs::read(&out).unwrap())));
 }
 
 #[test]
@@ -283,6 +286,41 @@ fn the_plan_clamp_is_a_p03_warn_with_exit_0() {
     let dj = doc(&o);
     let p03 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "IP03").unwrap();
     assert_eq!(p03["status"], "WARN");
+    // the size of the clamp is reported, not only the count: hip is clamped to +-1e-4, the clip goes further
+    let ex = p03["detail"]["max_excess_rad"]["hip"].as_f64().expect("a per-joint maximum excess");
+    assert!(ex > 1e-3, "{ex}");
+    let ranges = [("hip", 1e-4)];
+    assert_eq!(p03["detail"]["max_excess_rad"].as_object().unwrap().len(), ranges.len(), "{p03}");
+}
+
+#[test]
+fn a_failed_finish_marks_the_clip_of_an_earlier_run_stale() {
+    let d = scratch("stale");
+    let (rig, _) = fixtures(&d);
+    let sc = mjbx_blender::bake::SceneRaw { fps: 30, fps_base: 1.0, frame_start: 0, frame_end: 10 };
+    let frames = sample_frames(&sc, 1).unwrap();
+    let n = frames.len();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("frames".to_string(), NpyArray::from_f64(&[n], &frames).unwrap());
+    m.insert("root_pos".into(), NpyArray::from_f64(&[n, 3], &vec![0.0; 3 * n]).unwrap());
+    m.insert("root_quat".into(), NpyArray::from_f64(&[n, 4], &[1.05, 0.0, 0.0, 0.0].repeat(n)).unwrap());
+    m.insert("hinge".into(), NpyArray::from_f64(&[n, 3], &vec![0.0; 3 * n]).unwrap());
+    let rd = d.join("raw");
+    fs::create_dir_all(&rd).unwrap();
+    fs::write(rd.join("raw.npz"), write_npz(&m).unwrap()).unwrap();
+    let raw = json!({"schema": "mjbx-blender-raw/1", "blender": "5.3.0", "scene": {"fps": 30, "fps_base": 1.0, "frame_start": 0, "frame_end": 10},
+        "density": 1, "rig_source": "t", "props": {"clip_name": "bad", "site": null, "contact_frame_blender": null,
+        "foot_runs_left": [], "foot_runs_right": [], "foot_span": [0.0, 11.0], "clamped_at_import": {}, "missing_joints": []},
+        "markers": [], "joint_order": ["elbow", "hip", "knee"], "site": null});
+    fs::write(rd.join("raw.json"), raw.to_string()).unwrap();
+    let out = d.join("bad.npz");
+    fs::write(&out, b"earlier clip").unwrap();
+    fs::write(d.join("bad.json"), b"earlier sidecar").unwrap();
+    let o = run(&["finish", "--rig", s(&rig), "--raw-dir", s(&rd), "--out", s(&out), "--overwrite"]);
+    assert_eq!(code(&o), 1);
+    assert!(!out.exists() && !d.join("bad.json").exists(), "the earlier clip no longer looks current");
+    assert_eq!(fs::read(d.join("bad.npz.stale")).unwrap(), b"earlier clip");
+    assert_eq!(fs::read(d.join("bad.json.stale")).unwrap(), b"earlier sidecar");
 }
 
 #[test]

@@ -131,6 +131,27 @@ fn foot_flags_contact_frame_and_markers_follow_the_stored_properties() {
 }
 
 #[test]
+fn unknown_foot_flags_stay_unknown_and_the_source_provenance_survives() {
+    let mut r = raw_json(1);
+    r["props"]["foot_runs_left"] = json!([]);
+    r["props"]["foot_runs_right"] = json!([]);
+    r["props"]["foot_flags_known"] = json!(false);
+    r["props"]["import"] = json!({"source": "match-rec", "rec_sha256": "ab".repeat(32), "foot_contact_flags": "none"});
+    let e = export(&parse_raw(&r.to_string()).unwrap(), &arrays(1)).unwrap();
+    let m = &e.clip.meta_extra;
+    assert_eq!(m["foot_contact_known"], json!(false), "all-False arrays mean unknown here, not no contact");
+    assert_eq!(m["import"]["rec_sha256"], json!("ab".repeat(32)));
+    assert_eq!(m["import"]["foot_contact_flags"], json!("none"));
+    let e05 = e.gates.iter().find(|g| g.id == "E05").unwrap();
+    assert_eq!(e05.status, Status::Warn);
+    assert_eq!(e05.detail["foot_flags_known"], json!(false));
+    // a rig whose flags were measured says so
+    let k = ok(1);
+    assert_eq!(k.clip.meta_extra["foot_contact_known"], json!(true));
+    assert!(!k.clip.meta_extra.contains_key("import"));
+}
+
+#[test]
 fn samples_outside_the_stored_flag_span_are_counted_not_guessed() {
     let mut r = raw_json(1);
     r["props"]["foot_span"] = json!([0.0, 8.0]);

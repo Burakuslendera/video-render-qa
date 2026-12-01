@@ -188,8 +188,21 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   "the slice does not exist", not "measured fine".
 - Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `IP03`), so `DT` measures
   the transfer and not the declared clamp.
-- Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused. A preview is made
-  from a lower-rate clip instead (its ticks are its keys).
+- Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused (owner decision: they
+  stay refused until the sparse-mode analysis is done). No low-rate preview path is recommended: a lower-rate clip
+  is measured against its own ticks, not against the 600 Hz source, so it would only move the unmeasured error
+  somewhere else. Such a path may be offered only once it is measured against the 600 Hz source.
+- `export_clip` is measured twice: the exported clip against Blender's world positions (`DT01`-`DT03`, as for an
+  import) and against the keyed source pose, which comes from `fcurve.evaluate` at the planned frames and not from
+  the same `frame_set` the exporter read (`transfer-source ...` line, `<work>/source_check/`). The second one is
+  what catches a mistimed read, which the first cannot see. Per run on the P2 clip (7,501 ticks): about 0.25 s for
+  the F-curve pose and about 0.9 s for both measurements together, on top of the `frame_set` sampling.
+- Every rig geom and site must be in the scene: a missing one stops the run and is named.
+- A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
+  earlier run.
+- An export keeps the source clip's `import` block (`rec_sha256`, ...) and writes `clip_npz_sha256`, so `mjbx check`
+  `X02` can measure. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
+  "no contact": the sidecar says `foot_contact_known: false`, `E05` is WARN and `scene_probe` emits no `flags`.
 
 Notes on the numbers (P2 clip, Blender 5.3.0):
 
@@ -208,8 +221,8 @@ Transfer mode policy:
   transfers.
 - **Sparse mode** (on-frame keys only; measured up to **15.19 mm** at half-frames and **23.31 mm** across
   all ticks on the same P2 clip) is **not a pipeline mode**: those numbers come from the real-data test, and
-  `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Error-bounded sparse key reduction is
-  tracked as a separate follow-up task outside D5.
+  `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Refused until the sparse-mode analysis
+  (owner decision); error-bounded sparse key reduction is tracked as a separate follow-up task outside D5.
 
 ### Why not `mcp-for-blender` as a server
 

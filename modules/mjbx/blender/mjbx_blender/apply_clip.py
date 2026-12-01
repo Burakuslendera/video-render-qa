@@ -34,7 +34,21 @@ def _load_plan(work):
 
 def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
                name=None, work=None):
-    """Plan with Rust, key the clip, verify the write with Rust, save. Returns a dict of facts."""
+    """Plan with Rust, key the clip, verify the write with Rust, save. Returns a dict of facts.
+
+    A run that fails leaves no output that looks current: an ``out_blend`` of an earlier run is renamed to
+    ``<out_blend>.stale`` (``bridge.mark_stale``).
+    """
+    try:
+        return _apply_clip(rig_json, clip_npz, out_blend, bin_path=bin_path, scene_fps=scene_fps,
+                           frame_start=frame_start, stride=stride, name=name, work=work)
+    except BaseException:
+        bridge.mark_stale([out_blend])
+        raise
+
+
+def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
+                name=None, work=None):
     exe = bridge.find_bin(bin_path)
     work = work or (out_blend + ".mjbx")
     os.makedirs(work, exist_ok=True)

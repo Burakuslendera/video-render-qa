@@ -81,6 +81,8 @@ def _flags(scene):
         if o.type != "ARMATURE" or "mjbx_props" not in o:
             continue
         p = _json_prop(o, "mjbx_props")
+        if p.get("foot_flags_known") is False:       # the source never measured them: unknown, not "no contact"
+            return None
         left, right = p.get("foot_runs_left") or [], p.get("foot_runs_right") or []
         if not left and not right:
             continue
