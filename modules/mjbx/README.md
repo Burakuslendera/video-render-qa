@@ -197,6 +197,8 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   the same `frame_set` the exporter read (`transfer-source ...` line, `<work>/source_check/`). The second one is
   what catches a mistimed read, which the first cannot see. Per run on the P2 clip (7,501 ticks): about 0.25 s for
   the F-curve pose and about 0.9 s for both measurements together, on top of the `frame_set` sampling.
+- `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`),
+  so a PASS there shows they agree with each other, not that the runs equal an independent source.
 - Every rig geom and site must be in the scene: a missing one stops the run and is named.
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
