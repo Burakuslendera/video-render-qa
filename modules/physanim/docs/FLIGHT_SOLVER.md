@@ -122,7 +122,7 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 - Its axes perturb the base reference (`physanim.flight.generate.perturb` + `physanim.flight.warp`):
   - `takeoff_shift`: flight take-off timing shift in samples (re-times motion and flags together via `tau(t)`);
   - `flight_scale`: flight duration scale (re-times motion and flags together via `tau(t)`);
-  - `crouch`: the caller's crouch dofs over stance, with a quintic `C^2` smootherstep blend;
+  - `crouch`: the caller's crouch dofs over stance, with a quintic `C^2` smootherstep blend (30 samples, the length of the old raised-cosine ramp, so the effective strength is unchanged);
   - `arm_phase`: smooth cubic time-delay of the caller's arm dofs, with a quintic `C^2` window envelope;
   - `seed`.
 - The engine knows no model or sport names; the dof groups are arguments.
@@ -135,9 +135,9 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 
 The perturbation pipeline addresses three measured input-pull root causes in `perturb` (issue #53 item 1b) without
 changing any solver or gate thresholds; vertical CoM stance-pad planning (issue #53 item 1a) remains a separate
-follow-up.
+follow-up. It reduces the input pull, it does not remove it: see "Fast lane after the C6b generator change" below.
 
-Measured input-pull root causes fixed in `perturb`:
+Measured input-pull root causes addressed in `perturb`:
 
 1. **Shifting contact flags without re-timing the motion**: moving flags while leaving `q` unwarped exposed airborne
    samples inside newly flagged stance and misaligned mid-stance foot switches.
@@ -155,16 +155,30 @@ Algorithm:
   `[lo + edge + inset, hi - edge - inset]` with `inset = 2` (staying strictly inside the free region, away from the
   frozen `edge` stencils), a zero-boundary-curvature monotone cubic B-spline maps output sample time `t` to base
   time. Two outer-pad interior knots enforce `tau' = 1` and `tau'' = 0` at both ends of the warped span; if the
-  cubic B-spline is not monotone, it falls back to monotone PCHIP interpolation (Witkin & Popovic 1995; Fritsch &
-  Carlson 1980).
+  cubic B-spline does not exist or is not strictly increasing (the shift is too large for the pad in front of the
+  flight, the flight is rescaled too far, a pad is shorter than two samples) `perturb` raises `PhaseError`; there is
+  no weaker fallback (a C1 PCHIP curve has `tau' != 1` at the joins, and for large shifts it runs backwards in
+  time). `run_batch` records such a candidate as an error and does not measure it (Witkin & Popovic 1995).
 - **Resampling, contact sync and `q_feet`**: `pos` and `hinges` are resampled along `tau(t)` with cubic splines,
   and root quaternions are hemisphere-aligned, cubic-spline resampled and renormalized, followed by joint-limit
   clamping. Mid-stance per-foot contact flags are synchronized along `tau(t)` so foot switches stay aligned with the
   warped kinematics, and `q_feet` is taken from the warped motion.
 - **Quintic `C^2` smootherstep envelopes**: both `crouch` and `arm_phase` use the quintic `C^2` smootherstep
   `10u^3 - 15u^4 + 6u^5` (Perlin 2002) with `inset = 2`, so value, velocity and curvature all vanish smoothly before
-  the frozen solve-window boundary. `crouch` is stance-scoped with `crouch_blend = 60` samples (clamped to hinge
-  limits); `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples.
+  the frozen solve-window boundary. `crouch` is stance-scoped with `crouch_blend = 30` samples (the old ramp length;
+  a 60-sample pair of ramps lowered the mean stance weight from 0.71 to 0.43 and moved the CoP out of support on a
+  held-out seed); only the crouch dofs are clamped to their hinge limits, only where the envelope is non-zero.
+  `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples (full delay
+  is reached after 80 samples, not 30); it raises `PhaseError` if the delayed arm time would run backwards.
+- **Accepted range**: `takeoff_shift` and `arm_phase` within +-40 samples (`MAX_TAKEOFF_SHIFT`, `MAX_ARM_PHASE`),
+  `flight_scale` in [0.5, 2], `crouch` in [0.5, 1.5]. Inside it the C2 warp still needs room in the pads, which
+  depends on the base and on `flight_scale`; where it does not exist `perturb` raises `PhaseError` (for example the
+  arm delay of 30 samples with `flight_scale <= 0.75` on the keys46 base). The fast lane (shift +-20, scale 0.85-1.15,
+  arm +-30) is feasible for every draw of seeds 0-3.
+- **Recorded effect** (`run.json`, key `perturbation`): the warp kind and its join errors (`d1_join_err`,
+  `d2_join_max`, `min_dtau`, `max_dtau`), the joint-limit clamp cells and the largest excess per joint and stage
+  (resample, crouch, arm), the effective crouch weight (mean stance weight, samples at full weight) and the
+  effective arm delay.
 
 #### Sweep
 
@@ -285,12 +299,59 @@ so nothing asks for an early, gentle return. A planned `c_z` for the pads (with 
 conditions, as the horizontal planner) is the next step. Until then the plausibility check reports these
 results as `implausible` and they never pass.
 
+Fast lane after the C6b generator change (`fast_lane_params(20, seed)`, the same solver and gates; sets 0-2 are
+the tuning sets of the method, set 3 was run once at the end and not tuned on):
+
+| set | solver status ok / implausible / not_converged | F02 | F03 | F04 | F06 | all 8 gates |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0, main | 7 / 9 / 4 | 13 | 8 | 7 | 8 | 3 |
+| 0, C6b | 20 / 0 / 0 | 18 | 11 | 20 | 20 | 11 (gains 8, regressions 0) |
+| 1, main | 8 / 8 / 4 | 17 | 4 | 8 | 9 | 1 |
+| 1, C6b | 15 / 1 / 4 | 17 | 6 | 15 | 19 | 5 (gains 4, regressions 0) |
+| 2, main | 11 / 8 / 1 | 15 | 5 | 11 | 11 | 3 |
+| 2, C6b | 18 / 0 / 2 | 16 | 7 | 18 | 20 | 4 (gains 2, regressions 1: seed 15) |
+| 3 (held out), main | 11 / 6 / 3 | 14 | 4 | 11 | 13 | 1 |
+| 3 (held out), C6b | 19 / 0 / 1 | 17 | 7 | 19 | 20 | 6 (gains 5, regressions 0) |
+
+- The benefit is at solver level: `ok`, F04 and F06 rise on every set. The all-gates gain is smaller on the other
+  sets than on set 0 because F03 (a sole 5-10 mm below the floor) still fails on 13-14 of 20 candidates on sets 1-3.
+  Every remaining F03 failure sits on the left foot one sample before its contact flag turns on (item 1a of #53).
+- Gate-level regressions against main, all of them (a gate that passed on main and does not pass now):
+  F02 on set 0 seeds 1 and 12, set 1 seeds 3 and 7, set 2 seeds 3 and 15, set 3 seeds 3, 14 and 19 (CoP outside
+  the support 2-4 % on main, 5.1-10 % now, limit 5 %); F04 on set 2 seed 10 (ok -> not_converged). Only set 2
+  seed 15 also loses the all-gates verdict.
+- Ablation of six of those F02 regressions (one candidate each, F02 as shipped / with `crouch = 1.0` / with
+  `arm_phase = 0`): set 0 seed 1 5.19 / 7.31 / 5.45 %, seed 12 5.21 / 2.81 / 5.20 %; set 1 seed 3 6.52 / 6.67 /
+  5.35 %, seed 7 5.08 / 4.38 / 4.04 %; set 2 seed 3 8.86 / 2.45 / 2.22 %, seed 15 9.97 / 2.35 / 9.01 %. Four of the
+  six pass without the crouch (seed 3 of set 2 also without the arm delay); set 0 seed 1 and set 1 seed 3 do not
+  depend on it and were not traced further.
+- The inputs still pull in stance: 17 of 20 on set 0 (worst -1.159 BW, main 19 of 20, -1.882 BW), 16 on set 1
+  (worst -0.858), 17 on set 2 (worst -0.838), 15 on set 3 (worst -1.616). The three roots reduce the pull, they
+  do not remove it; the solver removes most of the rest (worst output stance Fz -0.040 BW on set 0).
+- Effective perturbation: the C2 crouch envelopes (60-sample ramps in an 86-sample pad) give a mean stance weight of
+  0.43 inside the windows (0.71 with the old 30-sample raised cosine) and 42 samples at full weight (244 before);
+  `arm_phase` reaches its full delay after 80 samples (30 before). A crouch of the old strength was measured and
+  costs the solver more than it gains (table below).
+
+Crouch strength against solver acceptance (sets 0-2 are the tuning sets, all attempts shown):
+
+| attempt | result |
+| --- | --- |
+| stance and window ramps 60 / 60 (shipped) | set 0: 20 / 0 / 0, all gates 11; sets 1 and 2: 5 and 4 |
+| ramps 30 / 30 (the old ramp length, strength 0.71) | set 0: ok 9 (was 20), all gates 6; set 2: ok 12, all gates 2; set 1 not finished |
+| stance ramp 30, window ramp 60 (strength 0.65) | set 0: ok 14, F04 14, all gates 8 |
+| ramps 60 / 60 with the crouch amplitude x1.65 (old mean strength) | set 0: ok 15, F03 4 (was 11), all gates 3 |
+| seed 15 of set 2 alone, ramps 30/60, 60/30, 45/45 | F02 8.9-9.3 % FAIL in every variant (not_converged in all three); only the x1.65 amplitude passes it (4.1 %), and then the lane loses |
+
+So the held-out gain is limited by two things that this generator cannot change: the solver does not accept a
+crouch of the old strength (it needs gentle 60-sample ramps, which cap the strength), and F03 on the left foot.
+
 ## Follow-ups
 
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35
   NOTM (`KeyError: 't'`). The C35 verdicts above are the engine's `physanim.kinks`. An adapter belongs to the
   studio integration (C7).
 - Vertical CoM stance-pad planning (issue #53 item 1a; see the fast-lane table above) remains a separate follow-up.
-- Generator-side input-pull root causes (issue #53 item 1b) are now fixed in `warp.py` + `generate.py` with no
-  changes to solver or gate thresholds; an optional generator-side input plausibility screen remains a separate
-  diagnostic enhancement if needed.
+- Generator-side input pull (issue #53 item 1b) is reduced in `warp.py` + `generate.py` with no changes to solver or
+  gate thresholds, not removed: see the fast-lane table below for what is left. An optional generator-side input
+  plausibility screen remains a separate diagnostic enhancement.

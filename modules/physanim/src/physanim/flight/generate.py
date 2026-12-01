@@ -42,6 +42,14 @@ from .warp import (
     window_envelope,
 )
 
+#: Accepted range of the integer axes (``Perturbation.validate``). Inside it the C2 time warp / arm delay still
+#: need room in the pads around the flights, which depends on the base (flight lengths, spacing) and on
+#: ``flight_scale``: when the room is missing ``perturb`` raises :class:`PhaseError` (``run_batch`` records the
+#: candidate as an error, not measured) instead of returning a weaker (C1, non-monotone) warp. On the keys46 base
+#: every candidate of the fast lane (shift +-20, scale 0.85-1.15, arm +-30) is feasible.
+MAX_TAKEOFF_SHIFT = 40
+MAX_ARM_PHASE = 40
+
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")
 
 
@@ -101,8 +109,10 @@ class Perturbation:
             raise ValueError("flight_scale must be in [0.5, 2]")
         if not (math.isfinite(self.crouch) and 0.5 <= self.crouch <= 1.5):
             raise ValueError("crouch must be in [0.5, 1.5]")
-        if abs(self.takeoff_shift) > 120 or abs(self.arm_phase) > 120:
-            raise ValueError("takeoff_shift and arm_phase must be within +-120 samples")
+        if abs(self.takeoff_shift) > MAX_TAKEOFF_SHIFT or abs(self.arm_phase) > MAX_ARM_PHASE:
+            raise ValueError(
+                f"takeoff_shift and arm_phase must be within +-{MAX_TAKEOFF_SHIFT} / +-{MAX_ARM_PHASE} samples "
+                "(the C2 time warp needs room in the pads; larger shifts cannot be warped without a kink)")
 
 
 def _dof_cols(m, names):
@@ -129,12 +139,12 @@ def perturb(
     crouch_dofs,
     arm_dofs,
     min_air: int = 6,
-    blend: int = 30,
     pad: int = 90,
     edge: int = 3,
     crouch_blend: int = 60,
     arm_blend: int = 80,
     inset: int = 2,
+    report: dict | None = None,
 ):
     """``(q, flags, q_feet)`` of the perturbed candidate.
 
@@ -144,13 +154,19 @@ def perturb(
     stale-pose snaps. Crouch scaling and ``arm_phase`` delay use C2 quintic smootherstep envelopes confined to
     the solve windows (ramped over ``crouch_blend`` and ``arm_blend`` samples, inset by ``inset`` samples from
     the frozen window boundaries). Outside the solve windows the motion is bit-for-bit identical to ``base.q``;
-    a zero perturbation short-circuits to an exact copy of ``base``. ``blend`` is accepted for backward
-    compatibility with older callers.
+    a zero perturbation short-circuits to an exact copy of ``base``.
+
+    Nothing degrades silently: when the C2 time warp or the arm delay does not exist for the requested parameters
+    a :class:`PhaseError` is raised (``run_batch`` records it as the candidate's error, the candidate is then not
+    measured). ``report`` (optional dict) receives what was actually applied: ``warp`` (see
+    :func:`build_time_warp`), ``clamp`` (joint-limit clamp cells and largest excess per joint, per stage),
+    ``crouch`` (effective stance weight statistics) and ``arm`` (effective delay statistics).
     """
-    _ = blend
+    rep = report if report is not None else {}
     fl0_arr = base.contact_flags
     F = fl0_arr.shape[1]
     if p.takeoff_shift == 0 and p.flight_scale == 1.0 and p.crouch == 1.0 and p.arm_phase == 0:
+        rep.update({"warp": {"kind": "identity"}, "clamp": {}, "crouch": None, "arm": None})
         return (
             np.ascontiguousarray(base.q.copy()),
             np.ascontiguousarray(fl0_arr.copy()),
@@ -169,12 +185,16 @@ def perturb(
     wins1 = windows(fl1, base.n, pad, edge) if fl1 else []
 
     # Root A: C2 time-warp base trajectory, mid-stance flags, and stance foot targets
-    tau = build_time_warp(base.n, fl0, fl1, wins1, edge=edge, inset=inset)
-    q_warped = resample_q(m, base.q, tau, clamp_limits=True)
+    rep["warp"] = {}
+    tau = build_time_warp(base.n, fl0, fl1, wins1, edge=edge, inset=inset, report=rep["warp"])
+    rep["clamp"] = {"resample": {}, "crouch": {}, "arm": {}}
+    q_warped = resample_q(m, base.q, tau, clamp_limits=True, stats=rep["clamp"]["resample"])
     flags = warp_stance_flags(fl0_arr, flags, fl0, fl1, wins1, tau, edge=edge, inset=inset)
     q_feet = np.repeat(q_warped[None], F, axis=0)
     q = q_warped.copy()
 
+    rep["crouch"] = None
+    rep["arm"] = None
     # Root B: C2 smootherstep stance-scoped crouch perturbation
     if p.crouch != 1.0 and crouch_dofs:
         w_s = stance_envelope(base.n, flags, crouch_blend)
@@ -186,14 +206,19 @@ def perturb(
             scale = 1.0 + (p.crouch - 1.0) * w[nz]
             for qa in cols:
                 q[nz, qa] = q[nz, qa] * scale
-            clamped = clamp_joint_limits(m, q)
-            if clamped is not None:
-                q = clamped
+            clamp_joint_limits(m, q, cols=cols, rows=nz, stats=rep["clamp"]["crouch"])
+            st_rows = np.any(flags, axis=1) & nz
+            rep["crouch"] = {"blend": int(crouch_blend), "max_weight": float(w.max()),
+                             "mean_stance_weight": float(w[st_rows].mean()) if np.any(st_rows) else None,
+                             "samples_ge_0.99": int((w >= 0.99).sum())}
 
     # Root C: C2 smootherstep smooth arm_phase delay
     if p.arm_phase != 0 and arm_dofs:
         ww_a = window_envelope(base.n, wins1, arm_blend, edge=edge, inset=inset)
-        q = delay_arm_dofs(m, base.q, q, tau, ww_a, arm_dofs, p.arm_phase, clamp_limits=True)
+        q = delay_arm_dofs(m, base.q, q, tau, ww_a, arm_dofs, p.arm_phase, clamp_limits=True,
+                           stats=rep["clamp"]["arm"])
+        rep["arm"] = {"blend": int(arm_blend), "max_delay_samples": float(abs(p.arm_phase) * ww_a.max()),
+                      "samples_full_delay": int((ww_a >= 0.99).sum())}
 
     return np.ascontiguousarray(q), np.ascontiguousarray(flags), np.ascontiguousarray(q_feet)
 
@@ -247,12 +272,13 @@ class FlightGenerator:
         for ps in params:
             try:
                 pert = Perturbation.of(ps.values, ps.seed)
+                prep: dict = {}
                 q, flags, q_feet = perturb(self.m, self.base, pert, crouch_dofs=self.crouch_dofs, arm_dofs=self.arm_dofs,
                                            min_air=self.cfg.min_air_samples, pad=int(round(self.cfg.pad_s * 600)),
-                                           edge=self.cfg.edge)
+                                           edge=self.cfg.edge, report=prep)
                 c = Candidate(q=q, flags=flags, q_feet=q_feet)
                 _check_candidate(c, self.m, len(self.feet), self.base.n)
-                built.append((ps, pert, c))
+                built.append((ps, pert, c, prep))
             except (PhaseError, SolveError, ValueError) as ex:
                 fails[ps.index] = f"{type(ex).__name__}: {ex}"
         results = []
@@ -261,13 +287,13 @@ class FlightGenerator:
             try:
                 results = solve_batch(self.m, [b[2] for b in built], self.cfg)
             except (SolveError, PhaseError) as ex:
-                for ps, _, _ in built:
+                for ps, _, _, _ in built:
                     fails[ps.index] = f"{type(ex).__name__}: {ex}"
                 built, results = [], []
         wall = time.perf_counter() - t0
         out = {}
-        for (ps, pert, c), r in zip(built, results):
-            out[ps.index] = self._write(ps, pert, c, r, out_dir, wall / max(1, len(built)))
+        for (ps, pert, c, prep), r in zip(built, results):
+            out[ps.index] = self._write(ps, pert, c, r, out_dir, wall / max(1, len(built)), prep)
         for ps in params:
             if ps.index in fails:
                 d = out_dir / f"{ps.index:04d}"
@@ -280,11 +306,12 @@ class FlightGenerator:
             raise AssertionError("run_batch accounting: an index is missing")
         return got
 
-    def _write(self, ps, pert, c, r, out_dir, wall_each):
+    def _write(self, ps, pert, c, r, out_dir, wall_each, prep=None):
         d = out_dir / f"{ps.index:04d}"
         d.mkdir(parents=True, exist_ok=True)
         rec = {"index": ps.index, "values": ps.values, "seed": ps.seed, "status": r.status,
-               "iterations": r.iterations, "compute_s": repr(float(r.compute_s)), "wall_share_s": repr(float(wall_each))}
+               "iterations": r.iterations, "compute_s": repr(float(r.compute_s)), "wall_share_s": repr(float(wall_each)),
+               "perturbation": prep}
         l1 = None
         if r.q is not None and np.isfinite(r.q).all():
             prov = {"solver": "physanim.flight", "version": TOOL_VERSION, "status": r.status,

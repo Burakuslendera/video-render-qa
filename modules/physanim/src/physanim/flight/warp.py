@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import mujoco
 import numpy as np
-from scipy.interpolate import BSpline, CubicSpline, PchipInterpolator
+from scipy.interpolate import BSpline, CubicSpline
+
+from .phases import PhaseError
 
 __all__ = [
     "build_time_warp",
@@ -170,29 +172,41 @@ def build_time_warp(
     *,
     edge: int = 3,
     inset: int = 2,
+    report: dict | None = None,
 ) -> np.ndarray:
-    """Build monotone time map ``tau`` (float64, shape ``(n,)``) mapping shifted time to base time.
+    """Build the strictly monotone time map ``tau`` (float64, shape ``(n,)``): shifted time -> base time.
 
     Outside each window interior ``[lo + edge + inset, hi - edge - inset]``, ``tau`` is bit-for-bit
     equal to ``np.arange(n, dtype=float)``. Inside each shifted window, solves a globally C2 cubic
     B-spline matching every flight take-off/landing knot plus ``tau'(a_in) = tau'(b_in) = 1`` and
-    ``tau''(a_in) = tau''(b_in) = 0``, falling back to Fritsch-Carlson (1980) PCHIP if outer pads
-    are too short, the linear solve is singular, or the cubic spline overshoots monotonicity.
+    ``tau''(a_in) = tau''(b_in) = 0``.
+
+    There is no weaker fallback: when the C2 warp does not exist for the requested knots (outer pad shorter
+    than two samples, singular system, non-increasing knots, a window outside the clip, or a spline that is not
+    strictly increasing) a :class:`PhaseError` is raised. A C1 (PCHIP) curve has ``tau' != 1`` at the joins, the
+    very defect the C2 warp removes, and for large shifts it is not even monotone, so it is never returned.
+
+    ``report`` (optional dict) receives ``kind`` (``"identity"`` or ``"c2_bspline"``), ``windows`` (warped
+    window count), ``d1_join_err`` (largest ``|tau' - 1|`` at the joins), ``d2_join_max`` (largest ``|tau''|`` at
+    the joins), ``min_dtau`` and ``max_dtau`` (the range of ``tau'`` over the warped interiors).
     """
     n_int = int(n)
     if len(fl0) != len(fl1):
         raise ValueError(f"fl0 and fl1 must have the same length, got {len(fl0)} and {len(fl1)}")
     tau = np.arange(n_int, dtype=np.float64)
+    rep = {"kind": "identity", "windows": 0, "d1_join_err": 0.0, "d2_join_max": 0.0,
+           "min_dtau": 1.0, "max_dtau": 1.0}
+    if report is not None:
+        report.update(rep)
     if n_int <= 1 or not fl1 or not wins:
         return tau
 
     margin = int(edge) + int(inset)
-    hi_clip = float(n_int - 1)
     for lo, hi in wins:
         a_in = int(lo) + margin
         b_in = int(hi) - margin
         if a_in < 0 or b_in >= n_int or b_in <= a_in:
-            continue
+            raise PhaseError(f"solve window ({lo}, {hi}) leaves no warpable interior inside a clip of {n_int} samples")
         win_idx = [j for j, f1 in enumerate(fl1) if lo <= f1.a and f1.b <= hi]
         if not win_idx:
             continue
@@ -210,45 +224,72 @@ def build_time_warp(
         t_knots = np.asarray(t_knots_list, dtype=np.float64)
         tau_knots = np.asarray(tau_knots_list, dtype=np.float64)
         if not np.all(np.diff(t_knots) > 0.0):
-            continue
-
+            raise PhaseError(f"time warp knots of window ({lo}, {hi}) are not increasing: {t_knots.tolist()}")
+        if not np.all(np.diff(tau_knots) > 0.0):
+            raise PhaseError(
+                f"time warp would run backwards in window ({lo}, {hi}): base-time knots {tau_knots.tolist()}; "
+                "the take-off shift is larger than the pad in front of the flight can absorb")
         ks = np.arange(a_in, b_in + 1, dtype=np.float64)
-        outer_pads_ok = (t_knots[1] - t_knots[0] >= 2.0) and (t_knots[-1] - t_knots[-2] >= 2.0)
-
-        vals: np.ndarray | None = None
-        if outer_pads_ok:
-            vals = _solve_clamped_c2_bspline(t_knots, tau_knots, ks)
+        if not ((t_knots[1] - t_knots[0] >= 2.0) and (t_knots[-1] - t_knots[-2] >= 2.0)):
+            raise PhaseError(f"outer pad of window ({lo}, {hi}) is shorter than 2 samples: no C2 time warp")
+        vals = _solve_clamped_c2_bspline(t_knots, tau_knots, ks)
         if vals is None:
-            vals = np.clip(PchipInterpolator(t_knots, tau_knots)(ks), 0.0, hi_clip)
-        else:
-            vals = np.clip(vals, 0.0, hi_clip)
-
+            raise PhaseError(
+                f"no strictly increasing C2 time warp exists for window ({lo}, {hi}) with knots "
+                f"{t_knots.tolist()} -> {tau_knots.tolist()} (shift / flight_scale too large for the pads)")
+        if abs(float(vals[0]) - a_in) > 1e-9 or abs(float(vals[-1]) - b_in) > 1e-9:
+            raise PhaseError(f"time warp of window ({lo}, {hi}) misses its pinned ends")
         vals[0] = float(a_in)
         vals[-1] = float(b_in)
         tau[a_in : b_in + 1] = vals
 
+        if report is not None:
+            d1a = float(tau[a_in + 1] - tau[a_in])
+            d1b = float(tau[b_in] - tau[b_in - 1])
+            d2a = float(tau[a_in + 1] - 2.0 * tau[a_in] + tau[a_in - 1])
+            d2b = float(tau[b_in + 1] - 2.0 * tau[b_in] + tau[b_in - 1])
+            dd = np.diff(tau[a_in : b_in + 1])
+            report["kind"] = "c2_bspline"
+            report["windows"] += 1
+            report["d1_join_err"] = max(report["d1_join_err"], abs(d1a - 1.0), abs(d1b - 1.0))
+            report["d2_join_max"] = max(report["d2_join_max"], abs(d2a), abs(d2b))
+            report["min_dtau"] = min(report["min_dtau"], float(dd.min()))
+            report["max_dtau"] = max(report["max_dtau"], float(dd.max()))
+
     return tau
 
 
-def clamp_joint_limits(m, q: np.ndarray) -> np.ndarray:
-    """Clamp all limited 1-DOF joints (hinge/slide) in ``q`` to ``[lo, hi]`` in-place and return ``q``."""
+def _limited_hinges(m, cols=None) -> list[tuple[str, int, float, float]]:
+    """``(name, qpos_adr, lo, hi)`` of the limited 1-DOF joints (all, or only those at qpos addresses ``cols``)."""
+    want = None if cols is None else {int(c) for c in cols}
+    out = []
     for j in range(m.njnt):
         if int(m.jnt_type[j]) in _ONE_DOF_JOINT_TYPES and bool(m.jnt_limited[j]):
-            qa_i = int(m.jnt_qposadr[j])
-            lo_j = float(m.jnt_range[j, 0])
-            hi_j = float(m.jnt_range[j, 1])
-            q[..., qa_i] = np.clip(q[..., qa_i], lo_j, hi_j)
+            qa = int(m.jnt_qposadr[j])
+            if want is None or qa in want:
+                out.append((m.joint(j).name, qa, float(m.jnt_range[j, 0]), float(m.jnt_range[j, 1])))
+    return out
+
+
+def clamp_joint_limits(m, q: np.ndarray, cols=None, rows=None, stats: dict | None = None) -> np.ndarray:
+    """Clamp limited 1-DOF joints of ``q`` to their range in place and return ``q``.
+
+    Only the joints at qpos addresses ``cols`` (default: all limited 1-DOF joints) and only the rows selected by
+    the boolean / index array ``rows`` (default: all rows) are touched. ``stats`` (optional dict) accumulates
+    ``{joint name: {"cells": n, "max_excess": rad}}`` for every joint that actually had to be clamped.
+    """
+    sel = slice(None) if rows is None else rows
+    for name, qa, lo_j, hi_j in _limited_hinges(m, cols):
+        col = q[sel, qa]
+        ex = np.maximum(col - hi_j, lo_j - col)
+        bad = ex > 0.0
+        if np.any(bad):
+            if stats is not None:
+                rec = stats.setdefault(name, {"cells": 0, "max_excess": 0.0})
+                rec["cells"] += int(bad.sum())
+                rec["max_excess"] = max(rec["max_excess"], float(ex.max()))
+            q[sel, qa] = np.clip(col, lo_j, hi_j)
     return q
-
-
-def _clamp_joint_limits_rows(m, q: np.ndarray, mask: np.ndarray) -> None:
-    """Clamp limited 1-DOF joints only on rows selected by boolean ``mask``."""
-    for j in range(m.njnt):
-        if int(m.jnt_type[j]) in _ONE_DOF_JOINT_TYPES and bool(m.jnt_limited[j]):
-            qa_i = int(m.jnt_qposadr[j])
-            lo_j = float(m.jnt_range[j, 0])
-            hi_j = float(m.jnt_range[j, 1])
-            q[mask, qa_i] = np.clip(q[mask, qa_i], lo_j, hi_j)
 
 
 def _hemi_align_quats(quats: np.ndarray) -> np.ndarray:
@@ -268,6 +309,7 @@ def resample_q(
     tau: np.ndarray,
     *,
     clamp_limits: bool = True,
+    stats: dict | None = None,
 ) -> np.ndarray:
     """Resample ``q_base`` (shape ``(n, nq)``) at continuous sample coordinates ``tau``.
 
@@ -306,7 +348,7 @@ def resample_q(
         q_out[mod, 7:] = cs_h(tau_m)
 
     if clamp_limits and m is not None:
-        _clamp_joint_limits_rows(m, q_out, mod)
+        clamp_joint_limits(m, q_out, rows=mod, stats=stats)
     return q_out
 
 
@@ -386,8 +428,13 @@ def delay_arm_dofs(
     arm_phase: int,
     *,
     clamp_limits: bool = True,
+    stats: dict | None = None,
 ) -> np.ndarray:
-    """Apply smooth cubic-spline phase delay ``tau_arm = tau - arm_phase * ww_a`` to arm hinges."""
+    """Apply smooth cubic-spline phase delay ``tau_arm = tau - arm_phase * ww_a`` to arm hinges.
+
+    Raises :class:`PhaseError` if ``tau_arm`` is not strictly increasing (the arm would move backwards in
+    time); ``stats`` (optional dict) accumulates the joint-limit clamp counts as in :func:`clamp_joint_limits`.
+    """
     if arm_phase == 0 or not arm_dofs:
         return q_warped
 
@@ -410,11 +457,17 @@ def delay_arm_dofs(
         return q_out
 
     t_grid = np.arange(n, dtype=np.float64)
-    tau_arm = np.clip(tau_arr - float(arm_phase) * ww_arr, 0.0, float(n - 1))
+    tau_raw = tau_arr - float(arm_phase) * ww_arr
+    if float(np.min(np.diff(tau_raw))) <= 0.0:
+        raise PhaseError(
+            f"arm_phase {arm_phase} makes the arm time run backwards (min step {float(np.min(np.diff(tau_raw))):.3f}); "
+            "the arm window ramp is too short for this delay")
+    tau_arm = np.clip(tau_raw, 0.0, float(n - 1))
     cols = [qa_i for qa_i, *_ in arm_cols]
     cs = CubicSpline(t_grid, q_base_arr[:, cols], axis=0)
     vals = cs(tau_arm[nz])
-    for col_k, (qa_i, lo_j, hi_j, lim) in enumerate(arm_cols):
-        col_val = vals[:, col_k]
-        q_out[nz, qa_i] = np.clip(col_val, lo_j, hi_j) if (clamp_limits and lim) else col_val
+    for col_k, (qa_i, *_rest) in enumerate(arm_cols):
+        q_out[nz, qa_i] = vals[:, col_k]
+    if clamp_limits:
+        clamp_joint_limits(m, q_out, cols=cols, rows=nz, stats=stats)
     return q_out

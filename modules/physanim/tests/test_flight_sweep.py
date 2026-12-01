@@ -32,11 +32,14 @@ def test_perturb_shift_scale_and_feet(model):
     assert np.allclose(qf[0, f1.b], base.q[f0.b], atol=1e-12)
     assert np.allclose(qf[0, k], q_warped[k], atol=1e-12)
     assert np.allclose(qf[0, k], base.q[f0.b + 1], atol=5e-3)
-    # crouch scales the warped knee in mid stance via smootherstep envelopes, not at flight edges
+    # crouch scales the knee by the C2 envelope product (60-sample ramps in an 86-sample pad: the weight never
+    # reaches 1 this close to the flight, 0.43 mean over the stance of a window, see FLIGHT_SOLVER.md); the old
+    # x1.1 at full weight was the raised-cosine ramp of 30 samples, which the solver could not follow.
     kn = 7 + [model.joint(j).name for j in range(1, model.njnt)].index("knee_r")
     w = W.stance_envelope(base.n, fl, 60) * W.window_envelope(base.n, wins, 60, edge=3, inset=2)
-    km = f1.a - 40
-    assert w[km] > 0.1
+    km = f1.a - 40                                # inside the window, away from both ends
+    assert 0.3 < w[km] < 0.7                      # pinned: the documented effective strength
+    assert q[km, kn] == pytest.approx(Q[km, kn] * (1.0 + 0.1 * w[km]))
     assert q[km, kn] == pytest.approx(q_warped[km, kn] * (1.0 + 0.1 * w[km]))
     assert q[f1.a - 1, kn] == pytest.approx(q_warped[f1.a - 1, kn], rel=0.02)
     # outside the solve window the motion is the base motion
@@ -137,6 +140,28 @@ def test_run_batch_failures_are_reported_not_dropped(model, tmp_path):
     assert [g.index for g in out] == [0, 1] and all(g.l1 is None for g in out)
     with pytest.raises(ValueError):
         gen.run_batch(ps + [G.ParamSet(2, {}, 0)], tmp_path)          # above max_batch
+
+
+def test_run_batch_records_what_was_applied_and_refuses_what_cannot_be_warped(model, tmp_path):
+    """run.json carries the applied perturbation (warp kind and join errors, clamp counts, crouch weight); a
+    candidate whose C2 warp does not exist is an error with a reason, never a weaker warp that gets solved."""
+    import json
+    from physanim.flight import SolverConfig
+    Q, flags = jump(model)
+    base = reference(model, Q, flags)
+    gen = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), max_iter=1, final_iter=1, cxy_rounds=1),
+                            crouch_dofs=("knee_r",), arm_dofs=("shoulder",), max_batch=2)
+    ps = [G.ParamSet(0, {"takeoff_shift": 12, "flight_scale": "0.9", "crouch": "1.1", "arm_phase": 10}, 0),
+          G.ParamSet(1, {"takeoff_shift": 40, "flight_scale": "0.5", "crouch": "1.1", "arm_phase": -40}, 0)]
+    out = gen.run_batch(ps, tmp_path)
+    ok = json.loads(out[0].run_json.read_text())
+    pert = ok["perturbation"]
+    assert pert["warp"]["kind"] == "c2_bspline" and pert["warp"]["min_dtau"] > 0.0 and pert["warp"]["d1_join_err"] < 4e-4
+    assert pert["crouch"]["blend"] == 60 and pert["crouch"]["mean_stance_weight"] > 0.0
+    assert pert["arm"]["max_delay_samples"] == 10.0
+    assert set(pert["clamp"]) == {"resample", "crouch", "arm"}
+    bad = json.loads(out[1].run_json.read_text())
+    assert out[1].l1 is None and "PhaseError" in bad["error"]
 
 
 def test_sweep_without_gate_document_is_notm(tmp_path):
