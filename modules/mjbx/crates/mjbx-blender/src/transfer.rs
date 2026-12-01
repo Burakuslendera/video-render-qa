@@ -27,14 +27,19 @@ pub struct SliceStats {
     pub mean_mm: Option<f64>,
     /// Number of `(tick, object)` pairs compared.
     pub compared: usize,
-    /// Total number of `(tick, object)` pairs expected in this slice.
+    /// Total number of `(tick, object)` pairs expected in this slice, computed from the tick count, the object
+    /// count and the stride, not from what was compared.
     pub total: usize,
+    /// `false` when the slice does not exist for this transfer (for example no half-frame ticks at stride 1).
+    /// A slice that applies but has no data is `NOTM`; one that cannot apply is `SKIP`.
+    pub applicable: bool,
 }
 
 /// Dense transfer error statistics across all ticks, half-frame ticks, and on-frame ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DenseTransferStats {
-    /// Tick stride between on-frame samples (at least 1).
+    /// Tick stride between on-frame samples; 0 when the ticks do not fall on a regular grid of whole ticks per
+    /// frame (then the half-frame and on-frame slices do not apply).
     pub stride: usize,
     /// Total number of ticks compared.
     pub ticks: usize,
@@ -120,36 +125,46 @@ fn parse_pos(arr: &NpyArray, expected_k: usize, label: &str) -> Result<(usize, V
     Ok((n, vals))
 }
 
-#[derive(Default)]
 struct SliceAccum {
     max_mm: f64,
     sum_mm: f64,
     compared: usize,
     total: usize,
+    applicable: bool,
 }
 
 impl SliceAccum {
+    fn new(applicable: bool, total: usize) -> SliceAccum {
+        SliceAccum { max_mm: 0.0, sum_mm: 0.0, compared: 0, total, applicable }
+    }
+
     fn push(&mut self, err_mm: f64) {
         if self.compared == 0 || err_mm > self.max_mm {
             self.max_mm = err_mm;
         }
         self.sum_mm += err_mm;
         self.compared += 1;
-        self.total += 1;
     }
 
     fn finish(self) -> SliceStats {
-        if self.compared == 0 {
-            SliceStats { max_mm: None, mean_mm: None, compared: 0, total: self.total }
+        let (applicable, total, compared) = (self.applicable, self.total, self.compared);
+        if compared == 0 {
+            SliceStats { max_mm: None, mean_mm: None, compared: 0, total, applicable }
         } else {
             SliceStats {
                 max_mm: Some(self.max_mm),
-                mean_mm: Some(self.sum_mm / (self.compared as f64)),
-                compared: self.compared,
-                total: self.total,
+                mean_mm: Some(self.sum_mm / (compared as f64)),
+                compared,
+                total,
+                applicable,
             }
         }
     }
+}
+
+/// Ticks `t` in `0..n` with `t % stride == phase`.
+fn count_ticks(n: usize, stride: usize, phase: usize) -> usize {
+    if n > phase { (n - phase - 1) / stride + 1 } else { 0 }
 }
 
 /// Classify one dense transfer error slice into a [`Status`].
@@ -167,6 +182,9 @@ pub fn classify_error_mm(max_mm: Option<f64>, compared: usize, total: usize) -> 
 }
 
 /// Measure Euclidean position error (in millimetres) between Blender and truth dense position archives.
+///
+/// `stride` is the number of ticks per scene frame (at least 1). A half-frame tick exists only for an even
+/// stride of 2 or more; at any other stride `DT02` does not apply and is `SKIP`.
 pub fn measure_dense_transfer(
     blender: &BTreeMap<String, NpyArray>,
     truth: &BTreeMap<String, NpyArray>,
@@ -175,7 +193,17 @@ pub fn measure_dense_transfer(
     if stride < 1 {
         return Err(rules("stride must be at least 1"));
     }
+    measure_dense_transfer_slices(blender, truth, Some(stride))
+}
 
+/// Like [`measure_dense_transfer`]; `stride` is `None` when the ticks do not fall on a regular grid of whole
+/// ticks per scene frame (a clip rate that is not an integer multiple of the scene rate). Only the all-ticks
+/// slice (`DT01`) is then measured; `DT02` and `DT03` do not apply.
+pub fn measure_dense_transfer_slices(
+    blender: &BTreeMap<String, NpyArray>,
+    truth: &BTreeMap<String, NpyArray>,
+    stride: Option<usize>,
+) -> Result<DenseTransferStats> {
     let (b_names_arr, b_pos_arr) = extract_pair(blender, "blender")?;
     let (t_names_arr, t_pos_arr) = extract_pair(truth, "truth")?;
 
@@ -200,13 +228,15 @@ pub fn measure_dense_transfer(
     }
 
     let n = b_n;
-    let mut all_ticks = SliceAccum::default();
-    let mut half_frame = SliceAccum::default();
-    let mut on_frame = SliceAccum::default();
+    let st = stride.unwrap_or(0);
+    let half_ok = st >= 2 && st % 2 == 0;
+    let mut all_ticks = SliceAccum::new(true, n * k);
+    let mut half_frame = SliceAccum::new(half_ok, if half_ok { count_ticks(n, st, st / 2) * k } else { 0 });
+    let mut on_frame = SliceAccum::new(st >= 1, if st >= 1 { count_ticks(n, st, 0) * k } else { 0 });
 
     for t in 0..n {
-        let is_half = stride >= 2 && t % stride == stride / 2;
-        let is_on = t.is_multiple_of(stride);
+        let is_half = half_ok && t % st == st / 2;
+        let is_on = st >= 1 && t % st == 0;
         let tick_base = t * k * 3;
         for obj in 0..k {
             let base = tick_base + obj * 3;
@@ -228,13 +258,17 @@ pub fn measure_dense_transfer(
     }
 
     Ok(DenseTransferStats {
-        stride,
+        stride: st,
         ticks: n,
         objects: k,
         all_ticks: all_ticks.finish(),
         half_frame: half_frame.finish(),
         on_frame: on_frame.finish(),
     })
+}
+
+fn stride_json(stride: usize) -> Value {
+    if stride == 0 { Value::Null } else { json!(stride) }
 }
 
 fn opt_f64_json(v: Option<f64>) -> Value {
@@ -245,6 +279,16 @@ fn opt_f64_json(v: Option<f64>) -> Value {
 }
 
 fn build_gate(id: &str, name: &str, s: &SliceStats, extra_detail: BTreeMap<String, Value>) -> Gate {
+    if !s.applicable {
+        // not applicable is not "measured fine": the gate is SKIP, has no value, and says why
+        let mut g = Gate::new(id, name, Status::Skip);
+        g.threshold = Some(DENSE_TRANSFER_THRESHOLD_TEXT.to_string());
+        g.detail.insert("reason".into(), json!("slice does not exist for this tick grid (see stride)"));
+        for (k, v) in extra_detail {
+            g.detail.insert(k, v);
+        }
+        return g;
+    }
     let status = classify_error_mm(s.max_mm, s.compared, s.total);
     let mut g = match s.max_mm {
         Some(v) if v.is_finite() && v >= 0.0 => Gate::measured(id, name, status, v),
@@ -270,7 +314,7 @@ fn build_gate(id: &str, name: &str, s: &SliceStats, extra_detail: BTreeMap<Strin
 /// Evaluate dense transfer statistics into a validated `gate-result/1` document (`DT01`-`DT03`).
 pub fn evaluate_dense_transfer(stats: &DenseTransferStats, inputs: BTreeMap<String, String>) -> Result<GateDoc> {
     let mut dt01_extra = BTreeMap::new();
-    dt01_extra.insert("stride".into(), json!(stats.stride));
+    dt01_extra.insert("stride".into(), stride_json(stats.stride));
     dt01_extra.insert("ticks".into(), json!(stats.ticks));
     dt01_extra.insert("objects".into(), json!(stats.objects));
     dt01_extra.insert("all_ticks_max_mm".into(), opt_f64_json(stats.all_ticks.max_mm));
@@ -278,10 +322,10 @@ pub fn evaluate_dense_transfer(stats: &DenseTransferStats, inputs: BTreeMap<Stri
     dt01_extra.insert("on_frame_max_mm".into(), opt_f64_json(stats.on_frame.max_mm));
 
     let mut dt02_extra = BTreeMap::new();
-    dt02_extra.insert("stride".into(), json!(stats.stride));
+    dt02_extra.insert("stride".into(), stride_json(stats.stride));
 
     let mut dt03_extra = BTreeMap::new();
-    dt03_extra.insert("stride".into(), json!(stats.stride));
+    dt03_extra.insert("stride".into(), stride_json(stats.stride));
 
     let gates = vec![
         build_gate("DT01", "dense transfer all-ticks max error (mm)", &stats.all_ticks, dt01_extra),
@@ -307,5 +351,16 @@ pub fn check_dense_transfer(
     inputs: BTreeMap<String, String>,
 ) -> Result<GateDoc> {
     let stats = measure_dense_transfer(blender, truth, stride)?;
+    evaluate_dense_transfer(&stats, inputs)
+}
+
+/// As [`check_dense_transfer`] with `stride` `None` for ticks that are not on a regular whole-tick frame grid.
+pub fn check_dense_transfer_slices(
+    blender: &BTreeMap<String, NpyArray>,
+    truth: &BTreeMap<String, NpyArray>,
+    stride: Option<usize>,
+    inputs: BTreeMap<String, String>,
+) -> Result<GateDoc> {
+    let stats = measure_dense_transfer_slices(blender, truth, stride)?;
     evaluate_dense_transfer(&stats, inputs)
 }

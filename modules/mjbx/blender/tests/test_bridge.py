@@ -5,6 +5,7 @@ Needs RENDER_QA_BLENDER and MJBX_BLENDER_BIN (see conftest.py) and MuJoCo (toy m
 """
 import json
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,25 +30,55 @@ def _py_files(*roots):
         yield from (p for p in Path(r).rglob("*.py") if "__pycache__" not in p.parts)
 
 
+R1_DEF = {name: re.compile(rf"^def {name}\(", re.M) for name in ("apply_clip", "export_clip")}
+R1_ALIAS = re.compile(r"^\s*(apply|export)_clip\s*=", re.M)
+R1_LEGACY = re.compile(r"action\.fcurves|channelbags\[[^\]]*\]")
+R1_CREATE = re.compile(r"\.fcurves\.new\(|\.fcurves\.ensure\(|\.foreach_set\(|keyframe_insert\(|"
+                       r"keyframe_points\.(insert|add)\(")
+
+
+def r1_hits(text):
+    """What the one-source gate finds in one file: definitions, aliases, legacy API, F-curve creation."""
+    return {"defs": [n for n, rx in R1_DEF.items() if rx.search(text)], "alias": bool(R1_ALIAS.search(text)),
+            "legacy": bool(R1_LEGACY.search(text)), "create": bool(R1_CREATE.search(text))}
+
+
+def test_the_one_source_gate_catches_the_known_bypasses():
+    """The gate itself is tested: each bypass the audit found must be seen, and clean code must not be."""
+    assert r1_hits("def apply_clip(a):\n  pass\n")["defs"] == ["apply_clip"]
+    assert r1_hits("apply_clip = apply_clip_v2\n")["alias"]
+    assert r1_hits("  export_clip = other\n")["alias"]
+    for bad in ("obj.keyframe_insert('location')", "x.fcurves.ensure('a')", "k.keyframe_points.insert(1, 2)",
+                "k.keyframe_points.add(3)", "bag.fcurves.new('a')", "fc.keyframe_points.foreach_set('co', v)"):
+        assert r1_hits(bad)["create"], bad
+    for bad in ("obj.animation_data.action.fcurves", "ly.channelbags[0]", "ly.channelbags[1]", "ly.channelbags[i]"):
+        assert r1_hits(bad)["legacy"], bad
+    clean = r1_hits("from mjbx_blender import apply_clip\nx = apply_clip.main()\n")
+    assert clean == {"defs": [], "alias": False, "legacy": False, "create": False}
+
+
 def test_one_source_of_apply_and_export_and_no_legacy_fcurves_api():
     sources = [p for p in _py_files(REPO / "modules", REPO / "python")
                if "tests" not in p.parts and "regress" not in p.parts]
     defs = {"apply_clip": [], "export_clip": []}
-    legacy, direct_new = [], []
+    legacy, direct_new, alias = [], [], []
     for p in sources:
-        t = p.read_text(encoding="utf-8")
-        for name in defs:
-            if re.search(rf"^def {name}\(", t, re.M):
-                defs[name].append(str(p.relative_to(REPO)))
-        if re.search(r"action\.fcurves|\.channelbags\[0\]", t):
-            legacy.append(str(p.relative_to(REPO)))
-        if re.search(r"\.fcurves\.new\(|\.foreach_set\(", t) and p.name != "fcurves.py":
-            direct_new.append(str(p.relative_to(REPO)))
+        h = r1_hits(p.read_text(encoding="utf-8"))
+        rel = str(p.relative_to(REPO))
+        for name in h["defs"]:
+            defs[name].append(rel)
+        if h["legacy"]:
+            legacy.append(rel)
+        if h["create"] and p.name != "fcurves.py":
+            direct_new.append(rel)
+        if h["alias"]:
+            alias.append(rel)
     record("r1_grep_gate", {"scanned_files": len(sources), "defs": defs, "legacy_api_hits": legacy,
-                            "fcurve_creation_outside_fcurves_py": direct_new})
+                            "fcurve_creation_outside_fcurves_py": direct_new, "aliases": alias})
     assert [len(v) for v in defs.values()] == [1, 1], defs
     assert legacy == [], legacy
     assert direct_new == [], direct_new
+    assert alias == [], alias
 
 
 def test_wrappers_hold_no_definitions():
@@ -160,3 +191,84 @@ def test_scene_probe_reads_the_applied_scene(bl, tmp_path, apply_script):
     assert d["schema"] == "mjbx-scene/1"
     record("scene_probe", {"keys": sorted(d)})
     assert d["scene"]["frame_start"] == 5 and d["scene"]["frame_end"] == 5 + 23
+
+
+# --- the dense transfer measurement of every run (DT01-DT03) -------------------------------------------------
+
+def _dt_numbers(path):
+    """The DT gates of a ``transfer_gates.json``: id -> (status, value)."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    out = {g["id"]: (g["status"], g.get("value")) for g in d["gates"]}
+    assert set(out) == {"DT01", "DT02", "DT03"}, out
+    return out
+
+
+def _make_hz(tmp_path, xml, Q, fps):
+    m = load_model(xml)
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m, source="toy")), encoding="utf-8")
+    src, _ = save_clip(tmp_path / "in" / "probe.npz", clip_from_qpos(m, Q, float(fps), site="tip"), {"site": "tip"})
+    return m, rig, src
+
+
+def test_the_numpy_fk_truth_equals_mujoco_fk():
+    """The truth of the per-run measurement is independent of Blender and equals MuJoCo forward kinematics."""
+    import mujoco as mj
+    sys.path.insert(0, str(BRIDGE))
+    from mjbx_blender import transfer
+    xml = toy_model.xml(shoulder_joint_attrs='ref="0.5"', spine_ref=0.3)
+    m = load_model(xml)
+    Q = _motion(m)
+    desc = dump_rig(m, source="toy")
+    table, joints = transfer.object_table(desc)
+    keys = sorted(table)
+    hinge = {j["name"]: Q[:, j["qposadr"]] for j in desc["joints"] if j["type"] == "hinge"}
+    got = transfer.fk_truth(desc, Q[:, 0:3], Q[:, 3:7], hinge, keys)
+    d = mj.MjData(m)
+    worst = 0.0
+    for i, q in enumerate(Q):
+        d.qpos[:] = q
+        mj.mj_kinematics(m, d)
+        for k, key in enumerate(keys):
+            want = d.site_xpos[m.site(key[:-5]).id] if key.endswith("_site") else d.geom_xpos[m.geom(key).id]
+            worst = max(worst, float(np.abs(got[i, k] - want).max()))
+    record("numpy_fk_vs_mujoco_toy", {"max_abs_m": worst, "objects": len(keys), "ticks": len(Q)})
+    assert len(keys) >= 2 and worst < 1e-9, worst
+
+
+def test_every_apply_and_export_run_measures_dt_without_any_env_gate(bl, tmp_path, apply_script, export_script):
+    """No MJBX_REAL_REC_DIR: a plain apply and a plain export each compute DT01-DT03 and print the numbers.
+
+    Removing the measurement from ``apply_clip`` or ``export_clip`` turns this test red.
+    """
+    xml = toy_model.xml()
+    Q = _motion(load_model(xml))
+    m, rig, src = _make_hz(tmp_path, xml, Q, 120)          # 4 ticks per 30 fps scene frame: all three slices exist
+    blend = tmp_path / "probe.blend"
+    out = bl("-P", apply_script, "--", str(rig), str(src), str(blend), "--scene-fps", "30").stdout
+    line = next(l for l in out.splitlines() if l.startswith("transfer "))
+    assert re.search(r"DT01=(PASS|WARN)\(\d+\.\d+mm\) DT02=(PASS|WARN)\(\d+\.\d+mm\) DT03=(PASS|WARN)\(\d+\.\d+mm\)", line), line
+    dt = _dt_numbers(tmp_path / "probe.blend.mjbx" / "transfer_gates.json")
+    assert all(s in ("PASS", "WARN") and isinstance(v, float) and 0.0 <= v <= 1.0 for s, v in dt.values()), dt
+    out = bl("-P", export_script, "--", str(tmp_path / "out"), "probe", "--density", "4", blend=blend).stdout
+    line = next(l for l in out.splitlines() if l.startswith("transfer "))
+    assert re.search(r"DT01=(PASS|WARN)\(\d+\.\d+mm\) DT02=(PASS|WARN)\(\d+\.\d+mm\)", line), line
+    dte = _dt_numbers(tmp_path / "out" / "probe.mjbx" / "transfer_gates.json")
+    assert all(s in ("PASS", "WARN") and isinstance(v, float) for s, v in dte.values()), dte
+    names = sorted(p.name for p in (tmp_path / "out").iterdir() if p.is_file())
+    assert names == ["probe.json", "probe.npz"], names           # the staged clip moved over, nothing else there
+    record("dt_every_run_toy", {"apply": dt, "export": dte, "blender": bl.version})
+
+
+def test_a_failing_dense_transfer_stops_apply_before_the_blend_is_saved(bl, tmp_path, apply_script):
+    """Sparse keys (every 4th tick) on a moving clip miss the intermediate ticks by far more than 1 mm."""
+    xml = toy_model.xml()
+    Q = _motion(load_model(xml))
+    m, rig, src = _make_hz(tmp_path, xml, Q, 120)
+    blend = tmp_path / "sparse.blend"
+    r = bl("-P", apply_script, "--", str(rig), str(src), str(blend), "--scene-fps", "30", "--stride", "4", check=False)
+    assert r.exit_code != 0
+    assert "DT01=FAIL" in r.stdout + r.stderr, (r.stdout + r.stderr)[-1500:]
+    assert not blend.exists(), "a failed transfer must not leave a .blend"
+    dt = _dt_numbers(tmp_path / "sparse.blend.mjbx" / "transfer_gates.json")
+    assert dt["DT01"][0] == "FAIL" and dt["DT01"][1] > 1.0

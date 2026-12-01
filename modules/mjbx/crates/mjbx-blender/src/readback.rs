@@ -295,8 +295,8 @@ pub fn verify_apply(
     // W10 write order
     let want_order = ["co", "interpolation", "handle_types", "handles", "update", "readback"];
     gates.push(
-        Gate::new("W10", "write order", status_of(rb.write_order == want_order))
-            .rule("co, interpolation, handle types, handle coordinates, update(), read back")
+        Gate::new("W10", "write order", if rb.write_order == want_order { Status::Info } else { Status::Fail })
+            .rule("self-attested by the writer, not measured: a different order FAILs, the expected one is INFO.                    Expected: co, interpolation, handle types, handle coordinates, update(), read back (the handle                    steps do not run for LINEAR curves)")
             .with("reported", json!(rb.write_order)),
     );
 

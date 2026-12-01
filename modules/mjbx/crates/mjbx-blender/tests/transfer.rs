@@ -7,7 +7,8 @@ use std::process::{Command, Output};
 
 use mjbx_blender::transfer::{
     DENSE_TRANSFER_FAIL_MM, DENSE_TRANSFER_THRESHOLD_TEXT, DENSE_TRANSFER_WARN_MM, DenseTransferStats, SliceStats,
-    check_dense_transfer, classify_error_mm, evaluate_dense_transfer, measure_dense_transfer,
+    check_dense_transfer, check_dense_transfer_slices, classify_error_mm, evaluate_dense_transfer,
+    measure_dense_transfer,
 };
 use mjbx_io::gate::{Gate, GateDoc, Status};
 use mjbx_io::limits::Limits;
@@ -121,9 +122,9 @@ fn valid_stats() -> DenseTransferStats {
         stride: 20,
         ticks: 41,
         objects: 2,
-        all_ticks: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 82, total: 82 },
-        half_frame: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 4, total: 4 },
-        on_frame: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 6, total: 6 },
+        all_ticks: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 82, total: 82, applicable: true },
+        half_frame: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 4, total: 4, applicable: true },
+        on_frame: SliceStats { max_mm: Some(0.005), mean_mm: Some(0.0025), compared: 6, total: 6, applicable: true },
     }
 }
 
@@ -290,15 +291,16 @@ fn fail_band_boundaries_and_r4_contract() {
 
 #[test]
 fn notm_on_unmeasured_half_frames_or_invalid_stats() {
-    // stride = 1 yields 0 half-frame ticks -> DT02 is NOTM with value None and exit_code 1.
-    let (b_stride1, t_stride1) = synthetic_pair(1, 5, &["torso", "face_site"], 0.005, 0.0, 0.0);
-    let doc_stride1 = check_dense_transfer(&b_stride1, &t_stride1, 1, BTreeMap::new()).unwrap();
-    assert_eq!(gate(&doc_stride1, "DT01").status, Status::Pass);
-    assert_eq!(gate(&doc_stride1, "DT02").status, Status::Notm);
-    assert!(gate(&doc_stride1, "DT02").value.is_none(), "unmeasured DT02 must have value None");
-    assert_eq!(gate(&doc_stride1, "DT03").status, Status::Pass);
-    assert_eq!(doc_stride1.overall(), Status::Notm);
-    assert_eq!(doc_stride1.exit_code(), 1);
+    // an applicable slice with no tick in the data is NOTM: stride 20 over 5 ticks has a half-frame tick (10)
+    // only from tick 11 on, so DT02 has total 0 and is not measured, never a PASS
+    let (b_short, t_short) = synthetic_pair(20, 5, &["torso", "face_site"], 0.005, 0.0, 0.0);
+    let doc_short = check_dense_transfer(&b_short, &t_short, 20, BTreeMap::new()).unwrap();
+    assert_eq!(gate(&doc_short, "DT01").status, Status::Pass);
+    assert_eq!(gate(&doc_short, "DT02").status, Status::Notm);
+    assert!(gate(&doc_short, "DT02").value.is_none(), "unmeasured DT02 must have value None");
+    assert_eq!(gate(&doc_short, "DT03").status, Status::Pass);
+    assert_eq!(doc_short.overall(), Status::Notm);
+    assert_eq!(doc_short.exit_code(), 1);
 
     // Direct classify_error_mm invalid cases.
     assert_eq!(classify_error_mm(Some(f64::NAN), 10, 10), Status::Notm);
@@ -493,4 +495,67 @@ fn cli_check_transfer_roundtrip_and_error_codes() {
     assert_eq!(fs::read(&t_pass).unwrap(), t_before, "--truth input must survive");
 
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn slices_that_cannot_apply_are_skip_not_pass_and_dt01_is_always_measured() {
+    // stride 1: every tick is on a frame, no half-frame tick exists -> DT02 SKIP (no value), DT01/DT03 measured
+    let (b1, t1) = synthetic_pair(1, 5, &["torso", "face_site"], 0.005, 0.0, 0.0);
+    let d1 = check_dense_transfer(&b1, &t1, 1, BTreeMap::new()).unwrap();
+    assert_eq!(gate(&d1, "DT01").status, Status::Pass);
+    assert_eq!(gate(&d1, "DT02").status, Status::Skip);
+    assert!(gate(&d1, "DT02").value.is_none());
+    assert_eq!(gate(&d1, "DT03").status, Status::Pass);
+    assert_eq!(d1.exit_code(), 0);
+    assert_close(gate_value_f64(&d1, "DT01"), 0.005, 1e-9, "DT01 at stride 1");
+
+    // odd stride: a half frame is not a whole tick, DT02 SKIP
+    let (b3, t3) = synthetic_pair(3, 9, &["torso", "face_site"], 0.005, 0.0, 0.0);
+    let d3 = check_dense_transfer(&b3, &t3, 3, BTreeMap::new()).unwrap();
+    assert_eq!(gate(&d3, "DT02").status, Status::Skip);
+    assert_eq!(gate(&d3, "DT03").status, Status::Pass);
+
+    // no regular grid: DT02 and DT03 SKIP, DT01 still carries a number
+    let (bn, tn) = synthetic_pair(1, 5, &["torso", "face_site"], 0.005, 0.0, 0.0);
+    let dn = check_dense_transfer_slices(&bn, &tn, None, BTreeMap::new()).unwrap();
+    assert_eq!(gate(&dn, "DT01").status, Status::Pass);
+    assert_eq!(gate(&dn, "DT02").status, Status::Skip);
+    assert_eq!(gate(&dn, "DT03").status, Status::Skip);
+    assert_close(gate_value_f64(&dn, "DT01"), 0.005, 1e-9, "DT01 without slices");
+
+    // a transfer where only DT01 could apply and it failed is never rescued by the SKIPs
+    let (bf, tf) = synthetic_pair(1, 5, &["torso", "face_site"], 2.0, 0.0, 0.0);
+    let df = check_dense_transfer_slices(&bf, &tf, None, BTreeMap::new()).unwrap();
+    assert_eq!(gate(&df, "DT01").status, Status::Fail);
+    assert_eq!(df.exit_code(), 1);
+}
+
+#[test]
+fn slice_totals_come_from_the_tick_grid_not_from_what_was_compared() {
+    // 45 ticks, stride 20, 2 objects: on-frame ticks 0, 20, 40; half-frame ticks 10, 30
+    let (b, t) = synthetic_pair(20, 45, &["torso", "face_site"], 0.005, 0.005, 0.005);
+    let s = measure_dense_transfer(&b, &t, 20).unwrap();
+    assert_eq!((s.all_ticks.total, s.all_ticks.compared), (90, 90));
+    assert_eq!((s.on_frame.total, s.on_frame.compared), (6, 6));
+    assert_eq!((s.half_frame.total, s.half_frame.compared), (4, 4));
+    // the half-frame tick 50 would be past the end of 45 ticks: stride 20, 41 ticks has half ticks 10, 30 only
+    let (b2, t2) = synthetic_pair(20, 41, &["torso", "face_site"], 0.005, 0.005, 0.005);
+    let s2 = measure_dense_transfer(&b2, &t2, 20).unwrap();
+    assert_eq!((s2.half_frame.total, s2.on_frame.total), (4, 6));
+}
+
+#[test]
+fn an_unknown_array_in_either_archive_is_rejected() {
+    let (b, t) = synthetic_pair(20, 41, &["torso", "face_site"], 0.005, 0.005, 0.005);
+    for which in ["blender", "truth"] {
+        let (mut bb, mut tt) = (b.clone(), t.clone());
+        let extra = NpyArray::from_f64(&[1], &[1.0]).unwrap();
+        if which == "blender" {
+            bb.insert("extra".to_string(), extra);
+        } else {
+            tt.insert("extra".to_string(), extra);
+        }
+        let e = measure_dense_transfer(&bb, &tt, 20).expect_err("an extra array must be refused");
+        assert!(e.msg.contains("unexpected array"), "{which}: {}", e.msg);
+    }
 }

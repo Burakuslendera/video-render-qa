@@ -8,7 +8,8 @@ Usage (inside Blender, normally through ``render_qa.blender_run``)::
 The clip is a ``physanim-clip`` rev 1 or rev 2 ``.npz`` (its ``.json`` sidecar is read when present). The
 numbers come from ``mjbx-blender plan``; this script writes them, in the fixed order, reads every curve back
 and lets ``mjbx-blender verify-apply`` compare. Any gate that is not PASS/WARN/INFO/SKIP stops the script
-(non-zero exit) before the .blend is saved. The key table JSON input of the old ``apply_clip.py`` is gone.
+(non-zero exit) before the .blend is saved. The dense transfer gates DT01-DT03 are measured on every run
+(``transfer.py``) and their numeric values are printed and written to ``<work>/transfer_gates.json``. The key table JSON input of the old ``apply_clip.py`` is gone.
 """
 import json
 import os
@@ -20,7 +21,7 @@ import numpy as np
 import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge, fcurves  # noqa: E402
+from mjbx_blender import bridge, fcurves, transfer  # noqa: E402
 from mjbx_blender.rig import build_rig  # noqa: E402
 
 
@@ -91,9 +92,14 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
     np.savez(os.path.join(rb_dir, "readback.npz"), **arrays)
     rc, doc = bridge.run(exe, ["verify-apply", "--plan-dir", work, "--readback-dir", rb_dir, "--out",
                                os.path.join(work, "verify_apply.json"), "--overwrite"])
+    # the dense transfer measurement of every run (DT01-DT03): Blender at every clip tick against FK of the clip.
+    # A FAIL, an unmeasured gate or a missing number stops the script before the .blend is saved.
+    t0 = time.perf_counter()
+    tdoc = transfer.measure_apply(exe, work, sc, desc, clip_npz, head)
+    transfer_s = time.perf_counter() - t0
     bpy.ops.wm.save_as_mainfile(filepath=out_blend)
     return {"keys": n, "curves": len(head["curves"]), "write_seconds": write_s, "rig": info, "gates": doc,
-            "report": head["report"], "work": work}
+            "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work}
 
 
 def main(argv=None):
@@ -105,7 +111,8 @@ def main(argv=None):
                    frame_start=int(opt.get("frame-start", 0)), stride=int(opt.get("stride", 1)),
                    name=opt.get("name"), work=opt.get("work"))
     print("applied", r["report"].get("clip_frames"), "clip frames,", r["keys"], "keys,", r["curves"], "curves,",
-          json.dumps({"write_s": round(r["write_seconds"], 4)}))
+          json.dumps({"write_s": round(r["write_seconds"], 4), "transfer_s": round(r["transfer_seconds"], 4)}))
+    print("transfer", bridge.format_transfer_summary(r["transfer"]))
 
 
 if __name__ == "__main__":

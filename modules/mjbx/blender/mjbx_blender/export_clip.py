@@ -9,7 +9,8 @@ Usage::
 ``--density K`` samples K times per scene frame (K = 20 on a 30 fps scene is 600 Hz); the default is 1, one
 sample per frame. The frames to sample come from ``mjbx-blender export-plan``; each sample is a
 ``frame_set(frame, subframe=...)`` (``nla.bake`` has no sub-frames and is not used). The glue only reads the pose;
-``mjbx-blender finish`` makes the clip: root continuity, ``+ qpos0``, range clamp, time axis, foot flags, contact
+``mjbx-blender finish`` makes the clip (staged, and moved to ``out_dir`` only after the dense transfer gates
+DT01-DT03 of this run passed): root continuity, ``+ qpos0``, range clamp, time axis, foot flags, contact
 frame, markers, and the physanim arrays ``qpos``, ``site_world`` and ``joint_names``.
 """
 import json
@@ -22,7 +23,7 @@ import numpy as np
 import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge  # noqa: E402
+from mjbx_blender import bridge, transfer  # noqa: E402
 
 
 def _find_rig(sc):
@@ -66,6 +67,9 @@ def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work
     root_quat = np.empty((n, 4))
     hinge = np.empty((n, len(joint_order)))
     site_world = np.empty((n, 3)) if site_obj is not None else None
+    desc = json.loads(arm["mjbx_rig"])
+    t_objs = transfer.blender_objects(sc, desc)
+    t_pos = np.empty((n, len(t_objs), 3))
     bones = arm.pose.bones
     pb_root = bones["root"]
     pb_h = [bones[j] for j in joint_order]
@@ -80,6 +84,7 @@ def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work
                 hinge[i, k] = pb.rotation_euler.x
             if site_world is not None:
                 site_world[i] = site_obj.matrix_world.translation
+            t_pos[i] = transfer.read_world(t_objs)
     finally:
         sc.frame_set(saved[0], subframe=saved[1])
     raw = {"schema": "mjbx-blender-raw/1", "blender": bpy.app.version_string, "scene": scene, "density": int(density),
@@ -92,10 +97,18 @@ def export_clip(out_dir, name=None, *, site=None, density=1, bin_path=None, work
     if site_world is not None:
         arrays["site_world"] = site_world
     np.savez(os.path.join(work, "raw.npz"), **arrays)
-    out_npz = os.path.join(out_dir, name + ".npz")
-    rc, doc = bridge.run(exe, ["finish", "--rig", rig_json, "--raw-dir", work, "--out", out_npz, "--name", name,
+    # finish writes into a staging folder and only when its gates allow it; the clip moves to out_dir after the
+    # dense transfer measurement (DT01-DT03) of this run has passed
+    stage = os.path.join(work, "staged")
+    os.makedirs(stage, exist_ok=True)
+    staged_npz = os.path.join(stage, name + ".npz")
+    rc, doc = bridge.run(exe, ["finish", "--rig", rig_json, "--raw-dir", work, "--out", staged_npz, "--name", name,
                                "--report", os.path.join(work, "finish_gates.json"), "--overwrite"])
-    return {"name": name, "samples": n, "gates": doc, "out": out_npz}
+    tdoc = transfer.measure_export(exe, work, [k for k, _ in t_objs], t_pos, desc, staged_npz, density)
+    out_npz = os.path.join(out_dir, name + ".npz")
+    for ext in (".npz", ".json"):
+        os.replace(os.path.join(stage, name + ext), os.path.join(out_dir, name + ext))
+    return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "out": out_npz}
 
 
 def main(argv=None):
@@ -105,6 +118,7 @@ def main(argv=None):
     r = export_clip(pos[0], pos[1] if len(pos) > 1 else None, site=opt.get("site"),
                     density=int(opt.get("density", 1)), bin_path=opt.get("bin"), work=opt.get("work"))
     print("exported", r["name"], r["samples"], "frames")
+    print("transfer", bridge.format_transfer_summary(r["transfer"]))
 
 
 if __name__ == "__main__":

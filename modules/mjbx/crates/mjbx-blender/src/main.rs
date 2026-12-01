@@ -6,7 +6,7 @@
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
-//! mjbx-blender check-transfer --blender W.npz --truth T.npz --stride K [--out P] [--overwrite]
+//! mjbx-blender check-transfer --blender W.npz --truth T.npz (--stride K | --no-frame-slices) [--out P] [--overwrite]
 //! ```
 //!
 //! Every command prints a `gate-result/1` document. Exit codes: 0 PASS or WARN, 1 rejected input or FAIL,
@@ -24,7 +24,7 @@ use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_ra
 use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
 use mjbx_blender::readback::{parse_readback, verify_apply};
 use mjbx_blender::rig::RigDesc;
-use mjbx_blender::transfer::check_dense_transfer;
+use mjbx_blender::transfer::check_dense_transfer_slices;
 use mjbx_core::time::Fps;
 use mjbx_io::clipfile::{read_clip, write_clip};
 use mjbx_io::fileid::same_file;
@@ -41,7 +41,8 @@ const USAGE: &str = "usage:
   mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
   mjbx-blender export-plan --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json> [--overwrite]
   mjbx-blender finish --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>] [--report <file>] [--overwrite]
-  mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> --stride <k> [--out <report.json>] [--overwrite]";
+  mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices) [--out <report.json>]
+                      [--overwrite]";
 
 enum Fail {
     Usage(String),
@@ -356,7 +357,12 @@ fn cmd_finish(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("clip.npz".into(), sha256_hex(&npz));
     let mut doc = gate_doc(inputs, ex.gates)?;
     doc.gates.push(Gate::new("E08", "export report", Status::Info).with("report", ex.report));
-    let mut files = vec![(out.clone(), npz), (side_out.clone(), side.into_bytes())];
+    // the clip is written only when the verdict lets the exit code be 0; a failed export leaves no clip behind
+    let mut files = Vec::new();
+    if doc.exit_code() == 0 {
+        files.push((out.clone(), npz));
+        files.push((side_out.clone(), side.into_bytes()));
+    }
     if let Some(r) = &report_p {
         files.push((r.clone(), doc.to_text()?.into_bytes()));
     }
@@ -372,9 +378,21 @@ fn file_name(p: &Path, fallback: &str) -> String {
 }
 
 fn cmd_check_transfer(args: &[String]) -> Result<i32, Fail> {
-    let a = parse(args, &["blender", "truth", "stride", "out"], &["overwrite"])?;
+    let a = parse(args, &["blender", "truth", "stride", "out"], &["overwrite", "no-frame-slices"])?;
     let (blender_p, truth_p) = (PathBuf::from(a.need("blender")?), PathBuf::from(a.need("truth")?));
-    let stride: usize = a.need("stride")?.parse().map_err(|_| Fail::Usage("--stride".into()))?;
+    // --no-frame-slices: the ticks are not on a regular whole-tick frame grid; only DT01 is measured
+    let stride: Option<usize> = if a.flag("no-frame-slices") {
+        if a.opt.contains_key("stride") {
+            return Err(Fail::Usage("--stride and --no-frame-slices exclude each other".into()));
+        }
+        None
+    } else {
+        let st: usize = a.need("stride")?.parse().map_err(|_| Fail::Usage("--stride".into()))?;
+        if st < 1 {
+            return Err(IoError::data(Stage::Rules, "--stride must be at least 1").into());
+        }
+        Some(st)
+    };
     let out = a.opt.get("out").map(PathBuf::from);
     if let Some(o) = &out {
         refuse_inputs(&[o.as_path()], &[blender_p.as_path(), truth_p.as_path()])?;
@@ -392,7 +410,7 @@ fn cmd_check_transfer(args: &[String]) -> Result<i32, Fail> {
     inputs.insert(truth_key, sha256_hex(&truth_bytes));
     let blender_npz = read_npz(&blender_bytes, &limits)?;
     let truth_npz = read_npz(&truth_bytes, &limits)?;
-    let doc = check_dense_transfer(&blender_npz, &truth_npz, stride, inputs)?;
+    let doc = check_dense_transfer_slices(&blender_npz, &truth_npz, stride, inputs)?;
     if let Some(o) = &out {
         write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
     }
@@ -418,16 +436,27 @@ fn real_main() -> Result<i32, Fail> {
     }
 }
 
-fn main() -> ExitCode {
+fn run() -> ExitCode {
     match real_main() {
-        Ok(code) => ExitCode::from(code as u8),
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(4)),
         Err(Fail::Usage(m)) => {
             eprintln!("mjbx-blender: {m}\n{USAGE}");
             ExitCode::from(2)
         }
         Err(Fail::Io(e)) => {
             eprintln!("mjbx-blender: {e}");
-            ExitCode::from(e.exit_code() as u8)
+            ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(4))
+        }
+    }
+}
+
+/// A panic is an internal error: exit 4 with a one-line message (`docs/GATE_RESULT.md`).
+fn main() -> ExitCode {
+    match std::panic::catch_unwind(run) {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("mjbx-blender: internal error");
+            ExitCode::from(4)
         }
     }
 }

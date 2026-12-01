@@ -193,6 +193,8 @@ def test_r13_exported_hinges_equal_the_source(real):
            "hinge_samples_total": int(e.size), "root_pos_max_abs": float(np.abs(got[:, :3] - q[:, :3]).max()),
            "root_quat_max_abs_up_to_sign": float(quat_err.max()), "frames": int(len(got))}
     record("r13_p2_export_vs_source", out)
+    # R13 "<= 3e-8" holds only for |x| < 1 (half a float32 ULP is 2.98e-8 there); in [1, 2) half an ULP is 5.96e-8, so
+    # for |x| >= 1 the contract is "within half a float32 ULP" (next assert), which is the tightest a float32 key can be
     assert out["hinge_max_abs_where_abs_lt_1"] <= 3e-8
     # a float32 key cannot be closer than half a unit in the last place: the bound for every value, any size
     assert out["hinge_max_over_half_ulp_f32"] <= 1.05
@@ -224,10 +226,15 @@ def test_float32_site_tolerance_on_real_blender_data(real):
     out["v10_not_checked"] = gates["V10"].get("detail", {}).get("not_checked")
     out["mjbx_verify_stdout_tail"] = r.stdout[-1500:]
     record("site_tol_float32_p2", out)
-    # Blender positions are float32: the site cannot be closer to the truth than the float32 grid allows
-    assert out["site_world_vs_mujoco_fk"]["max_m"] < 1e-4
+    # The real protection of the site position is the FK comparison above and gate DT01 (same number, 1.055e-5 m =
+    # 0.0106 mm on the P2 clip): the bound is the DT WARN threshold, 0.02 mm = 2e-5 m. It is NOT a float32 grid limit:
+    # the measured deviation is about 22 half-ULP at 12 m, i.e. matrix-chain accumulation (hypothesis, not isolated).
+    assert out["site_world_vs_mujoco_fk"]["max_m"] <= 2e-5
     failed_gates = [g for g in doc["gates"] if g["status"] == "FAIL"]
     assert not failed_gates, failed_gates
+    # V06 is circular for a D5 export: finish derives site_pos from the very site_world row V06 later compares with
+    # root_pos + R * site_pos, so it always lands near 3e-16. It checks the file's internal consistency only;
+    # the check against MuJoCo FK is the assert above and DT01.
     assert isinstance(v06_site_world, dict), gates["V06"]
     assert v06_site_world["status"] in ("PASS", "PARTIAL"), v06_site_world
     assert v06_site_world["max_abs_diff"] <= out["SITE_TOL_M_in_clipfile_rs"], v06_site_world

@@ -25,9 +25,11 @@ fn a_correct_write_passes_every_gate_with_full_coverage() {
     let (rb, a) = base();
     let d = run(&rb, &a);
     assert_eq!(d.exit_code(), 0);
-    for id in ["W01", "W02", "W03", "W04", "W05", "W06", "W07", "W08", "W10"] {
+    for id in ["W01", "W02", "W03", "W04", "W05", "W06", "W07", "W08"] {
         assert_eq!(status(&d, id), Status::Pass, "{id}");
     }
+    // W10 is the writer's own statement of its order: INFO when as expected, never a measured PASS
+    assert_eq!(status(&d, "W10"), Status::Info);
     let w3 = d.gates.iter().find(|g| g.id == "W03").unwrap();
     assert_eq!(w3.detail["compared"], 12 * 10);
     assert_eq!(w3.detail["total"], 12 * 10);
@@ -137,4 +139,49 @@ fn a_plan_without_markers_skips_w08() {
     rb["markers"] = json!([]);
     let d = verify_apply(&p, &parse_rb(&rb), &a, BTreeMap::new()).unwrap();
     assert_eq!(status(&d, "W08"), Status::Skip);
+}
+
+#[test]
+fn an_extra_curve_in_blender_fails_w01() {
+    // every planned curve is present, in order, and one more curve exists: W01 must not pass
+    let (mut rb, a) = base();
+    let extra = rb["curves"][0].clone();
+    rb["curves"].as_array_mut().unwrap().push(extra);
+    let d = run(&rb, &a);
+    assert_eq!(status(&d, "W01"), Status::Fail);
+    assert_eq!(d.gates.iter().find(|g| g.id == "W01").unwrap().detail["extra_curves"], 1);
+    assert_eq!(d.exit_code(), 1);
+}
+
+#[test]
+fn missing_or_partial_enum_tables_are_never_a_pass_w06() {
+    // no table reported at all: not measured
+    let (mut rb, a) = base();
+    rb["enum_tables"] = json!({});
+    let d = run(&rb, &a);
+    assert_eq!(status(&d, "W06"), Status::Notm);
+    assert_eq!(d.exit_code(), 1);
+    // one of three reported: the others are errors
+    let (mut rb, a) = base();
+    let t = rb["enum_tables"]["interpolation"].clone();
+    rb["enum_tables"] = json!({ "interpolation": t });
+    assert_eq!(status(&run(&rb, &a), "W06"), Status::Fail);
+}
+
+#[test]
+fn float32_frame_quantisation_above_a_tenth_of_a_tick_warns_w09() {
+    use mjbx_blender::plan::plan_import;
+    use mjbx_core::clipdata::REV_2;
+    // a huge frame_start: float32 cannot hold the key frames closer than 0.25 frame, 8 ms at 30 fps
+    let mut o = opts();
+    o.frame_start = 4_000_000;
+    o.scene_fps = mjbx_core::time::Fps::new(24, 1).unwrap(); // 0.8 frames per clip frame: not on the float32 grid
+    let p = plan_import(&clip(12, REV_2, false), &rig(), &o).unwrap();
+    let (rb, a) = perfect_readback(&p);
+    let d = verify_apply(&p, &parse_rb(&rb), &a, BTreeMap::new()).unwrap();
+    assert_eq!(status(&d, "W09"), Status::Warn);
+    assert_eq!(d.exit_code(), 0, "W09 is a warning, the write itself is exact");
+    // a small frame_start is INFO
+    let (rb, a) = base();
+    assert_eq!(status(&run(&rb, &a), "W09"), Status::Info);
 }

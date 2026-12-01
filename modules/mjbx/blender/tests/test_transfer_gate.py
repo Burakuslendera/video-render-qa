@@ -151,31 +151,48 @@ def test_check_transfer_fail(transfer_exe, tmp_path):
         assert f"{gid}=FAIL(1.2000mm)" in summary, summary
 
 
-def test_check_transfer_notm_stride_one(transfer_exe, tmp_path):
-    truth = _base_truth(n=11)
-    blender = truth.copy()
-
-    b_npz = _write_world_npz(tmp_path / "blender_notm.npz", NAMES, blender)
+def test_check_transfer_notm_when_a_slice_applies_but_has_no_tick(transfer_exe, tmp_path):
+    # stride 20 over 11 ticks: the half-frame tick is 10 (present) but only from tick 11 on for the next one;
+    # over 5 ticks there is none, DT02 applies and is not measured
+    truth = _base_truth(n=5)
+    b_npz = _write_world_npz(tmp_path / "blender_notm.npz", NAMES, truth.copy())
     t_npz = _write_world_npz(tmp_path / "truth_notm.npz", NAMES, truth)
-
     with pytest.raises(RuntimeError):
-        bridge.check_transfer(transfer_exe, b_npz, t_npz, stride=1)
-
-    rc, doc = bridge.check_transfer(transfer_exe, b_npz, t_npz, stride=1, ok_codes=(1,))
+        bridge.check_transfer(transfer_exe, b_npz, t_npz, stride=20)
+    rc, doc = bridge.check_transfer(transfer_exe, b_npz, t_npz, stride=20, ok_codes=(1,))
     assert rc == 1
     by_id = _validate_doc(doc)
     assert gates.overall(doc) == "NOTM"
-    notm_gates = [by_id[gid] for gid in DT_IDS if by_id[gid]["status"] == "NOTM"]
-    assert notm_gates, f"expected at least one NOTM gate for stride=1: {by_id}"
-    for g in notm_gates:
-        assert g.get("value") is None
-
+    assert by_id["DT02"]["status"] == "NOTM" and by_id["DT02"].get("value") is None
     summary = bridge.format_transfer_summary(doc)
     assert summary.isascii() and "\n" not in summary
-    assert "NOTM(n/a)" in summary, summary
+    assert "DT02=NOTM(n/a)" in summary, summary
+
+
+def test_stride_one_and_no_grid_skip_the_slices_that_cannot_exist(transfer_exe, tmp_path):
+    truth = _base_truth(n=11)
+    blender = truth.copy()
+    blender[:, 0, 0] += 0.005 / 1000.0        # 5 um on one object
+    b_npz = _write_world_npz(tmp_path / "b.npz", NAMES, blender)
+    t_npz = _write_world_npz(tmp_path / "t.npz", NAMES, truth)
+    for stride, skipped in ((1, ("DT02",)), (None, ("DT02", "DT03"))):
+        rc, doc = bridge.check_transfer(transfer_exe, b_npz, t_npz, stride=stride)
+        assert rc == 0
+        by_id = _validate_doc(doc)
+        for gid in DT_IDS:
+            if gid in skipped:
+                assert by_id[gid]["status"] == "SKIP" and by_id[gid].get("value") is None
+            else:
+                assert by_id[gid]["status"] == "PASS"
+                assert abs(by_id[gid]["value"] - 0.005) < 1e-9, by_id[gid]
+        s = bridge.format_transfer_summary(doc)
+        assert all(f"{g}=SKIP(n/a)" in s for g in skipped), s
 
 
 def _synthetic_doc(gate_rows):
+    for g in gate_rows:
+        if g["id"] == "DT01":
+            g.setdefault("detail", {"warn_mm": 0.02, "fail_mm": 1.0})
     return {
         "schema": "gate-result/1",
         "tool": "mjbx-blender check-transfer",

@@ -1,0 +1,220 @@
+"""The dense transfer measurement that every ``apply_clip`` and ``export_clip`` run makes (gates ``DT01``-``DT03``).
+
+What is compared, for every clip tick:
+
+* Blender side: the world position of every mannequin geom and every site empty of the rig, read with
+  ``scene.frame_set(frame, subframe=...)`` at the scene frame of that tick (``apply_clip``: the keyed scene, ticks of
+  the source clip; ``export_clip``: the sampled poses, ticks of the exported clip).
+* Truth side: the same points from forward kinematics of the clip's ``qpos`` computed here with numpy from the rig
+  description (product of exponentials about the rest anchors and rest axes the description holds). It uses neither
+  Blender nor MuJoCo, so it checks the keys Blender evaluates and not Blender against itself.
+
+The two position tables go to ``mjbx-blender check-transfer`` which owns the thresholds (FAIL above 1 mm, WARN above
+0.02 mm) and prints the numeric value of every applicable gate. A transfer that cannot be measured is an error here,
+never a pass.
+"""
+import math
+import os
+
+import numpy as np
+
+from mjbx_blender import bridge
+
+# ticks per scene frame must be a whole number for the half-frame and on-frame slices to exist
+_INT_TOL = 1e-9
+
+
+def _quat_rotate(q, v):
+    """Rotate the rows of ``v`` (n, 3) by the unit quaternions ``q`` (n, 4, w x y z)."""
+    w, x, y, z = q[:, 0:1], q[:, 1:2], q[:, 2:3], q[:, 3:4]
+    u = q[:, 1:4]
+    t = 2.0 * np.cross(u, v)
+    return v + w * t + np.cross(u, t)
+
+
+def _rodrigues(p, a, u, theta):
+    """Rotate the points ``p`` (n, 3) about the line through ``a`` with unit direction ``u`` by ``theta`` (n,)."""
+    c = np.cos(theta)[:, None]
+    s = np.sin(theta)[:, None]
+    r = p - a
+    return a + r * c + np.cross(u, r) * s + u * (r @ u)[:, None] * (1.0 - c)
+
+
+def object_table(desc):
+    """``{key: (rest_world_point, [hinge joint names, root-most first])}`` for every geom and site of the rig.
+
+    A geom is keyed by its name, a site by ``<name>_site`` (the empty ``rig.build_rig`` makes for it).
+    """
+    bodies = {b["name"]: b for b in desc["bodies"]}
+    joints = {j["name"]: j for j in desc["joints"]}
+    chains = {}
+
+    def chain(body):
+        if body in chains:
+            return chains[body]
+        b = bodies[body]
+        up = chain(b["parent"]) if b["parent"] is not None else []
+        own = [j for j in b["joints"] if joints[j]["type"] == "hinge"]
+        chains[body] = up + own
+        return chains[body]
+
+    table = {}
+    for g in desc["geoms"]:
+        table[g["name"]] = (np.asarray(g["pos"], float), chain(g["body"]))
+    for s in desc["sites"]:
+        table[s["name"] + "_site"] = (np.asarray(s["pos"], float), chain(s["body"]))
+    return table, joints
+
+
+def qpos_from_clip(z, desc, clamp=False):
+    """Clip arrays (an open ``.npz``) to ``(root_pos, root_quat, {hinge name: values})`` for the rig.
+
+    Hinges the clip has no ``q_<name>`` array for are taken from ``qpos`` when it exists, else rest at ``qpos0``.
+    ``clamp`` limits every hinge to its MuJoCo range: the import clamps (gate ``P03`` counts it), so the truth of
+    an import is the clamped pose and ``DT01``-``DT03`` measure the transfer, not the declared clamp.
+    """
+    root_pos = np.asarray(z["root_pos"], float)
+    root_quat = np.asarray(z["root_quat"], float)
+    n = len(root_pos)
+    qpos = np.asarray(z["qpos"], float) if "qpos" in z.files else None
+    hinge = {}
+    for j in desc["joints"]:
+        if j["type"] != "hinge":
+            continue
+        key = "q_" + j["name"]
+        if key in z.files:
+            hinge[j["name"]] = np.asarray(z[key], float)
+        elif qpos is not None:
+            hinge[j["name"]] = qpos[:, j["qposadr"]]
+        else:
+            hinge[j["name"]] = np.full(n, float(j.get("qpos0") or 0.0))
+        if clamp:
+            hinge[j["name"]] = np.clip(hinge[j["name"]], j["range"][0], j["range"][1])
+    return root_pos, root_quat, hinge
+
+
+def fk_truth(desc, root_pos, root_quat, hinge, keys):
+    """World positions ``(n, len(keys), 3)`` of the named geoms and sites for the given pose tables."""
+    table, joints = object_table(desc)
+    n = len(root_pos)
+    q = np.asarray(root_quat, float)
+    q = q / np.linalg.norm(q, axis=1, keepdims=True)
+    out = np.empty((n, len(keys), 3))
+    for k, key in enumerate(keys):
+        rest, chain = table[key]
+        p = np.tile(rest, (n, 1))
+        for jn in reversed(chain):          # the innermost joint acts first
+            j = joints[jn]
+            u = np.asarray(j["rest_axis"], float)
+            u = u / np.linalg.norm(u)
+            theta = np.asarray(hinge[jn], float) - float(j.get("qpos0") or 0.0)
+            p = _rodrigues(p, np.asarray(j["rest_anchor"], float), u, theta)
+        out[:, k, :] = np.asarray(root_pos, float) + _quat_rotate(q, p)
+    return out
+
+
+def blender_objects(scene, desc):
+    """``[(key, object)]`` of the rig's geoms and site empties present in the scene, sorted by key."""
+    table, _ = object_table(desc)
+    found = {}
+    for o in scene.objects:
+        if "mujoco_geom" in o:
+            key = str(o["mujoco_geom"])
+        elif "mujoco_site" in o:
+            key = str(o["mujoco_site"]) + "_site"
+        else:
+            continue
+        if key in table:
+            found[key] = o
+    if not found:
+        raise bridge.BridgeError("transfer check: the scene holds no mujoco_geom / mujoco_site object")
+    return [(k, found[k]) for k in sorted(found)]
+
+
+def read_world(objs):
+    return np.array([o.matrix_world.translation[:] for _, o in objs], float)
+
+
+def sample_world(scene, frames, objs):
+    """Blender world positions ``(n, k, 3)`` at the (sub)frames; restores the current frame."""
+    saved = (scene.frame_current, scene.frame_subframe)
+    pos = np.empty((len(frames), len(objs), 3))
+    try:
+        for i, f in enumerate(frames):
+            fi = math.floor(f)
+            scene.frame_set(fi, subframe=float(f - fi))
+            pos[i] = read_world(objs)
+    finally:
+        scene.frame_set(saved[0], subframe=saved[1])
+    return pos
+
+
+def ticks_per_frame(clip_fps, scene_fps):
+    """Whole ticks per scene frame (``clip_fps / scene_fps``), or ``None`` when that is not a whole number >= 1."""
+    r = float(clip_fps) / float(scene_fps)
+    k = round(r)
+    return int(k) if k >= 1 and abs(r - k) <= _INT_TOL * max(1.0, r) else None
+
+
+def require_measured(doc):
+    """Raise unless DT01 was measured and no applicable DT gate failed or is unmeasured.
+
+    DT02 and DT03 may be ``SKIP`` (the slice does not exist for the tick grid); DT01 may not, and a
+    PASS / WARN / FAIL without a finite numeric value is refused.
+    """
+    bridge.format_transfer_summary(doc)               # ids present, numeric values on measured gates
+    by_id = {g["id"]: g for g in doc["gates"]}
+    if by_id["DT01"]["status"] not in ("PASS", "WARN", "FAIL"):
+        raise bridge.BridgeError(f"transfer check: DT01 was not measured ({by_id['DT01']['status']})")
+    bad = [f"{g}={by_id[g]['status']}({by_id[g].get('value')} mm)" for g in bridge.TRANSFER_GATE_IDS
+           if by_id[g]["status"] in ("FAIL", "NOTM")]
+    if bad:
+        raise bridge.BridgeError("transfer check failed: " + " ".join(bad) + " [" + bridge.format_transfer_summary(doc)
+                                 + "]")
+
+
+def check_positions(exe, work, names, blender_pos, truth_pos, stride):
+    """Write the two tables, run ``check-transfer`` and return its gate document (exit 0 or 1 accepted)."""
+    os.makedirs(work, exist_ok=True)
+    width = max(1, max(len(n) for n in names))
+    names_arr = np.asarray(list(names), dtype=f"<U{width}")
+    b_npz = os.path.join(work, "transfer_blender.npz")
+    t_npz = os.path.join(work, "transfer_truth.npz")
+    np.savez(b_npz, names=names_arr, pos=np.asarray(blender_pos, "<f8"))
+    np.savez(t_npz, names=names_arr, pos=np.asarray(truth_pos, "<f8"))
+    rc, doc = bridge.check_transfer(exe, b_npz, t_npz, stride=stride, out=os.path.join(work, "transfer_gates.json"),
+                                    overwrite=True, ok_codes=(0, 1))
+    return doc
+
+
+def measure_apply(exe, work, scene, desc, clip_npz, head):
+    """After keying: Blender positions at every tick of the source clip against FK of the source clip."""
+    with np.load(clip_npz, allow_pickle=False) as z:
+        clip_fps = float(z["fps"])
+        root_pos, root_quat, hinge = qpos_from_clip(z, desc, clamp=True)
+    s = head["scene"]
+    scene_fps = s["fps_num"] / s["fps_den"]
+    n = len(root_pos)
+    start = s["frame_start"]
+    frames = start + np.arange(n) * (scene_fps / clip_fps)
+    objs = blender_objects(scene, desc)
+    names = [k for k, _ in objs]
+    blender_pos = sample_world(scene, frames, objs)
+    truth_pos = fk_truth(desc, root_pos, root_quat, hinge, names)
+    stride = ticks_per_frame(clip_fps, scene_fps)
+    doc = check_positions(exe, work, names, blender_pos, truth_pos, stride)
+    require_measured(doc)
+    return doc
+
+
+def measure_export(exe, work, names, blender_pos, desc, clip_npz, density):
+    """After finish: Blender positions at the export samples against FK of the exported clip."""
+    with np.load(clip_npz, allow_pickle=False) as z:
+        root_pos, root_quat, hinge = qpos_from_clip(z, desc)
+    if len(root_pos) != len(blender_pos):
+        raise bridge.BridgeError(
+            f"transfer check: the exported clip has {len(root_pos)} frames, {len(blender_pos)} were sampled")
+    truth_pos = fk_truth(desc, root_pos, root_quat, hinge, names)
+    doc = check_positions(exe, work, names, blender_pos, truth_pos, int(density))
+    require_measured(doc)
+    return doc

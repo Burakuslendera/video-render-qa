@@ -278,3 +278,47 @@ fn joint_names_follow_qposadr_order_even_when_not_alphabetical() {
     assert_eq!(doc.gates.iter().find(|g| g.id == "V06").unwrap().status, Status::Pass, "{:?}", doc.gates);
     assert!(doc.gates.iter().all(|g| !matches!(g.status, Status::Fail | Status::Notm)), "{:?}", doc.gates);
 }
+
+fn gate_status(e: &mjbx_blender::bake::Exported, id: &str) -> Status {
+    e.gates.iter().find(|g| g.id == id).unwrap().status
+}
+
+#[test]
+fn quaternion_norm_bands_are_pass_warn_fail_e02() {
+    // the exporter normalises the quaternion, so the only trace of a bad pose is E02: 1e-3 WARN, 1e-2 FAIL
+    for (scale, want) in [(1.0005, Status::Pass), (1.005, Status::Warn), (1.02, Status::Fail), (0.97, Status::Fail)] {
+        let mut a = arrays(1);
+        let mut q = a["root_quat"].f64s().unwrap();
+        for k in 0..4 {
+            q[4 * 5 + k] *= scale;
+        }
+        a.insert("root_quat".into(), NpyArray::from_f64(&[11, 4], &q).unwrap());
+        let e = export(&parse_raw(&raw_json(1).to_string()).unwrap(), &a).unwrap();
+        assert_eq!(gate_status(&e, "E02"), want, "scale {scale}");
+    }
+}
+
+#[test]
+fn samples_off_the_600hz_grid_warn_e04_and_say_how_far() {
+    // 30 fps x 7 = 210 Hz: most samples fall between two 600 Hz ticks
+    let e = export(&parse_raw(&raw_json(7).to_string()).unwrap(), &arrays(7)).unwrap();
+    assert_eq!(gate_status(&e, "E04"), Status::Warn);
+    assert_eq!(e.report["tick_exact"], false);
+    assert!(e.report["tick_deviation_s"].as_f64().unwrap() > 0.0);
+    // and on the grid it is a PASS (density 20 = 600 Hz)
+    assert_eq!(gate_status(&ok(20), "E04"), Status::Pass);
+}
+
+#[test]
+fn a_frame_range_that_does_not_fit_in_i64_is_a_limit_error_not_a_panic() {
+    let s = SceneRaw { fps: 30, fps_base: 1.0, frame_start: i64::MIN / 2 - 1, frame_end: i64::MAX / 2 + 1 };
+    let e = sample_frames(&s, 1).expect_err("far over the sample limit");
+    assert!(e.msg.contains("exceed the limit"), "{}", e.msg);
+    let s = SceneRaw {
+        fps: 30,
+        fps_base: 1.0,
+        frame_start: -9_000_000_000_000_000_000,
+        frame_end: 9_000_000_000_000_000_000,
+    };
+    assert!(sample_frames(&s, 1).is_err());
+}

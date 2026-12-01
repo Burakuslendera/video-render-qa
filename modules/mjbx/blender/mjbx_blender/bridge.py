@@ -10,8 +10,6 @@ import subprocess
 
 ENV_VAR = "MJBX_BLENDER_BIN"
 TRANSFER_GATE_IDS = ("DT01", "DT02", "DT03")
-TRANSFER_WARN_MM = 0.02
-TRANSFER_FAIL_MM = 1.0
 
 
 class BridgeError(RuntimeError):
@@ -83,8 +81,9 @@ def check_transfer(exe, blender_npz, truth_npz, *, stride, out=None, overwrite=F
         "check-transfer",
         "--blender", str(blender_npz),
         "--truth", str(truth_npz),
-        "--stride", str(int(stride)),
     ]
+    # stride None: the ticks are not on a whole-tick frame grid, only DT01 (all ticks) applies
+    cmd += ["--no-frame-slices"] if stride is None else ["--stride", str(int(stride))]
     if out is not None:
         cmd += ["--out", str(out)]
     if overwrite:
@@ -152,4 +151,8 @@ def format_transfer_summary(doc):
             parts.append(f"{gid}={status}({float(val):.4f}mm)")
         else:
             raise ValueError(f"{gid}: {status} gate has non-numeric value {val!r}")
-    return " ".join(parts) + f" [warn>{TRANSFER_WARN_MM}mm fail>{TRANSFER_FAIL_MM}mm]"
+    detail = by_id["DT01"].get("detail") or {}
+    warn, fail = detail.get("warn_mm"), detail.get("fail_mm")
+    if not (_is_finite_number(warn) and _is_finite_number(fail)):
+        raise ValueError("DT01 detail lacks the numeric warn_mm / fail_mm thresholds")
+    return " ".join(parts) + f" [warn>{warn}mm fail>{fail}mm]"

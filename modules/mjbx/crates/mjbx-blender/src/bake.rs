@@ -63,7 +63,7 @@ pub fn sample_frames(scene: &SceneRaw, density: u32) -> Result<Vec<f64>> {
     if scene.frame_end < scene.frame_start {
         return Err(rules(format!("frame_end {} is before frame_start {}", scene.frame_end, scene.frame_start)));
     }
-    let span = (scene.frame_end - scene.frame_start) as u128;
+    let span = (i128::from(scene.frame_end) - i128::from(scene.frame_start)) as u128;
     let count = span * u128::from(density) + 1;
     if count > MAX_SAMPLES as u128 {
         return Err(IoError::limit(Stage::Rules, format!("{count} samples exceed the limit {MAX_SAMPLES}")));

@@ -114,8 +114,8 @@ mjbx-blender export-plan    --scene <scene.json> --density <k> [--rig <rig.json>
                             [--overwrite]
 mjbx-blender finish         --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>]
                             [--report <file>] [--overwrite]
-mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> --stride <k> [--out <report.json>]
-                            [--overwrite]
+mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
+                            [--out <report.json>] [--overwrite]
 ```
 
 The Python package `modules/mjbx/blender/mjbx_blender` contains only Blender API glue and never computes
@@ -124,8 +124,9 @@ clip math:
 | module | role |
 | --- | --- |
 | `fcurves.py` | writes keyframes into Blender 5.x layered actions (`strip.channelbag(slot)`) in the fixed write order (`co`, interpolation, handle types, handles, `fc.update()`, readback) using runtime RNA enum values |
-| `apply_clip.py` | importer: calls `mjbx-blender plan`, builds the rig, writes curves via `fcurves.py`, reads all curves back, and saves the `.blend` only if `mjbx-blender verify-apply` passes |
-| `export_clip.py` | exporter ("bake"): asks `mjbx-blender export-plan` for sample frames, evaluates poses via `frame_set(frame, subframe=...)` (supporting `--density K`), and passes raw samples to `mjbx-blender finish` |
+| `apply_clip.py` | importer: calls `mjbx-blender plan`, builds the rig, writes curves via `fcurves.py`, reads all curves back, measures the dense transfer (`DT01`-`DT03`, see below), and saves the `.blend` only if `mjbx-blender verify-apply` passes and the transfer is not FAIL or unmeasured |
+| `export_clip.py` | exporter ("bake"): asks `mjbx-blender export-plan` for sample frames, evaluates poses via `frame_set(frame, subframe=...)` (supporting `--density K`), and passes raw samples to `mjbx-blender finish`; the clip is staged, measured (`DT01`-`DT03`) and only then moved to the output folder. `--density` defaults to 1 (one sample per scene frame, 30 Hz on a 30 fps scene); a 600 Hz round trip on a 30 fps scene needs `--density 20` |
+| `transfer.py` | the per-run dense transfer measurement: Blender world positions of every mannequin geom and site at every clip tick, against forward kinematics of the clip computed with numpy from the rig description (independent of Blender and of MuJoCo) |
 | `rig.py` | builds the MuJoCo-to-Blender armature, hinge range constraints, mannequin geoms, and site empties (`build_rig`) |
 | `bridge.py` | locates `mjbx-blender` via `--bin` or `MJBX_BLENDER_BIN`, executes subcommands, and parses `gate-result/1` output |
 | `scene_probe.py` | read-only scene serializer emitting plain-JSON `mjbx-scene/1` dictionaries (actions via `strip.channelbag(slot)`, bones, constraints) without making decisions |
@@ -160,36 +161,61 @@ The likely cause is Blender `float32` keyframe and matrix storage (hypothesis; n
 controlled ablation). **This ~10 um residual is accepted as-is and is not to be corrected**: it is two
 orders of magnitude below the 1.0 mm R4 contract and well below human visual resolution.
 
-To keep this residual observable and catch regressions automatically, `mjbx-blender check-transfer`
-evaluates three gates on every run (`DT01` all-ticks, `DT02` half-frame, `DT03` on-frame):
+To keep this residual observable and catch regressions automatically, **every `apply_clip` and `export_clip` run
+measures it** (`transfer.py`, then `mjbx-blender check-transfer`; the gate document is written to
+`<work>/transfer_gates.json` and the line `transfer DT01=... DT02=... DT03=...` is printed). A run that cannot be
+measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame ticks, `DT03` on-frame ticks):
 
-- **`FAIL > 1.0 mm`** (R4 contract)
+- **`FAIL > 1.0 mm`** (R4 contract); `apply_clip` then does not save the `.blend`, `export_clip` does not move the
+  clip to the output folder (it stays in `<work>/staged`)
 - **`WARN > 0.02 mm`** (regression alarm; exit code remains 0, alarm surfaced)
-- Every gate always prints its finite numeric measurement in `gate-result/1` (never a bare `PASS` without
-  a value).
+- Every applicable gate carries its finite numeric value in mm (`null` when unmeasurable, never `0.0`; an
+  unmeasurable gate is `NOTM`, which is never a pass).
+- `DT02` is `SKIP` when no half-frame tick exists (ticks per frame is 1, or odd); `DT02` and `DT03` are `SKIP` when
+  the clip rate is not a whole multiple of the scene rate (`--no-frame-slices`). `DT01` always applies. `SKIP` means
+  "the slice does not exist", not "measured fine".
+- Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `P03`), so `DT` measures
+  the transfer and not the declared clamp.
+- Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused. A preview is made
+  from a lower-rate clip instead (its ticks are its keys).
+
+Notes on the numbers (P2 clip, Blender 5.3.0):
+
+- The earlier plan line "FK space <= 1e-5 m at 600 Hz" was measured at 1.055e-5 m (5.5 percent over); the accepted
+  `WARN` threshold of 0.02 mm (2e-5 m) replaces it.
+- R13 "hinge export equals source within 3e-8" holds only for `|x| < 1` (half a float32 ULP is 2.98e-8 there). For
+  `|x| >= 1` half a ULP is 5.96e-8; the contract is "within half a float32 ULP" (measured ratio 0.99999).
+- `mjbx verify` V06 (`site_world`) is circular for a D5 export: `finish` derives `site_pos` from the same
+  `site_world` row that V06 compares, so it reports about 3e-16. `DT01` is the real protection of the site position.
+- `W10` (write order) is the writer's own statement, not a measurement: INFO when as expected, FAIL when different.
+  The handle steps do not run for LINEAR curves.
 
 Transfer mode policy:
 
 - **Dense mode** (full source-rate keys) is the **pipeline default** for all verified and production
   transfers.
 - **Sparse mode** (on-frame keys only; measured up to **15.19 mm** at half-frames and **23.31 mm** across
-  all ticks on the same P2 clip) is **allowed only for non-final visual preview or scratch checks** where
-  sub-frame accuracy is not required. Error-bounded sparse key reduction is tracked as a separate
-  follow-up task outside D5.
+  all ticks on the same P2 clip) is **not a pipeline mode**: those numbers come from the real-data test, and
+  `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Error-bounded sparse key reduction is
+  tracked as a separate follow-up task outside D5.
 
 ### Why not `mcp-for-blender` as a server
 
-This bridge deliberately runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Blender Python
-glue rather than running `mcp-for-blender` as an interactive server:
+The bridge runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Blender Python glue. It does not run
+`mcp-for-blender` as a server, for three reasons:
 
-- Headless batch execution (`blender -b --factory-startup`) guarantees clean per-run state with zero
-  persistent socket/server lifecycle, port management, or interactive session drift.
-- Numeric planning, clamping, quaternion continuity, and export finishing stay in deterministic,
-  limit-checked Rust (`f64`, `#![forbid(unsafe_code)]`) instead of ad-hoc RPC tool calls.
-- Single-source F-curve write order (`fcurves.py`) paired with exact float32 readback gates
-  (`mjbx-blender verify-apply`) enforces write fidelity before a `.blend` is saved.
-- Useful patterns such as structured scene inspection (cf. `scene_probe.py`) can be studied independently
-  without adopting an MCP server runtime.
+1. **Security.** The `mcp-for-blender` server opens a socket without authentication and executes arbitrary Python
+   sent to it. Anything that can reach the port runs code as the user. A batch pipeline that touches clips and
+   `.blend` files must not hold such a door open.
+2. **It does not start headless.** The server add-on does not start under `blender -b` (its `addon.py` returns early
+   when `bpy.app.background` is true), and every bridge run is `blender -b --factory-startup`.
+3. **Replacement.** Scene inspection is done by `scene_probe.py`, which is read-only, has no socket, runs inside the
+   same headless Blender run and prints plain JSON.
+
+Also, numeric planning, clamping, quaternion continuity and export finishing stay in deterministic, limit-checked
+Rust (`f64`, `#![forbid(unsafe_code)]`) rather than ad-hoc RPC calls, and the single-source F-curve write order
+(`fcurves.py`) with exact float32 readback gates (`mjbx-blender verify-apply`) enforces write fidelity before a
+`.blend` is saved.
 
 ## Commands
 

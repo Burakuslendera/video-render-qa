@@ -218,3 +218,69 @@ fn export_plan_then_finish_makes_a_clip_and_never_writes_over_its_inputs() {
     .unwrap();
     assert_eq!(back.clip.n(), 21);
 }
+
+#[test]
+fn an_i64_extreme_scene_is_exit_1_with_no_panic_and_no_101() {
+    let d = scratch("ovf");
+    let scene = d.join("scene.json");
+    fs::write(
+        &scene,
+        r#"{"fps":30,"fps_base":1.0,"frame_start":-9000000000000000000,"frame_end":9000000000000000000}"#,
+    )
+    .unwrap();
+    let o = run(&["export-plan", "--scene", s(&scene), "--density", "1", "--out", s(&d.join("o.json"))]);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"));
+    assert!(!d.join("o.json").exists());
+}
+
+#[test]
+fn finish_writes_no_clip_when_a_gate_fails_but_keeps_the_report() {
+    let d = scratch("failfinish");
+    let (rig, _) = fixtures(&d);
+    let sc = mjbx_blender::bake::SceneRaw { fps: 30, fps_base: 1.0, frame_start: 0, frame_end: 10 };
+    let frames = sample_frames(&sc, 1).unwrap();
+    let n = frames.len();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("frames".to_string(), NpyArray::from_f64(&[n], &frames).unwrap());
+    m.insert("root_pos".into(), NpyArray::from_f64(&[n, 3], &vec![0.0; 3 * n]).unwrap());
+    // a root quaternion 5 percent off unit length: E02 FAIL
+    m.insert("root_quat".into(), NpyArray::from_f64(&[n, 4], &[1.05, 0.0, 0.0, 0.0].repeat(n)).unwrap());
+    m.insert("hinge".into(), NpyArray::from_f64(&[n, 3], &vec![0.0; 3 * n]).unwrap());
+    let rd = d.join("raw");
+    fs::create_dir_all(&rd).unwrap();
+    fs::write(rd.join("raw.npz"), write_npz(&m).unwrap()).unwrap();
+    let raw = json!({"schema": "mjbx-blender-raw/1", "blender": "5.3.0", "scene": {"fps": 30, "fps_base": 1.0, "frame_start": 0, "frame_end": 10},
+        "density": 1, "rig_source": "t", "props": {"clip_name": "bad", "site": null, "contact_frame_blender": null,
+        "foot_runs_left": [], "foot_runs_right": [], "foot_span": [0.0, 11.0], "clamped_at_import": {}, "missing_joints": []},
+        "markers": [], "joint_order": ["elbow", "hip", "knee"], "site": null});
+    fs::write(rd.join("raw.json"), raw.to_string()).unwrap();
+    let out = d.join("bad.npz");
+    let report = d.join("bad_gates.json");
+    let o = run(&["finish", "--rig", s(&rig), "--raw-dir", s(&rd), "--out", s(&out), "--report", s(&report)]);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stderr));
+    let dj = doc(&o);
+    let e02 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "E02").unwrap();
+    assert_eq!(e02["status"], "FAIL");
+    assert!(!out.exists(), "a failed export leaves no clip");
+    assert!(!d.join("bad.json").exists(), "and no sidecar");
+    assert!(report.is_file(), "the report of the failure is kept");
+}
+
+#[test]
+fn the_plan_clamp_is_a_p03_warn_with_exit_0() {
+    let d = scratch("clamp");
+    let (rig, clip_p) = fixtures(&d);
+    let mut v = rig_value();
+    for j in v["joints"].as_array_mut().unwrap() {
+        if j["name"] == "hip" {
+            j["range"] = json!([-1e-4, 1e-4]);
+        }
+    }
+    fs::write(&rig, v.to_string()).unwrap();
+    let o = run(&["plan", "--rig", s(&rig), "--clip", s(&clip_p), "--out-dir", s(&d.join("p"))]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let dj = doc(&o);
+    let p03 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "P03").unwrap();
+    assert_eq!(p03["status"], "WARN");
+}
