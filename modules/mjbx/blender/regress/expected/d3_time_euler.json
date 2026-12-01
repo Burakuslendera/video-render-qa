@@ -1,0 +1,63 @@
+{
+ "A_time_mapping_(curve value = action frame)": {
+  "fps=30,base=1.0": [
+   10.0,
+   10.5
+  ],
+  "fps=24,base=1.0": [
+   10.0,
+   10.5
+  ],
+  "fps=60,base=1.0": [
+   10.0,
+   10.5
+  ],
+  "fps=30,base=1.001": [
+   10.0,
+   10.5
+  ],
+  "frame_map old=1 new=2 (scene frame 10, 10.5)": [
+   5.0,
+   5.25
+  ],
+  "frame_map old=2 new=1 (scene frame 10, 10.5)": [
+   20.0,
+   21.0
+  ]
+ },
+ "B_600Hz_keys_on_30fps_scene": {
+  "keys": 5401,
+  "max_abs_err_on_key_frames": 2.9767177833761593e-08,
+  "max_abs_err_midpoint_vs_lerp": 2.2258153938164993e-06,
+  "note": "frame float32 at t=9 s (frame 271): spacing 0.05 frame, float32 eps at 271 is 3e-5"
+ },
+ "B_float32_frame_eps_at_end": 3.0517578125e-05,
+ "C_euler_wrap_mid_deg": 0.0,
+ "C_gimbal_xyz_y90_same_rotation_diff_xz": {
+  "angle_deg": 0.0,
+  "note": "(x=10,z=20) and (x=30,z=40) are the same orientation: euler->euler interpolation is path-ambiguous near y=90"
+ },
+ "D_bezier_mid_values_frame2.5/3.5/5.5_update_vs_no_update": {
+  "update": [
+   0.5,
+   1.0,
+   0.5
+  ],
+  "no_update": [
+   0.8061,
+   0.8882,
+   0.0624
+  ],
+  "handles_noupdate_k3": [
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ]
+  ]
+ },
+ "D_auto_smoothing_readback": "CONT_ACCEL"
+}
