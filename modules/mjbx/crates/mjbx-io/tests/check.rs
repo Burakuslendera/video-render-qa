@@ -222,10 +222,13 @@ fn x09_a_retimed_frame_map_fails() {
 
 #[test]
 fn x09_a_scene_at_another_rate_fails() {
+    // the sidecar says density 1, so the scene must run at the clip rate
     let mut fx = Fx::good();
+    fx.cf.meta_extra.insert("scene_density".into(), json!(1));
     info_mut(&mut fx)["fps"] = json!(24);
     only_fails(&fx.doc(), "X09");
     let mut fx = Fx::good();
+    fx.cf.meta_extra.insert("scene_density".into(), json!(1));
     info_mut(&mut fx)["fps_base"] = json!(1.001);
     only_fails(&fx.doc(), "X09");
 }

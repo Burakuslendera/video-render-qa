@@ -143,7 +143,7 @@ fn x07_without_a_readable_action_binding_nothing_is_compared() {
     fx.scene["animation_data"][0]["slot"] = Value::Null;
     let d = x07_doc(&fx);
     assert_eq!(st(&d, "X07"), Status::Notm, "{:?}", gate(&d, "X07").detail);
-    assert!(gap_text(&d, "X07").contains("no keyed curve"));
+    assert!(gap_text(&d, "X07").contains("no unmuted rotation curve with keys"));
     assert_eq!(cov(&d, "X07"), (0, 4));
 }
 
@@ -363,14 +363,15 @@ fn set_site_world(fx: &mut Fx, f: impl Fn(usize, [f64; 3]) -> [f64; 3]) {
 }
 
 #[test]
-fn x05_a_nan_site_world_row_is_not_measured() {
+fn x05_a_nan_site_world_row_in_the_clip_fails() {
+    // data corruption of the clip itself, like physanim.verify: a failure, not a gap
     let mut fx = Fx::good();
     set_site_world(&mut fx, |i, p| if i == 7 { [f64::NAN; 3] } else { p });
     let d = fx.doc();
-    assert_eq!(st(&d, "X05"), Status::Notm, "{:?}", gate(&d, "X05").detail);
-    assert_eq!(cov(&d, "X05"), (4 + N as u64 - 1, 4 + N as u64));
+    assert_eq!(st(&d, "X05"), Status::Fail, "{:?}", gate(&d, "X05").detail);
+    assert_eq!(cov(&d, "X05"), (4 + N as u64, 4 + N as u64));
     assert!(gate(&d, "X05").detail["site_world_err_max_mm"].as_f64().unwrap() < 1e-6);
-    assert!(gap_text(&d, "X05").contains("not finite"));
+    assert!(failed_text(&d, "X05").contains("1 not finite in the clip"));
     assert_eq!(d.exit_code(), 1);
 }
 
@@ -379,9 +380,9 @@ fn x05_all_nan_site_world_rows_report_null_never_zero() {
     let mut fx = Fx::good();
     set_site_world(&mut fx, |_, _| [f64::NAN; 3]);
     let d = fx.doc();
-    assert_eq!(st(&d, "X05"), Status::Notm, "{:?}", gate(&d, "X05").detail);
+    assert_eq!(st(&d, "X05"), Status::Fail, "{:?}", gate(&d, "X05").detail);
     assert_eq!(gate(&d, "X05").detail["site_world_err_max_mm"], Value::Null);
-    assert_eq!(cov(&d, "X05"), (4, 4 + N as u64));
+    assert_eq!(cov(&d, "X05"), (4 + N as u64, 4 + N as u64));
 }
 
 #[test]

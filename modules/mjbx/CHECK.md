@@ -31,15 +31,15 @@ mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>]
 
 | id | what it compares | needs besides the clip |
 |----|------------------|------------------------|
-| X01 | sidecar `joints[].range_rad` equals the rig range, 1e-6 rad | `--model` or `--scene`; a producer that writes `joints[].range_rad` (see below) |
+| X01 | sidecar `joints[].range_rad` and/or `joint_ranges[]` (what the Blender exporter writes; both present must agree) equals the rig range, 1e-6 rad | `--model` or `--scene`; a producer that writes one of the two range forms (see below) |
 | X02 | `clip_npz_sha256` equals sha256 of the `.npz`; `source_sha256` (or `import.rec_sha256`, which `import-rec` writes) equals sha256 of `--source`; both present must agree | `--source` for the second part |
 | X03 | clip `model_digest.hash` equals the given digest hash; the clip's digest JSON hashes to its hash; with two full digests a hash difference is judged by tolerance (1e-12 + 1e-9 relative, quaternions sign-aware) and is a WARN when within it | `--model-digest` or `--model-digest-hash` |
-| X04 | scene frame count equals the clip's, starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal frame by frame (a shift of up to 3 frames is named) | `--scene` |
-| X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm (a non-finite row is not measured); every hinge of the model is in the clip (else NOTM: forward kinematics would hold it at `ref`) | `--model`, `--scene`; `site_world` in the clip |
+| X04 | scene frame count equals `(n - 1) / scene_density + 1` for a clip of `n` frames (rule below), starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal the clip flags on the scene frames (every `scene_density`-th clip frame), frame by frame (a shift of up to 3 frames is named) | `--scene` |
+| X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm (a non-finite `site_world` row in the clip is a FAIL, like `physanim.verify`; a non-finite value on the model side is not measured); every hinge of the model is in the clip (else NOTM: forward kinematics would hold it at `ref`) | `--model`, `--scene`; `site_world` in the clip |
 | X06 | every value inside its range (1e-6 rad); no limit within 0.1 rad of a half turn from `qpos0` | a range from sidecar, model or scene |
-| X07 | every key path (`pose.bones["name"].property`, from the action bound to the armature) is readable; its rotation property matches the bone's rotation mode; no position keys on a connected bone | `--scene` |
+| X07 | every key path (`pose.bones["name"].property`, from the action bound to the armature) is readable; its rotation property matches the bone's rotation mode; no position keys on a connected bone; every hinge the clip animates has a rotation curve that is not muted and has keys (scale, location, muted and empty curves do not drive a hinge: NOTM naming the bone) | `--scene` |
 | X08 | CoM acceleration kink in flights (accel 6 m/s^2, dv 0.3 m/s, spike 0.5 m/s; the `physanim.kinks` rule, window 5, flight at least 12 samples, edge guard 13) | rev 2 `contact_flags`, `--com` |
-| X09 | `frame_map_old == frame_map_new`; scene fps and fps_base equal the clip's frame rate | `--scene` |
+| X09 | `frame_map_old == frame_map_new`; scene fps / fps_base times `scene_density` equals the clip's frame rate (no `scene_density` and different rates: NOTM) | `--scene` |
 | X10 | clip not synthetic (WARN with `--allow-synthetic`); f32 frame quantisation within half a 600 Hz tick; axis test within 1 px (recomputed from `worst_px`); `.bin` name sha8 equals the source hash, `.bin` JSON has schema `match-rec-bin` rev 1, the source hash, and arrays that tile the `.bin` from offset 0 without gap or overlap (whole-number shapes, checked arithmetic) | `--scene`, `--axis-test`, `--bin`, `--bin-json`, `--source` |
 
 Thresholds are the Python ones: the 6 decimal rounding of the exporter (range 1e-6), `physanim.verify`
@@ -71,13 +71,26 @@ that need it NOTM.
 
 ## Sidecar keys the gates read
 
-`joints[name].range_rad`, `clip_npz_sha256`, `source_sha256` (or `import.rec_sha256`), `scene_frame_start`.
-A sidecar key in the `scene_` namespace that is not `scene_frame_start`, or one that is one or two edits away
+`joints[name].range_rad`, `joint_ranges[name]` (the Blender exporter writes this form; if both exist they must agree
+within 1e-6 rad), `clip_npz_sha256`, `source_sha256` (or `import.rec_sha256`), `scene_frame_start`, `scene_density`.
+A sidecar key in the `scene_` namespace that is not `scene_frame_start` or `scene_density`, or one that is one or two edits away
 from a key above (a typo), is an error: the comparison it was meant for would silently not happen.
 
 Producers today: `mjbx import-rec` writes `import.rec_sha256` (read by X02 as the source hash) and no
 `joints[].range_rad` and no `clip_npz_sha256`; X01 and the clip hash part of X02 are therefore NOTM on an
 `import-rec` clip until a producer writes those keys. That is stated, not worked around.
+
+## Dense bake: `scene_density`
+
+The Blender exporter bakes a scene at a low rate and a clip at `scene_density` times that rate (a 30 fps scene
+and a 600 Hz clip: density 20). The sidecar key `scene_density` (a whole number of at least 1) says so.
+
+* X04: the scene holds `(n - 1) / scene_density + 1` frames for a clip of `n` frames, so the scene frames sit on
+  every `scene_density`-th clip frame. The division must be exact: a clip whose `n - 1` is not a multiple of the
+  density is a FAIL (the scene cannot hold a whole number of frames), and the flags are not compared. Scene
+  stance flags are one per scene frame and are compared with the clip flags `0, d, 2d, ...`.
+* X09: scene fps / fps_base times the density must equal the clip rate (exact rational compare).
+* No `scene_density` in the sidecar: equal rates mean density 1; different rates are NOTM, never PASS.
 
 ## CoM track
 
@@ -89,7 +102,9 @@ the clip: any `.npy` of the right length is judged (only the `inputs` hash recor
 
 `tests/check.rs` holds one negative fixture per gate (each must FAIL its own gate and no other), one
 positive fixture (PASS on all ten), a table of inputs whose absence must give NOTM, strict-input tests and
-golden tests (forward kinematics, digest hash, kink). `tests/check_hardening.rs` holds the round 1 review
+golden tests (forward kinematics, digest hash, kink). `tests/check_round2.rs` holds the round 2 fixes (the
+dense bake, `joint_ranges`, X07 curves that do not drive a hinge, real exporter sidecars in
+`tests/fixtures/d5_*_sidecar.json`). `tests/check_hardening.rs` holds the round 1 review
 fixes (X07 data paths, the X10 `.bin` JSON, sidecar keys, NaN rows, hinges the clip lacks, the single scene
 shape read from a real Blender scene dump) and the boundary tests. `tools/check_gate_result.py` validates
 dumped documents with `render_qa.gates`.

@@ -38,6 +38,8 @@ pub(crate) struct Ctx {
     bin_json: Option<Value>,
     axis: Option<Value>,
     allow_synthetic: bool,
+    /// Scene frames per clip step: the clip runs at `density` times the scene rate (`scene_density`).
+    density: Option<u64>,
 }
 
 fn data(m: impl Into<String>) -> IoError {
@@ -49,7 +51,8 @@ fn text(f: &super::NamedBytes<'_>) -> Result<String> {
 }
 
 /// Sidecar keys the gates read.
-const SIDECAR_KEYS: [&str; 4] = ["joints", "clip_npz_sha256", "source_sha256", "scene_frame_start"];
+const SIDECAR_KEYS: [&str; 6] =
+    ["joints", "joint_ranges", "clip_npz_sha256", "source_sha256", "scene_frame_start", "scene_density"];
 
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -79,7 +82,9 @@ fn check_sidecar_keys(o: &Map<String, Value>) -> Result<()> {
         if k.starts_with("scene_") {
             return Err(IoError::data(
                 Stage::Sidecar,
-                format!("sidecar key {k:?} is not known; the only scene_ key is \"scene_frame_start\""),
+                format!(
+                    "sidecar key {k:?} is not known; the scene_ keys are \"scene_frame_start\" and \"scene_density\""
+                ),
             ));
         }
     }
@@ -103,6 +108,13 @@ impl Ctx {
                 _ => return Err(IoError::data(Stage::Sidecar, "the sidecar must be a JSON object")),
             }
         }
+        let density = match sidecar.get("scene_density") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(d) if d >= 1 => Some(d),
+                _ => return Err(IoError::data(Stage::Sidecar, "scene_density must be a whole number of at least 1")),
+            },
+        };
         let model = match &inp.model {
             Some(m) => Some(
                 Model::parse(&text(m)?)
@@ -186,6 +198,7 @@ impl Ctx {
             bin_json,
             axis,
             allow_synthetic: inp.allow_synthetic,
+            density,
         })
     }
 }
@@ -210,15 +223,56 @@ fn n_frames(c: &Ctx) -> u64 {
     c.cf.clip.n() as u64
 }
 
-/// `joints[name].range_rad` of the sidecar: `None` when the sidecar says nothing about the hinge, an error
-/// text when it says something malformed.
-fn sidecar_range(c: &Ctx, name: &str) -> std::result::Result<Option<[f64; 2]>, String> {
-    let Some(j) = c.sidecar.get("joints").and_then(|j| j.get(name)) else { return Ok(None) };
-    let Some(r) = j.get("range_rad") else { return Ok(None) };
-    let a = r.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("range_rad of {name} is not a pair"))?;
+/// A `[min, max]` range of the sidecar: increasing, finite numbers.
+fn range_pair(r: &Value, what: &str) -> std::result::Result<[f64; 2], String> {
+    let a = r.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("{what} is not a pair"))?;
     match (a[0].as_f64(), a[1].as_f64()) {
-        (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => Ok(Some([lo, hi])),
-        _ => Err(format!("range_rad of {name} is not an increasing pair of finite numbers")),
+        (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => Ok([lo, hi]),
+        _ => Err(format!("{what} is not an increasing pair of finite numbers")),
+    }
+}
+
+/// The range the sidecar states for a hinge: `joints[name].range_rad` (the clip format) and/or
+/// `joint_ranges[name]` (what the Blender exporter writes). `None` when it says nothing; both present must agree.
+fn sidecar_range(c: &Ctx, name: &str) -> std::result::Result<Option<[f64; 2]>, String> {
+    let a = match c.sidecar.get("joints").and_then(|j| j.get(name)).and_then(|j| j.get("range_rad")) {
+        Some(r) => Some(range_pair(r, &format!("range_rad of {name}"))?),
+        None => None,
+    };
+    let b = match c.sidecar.get("joint_ranges") {
+        None => None,
+        Some(Value::Object(o)) => match o.get(name) {
+            Some(r) => Some(range_pair(r, &format!("joint_ranges of {name}"))?),
+            None => None,
+        },
+        Some(_) => return Err("joint_ranges is not an object".into()),
+    };
+    match (a, b) {
+        (Some(x), Some(y)) if (x[0] - y[0]).abs().max((x[1] - y[1]).abs()) > RANGE_TOL => {
+            Err(format!("{name}: range_rad {x:?} and joint_ranges {y:?} of the sidecar differ"))
+        }
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
+/// Scene frames per clip step. The clip rate is the scene rate times this number (the Blender exporter samples
+/// `density` points per scene frame). The sidecar's `scene_density` says it; without it the rates must be equal
+/// (density 1), else it is not known.
+enum Density {
+    Known(u64),
+    Unknown(String),
+}
+
+fn density_of(c: &Ctx, s: &Scene) -> Density {
+    if let Some(d) = c.density {
+        return Density::Known(d);
+    }
+    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+        Ok((f, _)) if f == c.cf.clip.fps => Density::Known(1),
+        Ok(_) => Density::Unknown(
+            "the clip rate differs from the scene rate and the sidecar has no scene_density to explain it".into(),
+        ),
+        Err(e) => Density::Unknown(format!("scene fps {} / fps_base {}: {e}", s.scene.fps, s.scene.fps_base)),
     }
 }
 
@@ -406,12 +460,40 @@ fn x04(c: &Ctx) -> Tally {
     };
     let info = &s.scene;
     let count = s.frame_count();
-    if count == i128::from(n) {
-        t.ok(1);
-    } else {
-        t.note("scene_frames", i64::try_from(count).map_or_else(|_| json!(count.to_string()), |v| json!(v)));
-        t.note("clip_frames", json!(n));
-        t.fail(1, format!("the scene exports {count} frames, the clip has {n}"));
+    // the scene holds (n - 1) / density + 1 frames when the clip samples `density` points per scene frame
+    let dens = density_of(c, s);
+    let (expected, stride) = match &dens {
+        Density::Known(d) if n.saturating_sub(1).is_multiple_of(*d) => {
+            (Some(i128::from(n.saturating_sub(1) / d + 1)), *d)
+        }
+        Density::Known(d) => {
+            t.fail(
+                1,
+                format!(
+                    "the clip has {n} frames: {} steps are not a whole number of scene frames at density {d}",
+                    n - 1
+                ),
+            );
+            (None, *d)
+        }
+        Density::Unknown(why) => {
+            t.gap(1, why.clone());
+            (None, 1)
+        }
+    };
+    if let Some(want) = expected {
+        t.note("scene_density", json!(stride));
+        if count == want {
+            t.ok(1);
+        } else {
+            t.note("scene_frames", i64::try_from(count).map_or_else(|_| json!(count.to_string()), |v| json!(v)));
+            t.note("clip_frames", json!(n));
+            t.note("expected_scene_frames", json!(want.to_string()));
+            t.fail(
+                1,
+                format!("the scene exports {count} frames, the clip of {n} frames at density {stride} needs {want}"),
+            );
+        }
     }
     match meta_start {
         None => t.gap(
@@ -426,28 +508,40 @@ fn x04(c: &Ctx) -> Tally {
             None => t.fail(1, "scene_frame_start of the sidecar is not an integer"),
         },
     }
+    // flags are per scene frame: one unit per scene frame and foot
+    let m = expected.and_then(|e| u64::try_from(e).ok()).unwrap_or(n);
     let Some(f) = &info.flags else {
-        t.gap(2 * n, "the scene reports no stance flags");
+        t.gap(2 * m, "the scene reports no stance flags");
         return t;
     };
-    for (name, scene_f, clip_f) in [
+    if expected.is_none() {
+        t.gap(2 * m, "the stance flags cannot be placed on clip frames: the scene frame count is not known");
+        return t;
+    }
+    for (name, scene_f, clip_all) in [
         ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),
         ("foot_contact_right", &f.foot_contact_right, &c.cf.clip.foot_contact_right),
     ] {
+        // one flag per scene frame: the clip frames that fall on scene frames
+        let clip_f: Vec<bool> = clip_all.iter().step_by(stride as usize).copied().collect();
+        let clip_f = &clip_f;
         if scene_f.len() != clip_f.len() {
-            t.fail(n, format!("{name}: the scene has {} flags, the clip {}", scene_f.len(), clip_f.len()));
+            t.fail(
+                m,
+                format!("{name}: the scene has {} flags, the clip {} per scene frame", scene_f.len(), clip_f.len()),
+            );
             continue;
         }
         let diff = scene_f.iter().zip(clip_f).filter(|(a, b)| a != b).count();
         if diff == 0 {
-            t.ok(n);
+            t.ok(m);
         } else {
             let shift = (-3i64..=3).filter(|s| *s != 0).find(|s| shifted_equal(scene_f, clip_f, *s));
             t.note(&format!("{name}_shift_frames"), json!(shift));
             t.fail(
-                n,
+                m,
                 format!(
-                    "{name}: {diff} of {n} flags differ{}",
+                    "{name}: {diff} of {m} flags differ{}",
                     shift.map_or(String::new(), |s| format!(" (equal when shifted by {s} frame)"))
                 ),
             );
@@ -541,7 +635,7 @@ fn x05(c: &Ctx) -> Tally {
             return t;
         }
     };
-    let (mut worst, mut bad, mut unmeasured) = (None::<f64>, 0u64, 0u64);
+    let (mut worst, mut bad, mut unmeasured, mut corrupt) = (None::<f64>, 0u64, 0u64, 0u64);
     for i in 0..n as usize {
         let q = |name: &str| clip.joints.get(name).map(|v| v[i]);
         let p = match m.site_world(site, clip.root_pos[i], clip.root_quat[i], &q) {
@@ -551,8 +645,15 @@ fn x05(c: &Ctx) -> Tally {
                 return t;
             }
         };
+        // a non-finite value in the clip's own site_world is a corrupt clip (physanim.verify fails it too)
+        if sw[i * 3..i * 3 + 3].iter().any(|v| !v.is_finite()) {
+            corrupt += 1;
+            bad += 1;
+            continue;
+        }
         let e = (0..3).map(|k| (p[k] - sw[i * 3 + k]).powi(2)).sum::<f64>().sqrt() * 1000.0;
-        if !e.is_finite() {
+        // the model side is not finite or the error overflows: it was not measured
+        if e.is_nan() {
             unmeasured += 1;
             continue;
         }
@@ -569,7 +670,7 @@ fn x05(c: &Ctx) -> Tally {
         t.fail(
             measured,
             format!(
-                "site_world differs from the model by more than {SITE_TOL_MM} mm at {bad} of {n} frames (worst {:.4} mm)",
+                "site_world differs from the model by more than {SITE_TOL_MM} mm at {bad} of {n} frames ({corrupt} not finite in the clip; worst {:.4} mm)",
                 worst.unwrap_or(f64::NAN)
             ),
         );
@@ -577,7 +678,7 @@ fn x05(c: &Ctx) -> Tally {
         t.ok(measured);
     }
     if unmeasured > 0 {
-        t.gap(unmeasured, format!("site_world or the forward kinematics is not finite at {unmeasured} of {n} frames"));
+        t.gap(unmeasured, format!("the forward kinematics is not finite at {unmeasured} of {n} frames"));
     }
     t
 }
@@ -666,8 +767,8 @@ const KNOWN_PROPS: &str = "rotation_euler, rotation_quaternion, rotation_axis_an
 struct Keys<'a> {
     /// Why the curves are unknown (no animation data for the armature, an unbound slot, ...).
     unknown: Option<String>,
-    /// `bone -> [(data_path, property)]`.
-    by_bone: std::collections::BTreeMap<String, Vec<(&'a str, Prop)>>,
+    /// `bone -> [(data_path, property, keyed)]`; keyed = not muted and at least one key.
+    by_bone: std::collections::BTreeMap<String, Vec<(&'a str, Prop, bool)>>,
     /// Curves that address a bone the armature does not have.
     fails: Vec<String>,
     /// Curves whose path this reader cannot place.
@@ -690,7 +791,8 @@ fn keys_of<'a>(s: &'a Scene, a: &Armature) -> Keys<'a> {
         match parse_data_path(&cv.data_path) {
             Target::Bone { bone, prop } => {
                 if a.bones.iter().any(|b| b.name == bone) {
-                    k.by_bone.entry(bone).or_default().push((cv.data_path.as_str(), prop));
+                    let keyed = !cv.mute.unwrap_or(false) && cv.n_keys > 0;
+                    k.by_bone.entry(bone).or_default().push((cv.data_path.as_str(), prop, keyed));
                 } else {
                     k.fails.push(format!(
                         "key path `{}` addresses the bone `{bone}`, which the armature `{}` does not have",
@@ -746,14 +848,11 @@ fn x07(c: &Ctx) -> Tally {
             continue;
         }
         let paths = k.by_bone.get(name).map_or(&[][..], Vec::as_slice);
-        if paths.is_empty() && c.cf.clip.joints.contains_key(name) {
-            t.gap(1, format!("{name}: the clip animates this hinge and the scene has no keyed curve for the bone"));
-            continue;
-        }
-        let (mut fail, mut gap, mut loc) = (Vec::new(), Vec::new(), false);
-        for (path, prop) in paths {
+        let (mut fail, mut gap, mut loc, mut driving) = (Vec::new(), Vec::new(), false, false);
+        for (path, prop, keyed) in paths {
             match prop {
                 Prop::Euler | Prop::Quaternion | Prop::AxisAngle => {
+                    driving |= *keyed;
                     if prop.rotation_path() != Some(mode.path()) {
                         fail.push(format!(
                             "{name}: key path {path} in rotation mode {mode:?}, which uses {}",
@@ -774,6 +873,12 @@ fn x07(c: &Ctx) -> Tally {
                     "{name}: position keys exist and the scene does not say whether the bone is connected"
                 )),
             }
+        }
+        // the clip rotates this hinge: the scene must have a rotation curve that is not muted and has keys
+        if !driving && c.cf.clip.joints.contains_key(name) {
+            gap.push(format!(
+                "{name}: the clip animates this hinge and the scene has no unmuted rotation curve with keys for the bone"
+            ));
         }
         if !fail.is_empty() {
             t.fail(1, fail.join("; "));
@@ -866,7 +971,9 @@ fn x08(c: &Ctx) -> Tally {
 // ---------------------------------------------------------------------------------------------- X09
 
 fn x09(c: &Ctx) -> Tally {
-    let mut t = Tally::new("frame_map_old equals frame_map_new; scene fps / fps_base equals the clip frame rate");
+    let mut t = Tally::new(
+        "frame_map_old equals frame_map_new; scene fps / fps_base times scene_density equals the clip frame rate",
+    );
     let Some(s) = &c.scene else {
         t.gap(2, "no scene was given (--scene)");
         return t;
@@ -883,21 +990,50 @@ fn x09(c: &Ctx) -> Tally {
         Ok((f, approx)) => {
             t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
             t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
-            if f != c.cf.clip.fps {
-                t.fail(
+            let clip = c.cf.clip.fps;
+            let same = |d: u64| {
+                u128::from(clip.num()) * u128::from(f.den())
+                    == u128::from(f.num()) * u128::from(d) * u128::from(clip.den())
+            };
+            match (c.density, same(1)) {
+                (None, true) => {
+                    if approx {
+                        t.warn(1, "the rate matches but is not one of the standard rates");
+                    } else {
+                        t.ok(1);
+                    }
+                }
+                (None, false) => t.gap(
                     1,
                     format!(
-                        "the scene runs at {}/{} fps, the clip at {}/{}",
+                        "the scene runs at {}/{} fps, the clip at {}/{}, and the sidecar has no scene_density to explain it",
                         f.num(),
                         f.den(),
-                        c.cf.clip.fps.num(),
-                        c.cf.clip.fps.den()
+                        clip.num(),
+                        clip.den()
                     ),
-                );
-            } else if approx {
-                t.warn(1, "the rate matches but is not one of the standard rates");
-            } else {
-                t.ok(1);
+                ),
+                (Some(d), _) => {
+                    t.note("scene_density", json!(d));
+                    if !same(d) {
+                        t.fail(
+                            1,
+                            format!(
+                                "the scene runs at {}/{} fps and the sidecar density is {d}: the clip should run at {}/{} x {d}, it runs at {}/{}",
+                                f.num(),
+                                f.den(),
+                                f.num(),
+                                f.den(),
+                                clip.num(),
+                                clip.den()
+                            ),
+                        );
+                    } else if approx {
+                        t.warn(1, "the rate matches but is not one of the standard rates");
+                    } else {
+                        t.ok(1);
+                    }
+                }
             }
         }
     }

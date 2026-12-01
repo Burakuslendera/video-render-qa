@@ -69,12 +69,12 @@ an action must name one that is listed, and a slot that the action has.
 
 | gate | fields |
 |------|--------|
-| X01 | `bones[].range_rad` (against the sidecar `joints[].range_rad`) |
-| X04 | `scene.frame_start`, `scene.frame_end`, `scene.flags` |
+| X01 | `bones[].range_rad` (against the sidecar `joints[].range_rad` and/or `joint_ranges[]`) |
+| X04 | `scene.frame_start`, `scene.frame_end`, `scene.flags` (one boolean per scene frame; the clip runs at `scene_density` times the scene rate, see CHECK.md) |
 | X05 | `bones[].qpos0` (against the model `ref`) |
 | X06 | `bones[].range_rad`, `bones[].qpos0` |
 | X07 | `bones[].rotation_mode`, `bones[].use_connect`, and the curves of the action and slot that `animation_data` binds to the armature (`actions[].slots[].curves[].data_path`) |
-| X09 | `scene.fps`, `scene.fps_base`, `scene.frame_map_old`, `scene.frame_map_new` |
+| X09 | `scene.fps`, `scene.fps_base` (times the sidecar `scene_density` it is the clip rate), `scene.frame_map_old`, `scene.frame_map_new` |
 | X10 | `scene.frame_start`, `scene.frame_end`, `scene.fps`, `scene.fps_base` (f32 frame quantisation) |
 
 ### X07 and the key paths
@@ -91,6 +91,9 @@ escapes `\` and `"` with a backslash.
 * A path for a bone the armature does not have is a FAIL.
 * A transform of the armature object itself (`location`, `rotation_euler`, ... without `pose.bones`) is not a
   bone key; it is counted in `detail.object_curves_ignored_<armature>`.
+* A bone the clip animates as a hinge needs a rotation curve (Euler, quaternion or axis-angle) that is not muted
+  (`mute` is not true) and has keys (`n_keys` above 0). `scale` or `location` keys, muted curves and empty
+  curves do not drive a hinge: NOTM, naming the bone.
 * No `animation_data` entry for the armature, an action bound without a slot, or a bone of the clip with no
   curve at all: NOTM. An armature with no action bound has no keys; its hinges are then NOTM too.
 
