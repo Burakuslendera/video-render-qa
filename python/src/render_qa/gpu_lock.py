@@ -153,9 +153,12 @@ def descends_from(owner: dict) -> bool:
     return False
 
 
-def held_by_ancestor(lock: Path | None = None) -> bool:
+def held_by_ancestor(lock: Path | None = None, *, require_ancestor: bool = True) -> bool:
     """True if ``HELD_ENV`` names this lock, the lock is held right now by the process that set it, AND this
     process descends from that holder (parent-pid walk with a start-time check).
+    ``require_ancestor=False`` skips the descent check (path + nonce + liveness only; a copied environment is
+    then enough, so it exists for compatibility and tests only). When the ancestor chain cannot be measured
+    (access denied, process gone, no start time recorded) the answer is False: the caller waits normally.
     Contract shared with the studio scripts: the holder puts ``[nonce]`` in the owner text of the lock and
     ``<abs lock dir>|<nonce>`` in the environment of its children, so a child does not wait for its parent."""
     v = os.environ.get(HELD_ENV, "")
@@ -172,7 +175,7 @@ def held_by_ancestor(lock: Path | None = None) -> bool:
     owner = read_lock_owner(lock)
     if not isinstance(owner, dict) or f"[{nonce}]" not in str(owner.get("owner", "")):
         return False
-    return _record_alive(owner) and descends_from(owner)
+    return _record_alive(owner) and (descends_from(owner) if require_ancestor else True)
 
 
 def alive_holders(owner: dict) -> list[str]:
