@@ -40,7 +40,13 @@ typo cannot hide a field.
 | `V01`-`V10` | `mjbx verify` (clip file checks, package D2) |
 | `T01`-`T12` | `mjbx selftest` (the checker's own negative cases, package D2) |
 | `S01`-`S07` | `render_qa.screen_gates` |
-| `DT01`-`DT03` | `mjbx-blender check-transfer` (dense transfer tolerance, package D5) |
+| `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
+| `P01`-`P06` | `render_qa.provenance` |
+| `F01`-`F06` | physanim feasibility (`modules/physanim`) |
+| `W01`-`W10` | `mjbx-blender verify-apply` (what Blender holds after the write, package D5) |
+| `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
+| `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
+| `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 

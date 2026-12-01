@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mjbx_core::time::Fps;
+use mjbx_io::check::{CheckInput, NamedBytes, check as run_check};
 use mjbx_io::clipfile::{ClipFile, UpgradeReport, read_clip, sidecar_normalised_keys, upgrade_to_rev2, write_clip};
 use mjbx_io::fileid::same_file;
 use mjbx_io::json;
@@ -26,6 +27,10 @@ use serde_json::{Value, json};
 const USAGE: &str = "usage:
   mjbx inspect <clip.npz> [--sidecar <file>] [--no-sidecar]
   mjbx verify <clip.npz> [--sidecar <file>] [--no-sidecar] [--out <report.json>] [--overwrite]
+  mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>] [--model-digest <digest.json>]
+             [--model-digest-hash <sha256>] [--scene <scene.json>] [--com <com.npy>] [--source <rec.npz>]
+             [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>] [--allow-synthetic]
+             [--checks X01,X02,...] [--out <report.json>] [--overwrite]
   mjbx selftest [--out <report.json>] [--overwrite]
   mjbx upgrade <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]
   mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
@@ -235,6 +240,95 @@ fn cmd_verify(args: &[String]) -> Result<i32, Fail> {
     Ok(doc.exit_code())
 }
 
+/// A file given by option `key`, read with the standard size limit.
+fn opt_file(a: &Args, key: &str) -> Result<Option<(PathBuf, Vec<u8>)>, Fail> {
+    match a.opt.get(key) {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            let b = read_file(&p, Limits::default().max_file_bytes)?;
+            Ok(Some((p, b)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn named<'a>(name: Option<&'a str>, f: &'a Option<(PathBuf, Vec<u8>)>) -> Option<NamedBytes<'a>> {
+    name.zip(f.as_ref()).map(|(name, (_, b))| NamedBytes { name, bytes: b.as_slice() })
+}
+
+fn cmd_check(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(
+        args,
+        &[
+            "sidecar",
+            "out",
+            "model",
+            "model-digest",
+            "model-digest-hash",
+            "scene",
+            "com",
+            "source",
+            "bin",
+            "bin-json",
+            "axis-test",
+            "checks",
+        ],
+        &["no-sidecar", "overwrite", "allow-synthetic"],
+    )?;
+    let [npz] = a.pos.as_slice() else { return Err(Fail::Usage("check takes one .npz".into())) };
+    let npz = Path::new(npz);
+    let lim = Limits::default();
+    let bytes = read_file(npz, lim.max_file_bytes)?;
+    let side = sidecar_for(npz, &a)?;
+    let model = opt_file(&a, "model")?;
+    let digest = opt_file(&a, "model-digest")?;
+    let scene = opt_file(&a, "scene")?;
+    let com = opt_file(&a, "com")?;
+    let source = opt_file(&a, "source")?;
+    let bin = opt_file(&a, "bin")?;
+    let axis = opt_file(&a, "axis-test")?;
+    // the JSON beside a .bin: given, or <stem>.json when it exists
+    let bin_json = match (a.opt.get("bin-json"), &bin) {
+        (Some(_), _) => opt_file(&a, "bin-json")?,
+        (None, Some((p, _))) => {
+            let j = p.with_extension("json");
+            if j.is_file() { Some((j.clone(), read_file(&j, lim.max_file_bytes)?)) } else { None }
+        }
+        _ => None,
+    };
+    let npz_name = file_name(npz);
+    let nm = |f: &Option<(PathBuf, Vec<u8>)>| f.as_ref().map(|(p, _)| file_name(p));
+    let (n_side, n_model, n_digest, n_scene, n_com, n_source, n_bin, n_bjson, n_axis) =
+        (nm(&side), nm(&model), nm(&digest), nm(&scene), nm(&com), nm(&source), nm(&bin), nm(&bin_json), nm(&axis));
+    let checks: Vec<String> = match a.opt.get("checks") {
+        Some(c) => c.split(',').map(|s| s.trim().to_string()).collect(),
+        None => vec![],
+    };
+    mjbx_io::check::requested(&checks).map_err(|e| Fail::Usage(e.msg))?;
+    let input = CheckInput {
+        npz: Some(NamedBytes { name: &npz_name, bytes: &bytes }),
+        sidecar: named(n_side.as_deref(), &side),
+        model: named(n_model.as_deref(), &model),
+        model_digest: named(n_digest.as_deref(), &digest),
+        model_digest_hash: a.opt.get("model-digest-hash").map(String::as_str),
+        scene: named(n_scene.as_deref(), &scene),
+        com: named(n_com.as_deref(), &com),
+        source: named(n_source.as_deref(), &source),
+        bin: named(n_bin.as_deref(), &bin),
+        bin_json: named(n_bjson.as_deref(), &bin_json),
+        axis_test: named(n_axis.as_deref(), &axis),
+        allow_synthetic: a.flags.iter().any(|f| f == "allow-synthetic"),
+        checks,
+    };
+    let doc = run_check(&input, &lim)?;
+    let mut inputs: Vec<&Path> = vec![npz];
+    for f in [&side, &model, &digest, &scene, &com, &source, &bin, &bin_json, &axis].into_iter().flatten() {
+        inputs.push(&f.0);
+    }
+    emit(&a, &doc.to_text()?, &inputs)?;
+    Ok(doc.exit_code())
+}
+
 fn cmd_selftest(args: &[String]) -> Result<i32, Fail> {
     let a = parse(args, &["out"], &["overwrite"])?;
     if !a.pos.is_empty() {
@@ -424,6 +518,7 @@ fn run(argv: Vec<String>) -> i32 {
     let res = match cmd.as_str() {
         "inspect" => cmd_inspect(rest),
         "verify" => cmd_verify(rest),
+        "check" => cmd_check(rest),
         "selftest" => cmd_selftest(rest),
         "upgrade" => cmd_upgrade(rest),
         "import-rec" => cmd_import_rec(rest),

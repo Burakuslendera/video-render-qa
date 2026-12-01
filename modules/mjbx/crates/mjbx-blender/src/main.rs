@@ -234,27 +234,27 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     let r = &plan.report;
     let clamped = r["clamped_samples_total"].as_u64().unwrap_or(0);
     let gates = vec![
-        Gate::new("P01", "clip and rig accepted", Status::Pass)
+        Gate::new("IP01", "clip and rig accepted", Status::Pass)
             .rule("clip rev 1 or 2 valid, every clip joint is a hinge of the rig")
             .with("keys", r["keys"].clone())
             .with("clip_frames", r["clip_frames"].clone()),
-        Gate::new("P02", "key frames distinct in float32", Status::Pass)
+        Gate::new("IP02", "key frames distinct in float32", Status::Pass)
             .rule("strictly increasing after the float32 cast Blender stores")
             .with("compared", r["keys"].clone())
             .with("total", r["keys"].clone()),
-        Gate::new("P03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
+        Gate::new("IP03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
             .rule("samples outside the MuJoCo range are written at the range edge and counted")
             .with("clamped", json!(plan.props.clamped_at_import))
             .with("compared", json!(plan.frames.len() * rig.hinges().len()))
             .with("total", json!(plan.frames.len() * rig.hinges().len())),
-        Gate::new("P04", "root quaternion hemisphere", Status::Pass)
+        Gate::new("IP04", "root quaternion hemisphere", Status::Pass)
             .rule("consecutive keys have a non-negative dot product")
             .with("flips", r["quaternion_sign_flips"].clone()),
-        Gate::new("P05", "float32 storage cost", Status::Info)
+        Gate::new("IP05", "float32 storage cost", Status::Info)
             .with("frame_max_abs_frames", r["f32_frame_max_abs_frames"].clone())
             .with("value_max_abs", r["f32_value_max_abs"].clone()),
         Gate::new(
-            "P06",
+            "IP06",
             "tail frames dropped by the stride",
             if r["dropped_tail_frames"].as_u64().unwrap_or(0) > 0 { Status::Warn } else { Status::Pass },
         )
@@ -321,7 +321,7 @@ fn cmd_export_plan(args: &[String]) -> Result<i32, Fail> {
     let doc = json!({"schema": "mjbx-blender-samples/1", "density": density, "n": frames.len(), "frames": frames,
                  "joint_order": joint_order});
     write_all(&[(op, json::dumps(&doc).into_bytes())], a.flag("overwrite"))?;
-    let gate = Gate::new("S01", "sample frames planned", Status::Pass)
+    let gate = Gate::new("SP01", "sample frames planned", Status::Pass)
         .with("samples", json!(frames.len()))
         .with("density", json!(density));
     let g = GateDoc {

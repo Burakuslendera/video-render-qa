@@ -281,7 +281,7 @@ fn the_plan_clamp_is_a_p03_warn_with_exit_0() {
     let o = run(&["plan", "--rig", s(&rig), "--clip", s(&clip_p), "--out-dir", s(&d.join("p"))]);
     assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
     let dj = doc(&o);
-    let p03 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "P03").unwrap();
+    let p03 = dj["gates"].as_array().unwrap().iter().find(|g| g["id"] == "IP03").unwrap();
     assert_eq!(p03["status"], "WARN");
 }
 

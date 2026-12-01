@@ -272,3 +272,94 @@ def test_a_failing_dense_transfer_stops_apply_before_the_blend_is_saved(bl, tmp_
     assert not blend.exists(), "a failed transfer must not leave a .blend"
     dt = _dt_numbers(tmp_path / "sparse.blend.mjbx" / "transfer_gates.json")
     assert dt["DT01"][0] == "FAIL" and dt["DT01"][1] > 1.0
+
+
+# --- scene_probe emits the canonical mjbx-scene/1 shape (SCENE.md, "What D5 must emit") ---------------------
+
+def _mjbx_exe():
+    import os
+    p = os.environ["MJBX_BLENDER_BIN"]
+    return str(Path(p).with_name("mjbx.exe" if os.name == "nt" else "mjbx"))
+
+
+def _applied_with_flags(bl, tmp_path, apply_script, export_script):
+    """Toy rig with ref=0.5 on the shoulder, foot flags in the clip, applied, probed and exported."""
+    # range -2..2: with the default +-3 the limit is within 0.1 rad of a half turn from ref 0.5 and X06 rightly FAILs
+    xml = toy_model.xml(shoulder_joint_attrs='ref="0.5"', spine_ref=0.3).replace('range="-3 3"', 'range="-2 2"')
+    m = load_model(xml)
+    Q = _motion(m)
+    left = (np.arange(len(Q)) % 6) < 3
+    rig = tmp_path / "rig.json"
+    rig.write_text(json.dumps(dump_rig(m, source="toy")), encoding="utf-8")
+    src, _ = save_clip(tmp_path / "in" / "probe.npz",
+                       clip_from_qpos(m, Q, 30.0, site="tip", foot_contact_left=left, foot_contact_right=~left),
+                       {"site": "tip"})
+    blend = tmp_path / "probe.blend"
+    bl("-P", apply_script, "--", str(rig), str(src), str(blend), "--frame-start", "5")
+    scene = tmp_path / "scene.json"
+    bl("-P", str(PROBES / "scene_probe_run.py"), "--", str(BRIDGE), str(scene), blend=blend)
+    bl("-P", export_script, "--", str(tmp_path / "out"), "probe", blend=blend)
+    (tmp_path / "model.xml").write_text(xml, encoding="utf-8")
+    return m, left, json.loads(scene.read_text(encoding="utf-8")), scene
+
+
+def test_scene_probe_carries_qpos0_range_rad_and_flags(bl, tmp_path, apply_script, export_script):
+    m, left, d, _ = _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    bones = {b["name"]: b for a in d["armatures"] for b in a["bones"]}
+    adr = lambda n: m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)]
+    assert bones["root"]["qpos0"] is None and bones["root"]["range_rad"] is None      # the free root
+    assert abs(bones["shoulder"]["qpos0"] - 0.5) < 1e-12
+    assert abs(bones["spine"]["qpos0"] - 0.3) < 1e-12
+    lo, hi = m.jnt_range[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "shoulder")]
+    assert abs(bones["shoulder"]["range_rad"][0] - lo) < 1e-6 and abs(bones["shoulder"]["range_rad"][1] - hi) < 1e-6
+    fl = d["scene"]["flags"]
+    n = d["scene"]["frame_end"] - d["scene"]["frame_start"] + 1
+    assert n == 24 and fl["foot_contact_left"] == left.tolist() and fl["foot_contact_right"] == (~left).tolist()
+    record("scene_probe_new_fields", {"qpos0": {k: b["qpos0"] for k, b in bones.items()},
+                                      "range_rad_shoulder": bones["shoulder"]["range_rad"], "flags_frames": n})
+
+
+def test_mjbx_check_measures_the_gates_that_the_probe_feeds(bl, tmp_path, apply_script, export_script):
+    """The probe dump goes straight into ``mjbx check --scene``: X01, X04 (flags), X05, X06, X07, X09 measured."""
+    import subprocess
+    _, _, _, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    out = tmp_path / "check.json"
+    r = subprocess.run([_mjbx_exe(), "check", str(tmp_path / "out" / "probe.npz"), "--scene", str(scene), "--model",
+                        str(tmp_path / "model.xml"), "--checks", "X01,X04,X05,X06,X07,X09", "--out", str(out)],
+                       capture_output=True, text=True)
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    st = {g["id"]: g for g in doc["gates"]}
+    record("mjbx_check_on_probe_toy", {k: v["status"] for k, v in st.items()})
+    assert r.returncode == 0, (r.stderr, {k: (v["status"], v.get("detail")) for k, v in st.items()})
+    assert {k: v["status"] for k, v in st.items()} == {k: "PASS" for k in ("X01", "X04", "X05", "X06", "X07", "X09")}
+    cov = st["X04"]["detail"]["coverage"]
+    assert cov["compared"] > 2 and cov["compared"] == cov["total"], cov      # the flags were compared, frame by frame
+
+
+# --- gate id namespaces (docs/GATE_RESULT.md) ----------------------------------------------------------------
+
+def _table_ids():
+    """Every id the GATE_RESULT.md namespace table claims, id -> number of rows that claim it."""
+    claimed = {}
+    for line in (REPO / "docs" / "GATE_RESULT.md").read_text(encoding="utf-8").splitlines():
+        m = re.match(r"\| `([A-Z]{1,3})(\d{2,3})`(?:-`([A-Z]{1,3})(\d{2,3})`)? \|", line)
+        if not m:
+            continue
+        pre, a, pre2, b = m.group(1), int(m.group(2)), m.group(3), m.group(4)
+        assert pre2 in (None, pre), line
+        for i in range(a, (int(b) if b else a) + 1):
+            claimed[f"{pre}{i:02d}"] = claimed.get(f"{pre}{i:02d}", 0) + 1
+    return claimed
+
+
+def test_every_gate_id_the_bridge_emits_is_registered_once_and_none_belongs_to_another_tool():
+    src = REPO / "modules" / "mjbx" / "crates" / "mjbx-blender" / "src"
+    emitted = set()
+    for f in src.glob("*.rs"):
+        emitted |= set(re.findall(r'(?:Gate::new|Gate::measured|build_gate|g)\(\s*"([A-Z]{1,3}\d{2,3})"', f.read_text(encoding="utf-8")))
+    assert {"IP01", "SP01", "W01", "E01", "DT01"} <= emitted, emitted
+    claimed = _table_ids()
+    assert all(claimed.get(i) == 1 for i in emitted), {i: claimed.get(i) for i in emitted}
+    # the ids that other tools own are not emitted here
+    foreign = {f"S0{i}" for i in range(1, 8)} | {f"P0{i}" for i in range(1, 7)} | {f"X{i:02d}" for i in range(1, 11)}
+    assert not (emitted & foreign), emitted & foreign

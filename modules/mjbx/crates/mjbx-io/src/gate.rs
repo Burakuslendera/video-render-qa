@@ -58,6 +58,8 @@ pub struct Gate {
     pub value: Option<Value>,
     /// The rule as text.
     pub threshold: Option<String>,
+    /// Lesson tag (free text, for example `R7,B12`).
+    pub lesson: Option<String>,
     /// Extra data.
     pub detail: Map<String, Value>,
 }
@@ -65,12 +67,26 @@ pub struct Gate {
 impl Gate {
     /// A gate with no value.
     pub fn new(id: &str, name: &str, status: Status) -> Gate {
-        Gate { id: id.into(), name: name.into(), status, value: None, threshold: None, detail: Map::new() }
+        Gate {
+            id: id.into(),
+            name: name.into(),
+            status,
+            value: None,
+            threshold: None,
+            lesson: None,
+            detail: Map::new(),
+        }
     }
 
     /// Set the rule text.
     pub fn rule(mut self, t: &str) -> Gate {
         self.threshold = Some(t.into());
+        self
+    }
+
+    /// Set the lesson tag.
+    pub fn lesson(mut self, t: &str) -> Gate {
+        self.lesson = Some(t.into());
         self
     }
 
@@ -184,6 +200,9 @@ impl GateDoc {
                 }
                 if let Some(t) = &g.threshold {
                     m.insert("threshold".into(), json!(t));
+                }
+                if let Some(l) = &g.lesson {
+                    m.insert("lesson".into(), json!(l));
                 }
                 if !g.detail.is_empty() {
                     m.insert("detail".into(), Value::Object(g.detail.clone()));

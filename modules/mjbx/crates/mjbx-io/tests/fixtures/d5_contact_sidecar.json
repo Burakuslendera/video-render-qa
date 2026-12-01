@@ -1,0 +1,156 @@
+{
+ "blender": "5.3.0",
+ "clamped_at_import": {},
+ "clamped_samples": {},
+ "contact_frame": 860,
+ "contact_frame_off_sample_grid": false,
+ "contact_frame_outside_range": false,
+ "exporter": "mjbx-blender",
+ "foot_contact_padded": 0,
+ "format": "physanim-clip",
+ "fps": 600.0,
+ "frames": 7501,
+ "joint_ranges": {
+  "ankle_x_left": [
+   -0.872665,
+   0.872665
+  ],
+  "ankle_x_right": [
+   -0.872665,
+   0.872665
+  ],
+  "ankle_y_left": [
+   -0.872665,
+   0.872665
+  ],
+  "ankle_y_right": [
+   -0.872665,
+   0.872665
+  ],
+  "elbow_left": [
+   -1.74533,
+   0.872665
+  ],
+  "elbow_right": [
+   -1.74533,
+   0.872665
+  ],
+  "hip_x_left": [
+   -0.523599,
+   0.174533
+  ],
+  "hip_x_right": [
+   -0.523599,
+   0.174533
+  ],
+  "hip_y_left": [
+   -2.61799,
+   0.349066
+  ],
+  "hip_y_right": [
+   -2.61799,
+   0.349066
+  ],
+  "hip_z_left": [
+   -1.0472,
+   0.610865
+  ],
+  "hip_z_right": [
+   -1.0472,
+   0.610865
+  ],
+  "knee_left": [
+   -2.79253,
+   0.0349066
+  ],
+  "knee_right": [
+   -2.79253,
+   0.0349066
+  ],
+  "lumbar_x": [
+   -0.610865,
+   0.610865
+  ],
+  "lumbar_y": [
+   -1.309,
+   0.523599
+  ],
+  "lumbar_z": [
+   -0.785398,
+   0.785398
+  ],
+  "neck_y": [
+   -0.698132,
+   0.698132
+  ],
+  "neck_z": [
+   -1.22173,
+   1.22173
+  ],
+  "shoulder1_left": [
+   -1.48353,
+   1.0472
+  ],
+  "shoulder1_right": [
+   -1.48353,
+   1.0472
+  ],
+  "shoulder2_left": [
+   -1.48353,
+   1.0472
+  ],
+  "shoulder2_right": [
+   -1.48353,
+   1.0472
+  ],
+  "shoulder3_left": [
+   -1.5708,
+   1.22173
+  ],
+  "shoulder3_right": [
+   -1.5708,
+   1.22173
+  ],
+  "wrist_dev_left": [
+   -0.523599,
+   0.436332
+  ],
+  "wrist_dev_right": [
+   -0.523599,
+   0.436332
+  ],
+  "wrist_flex_left": [
+   -1.22173,
+   1.22173
+  ],
+  "wrist_flex_right": [
+   -1.22173,
+   1.22173
+  ],
+  "wrist_pro_left": [
+   -1.39626,
+   1.39626
+  ],
+  "wrist_pro_right": [
+   -1.39626,
+   1.39626
+  ]
+ },
+ "markers": [
+  {
+   "frame": 860,
+   "name": "contact"
+  }
+ ],
+ "name": "contact",
+ "rev": 2,
+ "rig_source": "p2",
+ "scene_density": 20,
+ "scene_frame_start": 0,
+ "site": "face",
+ "site_pos_root_local": [
+  0.5912994031309836,
+  -0.6934632346479856,
+  0.015959785909701697
+ ]
+}

@@ -308,7 +308,7 @@ pub fn joint_names_from_mjcf(xml: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn parse_attrs(s: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+pub(crate) fn parse_attrs(s: &str) -> std::result::Result<BTreeMap<String, String>, String> {
     let b = s.as_bytes();
     let mut out = BTreeMap::new();
     let mut i = 0;

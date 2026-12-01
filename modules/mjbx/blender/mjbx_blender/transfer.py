@@ -70,7 +70,7 @@ def qpos_from_clip(z, desc, clamp=False):
     """Clip arrays (an open ``.npz``) to ``(root_pos, root_quat, {hinge name: values})`` for the rig.
 
     Hinges the clip has no ``q_<name>`` array for are taken from ``qpos`` when it exists, else rest at ``qpos0``.
-    ``clamp`` limits every hinge to its MuJoCo range: the import clamps (gate ``P03`` counts it), so the truth of
+    ``clamp`` limits every hinge to its MuJoCo range: the import clamps (gate ``IP03`` counts it), so the truth of
     an import is the clamped pose and ``DT01``-``DT03`` measure the transfer, not the declared clamp.
     """
     root_pos = np.asarray(z["root_pos"], float)

@@ -97,6 +97,18 @@ second divided difference 12.48, free-tangent optimum 12.54). On the other fligh
 and the measured values come from the tangent rules, not the keys. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
 recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the best measured (1.55 vs 4.98).
 
+## mjbx check (package D4)
+
+```
+mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
+           [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
+           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+```
+
+Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
+exit 0 only for PASS or WARN. See [CHECK.md](CHECK.md). The scene document `mjbx-scene/1` has one shape, owned by
+`mjbx-io` and described in [SCENE.md](SCENE.md); the Blender reader of package D5 writes it directly.
+
 ## mjbx-blender and the Blender bridge (package D5)
 
 `mjbx-blender` is the deterministic Rust numeric half of the Blender bridge (`#![forbid(unsafe_code)]`),
@@ -174,7 +186,7 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
 - `DT02` is `SKIP` when no half-frame tick exists (ticks per frame is 1, or odd); `DT02` and `DT03` are `SKIP` when
   the clip rate is not a whole multiple of the scene rate (`--no-frame-slices`). `DT01` always applies. `SKIP` means
   "the slice does not exist", not "measured fine".
-- Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `P03`), so `DT` measures
+- Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `IP03`), so `DT` measures
   the transfer and not the declared clamp.
 - Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused. A preview is made
   from a lower-rate clip instead (its ticks are its keys).
