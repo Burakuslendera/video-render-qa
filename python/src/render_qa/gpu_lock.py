@@ -579,6 +579,8 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                     try:
                         _ensure_parent(lock)
                         _mkdir_lock(lock)
+                        if not lock.is_dir():     # unmeasurable never passes: a lock that cannot be verified is not held
+                            raise LockSetupError(lock_path.RC_LOCK_SETUP, f"the GPU lock folder {lock} does not exist after it was created")
                         created = True
                         try:
                             created_id = _dir_identity(lock)
