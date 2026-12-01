@@ -8,6 +8,8 @@
 //      optional non-ASCII-language guard, path-scoped config patterns (scopedPatterns:
 //      [{pattern, exceptPaths}], applied to every file except the excepted paths), and the
 //      maintainer's PRIVATE patterns.
+//      ruleExceptions: [{path, rules}] lets ONE exact existing file skip ONLY the listed built-in or extraPatterns[N]
+//      rules (everything else still applies to it); a malformed or stale entry stops leak-guard with exit 1.
 // Checks (commit-msg):  the commit message against the same text rules.
 // Checks (pre-push):    for every commit being pushed (new branches: commits not on any remote ref):
 //   author/committer e-mail is noreply, the message and the added diff lines pass the text rules,
@@ -63,6 +65,7 @@ const DEFAULT_CONFIG = {
   forbidNonAscii: false,   // true for repos that must stay English-only
   extraPatterns: [],       // repo-level (non-private) regexes
   scopedPatterns: [],      // [{pattern, exceptPaths, name?, flags?}]: regex applied everywhere except exceptPaths
+  ruleExceptions: [],      // [{path, rules}]: ONE exact file may skip ONLY the listed text rules (see below)
 };
 
 function loadConfig() {
@@ -139,6 +142,50 @@ function compileScoped(list) {
   });
 }
 
+// ---- per-file rule exceptions ----
+// ruleExceptions: [{path, rules}]. `path` is one exact repo-relative file (no globs, no directories) that
+// must exist; `rules` lists the only text rules that file may skip: a built-in rule name ("e-mail address",
+// "absolute user path", "absolute home path", "absolute drive path") or "extraPatterns[N]". Every other rule
+// (private patterns, scoped patterns, non-ASCII guard, the remaining built-ins) still applies to that file.
+// Any malformed entry, unknown rule name or missing file stops leak-guard with exit 1 (it never allows silently).
+const BUILTIN_NAMES = ["e-mail address", "absolute user path", "absolute home path", "absolute drive path"];
+
+function compileRuleExceptions(list) {
+  if (!Array.isArray(list)) throw new Error("leak-guard.config.json: ruleExceptions must be an array");
+  const byPath = new Map();
+  list.forEach((e, i) => {
+    const where = `leak-guard.config.json: ruleExceptions[${i}]`;
+    if (!e || typeof e.path !== "string" || !e.path) throw new Error(`${where}.path must be a non-empty string`);
+    const p = normPath(e.path);
+    if (/[*?]/.test(p) || p.endsWith("/") || p.startsWith("/") || p.split("/").includes("..")) {
+      throw new Error(`${where}.path must be one exact repo-relative file (no globs, directories or ..)`);
+    }
+    if (!existsSync(join(repoRoot, p)) || !statSync(join(repoRoot, p)).isFile()) {
+      throw new Error(`${where}.path does not name an existing file`);
+    }
+    if (!Array.isArray(e.rules) || e.rules.length === 0 || e.rules.some((x) => typeof x !== "string")) {
+      throw new Error(`${where}.rules must be a non-empty array of rule names`);
+    }
+    const names = new Set();
+    for (const r of e.rules) {
+      const m = /^extraPatterns\[(\d+)\]$/.exec(r);
+      if (m) {
+        if (Number(m[1]) >= config.extraPatterns.length) throw new Error(`${where}.rules: ${r} does not exist`);
+        names.add(`repo pattern ${config.extraPatterns[Number(m[1])]}`);
+      } else if (BUILTIN_NAMES.includes(r)) names.add(r);
+      else throw new Error(`${where}.rules has an unknown rule name`);
+    }
+    byPath.set(p, new Set([...(byPath.get(p) ?? []), ...names]));
+  });
+  return byPath;
+}
+
+let ruleExceptions;
+try { ruleExceptions = compileRuleExceptions(config.ruleExceptions); } catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
+
 let scopedRules;
 try { scopedRules = compileScoped(config.scopedPatterns); } catch (err) {
   console.error(err.message);
@@ -171,12 +218,14 @@ function checkText(label, lines, path = null) {
   const problems = [];
   const rules = textRules();
   const scoped = scopedRules.filter((r) => path === null || !pathExcepted(path, r.except));
+  const skip = path === null ? null : ruleExceptions.get(normPath(path));
   lines.forEach(({ n, text }) => {
     const nfc = text.normalize("NFC"); // decomposed letters must not slip past scoped patterns
     for (const r of scoped) {
       if (r.re.test(nfc)) problems.push(`${label}:${n}: ${r.name}`);
     }
     for (const r of rules) {
+      if (skip && skip.has(r.name)) continue;
       if (r.re.test(text)) problems.push(`${label}:${n}: ${r.name}`);
     }
   });

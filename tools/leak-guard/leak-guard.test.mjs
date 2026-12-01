@@ -582,3 +582,115 @@ test("committer noreply@github.com (web-flow merges) is accepted; look-alikes ar
     }
   } finally { s.done(); }
 });
+
+// ---- per-file rule exceptions (ruleExceptions) ----
+
+const EXC_FILE = "t/vectors.py";
+const excConfig = (over = {}) => ({
+  extraPatterns: [NON_ASCII_LETTER],
+  ruleExceptions: [{ path: EXC_FILE, rules: ["e-mail address", "extraPatterns[0]"] }],
+  ...over,
+});
+
+test("ruleExceptions: the named file may carry exactly the listed rules' text", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL} and ${TR}`);
+    const r = s.run(["pre-commit"]);
+    assert.equal(r.status, 0, out(r));
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: other rules still apply inside the excepted file", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, `token ${SECRET}`);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: private pattern #1/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: a rule that is not in the list still fires in that file", () => {
+  const s = scopedSandbox(excConfig({ ruleExceptions: [{ path: EXC_FILE, rules: ["e-mail address"] }] }));
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL} and ${TR}`);
+    const r = s.run(["pre-commit"]);
+    bad(r, /t\/vectors\.py:1: repo pattern/);
+    assert.ok(!/e-mail address/.test(r.stderr));
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the non-ASCII guard is not covered by an extraPatterns exception", () => {
+  const s = scopedSandbox(excConfig({ forbidNonAscii: true }));
+  try {
+    s.stage(EXC_FILE, TR);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: non-ASCII text/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the same vectors in any other file are still caught", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, BAD_MAIL);
+    for (const other of ["t/other.py", "t/vectors.py.bak", "t/vectors.pyx", "x/t/vectors.py", "tt/vectors.py", "t/vectors_py"]) {
+      s.stage(other, `mail ${BAD_MAIL}`);
+      const r = s.run(["pre-commit"]);
+      bad(r, new RegExp(`${other.replace(/[./]/g, "\$&")}:1: e-mail address`));
+      s.git("rm", "-q", "-f", "--cached", other);
+      rmSync(join(s.repo, other), { force: true });
+      s.git("add", "-A");
+    }
+    s.stage("t/other.py", TR);
+    bad(s.run(["pre-commit"]), /t\/other\.py:1: repo pattern/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: bad configuration fails loudly instead of allowing anything", () => {
+  const cases = {
+    "missing file": [{ path: "t/typo.py", rules: ["e-mail address"] }],
+    "glob path": [{ path: "t/*.py", rules: ["e-mail address"] }],
+    "directory path": [{ path: "t/", rules: ["e-mail address"] }],
+    "parent path": [{ path: "../x.py", rules: ["e-mail address"] }],
+    "misspelled rule": [{ path: EXC_FILE, rules: ["e-mail adress"] }],
+    "extraPatterns index out of range": [{ path: EXC_FILE, rules: ["extraPatterns[3]"] }],
+    "empty rules": [{ path: EXC_FILE, rules: [] }],
+    "missing rules": [{ path: EXC_FILE }],
+    "not an array": { path: EXC_FILE, rules: ["e-mail address"] },
+  };
+  for (const [name, list] of Object.entries(cases)) {
+    const s = scopedSandbox(excConfig({ ruleExceptions: list }));
+    try {
+      s.stage(EXC_FILE, `mail ${BAD_MAIL}`);
+      const r = s.run(["pre-commit"]);
+      assert.equal(r.status, 1, name + ": " + out(r));
+      assert.match(r.stderr, /leak-guard\.config\.json: ruleExceptions/, name);
+      assert.ok(!out(r).includes(BAD_MAIL), name);
+    } finally { s.done(); }
+  }
+});
+
+test("ruleExceptions: no configuration keeps the default behaviour", () => {
+  const s = scopedSandbox({ extraPatterns: [NON_ASCII_LETTER] });
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL}`);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: e-mail address/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: also honoured by scan and pre-push, never leaks the match", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.put(EXC_FILE, `mail ${BAD_MAIL} ${TR}`);
+    s.put("t/other.py", `mail ${BAD_MAIL}`);
+    assert.equal(s.run(["scan", EXC_FILE]).status, 0);
+    const r = s.run(["scan", "t/other.py"]);
+    bad(r, /e-mail address/);
+    assert.ok(!out(r).includes(BAD_MAIL));
+    const base = s.commit("x");
+    s.put(EXC_FILE, `mail ${BAD_MAIL} ${TR} again`);
+    s.git("add", "-A");
+    execFileSync("git", ["commit", "-q", "-m", "m"], { cwd: s.repo, env: s.env });
+    const head = s.git("rev-parse", "HEAD");
+    const p = s.prePush([update(head, "main", base)]);
+    assert.equal(p.status, 0, out(p));
+  } finally { s.done(); }
+});

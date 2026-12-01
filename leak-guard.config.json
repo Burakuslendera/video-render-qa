@@ -2,5 +2,15 @@
   "maxFileBytes": 2097152,
   "allowPaths": [],
   "forbidNonAscii": false,
-  "extraPatterns": ["[çğıöşüÇĞİÖŞÜ]"]
+  "extraPatterns": ["[çğıöşüÇĞİÖŞÜ]"],
+  "ruleExceptions": [
+    {
+      "path": "modules/motion_archive/tests/test_lint.py",
+      "rules": ["e-mail address", "absolute user path", "absolute home path", "absolute drive path"]
+    },
+    {
+      "path": "modules/motion_archive/tests/test_human.py",
+      "rules": ["e-mail address", "extraPatterns[0]"]
+    }
+  ]
 }

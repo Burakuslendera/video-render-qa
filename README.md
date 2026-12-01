@@ -31,6 +31,10 @@ Available now:
   Blender, a round-trip verifier, and feasibility metrics (torque ratio, stance force, air residuals, centre
   of pressure, floating feet, self-penetration). Standalone: its own `pyproject.toml`, no dependency on the
   rest of this repository.
+- **Motion archive** ([modules/motion_archive](modules/motion_archive/README.md)): an append-only, content-addressed
+  archive of motion clips with an event catalog that merges safely across clones, lint for every line and text
+  object, `verify` gates, git-LFS handling, and human confirmation (terminal or user-chosen log file) for every
+  recorded decision. Nothing in the archive is ever selected automatically.
 - **leak-guard**: keeps private material out of the repository and its history (see below).
 
 Planned (see [docs/PLAN.md](docs/PLAN.md)):
@@ -61,6 +65,7 @@ parts of the physics-animation work. Milestones 2-6 are not started. See [docs/P
 git config core.hooksPath .githooks   # enables leak-guard
 (cd python && uv sync)                # measurement tools and gpu-run (Python 3.13)
 (cd modules/physanim && uv sync)      # physics-animation module (needs MuJoCo; Blender for blender/)
+(cd modules/motion_archive && uv sync) # motion archive (Python 3.13; git and git-lfs for sync tests)
 npm test                              # leak-guard tests (Node >= 20)
 ```
 

@@ -6,6 +6,7 @@ Two Python projects live in this repository and each has its own pytest suite:
 |---|---|---|---|---|
 | render-qa | `python/` | >= 3.13 | numpy >= 2.5.5, pillow >= 13.0.0, psutil >= 7.2.2, scipy >= 1.18.1 | pytest >= 9.2.0, hypothesis >= 6.152.0 |
 | physanim | `modules/physanim/` | >= 3.11 | numpy >= 2.0, mujoco >= 4.0 | pytest >= 9.2.0, hypothesis >= 6.152.0 |
+| motion-archive | `modules/motion_archive/` | >= 3.13 | numpy >= 2.5.5, `render_qa` (path dependency; needs psutil) | pytest >= 9.2.0, psutil >= 7.2.2 |
 
 Both suites can run in one interpreter: Python 3.13 satisfies both ranges, and
 the union of the dependencies above is small. A single shared environment is
