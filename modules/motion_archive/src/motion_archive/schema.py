@@ -141,7 +141,8 @@ _writer = obj({"tool": (ne, R), "version": (ne, R), "writer_id": (lambda v, p, e
 
 _repo = obj({"commit": (opt(ne), R), "dirty": (opt(b), R), "tree_hash": (opt(ne), R), "reason": (opt(s), O)})
 
-_gate_summary = obj({"status": (ne, R), "verdict": (ne, R), "value": (opt(s), R), "threshold": (opt(s), R),
+_VERDICTS = ("PASS", "FAIL", "WARN", "SKIP", "NOTM", "INFO")
+_gate_summary = obj({"status": (enum(*_VERDICTS), R), "verdict": (enum(*_VERDICTS), R), "value": (opt(s), R), "threshold": (opt(s), R),
                      "tool": (ne, R), "tool_version": (ne, R), "doc": (opt(sha), R)})
 
 _provenance = obj({

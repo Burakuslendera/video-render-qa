@@ -28,7 +28,7 @@ _SCHEMA: dict[str, dict[str, str] | None] = {
     "archive": {"schema": "str", "name": "str", "root": "str"},
     "roots": None,
     "gates": {"required": "list"},
-    "lint": {"leak_guard_config": "str", "forbidden_words_file": "str"},
+    "lint": {"leak_guard_config": "str", "forbidden_words_file": "str", "private_patterns": "str"},
     "budget": {"lfs_quota_gib": "num"},
     "export": {"default_fps": "str", "lock_max_wait_s": "int"},
     "import": {"adapters": "list", "originals_zip_root": "table", "gates": "table", "applies": "table"},
@@ -195,6 +195,8 @@ def load(path: Path) -> Config:
     if not isinstance(root, str) or not root or Path(root).is_absolute() or ".." in Path(root).parts:
         raise ConfigError(f"{path.name}: [archive] root must be a relative path inside the repository")
     a.setdefault("root", "archive")
+    if data.get("lint", {}).get("private_patterns", "required") not in ("required", "off"):
+        raise ConfigError(f"{path.name}: lint.private_patterns must be 'required' or 'off'")
     fps = data.get("export", {}).get("default_fps")
     if fps is not None and not FPS_RE.fullmatch(fps):
         raise ConfigError(f"{path.name}: export.default_fps must be an integer fraction like 30000/1001")

@@ -105,7 +105,7 @@ def test_classify_single_place():
 def test_a1_19_unrecorded_dirty_flag_is_not_final():
     base = {"repos": {"engine": {"dirty": False}, "producer": {"dirty": False}},
             "tools": {"mujoco": "3", "numpy": "2", "python": "3.12"}, "backend": {"kind": "cpu"}}
-    gates = {"G01": {"verdict": "PASS", "status": "PASS"}}
+    gates = {"G01": {"verdict": "PASS", "status": "PASS", "doc": "sha256:" + "a" * 64}}
     assert quality.compute_quality(base, gates, ["G01"]) == "final"
     for name in ("engine", "producer"):
         for bad in ({}, {"dirty": None}, {"dirty": True}):

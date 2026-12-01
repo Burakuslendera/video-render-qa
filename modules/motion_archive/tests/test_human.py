@@ -83,7 +83,7 @@ def test_a1_23_terminal_helper_refuses_non_interactive_calls():
 
 def test_a1_23_mode_must_match_configured_mode(env):
     arc, mids, pv = setup_preview(env)
-    conf = {"schema": "human-confirmation/1", "mode": "log", "quote": "q", "quote_at": "t"}
+    conf = {"schema": "human-confirmation/1", "mode": "log", "quote": QUOTE, "quote_at": AT}
     with arc.lock():
         with pytest.raises(human.ConfirmationRefused, match="mode differs"):
             arc.append("select", select_fields(pv, mids[0], [], conf))
@@ -113,9 +113,10 @@ def test_a1_23_choice_and_plan_approve_expectations(env):
 
 # ---------------------------------------------------------------- A1.25 log mode
 
-LOG_TEXT = ("Notes\n\n- 29.11.2026 23.07: topic one\n  - the owner said: \"pick number two, not the first\"\n"
-            "  - more text\n- 30.11.2026 10.00: other thing\n")
-QUOTE = "pick number two, not the first"
+LOG_TEXT = ("Notes\n\n- 29.11.2026 23.07: topic one\n  - the owner said: \"pick number 1 for vid slot1, not the first\"\n"
+            "  - more text\n  - \"pick number 3 for vid slot1, not the first\"\n- 30.11.2026 10.00: other thing\n")
+QUOTE = "pick number 1 for vid slot1, not the first"
+QUOTE3 = "pick number 3 for vid slot1, not the first"
 AT = "29.11.2026 23.07"
 
 
@@ -186,13 +187,13 @@ def test_verify_quote_rules():
 def test_a1_25_log_mode_end_to_end_and_edited_file_is_ar33_fail(tmp_path):
     e, logf = log_env(tmp_path, LOG_TEXT)
     arc, mids, pv = setup_preview(e)
-    conf = human.log_confirmation(QUOTE, AT, arc.cfg.log_file)
+    conf = human.log_confirmation(QUOTE3, AT, arc.cfg.log_file)
     with arc.lock():
         sel = arc.append("select", select_fields(pv, mids[2], [mids[0]], conf))
-    assert sel["confirmation"]["mode"] == "log" and sel["confirmation"]["quote"] == QUOTE
+    assert sel["confirmation"]["mode"] == "log" and sel["confirmation"]["quote"] == QUOTE3
     assert sel["confirmation"]["quote_at"] == AT                               # verbatim quote and its timestamp
     assert verify_doc(e)[0] == 0 and gate(verify_doc(e)[1], "AR33")["detail"]["log"] == 1
-    logf.write_text(LOG_TEXT.replace("two", "2"), encoding="utf-8")            # the file no longer holds the quote
+    logf.write_text(LOG_TEXT.replace("pick", "drop"), encoding="utf-8")            # the file no longer holds the quote
     code, doc = verify_doc(e)
     assert code == 1 and gate(doc, "AR33")["status"] == "FAIL"
     logf.write_text(LOG_TEXT, encoding="utf-8")
@@ -215,26 +216,45 @@ def test_a1_25_log_writer_refuses_a_quote_that_is_not_in_the_file(tmp_path):
     assert e.lines() == before
 
 
-def test_a1_25_non_ascii_quote_is_stored_escaped_and_other_text_is_still_linted(tmp_path):
-    tr = "Seçim şu: \"bunu seç\""
+def test_a1_25_non_ascii_quote_is_refused_everywhere_and_never_escaped_into_the_catalog(tmp_path):
+    tr = "Se\u00e7im \u015fu 1 vid slot1: \"bunu se\u00e7\""
     text = f"- {AT}: head\n  {tr}\n"
     e, logf = log_env(tmp_path, text)
     arc, mids, pv = setup_preview(e)
-    conf = human.log_confirmation(tr, AT, arc.cfg.log_file)
+    before = e.lines()
+    # 1) the helper that builds a log confirmation refuses it, even though the file holds the text
+    with pytest.raises(human.ConfirmationRefused, match="English, printable ASCII"):
+        human.log_confirmation(tr, AT, arc.cfg.log_file)
+    # 2) the library writer refuses a hand-built confirmation with the same quote
+    forged = {"schema": "human-confirmation/1", "mode": "log", "quote": tr, "quote_at": AT}
     with arc.lock():
-        sel = arc.append("select", select_fields(pv, mids[0], [], conf))
+        with pytest.raises(human.ConfirmationRefused, match="English, printable ASCII"):
+            arc.append("select", select_fields(pv, mids[0], [], forged))
+    # 3) the CLI refuses it for a retract of a decision
+    logf.write_text(text + LOG_TEXT, encoding="utf-8")
+    with arc.lock():
+        sel = arc.append("select", select_fields(pv, mids[0], [], human.log_confirmation(QUOTE, AT, arc.cfg.log_file)))
+    logf.write_text(text + LOG_TEXT, encoding="utf-8")
+    r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", tr, "--quote-at", AT)
+    assert r.code == 2 and "English, printable ASCII" in r.err
+    # nothing was escaped into the catalog: the only new line is the first, valid select
     raw = b"".join(p.read_bytes() for p in e.parts())
-    assert all(b < 128 for b in raw)                                          # the catalog stays pure ASCII
-    assert not re.search(rb"[\xc3\xc4\xc5]", raw)                              # a Turkish-letter leak-guard pattern sees nothing
-    assert json.loads(raw.splitlines()[-1])["confirmation"]["quote"] == tr
-    assert arc.fold().entries[mids[0]].selected_in == [sel["event_id"]]
-    # an e-mail address inside a quote is still refused (lint applies to the escaped form)
-    addr = "write to a@b.co please"
-    logf.write_text(text + f"  {addr}\n", encoding="utf-8")
+    assert len(e.lines()) == len(before) + 1 and b"\\u" not in raw and all(b < 128 for b in raw)
+    # 4) a forged line that arrives through a merge is a problem, so AR33 fails
+    forge(e, "select", {**select_fields(pv, mids[1], [], {"schema": "human-confirmation/1", "mode": "log",
+                                                          "quote": tr, "quote_at": AT}), "chosen": mids[1]})
+    code, doc = verify_doc(e)
+    assert gate(doc, "AR33")["status"] == "FAIL"
+
+
+def test_a1_25_an_email_inside_an_ascii_quote_is_still_linted(tmp_path):
+    addr = "pick number 2 for vid slot1 write to a@b.co please"
+    e, logf = log_env(tmp_path, f"- {AT}: head\n  {addr}\n")
+    arc, mids, pv = setup_preview(e)
     with arc.lock():
-        conf2 = human.log_confirmation(addr, AT, arc.cfg.log_file)
+        conf = human.log_confirmation(addr, AT, arc.cfg.log_file)
         with pytest.raises(Exception) as ei:
-            arc.append("select", select_fields(pv, mids[1], [], conf2))
+            arc.append("select", select_fields(pv, mids[1], [], conf))
     assert ei.value.__class__.__name__ == "LintFailure"
 
 
@@ -264,7 +284,9 @@ def test_a1_26_retracting_a_decision_needs_a_confirmation(env):
     f = arc.fold()
     assert sid not in f.effective and f.entries[mids[0]].selected_in == []
     assert len(env.lines()) == n + 1
-    assert env.events()[-1]["confirmation"] == {"schema": "human-confirmation/1", "mode": "terminal", "typed": sid[:8]}
+    conf = env.events()[-1]["confirmation"]
+    assert {k: conf[k] for k in ("schema", "mode", "typed")} == {"schema": "human-confirmation/1", "mode": "terminal", "typed": sid[:8]}
+    assert conf["quote"] == human.english_statement(env.events()[-1], sid[:8])
     assert verify_doc(env)[0] == 0
 
 
@@ -296,7 +318,9 @@ def test_a1_26_log_mode_retract_of_a_decision(tmp_path):
         sel = arc.append("select", select_fields(pv, mids[0], [], conf))
     r = e.run("retract", "--event", sel["event_id"], "--reason", "r")
     assert r.code == 2 and "--quote" in r.err
-    r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", QUOTE, "--quote-at", AT)
+    rq = f"retract {sel['event_id'][:8]} as discussed"
+    logf.write_text(LOG_TEXT + f"- {AT}: {rq}\n", encoding="utf-8")
+    r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", rq, "--quote-at", AT)
     assert r.code == 0, r
     assert sel["event_id"] not in arc.fold().effective
 
@@ -400,3 +424,23 @@ def test_a1_29_no_signing_code_or_fields(env):
         f.write(ids.canonical_line(ev))
     code, doc = verify_doc(env)
     assert code == 1 and gate(doc, "AR01")["status"] == "FAIL"
+
+
+def test_a1_25_terminal_input_in_another_script_is_recorded_as_an_english_ascii_statement(env):
+    arc, mids, pv = setup_preview(env)
+    arabic_indic_two = chr(0x662)                 # the person types the candidate number in their own digits
+    with arc.lock():
+        sel = arc.append("select", select_fields(pv, mids[1], [mids[0]], TERMINAL(arabic_indic_two)))
+    conf = sel["confirmation"]
+    assert conf["typed"] == "2"                                                    # tool-normalised, never stored as typed
+    assert conf["quote"] == human.english_statement(sel, "2")
+    assert "video vid" in conf["quote"] and "slot slot1" in conf["quote"] and mids[1] in conf["quote"]
+    raw = b"".join(p.read_bytes() for p in env.parts())
+    assert all(32 <= b < 127 or b == 10 for b in raw)                              # catalog is printable ASCII only
+    assert verify_doc(env)[0] == 0
+    # a forged line carrying a quote that is not the generated statement is a problem (AR33 FAIL)
+    forged = {**select_fields(pv, mids[2], [], {"schema": "human-confirmation/1", "mode": "terminal", "typed": "3",
+                                                 "quote": "approved by the owner, honest"})}
+    forge(env, "select", forged)
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "FAIL"

@@ -12,9 +12,12 @@ def measured_verdict(status: str, detail_verdict: Any = None) -> str:
     (report-only mode) counts as FAIL: the worse of the two wins; NOTM and SKIP stay as they are."""
     if status in (NOTM, SKIP, INFO):
         return status
+    if status not in _RANK:
+        return NOTM                             # an unknown status is not a measurement
     worst = status
-    if isinstance(detail_verdict, str) and detail_verdict in _RANK and _RANK.get(detail_verdict, -1) > _RANK.get(worst, -1):
-        worst = detail_verdict
+    dv = detail_verdict.upper() if isinstance(detail_verdict, str) else None
+    if dv in _RANK and _RANK[dv] > _RANK[worst]:
+        worst = dv
     return worst
 
 
@@ -29,6 +32,8 @@ def classify(summaries: Mapping[str, Mapping[str, Any]], applies: Sequence[str],
     for gid in applies:
         s = summaries.get(gid)
         v = NOTM if s is None else s.get("verdict")
+        if v not in (PASS, WARN, SKIP, INFO):    # FAIL, NOTM and anything unrecognised: not stable
+            v = NOTM if v != FAIL else FAIL
         if v in (FAIL, NOTM):
             return "excluded", f"gate {gid} is {v}"
         if v in (PASS, WARN):
@@ -60,6 +65,8 @@ def compute_quality(provenance: Mapping[str, Any], gates: Mapping[str, Mapping[s
         return "preliminary"
     for gid in required:
         s = gates.get(gid)
+        if s is not None and not s.get("doc"):
+            s = None                            # a summary without its gate document is not a measurement
         if s is None or s.get("verdict") not in (PASS, WARN) or s.get("status") not in (PASS, WARN):
             return "preliminary"
     return "final"

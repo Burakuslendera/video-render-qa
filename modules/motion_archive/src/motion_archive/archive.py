@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 from . import __version__, catalog, human
 from .config import Config
-from .errors import CatalogError, GateFailure, UsageError
+from .errors import ArchiveError, CatalogError, GateFailure, UsageError
 from .ids import canonical_line, event_id, new_nonce
 from .lint import Rules, require_clean
 from .lock import DEFAULT_WAIT_S, WriterLock
@@ -23,7 +23,9 @@ class Archive:
         lint_cfg = cfg.section("lint")
         self.rules = rules or Rules.load(
             base=cfg.base, leak_guard_config=lint_cfg.get("leak_guard_config", ""),
-            forbidden_words_file=lint_cfg.get("forbidden_words_file", ""))
+            forbidden_words_file=lint_cfg.get("forbidden_words_file", ""),
+            private_patterns=lint_cfg.get("private_patterns", "required"),
+            archive_root=cfg.data["archive"]["root"])
         self.store = Store(cfg.objects_dir, self.rules)
 
     # ------------------------------------------------------------------ plumbing
@@ -34,6 +36,9 @@ class Archive:
     def now() -> str:
         fixed = os.environ.get("MOTION_ARCHIVE_TEST_NOW")
         if fixed:
+            from .ids import UTC_RE
+            if not UTC_RE.fullmatch(fixed):
+                raise UsageError("MOTION_ARCHIVE_TEST_NOW must look like 2026-01-31T12:00:00Z")
             return fixed
         return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -71,7 +76,7 @@ class Archive:
         decision = kind in human.DECISION_EVENTS
         if kind == "retract":
             tgt = next((e for e in existing if e["event_id"] == ev["target_event"]), None)
-            decision = tgt is not None and tgt["event"] in human.DECISION_EVENTS
+            decision = tgt is not None and catalog.needs_confirmation({e["event_id"]: e for e in existing}, tgt["event_id"])
         if not decision:
             return
         f = catalog.fold(existing + [ev])
@@ -81,7 +86,14 @@ class Archive:
         conf = ev["confirmation"]
         if conf["mode"] != self.cfg.human_mode:
             raise human.ConfirmationRefused("decision refused: confirmation mode differs from the configured mode")
+        if conf["mode"] == "terminal" and not human.consume_issued(conf):
+            raise human.ConfirmationRefused(
+                "decision refused: a terminal confirmation must be produced by an interactive terminal in this process")
         if conf["mode"] == "log":
+            for other in existing:                  # write order, not hash order: the first use of a quote wins
+                oc = other.get("confirmation")
+                if isinstance(oc, dict) and oc.get("mode") == "log" and                         (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
+                    raise human.ConfirmationRefused("decision refused: this quote and timestamp already confirm another decision")
             text = human.read_log_file(self.cfg.log_file)
             ok, reason = human.verify_quote(text, conf["quote"], conf["quote_at"])
             if not ok:
@@ -89,17 +101,28 @@ class Archive:
 
     def prepare(self, kind: str, fields: Mapping[str, Any]) -> dict:
         """Build, schema-check and lint an event without writing anything."""
+        fields = dict(fields)
+        c = fields.get("confirmation")
+        if isinstance(c, Mapping) and c.get("mode") == "terminal" and "quote" not in c and isinstance(c.get("typed"), str):
+            fields["confirmation"] = {**c, "quote": human.english_statement({"event": kind, **fields}, c["typed"])}
         ev = self.build_event(kind, fields)
         errs = validate_event(ev)
         if errs:
             raise UsageError("event does not match the schema: " + "; ".join(errs[:4]))
         if len(canonical_line(ev)) > LINE_MAX:
             raise UsageError("event line is longer than 64 KiB")
-        require_clean(self.rules.check_json(ev, "catalog line", virtual_path="archive/catalog/x.jsonl"))
+        conf = ev.get("confirmation")
+        if isinstance(conf, Mapping):
+            cerrs = human.validate_confirmation(conf)       # before lint: say plainly what is wrong (e.g. a non-ASCII quote)
+            if cerrs:
+                raise human.ConfirmationRefused("confirmation refused: " + "; ".join(cerrs[:3]))
+        require_clean(self.rules.check_json(ev, "catalog line", virtual_path=f"{self.rules.archive_root}/catalog/x.jsonl"))
         return ev
 
     def commit(self, ev: dict) -> dict:
-        """Append a prepared event. The caller holds the writer lock. Nothing is written on any failure."""
+        """Append a prepared event. The caller must hold the writer lock (checked). Nothing is written on any failure."""
+        if not WriterLock.is_held(self.cfg.archive_dir / ".lock"):
+            raise ArchiveError("the archive writer lock is not held; wrap writes in `with archive.lock():`")
         kind = ev["event"]
         line = canonical_line(ev)
         part = self.part_path(ev["created_utc"])

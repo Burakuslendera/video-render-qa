@@ -6,9 +6,8 @@ maintainer's private pattern file (``$LEAK_GUARD_PATTERNS`` or ``~/.config/leak-
 a forbidden-word list kept in the target repository. Matched text is never returned or printed: a
 violation names the rule and the location only.
 
-The one field that may carry non-ASCII text is ``confirmation.quote`` (the verbatim words of a person in
-log mode). It is linted in its escaped form, exactly as a git diff of the catalog shows it, plus the
-forbidden-word list on the decoded text. Everything else is linted decoded.
+Nothing in the catalog may be non-ASCII, including ``confirmation.quote``: human confirmation quotes are
+English, printable ASCII (see ``human.validate_confirmation``). Every string is linted as written.
 """
 from __future__ import annotations
 
@@ -52,14 +51,18 @@ class Rules:
     scoped: list = field(default_factory=list)            # [(name, compiled, except_globs)]
     words: list = field(default_factory=list)             # compiled word patterns
     ascii_only: bool = True
+    archive_root: str = "archive"                          # configured archive folder (virtual lint paths)
 
     # -- construction -------------------------------------------------------------------------
 
     @classmethod
     def load(cls, *, base: Path, leak_guard_config: str = "", forbidden_words_file: str = "",
-             ascii_only: bool = True, env: Mapping[str, str] | None = None) -> "Rules":
+             ascii_only: bool = True, env: Mapping[str, str] | None = None,
+             private_patterns: str = "required", archive_root: str = "archive") -> "Rules":
+        """``private_patterns``: ``required`` (default) refuses to run without the maintainer's private pattern
+        file, like leak-guard does; ``off`` is an explicit opt-out written in the shared config."""
         env = os.environ if env is None else env
-        r = cls(ascii_only=ascii_only)
+        r = cls(ascii_only=ascii_only, archive_root=archive_root)
         if leak_guard_config:
             p = (base / leak_guard_config)
             try:
@@ -85,6 +88,9 @@ class Rules:
                     r.patterns.append((f"private pattern #{n}", _compile(line, "i")))
         elif pf:
             raise ConfigError("lint: LEAK_GUARD_PATTERNS names a file that does not exist")
+        elif private_patterns != "off":
+            raise ConfigError("lint: the private pattern file was not found (set LEAK_GUARD_PATTERNS, create "
+                              "~/.config/leak-guard/patterns.txt, or set lint.private_patterns = \"off\" on purpose)")
         if forbidden_words_file:
             p = base / forbidden_words_file
             try:
@@ -127,9 +133,8 @@ class Rules:
     def check_json(self, obj: Any, location: str, *, virtual_path: str = "") -> list[Violation]:
         out: list[Violation] = []
         for path, s, _is_key in iter_strings(obj):
-            quote = len(path) >= 2 and path[-2:] == ("confirmation", "quote")
             loc = location + "#" + ".".join(str(p) for p in path)
-            out.extend(self.check_text(s, loc, virtual_path=virtual_path, escaped_only=quote))
+            out.extend(self.check_text(s, loc, virtual_path=virtual_path))
         return out
 
 
@@ -158,7 +163,7 @@ def lint_text_object(rules: Rules, data: bytes, ext: str, location: str) -> list
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return [Violation("not valid UTF-8 text", location)]
-    return rules.check_text(text, location, virtual_path=f"archive/objects/x.{ext}")
+    return rules.check_text(text, location, virtual_path=f"{rules.archive_root}/objects/x.{ext}")
 
 
 def require_clean(violations: Iterable[Violation]) -> None:

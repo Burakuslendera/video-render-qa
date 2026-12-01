@@ -148,10 +148,9 @@ def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> d
         branch = git(top, "rev-parse", "--abbrev-ref", "HEAD", check=True).stdout.strip()
         git(top, "lfs", "push", remote, branch, check=True)     # objects first, so the remote never points at nothing
         git(top, "push", remote, branch, check=True)
-        dry = git(top, "lfs", "push", "--dry-run", remote, branch, check=True)
-        missing = [ln for ln in dry.stdout.splitlines() if ln.startswith("push ")]
         result["pushed"] = True
-        result["lfs_missing_remote"] = len(missing)
-        if missing:
-            raise GateFailure(f"sync: {len(missing)} LFS object(s) are not on the remote after the push")
+        # Not measured: after the ref push a dry run compares equal refs and can never report a missing object, so
+        # the value stays null. The only guard is the exit code of `git lfs push` above (it raised on failure).
+        result["lfs_missing_remote"] = None
+        result["remote_lfs_check"] = "not measured; guarded by the exit code of git lfs push only"
     return result

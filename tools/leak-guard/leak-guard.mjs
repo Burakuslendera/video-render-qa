@@ -8,7 +8,7 @@
 //      optional non-ASCII-language guard, path-scoped config patterns (scopedPatterns:
 //      [{pattern, exceptPaths}], applied to every file except the excepted paths), and the
 //      maintainer's PRIVATE patterns.
-//      ruleExceptions: [{path, rules}] lets ONE exact existing file skip ONLY the listed built-in or extraPatterns[N]
+//      ruleExceptions: [{path, rules}] lets ONE exact existing file skip ONLY the listed built-in or exact extraPattern text
 //      rules (everything else still applies to it); a malformed or stale entry stops leak-guard with exit 1.
 // Checks (commit-msg):  the commit message against the same text rules.
 // Checks (pre-push):    for every commit being pushed (new branches: commits not on any remote ref):
@@ -145,7 +145,7 @@ function compileScoped(list) {
 // ---- per-file rule exceptions ----
 // ruleExceptions: [{path, rules}]. `path` is one exact repo-relative file (no globs, no directories) that
 // must exist; `rules` lists the only text rules that file may skip: a built-in rule name ("e-mail address",
-// "absolute user path", "absolute home path", "absolute drive path") or "extraPatterns[N]". Every other rule
+// "absolute user path", "absolute home path", "absolute drive path") or {"extraPattern": "<exact text of one extraPatterns entry>"}. Every other rule
 // (private patterns, scoped patterns, non-ASCII guard, the remaining built-ins) still applies to that file.
 // Any malformed entry, unknown rule name or missing file stops leak-guard with exit 1 (it never allows silently).
 const BUILTIN_NAMES = ["e-mail address", "absolute user path", "absolute home path", "absolute drive path"];
@@ -163,16 +163,22 @@ function compileRuleExceptions(list) {
     if (!existsSync(join(repoRoot, p)) || !statSync(join(repoRoot, p)).isFile()) {
       throw new Error(`${where}.path does not name an existing file`);
     }
-    if (!Array.isArray(e.rules) || e.rules.length === 0 || e.rules.some((x) => typeof x !== "string")) {
+    if (!Array.isArray(e.rules) || e.rules.length === 0) {
       throw new Error(`${where}.rules must be a non-empty array of rule names`);
     }
     const names = new Set();
     for (const r of e.rules) {
-      const m = /^extraPatterns\[(\d+)\]$/.exec(r);
-      if (m) {
-        if (Number(m[1]) >= config.extraPatterns.length) throw new Error(`${where}.rules: ${r} does not exist`);
-        names.add(`repo pattern ${config.extraPatterns[Number(m[1])]}`);
-      } else if (BUILTIN_NAMES.includes(r)) names.add(r);
+      if (r && typeof r === "object" && !Array.isArray(r)) {
+        // An extraPatterns rule is bound by its exact pattern text, never by position: adding or reordering
+        // patterns must not move the exemption to a different pattern.
+        if (Object.keys(r).length !== 1 || typeof r.extraPattern !== "string") {
+          throw new Error(`${where}.rules has an unknown rule object`);
+        }
+        if (!config.extraPatterns.includes(r.extraPattern)) {
+          throw new Error(`${where}.rules: extraPattern does not match any configured extraPatterns entry`);
+        }
+        names.add(`repo pattern ${r.extraPattern}`);
+      } else if (typeof r === "string" && BUILTIN_NAMES.includes(r)) names.add(r);
       else throw new Error(`${where}.rules has an unknown rule name`);
     }
     byPath.set(p, new Set([...(byPath.get(p) ?? []), ...names]));

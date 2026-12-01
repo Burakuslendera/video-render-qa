@@ -136,7 +136,7 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
     # AR07 -------------------------------------------------------------------------------------------
     viol = []
     for ev in events:
-        viol.extend(arc.rules.check_json(ev, f"event {ev['event_id'][:8]}", virtual_path="archive/catalog/x.jsonl"))
+        viol.extend(arc.rules.check_json(ev, f"event {ev['event_id'][:8]}", virtual_path=f"{arc.rules.archive_root}/catalog/x.jsonl"))
     for p in files:
         ext = p.suffix.lstrip(".")
         if ext in TEXT_EXTENSIONS and p not in pointers:
@@ -169,6 +169,11 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
     # AR11 -------------------------------------------------------------------------------------------
     if f is not None:
         gates.append(_ar11(arc, f))
+    else:                                   # the fold failed: these gates cannot be measured, never absent
+        for gid, name in (("AR10", "stored digests recompute"), ("AR11", "quality matches the gate summaries"),
+                          ("AR14", "motion-l1 validates"), ("AR15", "run.json digest and output match"),
+                          ("AR17", "observations agree")):
+            gates.append(_g(gid, name, "NOTM", None, None, {"message": "the catalog could not be folded"}))
     # AR12 / AR13 / AR41 ---------------------------------------------------------------------------------
     gates.extend(_lfs_gates(arc, files, pointers))
     # AR33 -------------------------------------------------------------------------------------------
@@ -292,7 +297,7 @@ def _lfs_gates(arc, files, pointers):
 
 def _ar33(arc, f, events):
     decisions = [e for e in events if e["event"] in human.DECISION_EVENTS or
-                 (e["event"] == "retract" and f.events.get(e["target_event"], {}).get("event") in human.DECISION_EVENTS)]
+                 (e["event"] == "retract" and catalog.needs_confirmation(f.events, e["target_event"]))]
     if not decisions:
         return _g("AR33", "human decisions are confirmed", "SKIP", detail={"decisions": 0})
     fails, unverifiable, terminal, log = [], 0, 0, 0

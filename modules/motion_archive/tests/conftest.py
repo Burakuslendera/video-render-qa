@@ -26,6 +26,9 @@ def _isolate(tmp_path, monkeypatch):
     empty = tmp_path / "_private_patterns.txt"
     empty.write_text("# none\n", encoding="utf-8")
     monkeypatch.setenv("LEAK_GUARD_PATTERNS", str(empty))
+    from motion_archive import human
+    human._ISSUED.clear()                                   # no issued confirmation leaks from one test to the next
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_HOOKS", "1")    # duck-typed terminals; real-console tests unset it
     for k in ("MOTION_ARCHIVE", "MOTION_ARCHIVE_TEST_NOW", "MOTION_ARCHIVE_TEST_CRASH_AT"):
         monkeypatch.delenv(k, raising=False)
     yield
@@ -183,4 +186,12 @@ def select_fields(pv: dict, chosen: str, rejected: list[str], conf) -> dict:
             "rejected": [{"id": r, "reason": "camera", "note": "no"} for r in rejected], "confirmation": conf}
 
 
-TERMINAL = lambda typed: {"schema": "human-confirmation/1", "mode": "terminal", "typed": typed}  # noqa: E731
+def TERMINAL(typed):  # noqa: N802
+    """A terminal confirmation the way a person at a console would produce it (test hook streams)."""
+    from motion_archive import human
+    return human.terminal_confirmation(typed, stdin=FakeTTY(), stdout=FakeTTY())
+
+
+def UNISSUED(typed):  # noqa: N802
+    """The same dict, but never produced by a console: the writer must refuse it."""
+    return {"schema": "human-confirmation/1", "mode": "terminal", "typed": typed}

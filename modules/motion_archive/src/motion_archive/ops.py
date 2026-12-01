@@ -62,8 +62,7 @@ def retract(arc: Archive, target_event: str, reason: str, *, confirmation: dict 
         if len(full) != 1:
             raise GateFailure("no such event (or the prefix is ambiguous)")
         fields: dict[str, Any] = {"target_event": full[0], "reason": reason}
-        tgt = f.events[full[0]]
-        if tgt["event"] in human.DECISION_EVENTS:
+        if catalog.needs_confirmation(f.events, full[0]):
             if confirmation is None:
                 raise human.ConfirmationRefused("retracting a decision needs a human confirmation")
             fields["confirmation"] = confirmation
@@ -74,7 +73,7 @@ def decision_target(arc: Archive, target_event: str) -> str | None:
     """The full id of a decision event addressed by ``target_event`` (prefix allowed), else ``None``."""
     f = arc.fold()
     full = [i for i in f.events if i.startswith(target_event)]
-    if len(full) == 1 and f.events[full[0]]["event"] in human.DECISION_EVENTS:
+    if len(full) == 1 and catalog.needs_confirmation(f.events, full[0]):
         return full[0]
     return None
 

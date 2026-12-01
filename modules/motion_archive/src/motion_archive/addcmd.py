@@ -122,7 +122,7 @@ def _source_paths(arc: Archive, specs: list[str]) -> list[dict]:
         if not f.is_file():
             raise IOFailure("a --source file does not exist")
         digest = ids.sha256_file(f)
-        if arc.rules.check_text(rel_posix, "source path", virtual_path="archive/catalog/x.jsonl"):
+        if arc.rules.check_text(rel_posix, "source path", virtual_path=f"{arc.rules.archive_root}/catalog/x.jsonl"):
             out.append({"root": root, "path_sha256": ids.sha256_bytes(rel_posix.encode()),
                         "path_redacted": True, "sha256": digest})
         else:
@@ -201,6 +201,8 @@ def _provenance_explicit(arc: Archive, req: AddRequest) -> dict:
 def add_motion(arc: Archive, req: AddRequest, *, lock_wait: float = 60.0) -> AddResult:
     cfg = arc.cfg
     # --- inputs --------------------------------------------------------------------------------
+    if not Path(req.l1).is_file():
+        raise IOFailure("cannot read the L1 file")
     try:
         info = load_l1(req.l1)
     except L1Invalid as e:
@@ -255,6 +257,9 @@ def add_motion(arc: Archive, req: AddRequest, *, lock_wait: float = 60.0) -> Add
         objs.append((gb, "json", "gate document"))
         ref = ids.sha_ref(ids.sha256_bytes(gb))
         for g in doc["gates"]:
+            if g["id"] in summaries:
+                raise UsageError("a gate id appears more than once across the --gates documents; "
+                                 "a measured verdict must not be overwritten silently")
             det = g.get("detail") or {}
             summaries[g["id"]] = {
                 "status": g["status"],

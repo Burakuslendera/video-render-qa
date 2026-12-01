@@ -1,6 +1,6 @@
 # Testing
 
-Two Python projects live in this repository and each has its own pytest suite:
+Three Python projects live in this repository and each has its own pytest suite:
 
 | Suite | Directory | Python | Runtime dependencies | Dev group |
 |---|---|---|---|---|

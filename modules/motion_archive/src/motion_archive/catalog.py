@@ -122,6 +122,7 @@ class EntryState:
     status_events: list = field(default_factory=list)
     context: dict = field(default_factory=dict)
     gates: dict = field(default_factory=dict)
+    annotated_gates: dict = field(default_factory=dict)
     reuse: dict = field(default_factory=dict)
     suitability: list = field(default_factory=list)
     selected_in: list = field(default_factory=list)       # effective select event ids that chose it
@@ -171,6 +172,17 @@ def _is_decision(ev: Mapping[str, Any]) -> bool:
     return ev["event"] in human.DECISION_EVENTS
 
 
+def needs_confirmation(events: Mapping[str, Mapping[str, Any]], target_id: str) -> bool:
+    """A ``retract`` aimed at ``target_id`` needs a human confirmation when the target is a decision event or a
+    retract whose chain of targets ends in one (a person's retraction can only be undone by a person)."""
+    seen: set[str] = set()
+    cur = events.get(target_id)
+    while cur is not None and cur["event"] == "retract" and cur["event_id"] not in seen:
+        seen.add(cur["event_id"])
+        cur = events.get(cur["target_event"])
+    return cur is not None and _is_decision(cur)
+
+
 def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
     ev_by_id: dict[str, dict] = {}
     for e in events:
@@ -182,12 +194,19 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
 
     problems: dict[str, list[str]] = {}
     memo: dict[str, bool] = {}
+    # a (quote, quote_at) pair confirms exactly one decision: the earliest by (time, id); later ones are invalid
+    by_pair: dict[tuple, list[dict]] = defaultdict(list)
+    for e in ev_by_id.values():
+        c = e.get("confirmation")
+        if isinstance(c, dict) and c.get("mode") == "log" and "quote" in c and "quote_at" in c                 and (_is_decision(e) or e["event"] == "retract"):
+            by_pair[(c["quote"], c["quote_at"])].append(e)
+    reused = {x["event_id"] for g in by_pair.values() for x in sorted(g, key=sort_key)[1:]}
 
     def problems_of(e: dict, stack: tuple) -> list[str]:
         kind = e["event"]
         if kind == "retract":
             tgt = ev_by_id.get(e["target_event"])
-            if tgt is None or not _is_decision(tgt):
+            if tgt is None or not needs_confirmation(ev_by_id, tgt["event_id"]):
                 return []
             return _conf_problems(e, human.expected_typed(e, target_event_id=tgt["event_id"]))
         if not _is_decision(e):
@@ -243,6 +262,12 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
             return out
         if conf["mode"] == "terminal" and not human.check_typed(conf, expected):
             out.append("typed text does not match what this decision expects")
+        if conf["mode"] == "terminal" and "quote" in conf and conf["quote"] != human.english_statement(e, conf["typed"]):
+            out.append("the recorded statement is not the one the tool generates for this decision")
+        if conf["mode"] == "log":
+            out.extend(human.log_binding_problems(e, conf, expected))
+            if e["event_id"] in reused:
+                out.append("this quote and timestamp already confirm another decision")
         return out
 
     def eff(i: str, stack: tuple = ()) -> bool:
@@ -291,7 +316,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
             for p in s.get("parents_add", []):
                 if p not in tgt.parents:
                     tgt.parents.append(p)
-            tgt.gates.update(s.get("gates", {}))
+            tgt.annotated_gates.update(s.get("gates", {}))     # notes only: never feed quality or stability
             tgt.reuse.update(s.get("reuse", {}))
         elif k == "status":
             tgt.status_events.append(e)

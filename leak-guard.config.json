@@ -10,7 +10,7 @@
     },
     {
       "path": "modules/motion_archive/tests/test_human.py",
-      "rules": ["e-mail address", "extraPatterns[0]"]
+      "rules": ["e-mail address"]
     }
   ]
 }

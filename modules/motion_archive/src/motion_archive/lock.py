@@ -15,7 +15,18 @@ from .errors import LockTimeout
 DEFAULT_WAIT_S = 60.0
 
 
+_HELD: dict[str, int] = {}      # lock files this process holds right now (a library caller must hold it to write)
+
+
+def _norm(path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
 class WriterLock:
+    @staticmethod
+    def is_held(path) -> bool:
+        return _HELD.get(_norm(path), 0) > 0
+
     def __init__(self, path: Path, wait_s: float = DEFAULT_WAIT_S):
         self.path = Path(path)
         self.wait_s = wait_s
@@ -46,6 +57,7 @@ class WriterLock:
                 self._fd = None
                 raise LockTimeout(f"archive writer lock not acquired within {self.wait_s:g} s")
             time.sleep(0.05)
+        _HELD[_norm(self.path)] = _HELD.get(_norm(self.path), 0) + 1
         return self
 
     def release(self) -> None:
@@ -63,6 +75,10 @@ class WriterLock:
             pass
         os.close(self._fd)
         self._fd = None
+        k = _norm(self.path)
+        _HELD[k] = _HELD.get(k, 1) - 1
+        if _HELD[k] <= 0:
+            _HELD.pop(k, None)
 
     def __enter__(self):
         return self.acquire()

@@ -5,12 +5,13 @@ Decision events (``plan-approve``, ``choice``, ``select``, and a ``retract`` aim
 
 ``terminal`` (default)
     ``{"schema": "human-confirmation/1", "mode": "terminal", "typed": "<text>"}``. The text was typed by
-    hand on a real TTY. ``terminal_confirmation`` refuses to produce it when stdin or stdout is not a
-    terminal. ``typed`` must equal what the decision expects (see ``expected_typed``).
+    hand on a real console. ``terminal_confirmation`` refuses to produce it when stdin or stdout is not a
+    real console, and the writer accepts only confirmations produced in the same process. ``typed`` must equal what the decision expects (see ``expected_typed``).
 
 ``log``
     ``{"schema": "human-confirmation/1", "mode": "log", "quote": "<verbatim>", "quote_at": "<as written>"}``.
-    The quote and its timestamp are verified verbatim against a file the user chose (``decisions init`` or
+    Human confirmation quotes are English, printable ASCII; non-ASCII quotes are rejected (this supersedes the
+    earlier verbatim-quote wording). The quote and its timestamp are verified verbatim against a file the user chose (``decisions init`` or
     ``config set human-choice.log-file``). There is no default file name: an unset file is an error.
 
 Honest limits: terminal mode cannot prove that a person (and not a script with a pseudo terminal) typed,
@@ -18,8 +19,10 @@ and log mode is a self-check against a file the user controls. Neither is anti-t
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -75,6 +78,9 @@ def expected_typed(event: Mapping[str, Any], *, preview_candidates: list | None 
 
 # ---------------------------------------------------------------- structure
 
+_ASCII_RE = re.compile(r"[ -~]+")
+
+
 def validate_confirmation(conf: Any) -> list[str]:
     """Structural problems of a confirmation object. Messages never contain the user's text."""
     if not isinstance(conf, Mapping):
@@ -86,18 +92,23 @@ def validate_confirmation(conf: Any) -> list[str]:
     if mode not in MODES:
         errs.append("confirmation.mode must be 'terminal' or 'log'")
         return errs
-    allowed = {"schema", "mode"} | ({"typed"} if mode == "terminal" else {"quote", "quote_at"})
+    allowed = {"schema", "mode"} | ({"typed", "quote"} if mode == "terminal" else {"quote", "quote_at"})
     for k in conf:
         if k not in allowed:
             errs.append(f"confirmation has a key not allowed in {mode} mode: {k}")
     if mode == "terminal":
         t = conf.get("typed")
-        if not isinstance(t, str) or not t or len(t) > TYPED_MAX or t != t.strip():
-            errs.append("confirmation.typed must be a short non-empty string")
+        if not isinstance(t, str) or not t or len(t) > TYPED_MAX or t != t.strip() or not _ASCII_RE.fullmatch(t):
+            errs.append("confirmation.typed must be a short non-empty printable ASCII string")
+        if "quote" in conf and not (isinstance(conf["quote"], str) and conf["quote"] and len(conf["quote"]) <= QUOTE_MAX
+                                    and _ASCII_RE.fullmatch(conf["quote"])):
+            errs.append("confirmation.quote must be English, printable ASCII (non-ASCII quotes are rejected)")
     else:
         q, at = conf.get("quote"), conf.get("quote_at")
         if not isinstance(q, str) or not q.strip() or len(q) > QUOTE_MAX:
             errs.append(f"confirmation.quote must be a non-empty string of at most {QUOTE_MAX} characters")
+        elif not _ASCII_RE.fullmatch(q):
+            errs.append("confirmation.quote must be English, printable ASCII (non-ASCII quotes are rejected)")
         if not isinstance(at, str) or not at.strip() or len(at) > QUOTE_AT_MAX or "\n" in at:
             errs.append(f"confirmation.quote_at must be a short one-line string")
     return errs
@@ -134,6 +145,60 @@ def verify_quote(log_text: str, quote: str, quote_at: str, window: int = WINDOW_
     return False, ("timestamp not found near the quote" if found else "quote not found in the file")
 
 
+_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}[.:]\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}[ T]\d{1,2}[.:]\d{2}")
+QUOTE_MIN = 8
+
+
+def _has_token(text: str, token: str) -> bool:
+    return re.search(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", text) is not None
+
+
+def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expected: str | None) -> list[str]:
+    """A log quote must say which decision it confirms: a timestamp-shaped ``quote_at``, a minimum length, the
+    expected answer (candidate number, count, plan or event prefix) and, for choice/select, the video and slot."""
+    out: list[str] = []
+    q, at = conf.get("quote", ""), conf.get("quote_at", "")
+    if not _TS_RE.search(at):
+        out.append("confirmation.quote_at must look like a timestamp (for example 2026-12-01 10:00 or 01.12.2026 10.00)")
+    if len(q.strip()) < QUOTE_MIN:
+        out.append(f"confirmation.quote must have at least {QUOTE_MIN} characters")
+    if expected is None:
+        out.append("the expected answer of this decision cannot be derived")
+    elif not _has_token(q, expected):
+        out.append("the quote does not contain the answer this decision expects")
+    if event.get("event") in ("choice", "select"):
+        for k in ("video", "slot"):
+            if not _has_token(q, str(event.get(k))):
+                out.append(f"the quote does not mention the {k} of this decision")
+    return out
+
+
+def english_statement(event: Mapping[str, Any], typed: str) -> str:
+    """The English sentence the tool records for a terminal confirmation. It is generated here from the event
+    fields, never from what the person typed beyond the confirming input itself, so the catalog only ever
+    holds English ASCII whatever language the person works in."""
+    kind = event.get("event")
+    head = "Confirmed at an interactive terminal: "
+    if kind == "select":
+        body = f"candidate {event.get('chosen')} selected for video {event.get('video')}, slot {event.get('slot')}"
+    elif kind == "choice":
+        body = f"answer {event.get('answer')} (n={event.get('n')}) given for video {event.get('video')}, slot {event.get('slot')}"
+    elif kind == "plan-approve":
+        body = f"plan {str(event.get('plan_sha256'))[:8]} approved"
+    elif kind == "retract":
+        body = f"retraction of event {str(event.get('target_event'))[:8]} confirmed"
+    else:
+        body = f"{kind} confirmed"
+    return f"{head}{body}; confirming input: {typed}."
+
+
+def normalize_typed(text: str) -> str:
+    """Digits typed in another script (Arabic-Indic, fullwidth, ...) become ASCII digits; nothing else changes
+    except Unicode compatibility folding. The original characters are never stored."""
+    t = unicodedata.normalize("NFKC", text).strip()
+    return "".join(str(unicodedata.digit(c)) if c.isdecimal() and not c.isascii() else c for c in t)
+
+
 def read_log_file(path: Path | None) -> str:
     if path is None:
         raise ConfirmationRefused(UNSET_MESSAGE)
@@ -145,30 +210,87 @@ def read_log_file(path: Path | None) -> str:
 
 def log_confirmation(quote: str, quote_at: str, log_file: Path | None) -> dict:
     """Build a log-mode confirmation after verifying it against the user's decisions file."""
-    text = read_log_file(log_file)
-    ok, reason = verify_quote(text, quote, quote_at)
-    if not ok:
-        raise ConfirmationRefused(f"log confirmation refused: {reason}")
     conf = {"schema": CONF_SCHEMA, "mode": "log", "quote": quote, "quote_at": quote_at}
     errs = validate_confirmation(conf)
     if errs:
         raise ConfirmationRefused("; ".join(errs))
+    text = read_log_file(log_file)
+    ok, reason = verify_quote(text, quote, quote_at)
+    if not ok:
+        raise ConfirmationRefused(f"log confirmation refused: {reason}")
     return conf
 
 
 # ---------------------------------------------------------------- terminal mode
+#
+# A terminal confirmation can only be produced by ``terminal_confirmation`` / ``prompt_terminal`` after a real
+# console check. Each one produced in this process is recorded; ``Archive.commit`` accepts a terminal
+# confirmation only if it was produced here and consumes it (single use). A hand-built dict, a stream that
+# merely answers ``isatty()`` and a call from a process without a console are all refused at the writer.
+# Confirmations already on disk (for example arriving through a merge) cannot be re-checked for issuance; the
+# fold only validates their structure and the typed text (see AR33 notes).
+
+HOOK_ENV = "MOTION_ARCHIVE_TEST_HOOKS"          # test hook: duck-typed streams are accepted when set to "1"
+_ISSUED: dict[str, int] = {}
+
+
+def _key(conf: Mapping[str, Any]) -> str:
+    import json
+    return json.dumps(dict(conf), sort_keys=True, separators=(",", ":"))
+
+
+def _real_console(f) -> bool:
+    """True only for an actual terminal. On Windows the NUL device answers ``isatty()`` with True, so the
+    console mode is queried instead."""
+    import os
+    try:
+        fd = f.fileno()
+    except (AttributeError, ValueError, OSError):
+        return False
+    try:
+        if not os.isatty(fd):
+            return False
+        if sys.platform == "win32":
+            import ctypes
+            import msvcrt
+            mode = ctypes.c_uint32()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(fd), ctypes.byref(mode)))
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _interactive(stdin, stdout) -> bool:
+    if os.environ.get(HOOK_ENV) == "1" and _isatty(stdin) and _isatty(stdout):
+        return True
+    return _real_console(stdin) and _real_console(stdout)
+
 
 def terminal_confirmation(typed: str, *, stdin=None, stdout=None) -> dict:
     """Build a terminal-mode confirmation. Refused unless stdin and stdout are real terminals."""
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
-    if not (_isatty(stdin) and _isatty(stdout)):
+    if not _interactive(stdin, stdout):
         raise ConfirmationRefused("terminal confirmation needs an interactive terminal (stdin and stdout)")
-    conf = {"schema": CONF_SCHEMA, "mode": "terminal", "typed": typed.strip()}
+    conf = {"schema": CONF_SCHEMA, "mode": "terminal", "typed": normalize_typed(typed)}
     errs = validate_confirmation(conf)
     if errs:
         raise ConfirmationRefused("; ".join(errs))
+    _ISSUED[_key(conf)] = _ISSUED.get(_key(conf), 0) + 1
     return conf
+
+
+def consume_issued(conf: Mapping[str, Any]) -> bool:
+    """Writer side: was this exact terminal confirmation produced by this process? Single use."""
+    k = _key({x: conf[x] for x in ("schema", "mode", "typed") if x in conf})     # the tool-added quote is not part of it
+    n = _ISSUED.get(k, 0)
+    if n <= 0:
+        return False
+    if n == 1:
+        del _ISSUED[k]
+    else:
+        _ISSUED[k] = n - 1
+    return True
 
 
 def _isatty(f) -> bool:
@@ -182,7 +304,7 @@ def prompt_terminal(prompt: str, *, stdin=None, stdout=None) -> dict:
     """Ask on the terminal and return a terminal confirmation of what was typed."""
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
-    if not (_isatty(stdin) and _isatty(stdout)):
+    if not _interactive(stdin, stdout):
         raise ConfirmationRefused("terminal confirmation needs an interactive terminal (stdin and stdout)")
     stdout.write(prompt)
     stdout.flush()

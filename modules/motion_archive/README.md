@@ -39,8 +39,21 @@ the same clip again is not an error.
 
 | Mode | What is recorded | How it is checked |
 |---|---|---|
-| `terminal` (default) | `{"mode": "terminal", "typed": "<text>"}` | typed on a real TTY; non-interactive calls are refused. The text must equal what the decision expects: the 1-based candidate number for `select`, the count (or `0` for stop) for `choice`, the first 8 characters of the plan or target event id for `plan-approve` and `retract` |
-| `log` | `{"mode": "log", "quote": "<verbatim>", "quote_at": "<timestamp as written>"}` | the quote must be found verbatim in a file the user chose, with the timestamp on the quote's line or within 40 lines before it |
+| `terminal` (default) | `{"mode": "terminal", "typed": "<text>"}` | typed on a real console (stdin and stdout; on Windows the NUL device does not count); the writer accepts it only if it was produced by the interactive helper in the same process, so a library call without a console is refused too. The text must equal what the decision expects: the 1-based candidate number for `select`, the count (or `0` for stop) for `choice`, the first 8 characters of the plan or target event id for `plan-approve` and `retract` |
+| `log` | `{"mode": "log", "quote": "<verbatim>", "quote_at": "<timestamp as written>"}` | the quote must be found verbatim in a file the user chose, with the timestamp on the quote's line or within 40 lines before it. It must also name the decision (the expected answer, plus video and slot for `choice`/`select`), be at least 8 characters, and a (quote, timestamp) pair confirms one decision only |
+
+Human confirmation quotes are English, printable ASCII. Non-ASCII quotes are rejected (exit 2, in the library
+writer as well as the CLI). This supersedes the earlier "verbatim quote of any language" wording.
+
+Language rule. Everything stored in the repository is English, printable ASCII, whatever language the person
+speaks. In terminal mode the person types only the answer (digits typed in another script are normalised to
+ASCII digits and the original characters are not stored) and the tool records a sentence it generates itself
+(`confirmation.quote`, for example "Confirmed at an interactive terminal: candidate m_... selected for video v,
+slot s; confirming input: 2."). In log mode the caller (usually an orchestrating agent relaying the person's
+words) must pass an English rendering as `--quote`; that rendering is what is stored, so the decisions file
+must contain the same English line next to the original wording, and the original wording stays in the
+caller's private notes outside the repository. The writer rejects any non-ASCII quote (exit 2) as the last
+guard; it protects the repository, never blocks the person.
 
 Log mode needs a file the user names: `motion-archive decisions init <path>` or
 `motion-archive config set human-choice.log-file <path>`. There is no default file name; an unset file is
@@ -56,7 +69,8 @@ mode is a self-check against a file the user controls. Neither is anti-tamper.
 
 Optional, removable, local only. `human.build_mark(select_event, preview_event)` returns
 `{schema, chosen, mode, decision_id, at, candidate {number, shown, total}, motion}`; `decision_id` is the
-`select` event id, which never changes. No name, quote or path is included. `[human-choice] mark = false`
+`select` event id, which never changes. No name, quote or path is included. Pass `enabled=cfg.mark_enabled` so
+`[human-choice] mark` is honoured. `[human-choice] mark = false`
 (or `motion-archive config set human-choice.mark false`) turns it off, and `human.strip_mark` removes it
 from metadata. The publish/export step is responsible for stripping it from outputs that leave the
 machine.
@@ -87,8 +101,7 @@ AR41; `doctor` uses `AD01-AD08`. See `docs/GATE_RESULT.md` for the whole `AR` na
 ## Development
 
 ```sh
-uv venv "$VENV" --python 3.13 && uv pip install -p "$VENV/Scripts/python" "numpy>=2.5.5" "psutil>=7.2.2" "pytest>=9.2.0"
-cd modules/motion_archive && "$VENV/Scripts/python" -I -m pytest -q
+cd modules/motion_archive && uv sync && uv run python -I -m pytest -q
 ```
 
 Tests use synthetic data only. Some tests start git and git-lfs and are skipped without them.
