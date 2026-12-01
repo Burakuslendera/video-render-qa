@@ -17,7 +17,7 @@ Relative paths from environment variables and the defaults are resolved against 
 
 | Setting | Env variable | Config key | Default |
 | --- | --- | --- | --- |
-| GPU lock directory | `RENDER_QA_GPU_LOCK` | `paths.gpu_lock` | per-user state dir: `%LOCALAPPDATA%/render-qa/gpu.lock` (Windows), `$XDG_STATE_HOME/render-qa/gpu.lock` or `~/.local/state/render-qa/gpu.lock` |
+| GPU lock directory | `RENDER_QA_GPU_LOCK` | `gpu_lock` in the per-machine `machine.json` (not `render-qa.toml`) | per-user state dir: `%LOCALAPPDATA%/render-qa/gpu.lock` (Windows), `$XDG_STATE_HOME/render-qa/gpu.lock` or `~/.local/state/render-qa/gpu.lock`. See "GPU lock folder" below |
 | Work directory (seek-parity stills, sequences) | `RENDER_QA_WORK_DIR` | `paths.work_dir` | `out/render-qa` |
 | Font directory for PNG charts | `RENDER_QA_FONT_DIR` | `paths.font_dir` | none: Pillow's built-in font |
 | Font file names | - | `fonts.regular`, `fonts.bold` | `JetBrainsMono-Regular.ttf`, `JetBrainsMono-Bold.ttf` |
@@ -34,8 +34,52 @@ Relative paths from environment variables and the defaults are resolved against 
 | Input JSON key renames | - | `input.key_aliases` (table old = "new") | none |
 | Config file location | `RENDER_QA_CONFIG` | - | `render-qa.toml` here or in a parent directory, up to the repository root |
 
-The GPU lock must be the same path for every agent and checkout that shares a GPU, which is why its
-default is per user rather than per repository.
+## GPU lock folder
+
+The GPU lock is on by default for every tool that uses the GPU (`gpu-run`, `blender-run`, `resource-sampler`,
+`seek-parity`, `pipeline-run` GPU stages, and the studio scripts). Nothing has to be configured: with nothing set the
+per-user default folder is locked. **One machine, one folder**: every entry point resolves it with the same rule, so
+two processes never take different folders by accident. This is the one place the rule is written down.
+
+Resolution order (first hit wins; engine Python `render_qa.lock_path`, studio Python tools (they use the engine
+resolver) and studio Node `scripts/gpu_lock_path.mjs` all follow it):
+
+| # | Source | Where | `source` in the output |
+| --- | --- | --- | --- |
+| 1 | explicit argument | `--gpu-lock DIR` (pipeline-run), `--lock DIR` (gpu-run), `lock=` in code | `arg` |
+| 2 | environment | `RENDER_QA_GPU_LOCK` (empty counts as unset) | `env` |
+| 3 | per-machine config | `gpu_lock` in `machine.json`: `%LOCALAPPDATA%/render-qa/machine.json` (Windows), `$XDG_CONFIG_HOME/render-qa/machine.json` or `~/.config/render-qa/machine.json` (Linux, macOS) | `machine-config` |
+| 4 | per-user default | `%LOCALAPPDATA%/render-qa/gpu.lock` (Windows), `$XDG_STATE_HOME/render-qa/gpu.lock` or `~/.local/state/render-qa/gpu.lock` | `default` |
+
+`machine.json` is `{"gpu_lock": "<absolute folder>"}`. Put it on every machine that shares one GPU between several
+users or checkouts and wants a folder other than the default (for example on another drive), so that processes started
+without `RENDER_QA_GPU_LOCK` still use it.
+
+Rules:
+- Values from the environment and from `machine.json` must be absolute. A relative lock folder depends on the current
+  directory, which is how two processes end up with two locks; it is an error (exit 3), never a guess.
+- A `machine.json` that exists but is unreadable, not a JSON object, or has a bad `gpu_lock` is an error (exit 3). It is
+  never skipped.
+- `paths.gpu_lock` in `render-qa.toml` and `gpuLock` in the studio's `studio.local.json` are **no longer sources**
+  (they depend on where a process was started). If one is still set and names another folder than the resolved one, the
+  run stops with exit 3 and says what to do; if it names the same folder it is harmless.
+- The resolved folder and its source are written to the lock's `owner.json` (`lock_path`, `lock_source`), printed once
+  on stderr (`[lock] GPU lock <folder> (source: env)`), and recorded in the JSON of `blender-run`, `resource-sampler`,
+  `seek-parity` and `machine-idle`. `python -m render_qa.lock_path` prints the resolution.
+- Opting out: `blender-run --no-gpu-lock`, `resource-sampler --no-gpu-lock`, `seek-parity --no-lock`, only for a caller
+  that already holds the lock; a warning is printed. There is no silent unlocked path: a lock folder that cannot be
+  resolved or created stops the run (exit 3), a timeout is 75.
+- A parent that holds a lock (`STUDIO_GPU_LOCK_HELD`) is honoured; if a live parent holds a lock under another folder
+  than the child resolved, the child stops (exit 76).
+
+Split detection: every live lock holder writes a small record to `<state dir>/gpu-locks-active/` (always the same
+per-user place, whatever folder it locked). A process that starts and finds a live holder under another folder has
+found a split (two folders, no mutual exclusion). If its own folder came from the default or `machine.json` it stops
+(exit 76) and names the other folder and how to fix it; if it came from `arg` or `env` (a deliberate choice, e.g. a test)
+it prints a warning. `machine-idle` lists a split as a blocker. Detection covers the same user on the same machine.
+
+The studio Node resolver and the engine resolver are tested against the same golden vectors
+(`python/tests/data/lock_path_vectors.json`).
 
 `input.key_aliases` lets head-angle-error and audio-sync read files written with other key names
 (for example by an exporter in another language) without converting them. Renames apply to every

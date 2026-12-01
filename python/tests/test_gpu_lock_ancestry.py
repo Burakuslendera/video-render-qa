@@ -452,10 +452,10 @@ def test_inherited_lock_never_calls_set_tree(monkeypatch, fake, tmp_path, capsys
     assert calls == []                                   # A0.7: set_tree is never called under an inherited lock
 
 
-def test_without_gpu_lock_flag_the_inherited_env_is_ignored(monkeypatch, fake, tmp_path, capsys):
+def test_with_no_gpu_lock_the_inherited_env_is_ignored(monkeypatch, fake, tmp_path, capsys):
     from render_qa import blender_run
     _write_owner(_parent_rec())
     _env(monkeypatch)
-    rc = blender_run.main(["--blender", str(fake), "--quiet", "-o", str(tmp_path / "o.json"), "--", "-P", "a.py"])
+    rc = blender_run.main(["--blender", str(fake), "--quiet", "--no-gpu-lock", "-o", str(tmp_path / "o.json"), "--", "-P", "a.py"])
     assert rc == 0 and len(fake.calls()) == 1
     assert "held by a parent" not in capsys.readouterr().err

@@ -26,11 +26,8 @@ CONFIG_FILE = "render-qa.toml"
 
 def _state_dir() -> Path:
     """Per-user state directory shared by all checkouts (so the GPU lock is global per user)."""
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "render-qa"
-    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(base) / "render-qa"
+    from . import lock_path
+    return lock_path.state_dir()
 
 
 def find_config_file(start: Path | None = None) -> Path | None:
@@ -97,8 +94,31 @@ def get_path(section: str, key: str, env: str | None, default: str | Path | None
     return None if default is None else Path(default)
 
 
+def gpu_lock_spec(arg=None):
+    """The GPU lock folder and its source (render_qa.lock_path: arg, env, machine config, per-user default).
+
+    `paths.gpu_lock` in render-qa.toml is no longer a source: it depends on the current directory, so two processes
+    started from different folders could take different locks. If it is still set and names another folder than the
+    resolved one, the run stops (exit 3) instead of using one of them silently."""
+    from . import lock_path
+    spec = lock_path.resolve_gpu_lock(arg)
+    data, base = _loaded()
+    v = data.get("paths", {}).get("gpu_lock")
+    if v not in (None, ""):
+        p = Path(str(v))
+        legacy = p if p.is_absolute() or base is None else base / p
+        if not lock_path.same_path(legacy, spec.path):
+            raise lock_path.LockSetupError(
+                lock_path.RC_LOCK_SETUP,
+                f"paths.gpu_lock = {v!r} in {CONFIG_FILE} no longer selects the GPU lock folder (it depends on the "
+                f"current directory) and differs from the resolved one: {spec.describe()}. Set RENDER_QA_GPU_LOCK or "
+                f"write the machine config {lock_path.machine_config_path()} with the folder you want, then remove "
+                f"paths.gpu_lock from {CONFIG_FILE}")
+    return spec
+
+
 def gpu_lock_dir() -> Path:
-    return get_path("paths", "gpu_lock", "RENDER_QA_GPU_LOCK", _state_dir() / "gpu.lock")
+    return gpu_lock_spec().path
 
 
 def work_dir() -> Path:

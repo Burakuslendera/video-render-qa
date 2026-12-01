@@ -196,10 +196,22 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None) -
 
     busy.sort(key=lambda k: -k["cpu_pct"])
     gpu_util = max(gpu1.get("utilization_pct", 0) or 0, gpu2.get("utilization_pct", 0) or 0)
-    lock = gpu_lock_dir()
-    owner = read_lock_owner(lock)
-    lock_state = None
+    from . import config
+    from .gpu_lock import foreign_locks
+    from .lock_path import LockSetupError
     blockers = []
+    try:
+        spec = config.gpu_lock_spec()
+        lock = spec.path
+    except LockSetupError as e:                     # an unresolvable lock folder makes the machine "not ready"
+        spec, lock = None, None
+        blockers.append(f"GPU lock folder cannot be resolved: {e.message}")
+    owner = read_lock_owner(lock) if lock else None
+    lock_state = None
+    if spec is not None:
+        for r in foreign_locks(lock):
+            blockers.append(f"GPU lock split: a live process holds a lock under {r.get('lock_path')} "
+                            f"(source {r.get('lock_source', '?')}), not under {lock}")
     if owner is not None:
         stale, why = lock_is_stale(lock)
         shown = {"unreadable": True} if owner is UNREADABLE else owner
@@ -232,6 +244,8 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None) -
         "gpu_utilization_peak_pct": gpu_util,
         "gpu_processes": _gpu_processes(),
         "gpu_lock": lock_state,
+        "gpu_lock_path": str(lock) if lock else None,
+        "gpu_lock_source": spec.source if spec else None,
         "render_processes": render,
         "blender_gui": blender_gui,
         "game_processes": games,

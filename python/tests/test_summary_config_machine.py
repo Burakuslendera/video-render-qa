@@ -60,9 +60,8 @@ def test_config_file_and_env_precedence(tmp_path, monkeypatch):
     (tmp_path / "render-qa.toml").write_text('[paths]\nwork_dir = "from-file"\ngpu_lock = "file-lock"\n',
                                              encoding="utf-8")
     config.load_file.cache_clear()
-    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
     # file values are relative to the config file
-    assert config.work_dir() == root / "from-file" and config.gpu_lock_dir() == root / "file-lock"
+    assert config.work_dir() == root / "from-file"
     # environment values are relative to the current directory
     monkeypatch.setenv("RENDER_QA_WORK_DIR", "from-env")
     assert config.work_dir().resolve() == root / "from-env"
@@ -83,10 +82,8 @@ def test_config_is_found_in_a_parent_directory_and_paths_follow_it(tmp_path, mon
     deep = tmp_path / "a" / "b"
     deep.mkdir(parents=True)
     monkeypatch.chdir(deep)
-    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
     config.load_file.cache_clear()
     assert config.find_config_file() == root / "render-qa.toml"
-    assert config.gpu_lock_dir() == root / "state" / "gpu.lock"  # not <cwd>/state/gpu.lock
     assert config.seek_parity_defaults()["frames"] == "5,2"
 
 

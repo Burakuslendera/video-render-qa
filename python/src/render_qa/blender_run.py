@@ -3,21 +3,22 @@
 Every call passes `-b --factory-startup -noaudio --python-exit-code 1`, so a script that raises makes
 Blender exit non-zero instead of silently exiting 0, and the user's add-ons and preferences stay out of the
 run. The Blender version is recorded in the JSON envelope, a timeout ends the whole process tree, and the
-GPU lock can be held for the duration of the run (--gpu-lock).
+GPU lock is held for the duration of the run (on by default; --no-gpu-lock opts out).
 
 Blender executable lookup (first hit wins): --blender, $RENDER_QA_BLENDER, `[blender] exe` in
 render-qa.toml, $PHYSANIM_BLENDER (kept for the physanim tests), then `blender` on PATH. No path is built in.
 
-Usage: blender-run [--blender EXE] [--blend FILE] [--timeout S] [--gpu-lock] [-o OUT.json] -- BLENDER_ARGS...
+Usage: blender-run [--blender EXE] [--blend FILE] [--timeout S] [--no-gpu-lock] [-o OUT.json] -- BLENDER_ARGS...
 
 The output of Blender goes to stderr (unless --quiet); the JSON envelope goes to stdout or -o.
 
 Exit codes: 0 Blender succeeded; 1 Blender failed (the real code is in the JSON); 2 usage error;
 3 Blender not found, not startable or I/O error; 4 timeout (process tree killed); 75 GPU lock not acquired
-in time (only that). A configuration error is 2. With -o a FAIL envelope is written for every non-zero exit
+in time (only that); 76 a live GPU lock is held under another folder (split). A configuration error is 2; a GPU lock folder
+that cannot be resolved is 3. With -o a FAIL envelope is written for every non-zero exit
 after argument parsing.
 Blender output is shown when the run ends, not live. Killing blender-run (even hard) ends Blender too: kill-on-close
-job on Windows; own session plus a parent-death signal on Linux. With --gpu-lock the live process tree is
+job on Windows; own session plus a parent-death signal on Linux. With the GPU lock (the default) the live process tree is
 recorded in the lock, so the lock is not reclaimed while Blender runs.
 """
 from __future__ import annotations
@@ -233,12 +234,15 @@ def build_parser() -> argparse.ArgumentParser:
                                  description="Run Blender headless with fail-loud defaults "
                                              "(-b --factory-startup -noaudio --python-exit-code 1).",
                                  epilog="Exit codes: 0 ok; 1 Blender failed; 2 usage/config; 3 Blender not found; "
-                                        "4 timeout; 75 GPU lock not acquired in time.")
+                                        "4 timeout; 75 GPU lock not acquired in time; 76 GPU lock split.")
     ap.add_argument("--blender", help=f"Blender executable (else ${ENV_VAR}, render-qa.toml, PATH)")
     ap.add_argument("--blend", help=".blend file to open")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
                     help=f"seconds before the process tree is killed (default {DEFAULT_TIMEOUT_S:g}; 0 = none)")
-    ap.add_argument("--gpu-lock", action="store_true", help="hold the GPU lock while Blender runs")
+    ap.add_argument("--gpu-lock", dest="gpu_lock_flag", action="store_true",
+                    help="hold the GPU lock while Blender runs (the default; kept for old command lines)")
+    ap.add_argument("--no-gpu-lock", action="store_true",
+                    help="do NOT take the GPU lock (only if the caller already holds it); a warning is printed")
     ap.add_argument("--owner", default="blender-run", help="text recorded in the GPU lock owner file")
     ap.add_argument("--wait", type=float, default=30.0, help="seconds between GPU lock attempts")
     ap.add_argument("--max-wait", type=float, default=6 * 3600.0, help="give up on the GPU lock after this long")
@@ -271,6 +275,11 @@ def main(argv=None) -> int:
         a = ap.parse_args(opts)
     except SystemExit as e:
         return int(e.code or 0)
+    if a.no_gpu_lock and a.gpu_lock_flag:
+        ap.print_usage(sys.stderr)
+        a.gpu_lock = False
+        return _failure(a, RC_USAGE, "--gpu-lock and --no-gpu-lock exclude each other")
+    a.gpu_lock = not a.no_gpu_lock         # the GPU lock is on unless the caller opts out
     if a.timeout < 0:
         ap.print_usage(sys.stderr)
         return _failure(a, RC_USAGE, "--timeout must be >= 0")
@@ -278,13 +287,16 @@ def main(argv=None) -> int:
         ap.print_usage(sys.stderr)
         return _failure(a, RC_USAGE, "nothing to run: give Blender arguments after -- (or --blend)")
     import contextlib
-    from .gpu_lock import _exit_on_termination_signals, gpu_lock, gpu_lock_dir, held_by_ancestor
+    from . import config
+    from .gpu_lock import _exit_on_termination_signals, gpu_lock, held_by_ancestor
+    from .lock_path import LockSetupError
     # Resolve everything that reads the configuration first: a config error is a usage error (2) and must
     # never be mistaken for a lock timeout (75).
     try:
         exe = resolve_blender(a.blender)
-        if a.gpu_lock:
-            gpu_lock_dir()
+        spec = config.gpu_lock_spec() if a.gpu_lock else None
+    except LockSetupError as e:
+        return _failure(a, int(e.code), e.message)
     except BlenderNotFound as e:
         return _failure(a, RC_NOT_FOUND, str(e))
     except SystemExit as e:
@@ -296,15 +308,21 @@ def main(argv=None) -> int:
     try:
         # A parent that holds this very lock for us (pipeline-run, gpu-run, a studio wrapper) is honoured like in
         # gpu-run: take nothing, and pass lock=None (GpuLock/set_tree need the token; the ancestor records the tree).
-        inherited = a.gpu_lock and held_by_ancestor()
+        inherited = bool(spec) and held_by_ancestor(spec.path)
         if inherited:
-            print("[blender-run] the GPU lock is held by a parent process; not taking it again", file=sys.stderr, flush=True)
+            print(f"[blender-run] the GPU lock is held by a parent process; not taking it again: {spec.describe()}",
+                  file=sys.stderr, flush=True)
+        elif not a.gpu_lock:
+            print("[blender-run] WARNING: running WITHOUT the GPU lock (--no-gpu-lock)", file=sys.stderr, flush=True)
         with _exit_on_termination_signals():
             with (contextlib.nullcontext(None) if inherited
-                  else gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock)) as lock:
+                  else gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock,
+                               lock=spec.path if spec else None, source=spec.source if spec else None)) as lock:
                 res = run_blender(rest, blend=a.blend, blender=exe, timeout=a.timeout, lock=lock)
     except BlenderStartError as e:
         return _failure(a, RC_NOT_FOUND, str(e))
+    except LockSetupError as e:            # a lock split (76) or a lock folder that cannot be used (3)
+        return _failure(a, int(e.code), e.message)
     except OSError as e:
         return _failure(a, RC_NOT_FOUND, f"I/O error: {e}")
     except SystemExit as e:
@@ -323,6 +341,9 @@ def main(argv=None) -> int:
                           "returncode": res.returncode, "timed_out": res.timed_out,
                           "timeout_s": a.timeout, "duration_s": round(res.duration_s, 3),
                           "exit_code": rc, "gpu_lock": a.gpu_lock,
+                          "gpu_lock_path": str(spec.path) if spec else None,
+                          "gpu_lock_source": spec.source if spec else None,
+                          "gpu_lock_inherited": inherited,
                           "stdout_tail": res.stdout[-TAIL_CHARS:], "stderr_tail": res.stderr[-TAIL_CHARS:]})
     write_json(env_, a.output)
     return rc

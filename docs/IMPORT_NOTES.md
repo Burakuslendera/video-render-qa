@@ -31,7 +31,7 @@ machine-specific environment); use `uv run <command>` inside `python/`.
 
 | Old hard-coded value | Replacement |
 | --- | --- |
-| GPU lock directory on a fixed data drive | `paths.gpu_lock` / `RENDER_QA_GPU_LOCK`, default per-user state dir |
+| GPU lock directory on a fixed data drive | `RENDER_QA_GPU_LOCK` / `machine.json`, default per-user state dir (see CONFIG.md, "GPU lock folder") |
 | Font directory on a fixed data drive | `paths.font_dir` / `RENDER_QA_FONT_DIR`, default Pillow font |
 | Remotion project directory on a fixed data drive | `seek_parity.project` / `RENDER_QA_REMOTION_PROJECT`, default `.` |
 | Work directory inside the old package | `paths.work_dir` / `RENDER_QA_WORK_DIR`, default `out/render-qa` |

@@ -7,7 +7,7 @@ Phases:
 Frame event: a --frame-regex match in the output lines (first and last match), or a file appearing in
 --frame-dir. This tool does not hash or capture frames; the measured command should not either.
 
-GPU lock (--gpu-lock): the measured process tree is recorded in the lock's owner file, so the lock is never
+GPU lock (on by default, --no-gpu-lock opts out; skipped when a parent process already holds it): the measured process tree is recorded in the lock's owner file, so the lock is never
 handed to another job while that tree still runs. Release paths:
   - normal exit, measured process killed, exception, Ctrl+C: released in `finally`;
   - POSIX SIGTERM/SIGHUP and Windows Ctrl+Break (SIGBREAK): turned into a normal exit, then released;
@@ -307,8 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-job", action="store_true",
                     help="Windows: do not run the command in a kill-on-close job object (leftover processes then "
                          "survive the sampler, also when it is killed)")
-    ap.add_argument("--gpu-lock", action="store_true",
-                    help="measure under the GPU lock (lock first, then the machine check, then the command)")
+    ap.add_argument("--gpu-lock", dest="gpu_lock_flag", action="store_true",
+                    help="measure under the GPU lock (the default; kept for old command lines)")
+    ap.add_argument("--no-gpu-lock", action="store_true",
+                    help="do NOT take the GPU lock (only if the caller already holds it); a warning is printed")
     ap.add_argument("--group", action="append")
     ap.add_argument("command", nargs=argparse.REMAINDER, help="command to measure, after --")
     return ap
@@ -323,7 +325,19 @@ def main(argv=None):
         ap.error("no command to measure (put it after --)")
     first = shutil.which(cmd[0]) or shutil.which(cmd[0] + ".cmd") or cmd[0]
     cmd = [first] + cmd[1:]
-    with gpu_lock(f"resource-sampler {a.label}".strip(), enabled=a.gpu_lock) as lock:
+    if a.no_gpu_lock and a.gpu_lock_flag:
+        ap.error("--gpu-lock and --no-gpu-lock exclude each other")
+    from . import config
+    from .gpu_lock import held_by_ancestor
+    spec = None if a.no_gpu_lock else config.gpu_lock_spec()    # LockSetupError (exit 3) stops the run here
+    a.lock_info = None
+    if spec is None:
+        print("[resource-sampler] WARNING: measuring WITHOUT the GPU lock (--no-gpu-lock)", file=sys.stderr, flush=True)
+    inherited = bool(spec) and held_by_ancestor(spec.path)    # a parent (gpu-run, pipeline-run) holds this very lock
+    if spec is not None:
+        a.lock_info = {"path": str(spec.path), "source": spec.source, "inherited": inherited}
+    with gpu_lock(f"resource-sampler {a.label}".strip(), enabled=spec is not None and not inherited,
+                  lock=spec.path if spec else None, source=spec.source if spec else None) as lock:
         return _measure(a, cmd, lock)
 
 
@@ -566,6 +580,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
         "tree_gpu_engine_mean_pct": {k: r(sum(s_[f"tree_engine_{k}_pct"] for s_ in rows) / len(rows), 1)
                                      for k in ("nvidia", "igpu")} if pdh is not None and rows else None,
         "gpu_adapters": adapters,
+        "gpu_lock": getattr(a, "lock_info", None),
         "files": {"csv": str(out_dir / "samples.csv"), "log": str(out_dir / "log.txt")},
         "notes": ["ms_per_frame = render_s / frame_count; ms_per_frame_interval = render_s / (frame_count - 1)",
                   "ws = Windows working set (psutil rss) summed over the process tree; shared pages may be "

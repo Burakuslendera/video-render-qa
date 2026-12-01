@@ -240,7 +240,7 @@ Cache safety (issue #46):
 ## GPU lock
 
 A `lock = "gpu"` stage takes the engine lock (`render_qa.gpu_lock`, the same directory as `gpu-run`;
-`RENDER_QA_GPU_LOCK`, `[paths] gpu_lock`, or `--gpu-lock`). It retries every `--lock-wait` seconds up to
+`--gpu-lock`, `RENDER_QA_GPU_LOCK`, the machine config or the per-user default: see [CONFIG.md](CONFIG.md), "GPU lock folder"). It retries every `--lock-wait` seconds up to
 `--lock-max-wait`; then the stage is NOTM ("GPU lock not acquired") and the lock of the other holder is left alone.
 The command runs as a tracked process tree, so the lock is not reclaimed while any of its processes runs. The lock
 is released after success, failure, timeout and catchable signals.
@@ -256,7 +256,7 @@ pid alone is not proof), so a nonce copied out of the world-readable
 `owner.json` by an unrelated process does not bypass the lock. `gpu-run` follows the same contract in both
 directions: it puts `[nonce]` in its owner text and `STUDIO_GPU_LOCK_HELD` in its children's environment, and it
 does not take a lock that an ancestor holds (it then says so instead of "lock released"); `pipeline-run` does the
-same for a GPU stage. `blender-run --gpu-lock` honours it too: under a lock held by an ancestor it takes nothing and runs Blender with no lock
+same for a GPU stage. `blender-run` (lock on by default) honours it too: under a lock held by an ancestor it takes nothing and runs Blender with no lock
 record (the ancestor records the process tree). `held_by_ancestor(require_ancestor=False)` skips the descent check and is
 for compatibility and tests only; if the ancestor chain cannot be read (access denied, process gone, no start time
 recorded) the lock counts as not inherited and the process waits normally. The studio wrapper's own check is separate

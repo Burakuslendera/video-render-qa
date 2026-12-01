@@ -186,6 +186,7 @@ def main(argv=None, runner=_run):
     commands = []
     with gpu_lock(f"seek-parity {a.composition}", enabled=not a.no_lock) as lock:
         waited = round(lock.waited_s, 2) if lock else None
+        lock_info = {"path": str(lock.path), "source": lock.source} if lock else None
         if a.sequence_dir:
             seq = Path(a.sequence_dir)
         else:
@@ -225,7 +226,7 @@ def main(argv=None, runner=_run):
                  data={"composition": a.composition, "project": str(project), "sequence_dir": str(seq),
                        "sequence_source": "provided (flags unknown)" if a.sequence_dir else "rendered",
                        "warnings": warnings,
-                       "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "timings": timings,
+                       "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "gpu_lock": lock_info, "timings": timings,
                        "frames": results, "log": str(log)})
     write_json(z, a.output)
     return 0 if ok else 1

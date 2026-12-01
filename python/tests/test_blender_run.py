@@ -184,7 +184,55 @@ def test_gpu_lock_is_held_while_blender_runs(fake, tmp_path, monkeypatch):
     assert not gl.gpu_lock_dir().exists()             # released afterwards
     seen.clear()
     assert main(["--blender", str(fake), "--quiet", "-o", str(tmp_path / "o.json"), "--", "-P", "a"]) == 0
-    assert seen["held"] is False                       # no lock without --gpu-lock
+    assert seen["held"] is True                        # the lock is on by default: no flag needed
+    seen.clear()
+    assert main(["--blender", str(fake), "--quiet", "--no-gpu-lock", "-o", str(tmp_path / "o.json"), "--", "-P", "a"]) == 0
+    assert seen["held"] is False                       # only the explicit opt-out runs unlocked
+
+
+# ---------------------------------------------------------------- the lock is on by default (one folder per machine)
+
+def _lock_envelope(fake, tmp_path, capsys, *extra):
+    out = tmp_path / "lock.json"
+    capsys.readouterr()
+    rc = main(["--blender", str(fake), "--quiet", "-o", str(out), *extra, "--", "-P", "a"])
+    return rc, capsys.readouterr().err, (json.loads(out.read_text(encoding="utf-8")) if out.exists() else None)
+
+
+def test_default_lock_folder_and_source_are_recorded(fake, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
+    from render_qa import lock_path
+    rc, err, env_ = _lock_envelope(fake, tmp_path, capsys)
+    assert rc == 0, err
+    d = env_["data"]
+    assert d["gpu_lock"] is True and d["gpu_lock_source"] == "default" and d["gpu_lock_path"] == str(lock_path.default_lock_path())
+    assert d["gpu_lock_inherited"] is False
+
+
+def test_no_gpu_lock_is_an_explicit_warned_opt_out(fake, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
+    from render_qa import lock_path
+    rc, err, env_ = _lock_envelope(fake, tmp_path, capsys, "--no-gpu-lock")
+    assert rc == 0 and env_["data"]["gpu_lock"] is False and env_["data"]["gpu_lock_path"] is None
+    assert "WITHOUT the GPU lock" in err and not lock_path.default_lock_path().exists()
+
+
+def test_broken_machine_config_stops_before_blender_starts(fake, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
+    from render_qa import lock_path
+    f = lock_path.machine_config_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("{bad", encoding="utf-8")
+    rc, err, env_ = _lock_envelope(fake, tmp_path, capsys)
+    assert rc == 3 and env_["result"] == "FAIL" and "valid JSON" in env_["summary"]
+    assert fake.calls() == []                              # Blender was never started
+
+
+def test_a_lock_split_stops_before_blender_starts(fake, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
+    with gl.gpu_lock("holder", wait_s=0.05, lock=tmp_path / "team", source="env"):
+        rc, err, env_ = _lock_envelope(fake, tmp_path, capsys)
+    assert rc == 76 and "lock split" in env_["summary"] and fake.calls() == []
 
 
 # ---------------------------------------------------------------- exit codes, envelopes, process tree

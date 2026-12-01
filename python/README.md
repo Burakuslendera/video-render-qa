@@ -63,7 +63,7 @@ RENDER_QA_BLENDER=/path/to/blender uv run blender-run --timeout 300 -o run.json 
 
 Starts Blender with `-b --factory-startup -noaudio --python-exit-code 1` on every call, so a script that
 raises makes the run fail. Options: `--blender EXE`, `--blend FILE`, `--timeout S` (default 600, 0 = none),
-`--gpu-lock` (hold the GPU lock), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
+`--no-gpu-lock` (the GPU lock is held by default), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
 real exit code and the output tails; the output of Blender itself goes to stderr. Executable lookup:
 `--blender`, `$RENDER_QA_BLENDER`, `[blender] exe` in `render-qa.toml`, `$PHYSANIM_BLENDER`, then `blender`
 on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage or configuration error, 3 Blender not found, 4 timeout (process tree

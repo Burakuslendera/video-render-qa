@@ -35,7 +35,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config
+from . import config, lock_path
+from .lock_path import LockSetupError, LockSpec
 
 OWNER_FILE = "owner.json"
 HOLDER_NOTE_FILE = "sahip.txt"  # plain-text holder note written by every kind of lock holder (name kept for compatibility)
@@ -374,11 +375,101 @@ def release_gpu_lock(lock: Path, token: str, ownerless_ok: bool = False, created
         return False
 
 
+REGISTRY_DIRNAME = "gpu-locks-active"
+
+
+def registry_dir() -> Path:
+    """Per-user folder where every live lock holder writes one small record naming the folder it locks. It is the
+    same place for every process of this user whatever lock folder they resolved, so a lock held under another folder
+    than ours can be seen (a "split": two folders, no mutual exclusion)."""
+    return lock_path.state_dir() / REGISTRY_DIRNAME
+
+
+def _registry_add(token: str, record: dict) -> bool:
+    try:
+        d = registry_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"{token}.json.tmp"
+        tmp.write_text(json.dumps(record) + chr(10), encoding="utf-8")
+        os.replace(tmp, d / f"{token}.json")
+        return True
+    except OSError as e:
+        print(f"[lock] warning: could not record this lock in {registry_dir()} ({e}); a lock held under another "
+              f"folder will not be detected by other processes", file=sys.stderr, flush=True)
+        return False
+
+
+def _registry_remove(token: str) -> None:
+    try:
+        (registry_dir() / f"{token}.json").unlink()
+    except OSError:
+        pass
+
+
+def foreign_locks(path: Path) -> list[dict]:
+    """Live lock holders of this user whose lock folder is not `path`. Records of dead holders are ignored (and
+    removed when possible); an unreadable record is ignored."""
+    out = []
+    try:
+        files = sorted(registry_dir().glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or "lock_path" not in rec:
+            continue
+        if not _record_alive(rec):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            continue
+        if not lock_path.same_path(rec["lock_path"], path):
+            out.append(rec)
+    return out
+
+
+def check_split(spec: LockSpec) -> None:
+    """Stop (exit 76) when another live process holds a lock under a different folder and this process got its folder
+    implicitly (default / machine config): the two would silently not exclude each other. A folder chosen explicitly
+    (arg / env) only gets a warning, because tests and one-off runs use their own folders on purpose."""
+    others = foreign_locks(spec.path)
+    if not others:
+        return
+    who = "; ".join(f"{r.get('lock_path')} (source {r.get('lock_source', '?')}, pid {r.get('pid')}, "
+                    f"{str(r.get('owner', '?'))[:60]})" for r in others)
+    fix = (f"Use one folder for the whole machine: set {lock_path.ENV_LOCK} everywhere, or write "
+           f"gpu_lock in {lock_path.machine_config_path()}")
+    if spec.explicit:
+        print(f"[lock] warning: lock split: this run uses {spec.describe()} but another live process holds a lock "
+              f"under {who}. They do not exclude each other. {fix}", file=sys.stderr, flush=True)
+        return
+    raise LockSetupError(lock_path.RC_LOCK_SPLIT,
+                         f"lock split: this run resolved {spec.describe()} but another live process holds a lock "
+                         f"under {who}. Not running: the two would not exclude each other. {fix}")
+
+
+def check_held_env(spec: LockSpec) -> None:
+    """Stop when a live ancestor holds a lock under another folder than the one this process resolved."""
+    v = os.environ.get(HELD_ENV, "")
+    if "|" not in v:
+        return
+    d = v.rsplit("|", 1)[0]
+    if d and not lock_path.same_path(d, spec.path) and held_by_ancestor(Path(d)):
+        raise LockSetupError(lock_path.RC_LOCK_SPLIT,
+                             f"lock split: a parent process holds the lock {d} but this process resolved "
+                             f"{spec.describe()}. Not running: it would not wait for its parent's job")
+
+
 class GpuLock:
     """Handle of an acquired lock."""
 
-    def __init__(self, path: Path, token: str, record: dict, waited_s: float):
+    def __init__(self, path: Path, token: str, record: dict, waited_s: float, source: str = lock_path.SRC_ARG):
         self.path, self.token, self.record, self.waited_s = path, token, record, waited_s
+        self.source = source      # where the folder came from: arg / env / machine-config / default
 
     def set_tree(self, records: list[dict]) -> bool:
         """Record the processes doing the GPU work, so the lock is not reclaimed while they run."""
@@ -392,6 +483,33 @@ class GpuLock:
                 return True
         except (OSError, TimeoutError):
             return False
+
+
+def _ensure_parent(lock: Path) -> None:
+    """Create the folder that holds the lock. A parent that cannot be created (a file in the way, no permission,
+    a drive that is not there) stops the run: running without the lock is never the fallback."""
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise LockSetupError(lock_path.RC_LOCK_SETUP,
+                             f"cannot create the GPU lock folder {lock.parent}: {e}") from None
+
+
+def _mkdir_lock(lock: Path) -> None:
+    """os.mkdir(lock). FileExistsError means somebody holds it (the caller looks at it); any other error is retried
+    briefly (Windows reports a folder that is being deleted as "access denied") and then stops the run."""
+    for i in range(20):
+        try:
+            os.mkdir(lock)
+            return
+        except FileExistsError:
+            raise
+        except PermissionError as e:
+            if i == 19:
+                raise LockSetupError(lock_path.RC_LOCK_SETUP, f"cannot create the GPU lock {lock}: {e}") from None
+            time.sleep(0.05)
+        except OSError as e:
+            raise LockSetupError(lock_path.RC_LOCK_SETUP, f"cannot create the GPU lock {lock}: {e}") from None
 
 
 class _TerminationSignal(SystemExit):
@@ -432,13 +550,23 @@ def _exit_on_termination_signals():
 
 @contextmanager
 def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: bool = True,
-             lock: Path | None = None):
+             lock: Path | None = None, source: str | None = None):
     """Acquire the lock (waiting `wait_s` between attempts, at most `max_s`); yields a GpuLock, or None if
-    disabled. Always released on exit, but only if it is still ours."""
+    disabled. Always released on exit, but only if it is still ours.
+    The folder is `lock` (source "arg" unless `source` says where the caller got it) or, without it, the one
+    resolver's answer (render_qa.lock_path). A folder that cannot be resolved, or a lock held under another
+    folder (see check_split), stops the run with LockSetupError; it never falls through to running unlocked."""
     if not enabled:
         yield None
         return
-    lock = Path(lock or gpu_lock_dir())
+    if lock is None:
+        spec = config.gpu_lock_spec()
+    else:
+        spec = LockSpec(lock_path.normalize(lock), source or lock_path.SRC_ARG)
+    lock = spec.path
+    check_held_env(spec)
+    check_split(spec)
+    registered = False
     start = time.time()
     last_why = None
     token = uuid.uuid4().hex
@@ -449,8 +577,8 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
             while True:
                 while True:
                     try:
-                        lock.parent.mkdir(parents=True, exist_ok=True)
-                        os.mkdir(lock)
+                        _ensure_parent(lock)
+                        _mkdir_lock(lock)
                         created = True
                         try:
                             created_id = _dir_identity(lock)
@@ -483,7 +611,8 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                         # a lock that was just created gets its owner file within moments: look again soon.
                         # A holder-note-only lock is a settled foreign lock: normal poll interval.
                         time.sleep(min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s)
-                record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
+                record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": [],
+                          "lock_path": str(lock), "lock_source": spec.source}
                 with _mutex(lock):
                     # the directory may have been taken for abandoned and replaced while we were stalled
                     try:
@@ -500,8 +629,12 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                     created_id = None
                     continue
                 break
-            yield GpuLock(lock, token, record, time.time() - start)
+            registered = _registry_add(token, record)
+            print(f"[lock] GPU lock {spec.describe()}", file=sys.stderr, flush=True)
+            yield GpuLock(lock, token, record, time.time() - start, spec.source)
         finally:
+            if registered:
+                _registry_remove(token)
             if created:
                 # also removes our directory if an error or signal came before owner.json was written
                 release_gpu_lock(lock, token, ownerless_ok=True, created_id=created_id)
