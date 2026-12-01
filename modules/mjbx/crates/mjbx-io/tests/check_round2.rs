@@ -317,13 +317,23 @@ fn x01_both_forms_of_the_range_must_agree() {
 
 #[test]
 fn x01_a_malformed_joint_ranges_is_a_failure() {
-    for bad in
-        [json!([1, 2]), json!("x"), json!({"elbow": [1.0]}), json!({"elbow": [2.0, -2.0]}), json!({"elbow": "a"})]
-    {
+    for bad in [
+        json!([1, 2]),
+        json!("x"),
+        json!({"elbow": [1.0]}),
+        json!({"elbow": [2.0, -2.0]}),
+        json!({"elbow": [1.0, 1.0]}),
+        json!({"elbow": "a"}),
+    ] {
         let mut fx = Fx::good();
         joint_ranges(&mut fx, bad.clone());
         let d = fx.run(&["X01"]).unwrap();
         assert_eq!(st(&d, "X01"), Status::Fail, "{bad}: {:?}", gate(&d, "X01").detail);
+        let f = failed_text(&d, "X01");
+        assert!(
+            f.contains("not a pair") || f.contains("not an increasing pair") || f.contains("not an object"),
+            "{bad}: {f}"
+        );
     }
 }
 
