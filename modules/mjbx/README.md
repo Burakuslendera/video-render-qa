@@ -96,6 +96,18 @@ second divided difference 12.48, free-tangent optimum 12.54). On the other fligh
 and the measured values come from the tangent rules, not the keys. Monotone rules (pchip, akima, the FC bound) flatten flight apexes and break ballistic keys. With
 recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the best measured (1.55 vs 4.98).
 
+## mjbx check (package D4)
+
+```
+mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
+           [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
+           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+```
+
+Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
+exit 0 only for PASS or WARN. See [CHECK.md](CHECK.md). The scene document `mjbx-scene/1` has one shape, owned by
+`mjbx-io` and described in [SCENE.md](SCENE.md); the Blender reader of package D5 writes it directly.
+
 ## Commands
 
 Toolchain only through the shared Rust devTools environment script (`env.ps1` for PowerShell, `env.sh`

@@ -277,7 +277,8 @@ def main(argv=None) -> int:
     if not rest and not a.blend:
         ap.print_usage(sys.stderr)
         return _failure(a, RC_USAGE, "nothing to run: give Blender arguments after -- (or --blend)")
-    from .gpu_lock import _exit_on_termination_signals, gpu_lock, gpu_lock_dir
+    import contextlib
+    from .gpu_lock import _exit_on_termination_signals, gpu_lock, gpu_lock_dir, held_by_ancestor
     # Resolve everything that reads the configuration first: a config error is a usage error (2) and must
     # never be mistaken for a lock timeout (75).
     try:
@@ -293,8 +294,14 @@ def main(argv=None) -> int:
     if not exe:
         return _failure(a, RC_NOT_FOUND, f"Blender not found: pass --blender, set ${ENV_VAR}, or put blender on PATH")
     try:
+        # A parent that holds this very lock for us (pipeline-run, gpu-run, a studio wrapper) is honoured like in
+        # gpu-run: take nothing, and pass lock=None (GpuLock/set_tree need the token; the ancestor records the tree).
+        inherited = a.gpu_lock and held_by_ancestor()
+        if inherited:
+            print("[blender-run] the GPU lock is held by a parent process; not taking it again", file=sys.stderr, flush=True)
         with _exit_on_termination_signals():
-            with gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock) as lock:
+            with (contextlib.nullcontext(None) if inherited
+                  else gpu_lock(a.owner, wait_s=a.wait, max_s=a.max_wait, enabled=a.gpu_lock)) as lock:
                 res = run_blender(rest, blend=a.blend, blender=exe, timeout=a.timeout, lock=lock)
     except BlenderStartError as e:
         return _failure(a, RC_NOT_FOUND, str(e))
