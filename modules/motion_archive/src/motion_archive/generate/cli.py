@@ -6,6 +6,7 @@ from pathlib import Path
 from render_qa import gates as rq_gates
 
 from ..errors import UsageError
+from .sweep import SweepCoverageError
 from .run import find_event, generate, load_slot_file, replay
 
 
@@ -39,8 +40,18 @@ def cmd_generate(args, out, open_archive) -> int:
     slot = None
     if args.slot_file and ev is not None and ev["event"] == "choice":
         slot = load_slot_file(Path(args.slot_file), ev)
-    res = generate(arc, args.choice, generator=args.generator, sweep_size=args.sweep_size, seed=args.seed,
-                   slot=slot, diversity=args.diversity)
+    try:
+        res = generate(arc, args.choice, generator=args.generator, sweep_size=args.sweep_size, seed=args.seed,
+                       slot=slot, diversity=args.diversity)
+    except SweepCoverageError as e:                     # AR35 FAIL is a result too: write it, then exit 4
+        if args.json and getattr(e, "gate_doc", None) is not None:
+            rq_gates.write(args.json, e.gate_doc)
+        raise
+    if res.sweep is None:                               # an earlier sweep of this request was finished, none started
+        for note in res.notes:
+            out.say(note)
+        out.say("a person picks; nothing was selected")
+        return 0 if res.shown else 1
     if args.json:
         rq_gates.write(args.json, res.sweep.gate_doc)
     s = res.sweep

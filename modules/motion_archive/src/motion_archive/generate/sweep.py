@@ -179,23 +179,32 @@ def run_sweep(gen: Any, slot: SlotSpec, gate_cfg: GateConfig, *, n: int, k: int,
     rows = [Row(i=p.index, params=p, params_sha256=params_sha256(p.values, p.seed)) for p in params]
     expected_batches = math.ceil(k_eff / gen.max_batch)
     batches = 0
+    not_run = 0
     t0 = clock()
     lock = (lock_factory or default_lock)(f"motion-archive generate {gen.name}", gen.needs_gpu)
-    with lock:
-        for b in range(expected_batches):
-            chunk = params[b * gen.max_batch:(b + 1) * gen.max_batch]
-            if clock() - t0 > gen.budget_s:
-                for p in chunk:
-                    rows[p.index].verdict, rows[p.index].reason = "NOTM", "the generator budget was exceeded"
-                continue
-            batches += 1
-            res = _expect_batch(gen.run_batch(list(chunk), work_dir / f"batch-{b}"), chunk)
-            for g in res:
-                r = rows[g.index]
-                r.gen = g
-                r.compute_s = check_compute_s(g.compute_s)
-    if len(rows) != k_eff:
-        raise SweepCoverageError("AR35: the recipe row count differs from k")
+    try:
+        with lock:
+            for b in range(expected_batches):
+                chunk = params[b * gen.max_batch:(b + 1) * gen.max_batch]
+                if clock() - t0 > gen.budget_s:
+                    not_run += len(chunk)
+                    for p in chunk:
+                        rows[p.index].verdict, rows[p.index].reason = "NOTM", "the generator budget was exceeded"
+                    continue
+                batches += 1
+                res = _expect_batch(gen.run_batch(list(chunk), work_dir / f"batch-{b}"), chunk)
+                for g in res:
+                    r = rows[g.index]
+                    r.gen = g
+                    r.compute_s = check_compute_s(g.compute_s)
+        if len(rows) != k_eff:
+            raise SweepCoverageError("AR35: the recipe row count differs from k")
+    except SweepCoverageError as e:
+        e.gate_doc = sweep_gates(rows, [], batches, expected_batches, k_eff, needs_gpu=gen.needs_gpu,
+                                 returned=sum(1 for r in rows if r.gen is not None), not_run=not_run,
+                                 coverage_error=str(e))
+        raise
+    returned = sum(1 for r in rows if r.gen is not None)
 
     # ---- which clips can be measured at all
     todo: dict = {}
@@ -277,7 +286,8 @@ def run_sweep(gen: Any, slot: SlotSpec, gate_cfg: GateConfig, *, n: int, k: int,
     message = _message(n, passed, n_elites, len(shortlist), k_eff, len(rows))
     doc = _doc(gen, slot, axes, seed, k_eff, k, total, n, backend, stats, dropped, diversity, rows,
                engine if engine is not None else engine_state())
-    gdoc = sweep_gates(rows, shortlist, batches, expected_batches, k_eff)
+    gdoc = sweep_gates(rows, shortlist, batches, expected_batches, k_eff, needs_gpu=gen.needs_gpu,
+                       returned=returned, not_run=not_run)
     for g in gdoc["gates"]:
         if g["id"] in ("AR36", "AR37") and g["status"] == "FAIL":
             raise SweepInvariantError(f"{g['id']} failed inside the engine: {g['name']}")
@@ -334,15 +344,40 @@ def doc_bytes(doc: dict) -> bytes:
     return canonical_json(doc)
 
 
-def sweep_gates(rows: list, shortlist: list, batches: int, expected_batches: int, k: int) -> dict:
-    """AR35 (the recipe covers its batch), AR36 (batched calls only), AR37 (shortlisted candidates passed)."""
+def sweep_gates(rows: list, shortlist: list, batches: int, expected_batches: int, k: int, *,
+                needs_gpu: bool = True, returned: int | None = None, not_run: int = 0,
+                coverage_error: str | None = None) -> dict:
+    """AR35 (the recipe covers its batch), AR36 (batched calls only), AR37 (shortlisted candidates passed).
+
+    Nothing is PASS for work that did not happen: no combination returned, or a batch skipped for the budget, is
+    NOTM (AR35); a sweep that made no GPU call has no AR36 to judge (SKIP, or NOTM when a GPU generator made no
+    call at all); an empty shortlist has no representative to check (NOTM). A coverage error is FAIL."""
     mk = rq_gates.make_gate
+    got = len(rows) if returned is None else returned
     covered = len(rows) == k and [r.i for r in rows] == list(range(k))
-    ar35 = mk("AR35", "sweep covers its batch", "PASS" if covered else "FAIL", len(rows), f"== {k}", None,
-              {"rows": len(rows), "k": k})
-    ar36 = mk("AR36", "no per-item GPU calls", "PASS" if batches <= expected_batches else "FAIL", batches,
-              f"<= {expected_batches}", None, {"batches": batches})
+    d35 = {"rows": len(rows), "k": k, "returned": got, "not_run": not_run}
+    if coverage_error is not None or not covered:
+        if coverage_error is not None:
+            d35["error"] = coverage_error
+        ar35 = mk("AR35", "sweep covers its batch", "FAIL", len(rows), f"== {k}", None, d35)
+    elif got == 0 or not_run > 0:
+        ar35 = mk("AR35", "sweep covers its batch", "NOTM", got, f"== {k}", None, d35)
+    else:
+        ar35 = mk("AR35", "sweep covers its batch", "PASS", len(rows), f"== {k}", None, d35)
+    d36 = {"batches": batches, "needs_gpu": needs_gpu}
+    if not needs_gpu:
+        ar36 = mk("AR36", "no per-item GPU calls", "SKIP", batches, f"<= {expected_batches}", None,
+                  dict(d36, note="no GPU work"))
+    elif batches == 0:
+        ar36 = mk("AR36", "no per-item GPU calls", "NOTM", 0, f"<= {expected_batches}", None, d36)
+    else:
+        ar36 = mk("AR36", "no per-item GPU calls", "PASS" if batches <= expected_batches else "FAIL", batches,
+                  f"<= {expected_batches}", None, d36)
     bad = [i for i in shortlist if rows[i].verdict not in PASSING]
-    ar37 = mk("AR37", "representatives passed gates", "PASS" if not bad else "FAIL", len(bad), "== 0", None,
-              {"shortlisted": len(shortlist)})
+    d37 = {"shortlisted": len(shortlist)}
+    if not shortlist:
+        ar37 = mk("AR37", "representatives passed gates", "NOTM", 0, "== 0", None,
+                  dict(d37, note="no representative was shown, so none was checked"))
+    else:
+        ar37 = mk("AR37", "representatives passed gates", "PASS" if not bad else "FAIL", len(bad), "== 0", None, d37)
     return rq_gates.make_result("motion-archive generate", __version__, [ar35, ar36, ar37], {})

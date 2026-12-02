@@ -21,7 +21,7 @@ def g(*names):
     return [f"{G}::{n}" for n in names]
 
 
-AUTO_SELECT = '''"shown": shown, "kept": kept})
+AUTO_SELECT = '''"shown": shown, "kept": shown})
         if shown:                                                  # MUTANT: pick the first candidate for the person
             from ..ids import canonical_line
             pv = arc.append("preview", {"video": choice["video"], "slot": choice["slot"], "candidates": shown,
@@ -32,7 +32,8 @@ AUTO_SELECT = '''"shown": shown, "kept": kept})
                                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "1"}})
             with open(arc.part_path(sel["created_utc"]), "ab") as fh:
                 fh.write(canonical_line(sel))
-    return GenerateResult('''
+    _apply(arc, pend, manifest)
+'''
 
 FILL = '''    for r in rows:                                                  # MUTANT: fill the list up with whatever is left
         if len(shortlist) < n and r.i not in shortlist:
@@ -41,7 +42,7 @@ FILL = '''    for r in rows:                                                  # 
 
 MUTANTS = [
     # id, file, old, new, tests, what it breaks
-    ("A01", "generate/run.py", '"shown": shown, "kept": kept})\n    return GenerateResult(', AUTO_SELECT,
+    ("A01", "generate/run.py", '"shown": shown, "kept": shown})\n    _apply(arc, pend, manifest)\n', AUTO_SELECT,
      g("test_a_run_adds_variants_and_one_generate_event_and_no_decision",
        "test_the_generator_package_writes_no_decision_and_has_no_select_or_choose"),
      "the generator writes a select for the first candidate (auto-selection)"),
@@ -61,11 +62,11 @@ MUTANTS = [
      "per-item run_batch calls (batch size 1)"),
     ("A07", "generate/sweep.py", "    if sorted(got) != sorted(want) or len(set(got)) != len(got):", "    if False:",
      g("test_a7_03_run_batch_coverage_faults_are_exit_4"), "a dropped, repeated or unknown index goes unnoticed"),
-    ("A08", "generate/sweep.py", "            res = _expect_batch(gen.run_batch(list(chunk), work_dir / f\"batch-{b}\"), chunk)",
-     "            with (lock_factory or default_lock)(\"x\", gen.needs_gpu):\n"
-     "                res = _expect_batch(gen.run_batch(list(chunk), work_dir / f\"batch-{b}\"), chunk)",
+    ("A08", "generate/sweep.py", "                res = _expect_batch(gen.run_batch(list(chunk), work_dir / f\"batch-{b}\"), chunk)",
+     "                with (lock_factory or default_lock)(\"x\", gen.needs_gpu):\n"
+     "                    res = _expect_batch(gen.run_batch(list(chunk), work_dir / f\"batch-{b}\"), chunk)",
      g("test_a7_02_two_batches_one_lock_thirty_two_rows_two_shown"), "the lock is taken once per batch"),
-    ("A09", "generate/sweep.py", "            if clock() - t0 > gen.budget_s:", "            if False:",
+    ("A09", "generate/sweep.py", "                if clock() - t0 > gen.budget_s:", "                if False:",
      g("test_a7_10_budget_overrun_makes_the_rest_notm_and_never_shown"), "the budget is ignored"),
     ("A10", "generate/diversity.py", "        nxt = min(rest, key=lambda i: (-near[i], i))", "        nxt = min(rest, key=lambda i: (near[i], i))",
      [P], "nearest point instead of the farthest point"),
@@ -78,7 +79,7 @@ MUTANTS = [
      g("test_a7_01_no_effective_human_request_means_zero_generator_calls"), "a choice without a valid confirmation starts a sweep"),
     ("A15", "generate/run.py", '    if ev["answer"] != "generate":', "    if False:",
      g("test_a7_01_no_effective_human_request_means_zero_generator_calls"), "a stop answer starts a sweep"),
-    ("A16", "generate/run.py", '        if g["choice"] == ev["event_id"]:', "        if False:",
+    ("A16", "generate/run.py", '        if g["choice"] == choice_id:', "        if False:",
      g("test_a7_01_request_is_used_once_and_limited_by_max_per_round"), "one request starts many sweeps"),
     ("A17", "generate/run.py", "    for ri in res.shortlist:\n        r = res.rows[ri]\n        g = r.gen",
      "    for ri in range(len(res.rows)):\n        r = res.rows[ri]\n        g = r.gen",
@@ -103,7 +104,7 @@ MUTANTS = [
      "    return [0.0 for r in keep]", g("test_a7_07_default_quality_prefers_fewer_warnings"), "the default quality ignores WARN"),
     ("A26", "generate/sweep.py", "    if all(v is not None for v in vals):", "    if False:",
      g("test_a7_07_generator_quality_decides_the_first_pick"), "the generator quality is ignored"),
-    ("A27", "generate/sweep.py", "                r.compute_s = check_compute_s(g.compute_s)", "                r.compute_s = str(g.compute_s)",
+    ("A27", "generate/sweep.py", "                    r.compute_s = check_compute_s(g.compute_s)", "                    r.compute_s = str(g.compute_s)",
      g("test_a_bad_compute_time_is_an_interface_error"), "compute_s is not checked"),
     ("A28", "generate/run.py", "    if d.is_dir() and d.resolve().parent == root:", "    if d.is_dir():",
      g("test_a7_05_pending_candidates_stay_local_until_cleared"), "clear_pending can delete outside .pending"),
@@ -118,6 +119,55 @@ MUTANTS = [
      "too few elites: the list is padded with passing candidates from filled cells (AR37 cannot see this)"),
     ("A32", "generate/sweep.py", "    shortfall = max(0, n - len(shortlist))", "    shortfall = 0",
      g("test_a7_08_fewer_passing_than_requested_are_reported_not_filled"), "the shortfall is not reported"),
+    ("A33", "generate/sweep.py", '"representatives passed gates", "NOTM", 0', '"representatives passed gates", "PASS", 0',
+     g("test_a7_14_p1_all_gates_skipped_gate_document_is_not_pass", "test_a7_14_gate_rows_say_what_was_not_measured"),
+     "AR37 passes when no representative was shown"),
+    ("A34", "generate/sweep.py", "    elif got == 0 or not_run > 0:", "    elif False:",
+     g("test_a7_14_p2_budget_spent_before_the_first_batch_is_notm_not_pass", "test_a7_14_gate_rows_say_what_was_not_measured"),
+     "AR35 passes when the budget skipped batches"),
+    ("A35", "generate/sweep.py", "    if not needs_gpu:\n        ar36", "    if False:\n        ar36",
+     g("test_a7_14_gate_rows_say_what_was_not_measured"), "AR36 judges a CPU sweep"),
+    ("A36", "generate/cli.py", '        if args.json and getattr(e, "gate_doc", None) is not None:', "        if False:",
+     g("test_a7_03_a_coverage_fault_writes_an_ar35_fail_document_and_exits_4"), "no AR35 FAIL document on a coverage error"),
+    ("A37", "generate/run.py", "        claim.acquire()", "        pass",
+     g("test_a7_15_two_runs_of_one_request_make_one_sweep_and_one_event"), "no per-request claim: two processes sweep"),
+    ("A38", "generate/run.py", '        if started_generation(arc.fold(), choice["event_id"]) is not None:', "        if False:",
+     g("test_a7_15_the_event_is_rechecked_under_the_writer_lock"), "no re-check under the writer lock"),
+    ("A39", "generate/run.py", "        if started is not None:\n            return _finish_started(arc, fold, started)\n        return _generate_once",
+     "        return _generate_once",
+     g("test_a7_15_p3_a_stopped_acceptance_is_finished_by_running_again_and_starts_no_sweep"),
+     "a stopped acceptance starts a new sweep"),
+    ("A40", "verify.py", '("WARN" if unfinished else "PASS")', '"PASS"',
+     g("test_a7_15_p3_a_stopped_acceptance_is_finished_by_running_again_and_starts_no_sweep"),
+     "verify does not warn about a kept id that is missing"),
+    ("A41", "generate/diversity.py", "        if near[nxt] <= 0.0:", "        if False:",
+     [f"{P}::test_farthest_point_never_adds_a_point_on_a_taken_point"], "farthest-point adds a point at distance 0"),
+    ("A42", "generate/run.py", '    if getattr(gen, "version", None) != doc["generator"].get("version"):', "    if False:",
+     g("test_a7_17_replay_names_a_changed_generator"), "replay ignores a changed generator version"),
+    ("A43", "generate/run.py", '"title": f"{gen.name} sweep {sweep_sha[:12]} params {r.params_sha256[:12]}",',
+     '"title": f"{gen.name} sweep candidate {r.i}",',
+     g("test_a7_16_variants_name_their_sweep_and_row_in_the_title_without_a_base"), "a base-less variant has no sweep link"),
+    ("A44", "generate/run.py", '"tags": ["generated"],', '"tags": ["generated"] + (["picked"] if r.rank == 1 else []),',
+     g("test_a7_18_the_code_never_writes_a_label_that_ranks_a_candidate", "test_a7_16_variants_name_their_sweep_and_row_in_the_title_without_a_base"),
+     "the code writes a picked label on rank 1"),
+    ("A45", "generate/sweep.py", "            med = dv.pam(norm.matrix, el, n)", "            med = dv.pam(norm.matrix, list(range(len(keep))), n)",
+     g("test_a7_18_few_niche_cells_are_not_padded_in_either_diversity_mode"), "kmedoids pads beyond the elites"),
+    ("A46", "generate/sweep.py", "return gpu_lock(owner, enabled=needs_gpu)", "return gpu_lock(owner, enabled=True)",
+     g("test_a7_18_default_lock_is_opt_in_and_cpu_generators_never_lock"), "a CPU generator takes the GPU lock"),
+    ("A47", "generate/sweep.py", "return gpu_lock(owner, enabled=needs_gpu)", "return gpu_lock(owner, enabled=needs_gpu, required=True)",
+     g("test_a7_18_default_lock_is_opt_in_and_cpu_generators_never_lock"), "the GPU lock is required (opt-in broken)"),
+    ("A48", "generate/run.py", '        with (lock_factory or default_lock)(f"motion-archive replay {gen.name}", gen.needs_gpu):',
+     "        with __import__(\"contextlib\").nullcontext():",
+     g("test_a7_18_replay_takes_the_lock_once_and_writes_nothing"), "replay takes no lock"),
+    ("A49", "generate/run.py", "        got = load_l1(g.l1).digest",
+     '        got = load_l1(g.l1).digest\n        arc.store.put(Path(g.l1).read_bytes(), "npz", label="L1")',
+     g("test_a7_18_replay_takes_the_lock_once_and_writes_nothing"), "replay writes the clip into the store"),
+    ("A50", "generate/cli.py", "    if s.shortfall:", "    if False:",
+     g("test_a7_18_the_cli_asks_the_person_first_when_niche_cells_are_the_reason"), "the CLI does not ask the person first"),
+    ("A51", "generate/run.py", "    body = doc_bytes(res.doc)\n",
+     "    if res.shortfall:\n        res = run_sweep(gen, slot, gate_cfg, n=choice[\"n\"], k=k, seed=seed + 1, diversity=div, workers=workers,\n"
+     "                        work_dir=work, base=cfg.base, lock_factory=lock_factory, engine=engine, **kw)\n    body = doc_bytes(res.doc)\n",
+     g("test_a7_18_nothing_is_run_again_after_a_shortfall_is_reported"), "a second sweep starts by itself when some are missing"),
 ]
 
 

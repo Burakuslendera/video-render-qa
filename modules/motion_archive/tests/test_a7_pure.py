@@ -247,3 +247,9 @@ def test_pam_small_cases():
     assert dv.pam(pts, [0, 2], 1) in ([0], [2]) and dv.pam(pts, [0, 2], 1) == [0]    # tie: the smaller index
     with pytest.raises(UsageError):
         dv.pam(pts, [0, 1], 0)
+
+
+def test_farthest_point_never_adds_a_point_on_a_taken_point():
+    pts = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 1.0]])
+    assert dv.farthest_point(pts, [0, 1, 2, 3], [0.0] * 4, 4) == [0, 3]       # 1 and 2 would not be different
+    assert dv.farthest_point(np.zeros((3, 2)), [0, 1, 2], [0.0] * 3, 3) == [0]

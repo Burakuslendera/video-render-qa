@@ -26,13 +26,14 @@ from .. import catalog
 from ..addcmd import AddRequest, add_motion
 from ..archive import Archive
 from ..config import _SCHEMA as _CONFIG_SCHEMA
-from ..errors import ConfigError, GateFailure, IOFailure, UsageError
+from ..errors import ArchiveError, ConfigError, GateFailure, IOFailure, LockTimeout, UsageError
 from ..gates_runner import GateConfig
 from ..ids import HEX64_RE, motion_id, sha256_bytes
 from ..l1 import load_l1
+from ..lock import WriterLock
 from . import grid as gridmod
 from .api import SlotSpec, validate_axes, validate_generator
-from .sweep import DIVERSITY_MODES, SweepResult, doc_bytes, engine_state, run_sweep
+from .sweep import DIVERSITY_MODES, SweepResult, doc_bytes, engine_state, generator_file_sha256, run_sweep
 
 BUILTIN_PREFIX = "motion_archive.generate."
 MODULE_SPEC = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*")
@@ -110,9 +111,18 @@ def find_event(fold: catalog.Fold, ref: str) -> dict | None:
     return None
 
 
-def check_request(arc: Archive, fold: catalog.Fold, ref: str) -> dict:
+def started_generation(fold: catalog.Fold, choice_id: str) -> dict | None:
+    """The effective ``generate`` event that already used this request, if any."""
+    for g in fold.effective_events("generate"):
+        if g["choice"] == choice_id:
+            return g
+    return None
+
+
+def check_request(arc: Archive, fold: catalog.Fold, ref: str, *, allow_started: bool = False) -> dict:
     """The effective ``choice`` event with ``answer = generate`` that this run may act on, else an error that is
-    raised before any generator is touched."""
+    raised before any generator is touched. One request starts one sweep: a request that already has a ``generate``
+    event is refused (``allow_started`` only lets the caller finish the writes of that same sweep)."""
     ev = find_event(fold, ref)
     if ev is None or ev["event"] != "choice":
         raise GateFailure("no recorded human request: the reference is not a choice event")
@@ -120,9 +130,8 @@ def check_request(arc: Archive, fold: catalog.Fold, ref: str) -> dict:
         raise GateFailure("no recorded human request: the choice is not effective (no valid confirmation, or retracted)")
     if ev["answer"] != "generate":
         raise GateFailure("no recorded human request: the person's answer was not generate")
-    for g in fold.effective_events("generate"):
-        if g["choice"] == ev["event_id"]:
-            raise GateFailure("this request already started a generation; the person must ask again")
+    if not allow_started and started_generation(fold, ev["event_id"]) is not None:
+        raise GateFailure("this request already started a generation; the person must ask again")
     top = arc.cfg.section("workflow").get("max_per_round", 5)
     if ev["n"] > top:
         raise UsageError("the request asks for more candidates than [workflow] max_per_round allows")
@@ -165,12 +174,13 @@ def check_slot(arc: Archive, fold: catalog.Fold, slot: SlotSpec) -> None:
 @dataclass
 class GenerateResult:
     event: dict
-    sweep: SweepResult
+    sweep: SweepResult | None          # None when only the unfinished writes of an earlier sweep were completed
     sweep_sha256: str
     shown: list
     kept: list
     pending: Path
     notes: list = field(default_factory=list)
+    resumed: int = 0                   # entries added by a completion run (no new sweep)
 
 
 def pending_dir(arc: Archive, sweep_sha: str) -> Path:
@@ -208,9 +218,28 @@ def _provenance(gen: Any, engine: dict, backend: str) -> dict:
             "run_digest": None, "source_paths": []}
 
 
-def _admit(arc: Archive, gen: Any, slot: SlotSpec, res: SweepResult, pend: Path, engine: dict, backend: str) -> list:
-    """Add the shortlisted, passing candidates as ``variant`` (contract 4.7). Not a choice: a person still picks."""
-    kept = []
+MANIFEST = "accept.json"
+
+
+def _rel(pend: Path, v: Any) -> str | None:
+    if v is None:
+        return None
+    p = Path(v)
+    return p.relative_to(pend).as_posix() if p.is_relative_to(pend) else str(p)
+
+
+def _abs(pend: Path, v: str | None) -> Path | None:
+    if v is None:
+        return None
+    p = Path(v)
+    return p if p.is_absolute() else pend / p
+
+
+def _stage(gen: Any, slot: SlotSpec, res: SweepResult, sweep_sha: str, pend: Path, engine: dict, backend: str) -> dict:
+    """Write what the shortlisted, passing candidates need next to their clips and name every ``add`` in
+    ``accept.json``. Nothing enters the archive here, and the entry ids are already known (a motion id is the clip
+    digest), so the ``generate`` event can name them before the ``add`` events exist."""
+    items = []
     for ri in res.shortlist:
         r = res.rows[ri]
         g = r.gen
@@ -223,17 +252,62 @@ def _admit(arc: Archive, gen: Any, slot: SlotSpec, res: SweepResult, pend: Path,
             gp = d / f"gate-{name}.json"
             gp.write_bytes(r.gate_run.doc_bytes[hexd])
             gate_files.append(gp)
-        req = AddRequest(l1=Path(g.l1), model=Path(g.model), l0=l0, gates=gate_files, group="variant",
-                         title=f"{gen.name} sweep candidate {r.i}", tags=["generated"],
-                         parents=[f"{b}:sweep:{r.params_sha256}" for b in slot.base])
-        if g.run_json is not None:
-            req.run_json, req.backend = Path(g.run_json), backend
-        else:
-            pp = d / "provenance.json"
-            pp.write_text(json.dumps(_provenance(gen, engine, backend), sort_keys=True), encoding="utf-8")
-            req.provenance = pp
-        kept.append(add_motion(arc, req).entry_id)
-    return kept
+        prov = None
+        if g.run_json is None:
+            prov = d / "provenance.json"
+            prov.write_text(json.dumps(_provenance(gen, engine, backend), sort_keys=True), encoding="utf-8")
+        items.append({
+            "entry": motion_id(r.motion_digest), "l1": _rel(pend, g.l1), "model": _rel(pend, g.model),
+            "l0": _rel(pend, l0), "gates": [_rel(pend, x) for x in gate_files],
+            "run_json": _rel(pend, g.run_json), "provenance": _rel(pend, prov), "backend": backend,
+            # without a base the entry has no parent link to the recipe: the title carries it
+            "title": f"{gen.name} sweep {sweep_sha[:12]} params {r.params_sha256[:12]}",
+            "tags": ["generated"],
+            "parents": [f"{b}:sweep:{r.params_sha256}" for b in slot.base]})
+    manifest = {"schema": "sweep-accept/1", "sweep_sha256": sweep_sha, "items": items}
+    (pend / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, indent=1), encoding="ascii")
+    return manifest
+
+
+def _apply(arc: Archive, pend: Path, manifest: dict) -> list:
+    """Add each manifest item that is not in the archive yet, as ``variant`` (contract 4.7; not a choice: a person
+    still picks). An ``add`` of the same clip is idempotent, so a run that stopped half way is finished by running
+    this again."""
+    have = arc.fold().entries
+    done = []
+    for it in manifest["items"]:
+        if it["entry"] not in have:
+            req = AddRequest(l1=_abs(pend, it["l1"]), model=_abs(pend, it["model"]), l0=_abs(pend, it["l0"]),
+                             gates=[_abs(pend, x) for x in it["gates"]], group="variant", title=it["title"],
+                             tags=list(it["tags"]), parents=list(it["parents"]))
+            if it["run_json"] is not None:
+                req.run_json, req.backend = _abs(pend, it["run_json"]), it["backend"]
+            else:
+                req.provenance = _abs(pend, it["provenance"])
+            got = add_motion(arc, req).entry_id
+            if got != it["entry"]:
+                raise ArchiveError("internal: an added entry id differs from the announced one")
+            done.append(got)
+    return done
+
+
+def _finish_started(arc: Archive, fold: catalog.Fold, started: dict) -> GenerateResult:
+    """The request already has a ``generate`` event. Finish its missing ``add`` events when the staged candidates are
+    still there; never start another sweep."""
+    sha = started["sweep_sha256"]
+    pend = pending_dir(arc, sha)
+    missing = [k for k in started["kept"] if k not in fold.entries]
+    if not missing:
+        raise GateFailure("this request already started a generation; the person must ask again")
+    mf = pend / MANIFEST
+    if not mf.is_file():
+        raise GateFailure("this request started a generation that was cut off and its staged candidates are gone; "
+                          "no new sweep is started: the person must ask again")
+    manifest = json.loads(mf.read_text(encoding="ascii"))
+    done = _apply(arc, pend, manifest)
+    return GenerateResult(event=started, sweep=None, sweep_sha256=sha, shown=list(started["shown"]),
+                          kept=list(started["kept"]), pending=pend, resumed=len(done),
+                          notes=[f"finished {len(done)} unfinished add(s) of the earlier sweep; no new sweep was run"])
 
 
 def generate(arc: Archive, choice_ref: str, *, generator: str | None = None, sweep_size: int | None = None,
@@ -243,7 +317,32 @@ def generate(arc: Archive, choice_ref: str, *, generator: str | None = None, swe
     cfg = arc.cfg
     gate_cfg = GateConfig.from_config(cfg)
     fold = arc.fold()
-    choice = check_request(arc, fold, choice_ref)                       # before any generator exists
+    choice = check_request(arc, fold, choice_ref, allow_started=True)   # before any generator exists
+    started = started_generation(fold, choice["event_id"])
+    if started is not None and all(k in fold.entries for k in started["kept"]):
+        raise GateFailure("this request already started a generation; the person must ask again")
+    root = cfg.archive_dir / ".pending"
+    root.mkdir(parents=True, exist_ok=True)
+    claim = WriterLock(root / f"request-{choice['event_id'][:16]}.lock", 0)
+    try:
+        claim.acquire()
+    except LockTimeout:
+        raise GateFailure("this request is already being generated by another process") from None
+    try:
+        fold = arc.fold()                                               # another process may have finished meanwhile
+        choice = check_request(arc, fold, choice_ref, allow_started=True)
+        started = started_generation(fold, choice["event_id"])
+        if started is not None:
+            return _finish_started(arc, fold, started)
+        return _generate_once(arc, fold, choice, gate_cfg, root, generator, sweep_size, seed, slot, gate_workers,
+                              lock_factory, engine, clock, diversity)
+    finally:
+        claim.release()
+
+
+def _generate_once(arc, fold, choice, gate_cfg, root, generator, sweep_size, seed, slot, gate_workers,
+                   lock_factory, engine, clock, diversity) -> GenerateResult:
+    cfg = arc.cfg
     gen = resolve_generator(cfg, generator)
     sec = cfg.section("generate")
     k = sweep_size if sweep_size is not None else sec.get("sweep_size", 64)
@@ -256,8 +355,6 @@ def generate(arc: Archive, choice_ref: str, *, generator: str | None = None, swe
     slot = slot or default_slot(arc, fold, choice)
     check_slot(arc, fold, slot)
     engine = engine if engine is not None else engine_state()
-    root = cfg.archive_dir / ".pending"
-    root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=str(root)))
     kw = {"clock": clock} if clock is not None else {}
     try:
@@ -275,17 +372,24 @@ def generate(arc: Archive, choice_ref: str, *, generator: str | None = None, swe
     work.rename(pend)
     for r in res.rows:                                                  # paths moved with the folder
         if r.gen is not None:
-            for attr in ("l1", "model"):
-                v = getattr(r.gen, attr)
+            for attr in ("l1", "model", "run_json"):
+                v = getattr(r.gen, attr, None)
                 if v is not None and Path(v).is_relative_to(work):
                     setattr(r.gen, attr, pend / Path(v).relative_to(work))
-    shown = [motion_id(res.rows[i].motion_digest) for i in res.shortlist]
-    kept = _admit(arc, gen, slot, res, pend, engine, res.doc["backend"]) if res.shortlist else []
+    manifest = _stage(gen, slot, res, sweep_sha, pend, engine, res.doc["backend"]) if res.shortlist \
+        else {"items": []}
+    shown = [it["entry"] for it in manifest["items"]]
+    # One acceptance: under one writer lock re-check the request, store the recipe and write the ``generate`` event
+    # (it names the entries that follow); then add them (each ``add`` takes the lock itself). The per-request claim
+    # held by the caller keeps a second process out. A stop after the event is finished by running generate again.
     with arc.lock():
+        if started_generation(arc.fold(), choice["event_id"]) is not None:
+            raise GateFailure("this request already started a generation; the person must ask again")
         arc.store.put(body, "json", label="sweep")
         ev = arc.append("generate", {"video": choice["video"], "slot": choice["slot"], "choice": choice["event_id"],
-                                     "generator": gen.name, "sweep_sha256": sweep_sha, "shown": shown, "kept": kept})
-    return GenerateResult(event=ev, sweep=res, sweep_sha256=sweep_sha, shown=shown, kept=kept, pending=pend)
+                                     "generator": gen.name, "sweep_sha256": sweep_sha, "shown": shown, "kept": shown})
+    _apply(arc, pend, manifest)
+    return GenerateResult(event=ev, sweep=res, sweep_sha256=sweep_sha, shown=shown, kept=list(shown), pending=pend)
 
 
 # ---------------------------------------------------------------- replay
@@ -315,6 +419,11 @@ def replay(arc: Archive, sweep_sha: str, index: int, *, slot: SlotSpec, generato
     gen = resolve_generator(arc.cfg, generator or doc["generator"]["name"])
     if gen.name != doc["generator"]["name"]:
         raise UsageError("the generator is not the one that made the recipe")
+    changed = []                                   # the same name, but not the same code
+    if getattr(gen, "version", None) != doc["generator"].get("version"):
+        changed.append("version")
+    if generator_file_sha256(gen) != doc["generator"].get("file_sha256"):
+        changed.append("file hash")
     if slot.sha256() != doc["slot_sha256"]:
         raise UsageError("the slot does not match the recorded recipe (pass the same slot file)")
     axes = validate_axes(gen.axes(slot))
@@ -336,5 +445,8 @@ def replay(arc: Archive, sweep_sha: str, index: int, *, slot: SlotSpec, generato
     exp = row["motion_digest"]
     if got == exp:
         return ReplayResult("reproduced", "reproduced", exp, got)
+    if changed:
+        return ReplayResult("not-reproducible", "WARN: the digest differs and the generator changed since the recipe "
+                            "(" + ", ".join(changed) + "): the code is the likely reason", exp, got)
     return ReplayResult("not-reproducible", "WARN: not bit-reproducible (the digest differs; a GPU may sum in another order)",
                         exp, got)

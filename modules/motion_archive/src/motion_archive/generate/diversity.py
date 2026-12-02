@@ -93,7 +93,8 @@ def _dist(mat: np.ndarray) -> np.ndarray:
 
 
 def farthest_point(mat: np.ndarray, cand: list, score: list, n: int) -> list:
-    """``cand``: positions (rows of ``mat``). Returns up to ``n`` of them in selection order."""
+    """``cand``: positions (rows of ``mat``). Returns up to ``n`` of them in selection order. A point at distance 0
+from a taken point is never added (the list is shorter instead, and the shortfall is reported)."""
     if n < 1:
         raise UsageError("the number of representatives must be >= 1")
     if not cand:
@@ -105,6 +106,8 @@ def farthest_point(mat: np.ndarray, cand: list, score: list, n: int) -> list:
     while len(taken) < min(n, len(cand)):
         rest = [i for i in cand if i not in taken]
         nxt = min(rest, key=lambda i: (-near[i], i))
+        if near[nxt] <= 0.0:                    # everything left sits on a taken point: it would not be different
+            break
         taken.append(nxt)
         for i in cand:
             near[i] = min(near[i], d[i, nxt])

@@ -205,15 +205,27 @@ gate_workers = 0                                          # 0 = CPU count - 1
   motions are never selected by code: the person chooses, locally, with a confirmation.**
 * Too few passing candidates: all of them are listed, the missing count is reported ("ask the person first"), and the
   list is never filled with failed, unmeasured or repeated candidates. Nothing passing: exit 1.
-* The shortlisted passing candidates enter the archive as `variant` (parent relation `sweep` to each `SlotSpec.base` id).
-  All candidates of the sweep stay in the git-ignored `archive/.pending/<sweep>/` until `clear_pending` is called after
-  the decision. The `sweep/1` recipe (axes, seed, `k`, batch size, generator name, version and file hash, engine commit,
-  one summary row per combination, no arrays) goes into the object store, and one `generate` event records
-  `shown` and `kept`. `verify` follows the recipe reference, so it is not an orphan.
-* Gates written for each sweep: `AR35` (the recipe covers its batch; a missing, repeated or unknown index from
-  `run_batch` is an internal error, exit 4), `AR36` (no per-item calls), `AR37` (every shortlisted candidate passed).
+* One request, one sweep. The run holds a per-request claim (an OS file lock under `archive/.pending/`), so a second
+  process for the same request is refused ("already being generated"). The acceptance is ordered so that a stop in the
+  middle is finished, never repeated: under one writer lock the request is checked again, the `sweep/1` recipe goes into
+  the object store and one `generate` event is written (`shown` and `kept` name the entries, whose ids are the clip
+  digests and are known before the `add` events exist); only then the shortlisted passing candidates are added as
+  `variant` (parent relation `sweep` to each `SlotSpec.base` id; without a base the title carries
+  `<generator> sweep <sweep12> params <params12>`). If the process stops after the `generate` event, running the same
+  request again finishes the missing `add` events from `archive/.pending/<sweep>/accept.json` and starts no sweep
+  ("no new sweep was run"); if the staged candidates are gone it refuses and the person must ask again. `verify` reports
+  a `generate.kept` id that is not in the archive as a WARN on `AR06`. All candidates of the sweep stay in the
+  git-ignored `archive/.pending/<sweep>/` until `clear_pending` is called after the decision. The recipe holds axes,
+  seed, `k`, batch size, generator name, version and file hash, engine commit and one summary row per combination (no
+  arrays). `verify` follows the recipe reference, so it is not an orphan.
+* Gates written for each sweep (`--json`): `AR35` (the recipe covers its batch: PASS when every combination was
+  returned; NOTM when none was returned or the budget skipped batches; FAIL for a missing, repeated or unknown index,
+  which is an internal error, exit 4, and the FAIL document is still written), `AR36` (no per-item calls: SKIP for a
+  CPU generator, NOTM when a GPU generator made no call), `AR37` (every shortlisted candidate passed: NOTM when nothing
+  was shortlisted). Unmeasured work is never PASS, so `overall` of a sweep that shows nothing is not PASS.
 * `--replay` runs one recorded combination again and compares the motion digest with the recipe: "reproduced", or a
-  warning "not bit-reproducible" (a GPU may sum in another order). It writes nothing.
+  warning "not bit-reproducible" (a GPU may sum in another order), or, when the generator version or file hash differs
+  from the recipe, a warning that names the changed generator. It writes nothing.
 * The engine ships a toy generator only (`generate/toy.py`, a synthetic hinge chain, CPU, axes `amp x freq x seed`).
 * Honest limit: a terminal confirmation cannot prove that a person typed it; a hand-written `choice` line with the
   right number looks the same to the fold. The guard here is the one `A1` gives: a decision counts only when the fold

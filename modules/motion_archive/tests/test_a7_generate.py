@@ -10,6 +10,8 @@ import pytest
 
 from a7_helpers import make_a7
 from conftest import TERMINAL, entry_ids, forge, gate, verify_doc
+from render_qa import gates as rq_gates
+
 from motion_archive import ids
 from motion_archive.errors import ConfigError, GateFailure, IOFailure, UsageError
 from motion_archive.generate import run as genrun
@@ -135,7 +137,7 @@ def test_a7_02_two_batches_one_lock_thirty_two_rows_two_shown(tmp_path, calls):
     assert res.sweep.batches == res.sweep.expected_batches == 2
     assert len(res.shown) == 2 == len(res.sweep.shortlist)
     ar = {g["id"]: g["status"] for g in res.sweep.gate_doc["gates"]}
-    assert ar == {"AR35": "PASS", "AR36": "PASS", "AR37": "PASS"}
+    assert ar == {"AR35": "PASS", "AR36": "SKIP", "AR37": "PASS"}       # a CPU sweep has no GPU call to judge
 
 
 def test_a7_02_batch_count_follows_max_batch(tmp_path, monkeypatch, calls):
@@ -419,7 +421,7 @@ def test_a7_13_empty_archive_to_a_shortlist_verifies_clean(tmp_path):
                   "--json", a.env.work / "ar.json")
     assert r.code == 0 and len(entry_ids(a.env)) == 2 and "a person picks; nothing was selected" in r.out
     ar = json.loads((a.env.work / "ar.json").read_text(encoding="utf-8"))
-    assert [g["status"] for g in ar["gates"]] == ["PASS", "PASS", "PASS"]
+    assert [g["status"] for g in ar["gates"]] == ["PASS", "SKIP", "PASS"]
     code, doc = verify_doc(a.env)
     bad = {g["id"]: g["status"] for g in doc["gates"] if g["status"] in ("FAIL", "NOTM")}
     assert bad == {}, bad
@@ -602,3 +604,302 @@ def test_descriptor_and_quality_interface_errors_are_raised(tmp_path, monkeypatc
     monkeypatch.setattr(ToyGenerator, "quality", lambda self, l1, g: float("inf"))
     with pytest.raises(UsageError):
         go(make_a7(tmp_path, name="r3"), 2, slot=one, sweep_size=1)
+
+
+# ================================================================ round 1 fixes (audit of PR 84)
+
+def _st(doc):
+    return {g["id"]: g["status"] for g in doc["gates"]}
+
+
+def _cli_generate(a, tmp_path, cid, *extra):
+    return a.env.run("generate", "--choice", cid, "--seed", "3", "--sweep-size", "16",
+                     "--slot-file", _slot_file(tmp_path, STD), *extra)
+
+
+# ---- MAJOR-1: nothing is PASS for work that did not happen (probes P1 and P2)
+
+def test_a7_14_p1_all_gates_skipped_gate_document_is_not_pass(tmp_path):
+    a = make_a7(tmp_path, gates={"T01": "SKIP"})
+    r = _cli_generate(a, tmp_path, a.request(2), "--json", a.env.work / "ar.json")
+    assert r.code == 1
+    doc = json.loads((a.env.work / "ar.json").read_text(encoding="utf-8"))
+    assert _st(doc) == {"AR35": "PASS", "AR36": "SKIP", "AR37": "NOTM"}
+    assert rq_gates.overall(doc) != "PASS" and rq_gates.exit_code(doc) == 1
+
+
+def test_a7_14_p2_budget_spent_before_the_first_batch_is_notm_not_pass(tmp_path, monkeypatch, calls):
+    monkeypatch.setattr(ToyGenerator, "budget_s", 10)
+    a = make_a7(tmp_path)
+    ticks = iter([0.0, 50.0, 50.0, 50.0])
+    res = go(a, 2, clock=lambda: next(ticks))
+    assert calls == [] and res.sweep.batches == 0 and res.shown == []
+    doc = res.sweep.gate_doc
+    assert _st(doc) == {"AR35": "NOTM", "AR36": "SKIP", "AR37": "NOTM"}
+    d35 = next(g for g in doc["gates"] if g["id"] == "AR35")["detail"]
+    assert d35["not_run"] == 16 and d35["returned"] == 0
+    assert rq_gates.overall(doc) != "PASS"
+
+
+def test_a7_14_a_partly_skipped_budget_keeps_ar35_notm(tmp_path, monkeypatch):
+    monkeypatch.setattr(ToyGenerator, "max_batch", 4)
+    monkeypatch.setattr(ToyGenerator, "budget_s", 10)
+    a = make_a7(tmp_path)
+    ticks = iter([0.0, 0.0, 5.0, 50.0, 50.0, 50.0])
+    res = go(a, 3, clock=lambda: next(ticks))
+    st = _st(res.sweep.gate_doc)
+    assert st["AR35"] == "NOTM" and st["AR37"] == "PASS" and rq_gates.overall(res.sweep.gate_doc) == "NOTM"
+
+
+def test_a7_14_gate_rows_say_what_was_not_measured():
+    rows = [sw.Row(i=i, params=None, params_sha256="0" * 64, verdict="PASS") for i in range(3)]
+    f = sw.sweep_gates
+    assert _st(f(rows, [0], 1, 1, 3, needs_gpu=False)) == {"AR35": "PASS", "AR36": "SKIP", "AR37": "PASS"}
+    assert _st(f(rows, [0], 1, 1, 3, needs_gpu=True)) == {"AR35": "PASS", "AR36": "PASS", "AR37": "PASS"}
+    assert _st(f(rows, [0], 0, 1, 3, needs_gpu=True))["AR36"] == "NOTM"        # a GPU generator that made no call
+    assert _st(f(rows, [], 1, 1, 3))["AR37"] == "NOTM"                          # nobody to check
+    assert _st(f(rows, [0], 1, 1, 3, returned=0))["AR35"] == "NOTM"
+    assert _st(f(rows, [0], 1, 1, 3, not_run=2))["AR35"] == "NOTM"
+    assert _st(f(rows, [0], 1, 1, 3, coverage_error="x"))["AR35"] == "FAIL"
+    assert rq_gates.overall(f(rows, [], 1, 1, 3, needs_gpu=False)) == "NOTM"
+
+
+@pytest.mark.parametrize("fault", ["drop", "dup", "unknown"])
+def test_a7_03_a_coverage_fault_writes_an_ar35_fail_document_and_exits_4(tmp_path, fault):
+    a = make_a7(tmp_path, flaky=True)
+    (a.env.base / "fault.txt").write_text(fault, encoding="utf-8")
+    r = a.env.run("generate", "--choice", a.request(2), "--sweep-size", "4", "--seed", "1",
+                  "--json", a.env.work / "ar.json")
+    assert r.code == 4
+    doc = json.loads((a.env.work / "ar.json").read_text(encoding="utf-8"))
+    assert _st(doc)["AR35"] == "FAIL" and rq_gates.overall(doc) == "FAIL"
+    assert not [e for e in a.events() if e["event"] in ("generate", "add")]
+
+
+# ---- MAJOR-2: one request, one sweep; the acceptance is finished, never repeated
+
+def _fail_second_add(monkeypatch):
+    orig = genrun.add_motion
+    n = {"c": 0}
+
+    def flaky_add(arc, req, **kw):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise OSError("injected: disk full")
+        return orig(arc, req, **kw)
+    monkeypatch.setattr(genrun, "add_motion", flaky_add)
+    return orig
+
+
+def test_a7_15_p3_a_stopped_acceptance_is_finished_by_running_again_and_starts_no_sweep(tmp_path, monkeypatch, calls):
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    orig = _fail_second_add(monkeypatch)
+    with pytest.raises(OSError, match="injected"):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    (gev,) = a.events("generate")                                   # the recipe and the event came first
+    assert len(gev["kept"]) == 2 and len(entry_ids(a.env)) == 1
+    assert a.open().store.find(gev["sweep_sha256"]) is not None
+    code, vdoc = verify_doc(a.env)
+    ar06 = gate(vdoc, "AR06")
+    assert ar06["status"] == "WARN" and len(ar06["detail"]["generate_kept_missing"]) == 1
+    batches = list(calls)
+    monkeypatch.setattr(genrun, "add_motion", orig)
+    res = genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    assert calls == batches and res.sweep is None and res.resumed == 1        # no second sweep
+    assert sorted(entry_ids(a.env)) == sorted(gev["kept"]) and len(a.events("generate")) == 1
+    assert gate(verify_doc(a.env)[1], "AR06")["status"] == "PASS"
+    with pytest.raises(GateFailure, match="already started"):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    assert calls == batches
+
+
+def test_a7_15_cli_finishes_a_stopped_acceptance_and_says_no_sweep_was_run(tmp_path, monkeypatch, calls):
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    _fail_second_add(monkeypatch)
+    with pytest.raises(OSError):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    monkeypatch.undo()
+    n = len(calls)
+    r = a.env.run("generate", "--choice", cid)
+    assert r.code == 0 and "no new sweep was run" in r.out and len(entry_ids(a.env)) == 2
+    assert len(a.events("generate")) == 1
+    assert a.env.run("generate", "--choice", cid).code == 1                     # now the request is used up
+
+
+def test_a7_15_a_cut_off_acceptance_without_staged_candidates_is_refused_not_rerun(tmp_path, monkeypatch, calls):
+    import shutil
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    _fail_second_add(monkeypatch)
+    with pytest.raises(OSError):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    monkeypatch.undo()
+    (gev,) = a.events("generate")
+    shutil.rmtree(genrun.pending_dir(a.open(), gev["sweep_sha256"]))
+    n = len(calls)
+    with pytest.raises(GateFailure, match="cut off"):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    assert len(calls) == n and len(a.events("generate")) == 1
+
+
+def test_a7_15_a_failure_before_the_event_leaves_no_generate_event_and_no_entry(tmp_path, monkeypatch):
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    monkeypatch.setattr(genrun, "_stage", lambda *x, **k: (_ for _ in ()).throw(OSError("injected")))
+    with pytest.raises(OSError):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    assert a.events("generate") == [] and entry_ids(a.env) == []
+
+
+def test_a7_15_two_runs_of_one_request_make_one_sweep_and_one_event(tmp_path, monkeypatch):
+    import threading
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    inside, release = threading.Event(), threading.Event()
+    seen = []
+    orig = ToyGenerator.run_batch
+
+    def slow(self, params, out_dir):
+        seen.append(len(params))
+        inside.set()
+        assert release.wait(60)
+        return orig(self, params, out_dir)
+    monkeypatch.setattr(ToyGenerator, "run_batch", slow)
+    box = {}
+
+    def first():
+        try:
+            box["res"] = genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+        except BaseException as e:                                  # reported by the assertion below
+            box["err"] = e
+    t = threading.Thread(target=first)
+    t.start()
+    try:
+        assert inside.wait(60)
+        with pytest.raises(GateFailure, match="already being generated"):
+            genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+        assert a.env.run("generate", "--choice", cid).code == 1     # the CLI refuses too, and starts nothing
+    finally:
+        release.set()
+        t.join(120)
+    assert "err" not in box and seen == [16]
+    assert len(a.events("generate")) == 1 and len(entry_ids(a.env)) == 2
+    assert not list((a.env.base / "archive" / ".pending").glob("run-*"))
+
+
+def test_a7_15_the_event_is_rechecked_under_the_writer_lock(tmp_path, monkeypatch):
+    a = make_a7(tmp_path)
+    cid = a.request(2)
+    orig = ToyGenerator.run_batch
+
+    def sneaky(self, params, out_dir):                              # another writer records a generate for this request
+        res = orig(self, params, out_dir)
+        arc = a.open()
+        with arc.lock():
+            arc.append("generate", {"video": "vid", "slot": "slot1", "choice": cid, "generator": "toy",
+                                    "sweep_sha256": "a" * 64, "shown": [], "kept": []})
+        return res
+    monkeypatch.setattr(ToyGenerator, "run_batch", sneaky)
+    with pytest.raises(GateFailure, match="already started"):
+        genrun.generate(a.open(), cid, slot=slot(), seed=3, sweep_size=16)
+    assert len(a.events("generate")) == 1 and entry_ids(a.env) == []
+
+
+# ---- MINOR-2: a variant is traceable to its recipe row even without a base
+
+def test_a7_16_variants_name_their_sweep_and_row_in_the_title_without_a_base(tmp_path):
+    a = make_a7(tmp_path)
+    res = go(a, 3)
+    f = a.open().fold()
+    for mid, ri in zip(res.kept, res.sweep.shortlist):
+        t = f.entries[mid].latest["entry"]["title"]
+        assert t == f"toy sweep {res.sweep_sha256[:12]} params {res.sweep.rows[ri].params_sha256[:12]}"
+        assert f.entries[mid].latest["entry"]["tags"] == ["generated"]
+        assert f.entries[mid].latest["entry"]["group"] == "variant"      # rank 1 is not promoted: no choice by code
+
+
+# ---- MINOR-3: replay says when the generator is no longer the one that made the recipe
+
+def test_a7_17_replay_names_a_changed_generator(tmp_path, monkeypatch):
+    a = make_a7(tmp_path)
+    res = go(a, 2)
+    arc = a.open()
+    orig = ToyGenerator._clip
+
+    def jitter(self, path, model_sha, values, seed):
+        return orig(self, path, model_sha, {**values, "seed": int(values["seed"]) + 5}, seed)
+    monkeypatch.setattr(ToyGenerator, "_clip", jitter)
+    plain = genrun.replay(arc, res.sweep_sha256, 0, slot=slot())
+    assert plain.status == "not-reproducible" and "changed" not in plain.message
+    monkeypatch.setattr(ToyGenerator, "version", "99")
+    r = genrun.replay(arc, res.sweep_sha256, 0, slot=slot())
+    assert r.status == "not-reproducible" and "generator changed since the recipe" in r.message and "version" in r.message
+    monkeypatch.undo()
+    monkeypatch.setattr(ToyGenerator, "_clip", jitter)
+    monkeypatch.setattr(genrun, "generator_file_sha256", lambda g: "0" * 64)
+    r = genrun.replay(arc, res.sweep_sha256, 0, slot=slot())
+    assert "file hash" in r.message
+
+
+# ---- MINOR-1: tests for the mutants the audit found alive
+
+def test_a7_18_nothing_is_run_again_after_a_shortfall_is_reported(tmp_path, monkeypatch, calls):          # X01
+    monkeypatch.setattr(ToyGenerator, "niche", [("peak_height", 1), ("duration", 1)])
+    a = make_a7(tmp_path)
+    res = go(a, 3)
+    assert res.sweep.shortfall == 2 and calls == [16]
+
+
+@pytest.mark.parametrize("mode", ["farthest", "kmedoids"])
+def test_a7_18_few_niche_cells_are_not_padded_in_either_diversity_mode(tmp_path, monkeypatch, mode):      # X04
+    monkeypatch.setattr(ToyGenerator, "niche", [("peak_height", 1), ("duration", 1)])
+    a = make_a7(tmp_path)
+    res = go(a, 3, diversity=mode)
+    assert res.sweep.passed == len(PASSING_ROWS) and len(res.shown) == 1 and res.sweep.shortfall == 2
+
+
+def test_a7_18_the_cli_asks_the_person_first_when_niche_cells_are_the_reason(tmp_path, monkeypatch):      # X17
+    monkeypatch.setattr(ToyGenerator, "niche", [("peak_height", 1), ("duration", 1)])
+    a = make_a7(tmp_path)
+    r = _cli_generate(a, tmp_path, a.request(3))
+    assert r.code == 0 and "ask the person first: 2 fewer than requested; nothing was filled in" in r.out
+    assert "niche cells" in r.out
+
+
+def test_a7_18_default_lock_is_opt_in_and_cpu_generators_never_lock(tmp_path, monkeypatch):                # X08, X09
+    lk = tmp_path / "gpu-lock-dir"
+    monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(lk))
+    with sw.default_lock("t", False) as held:
+        assert held is None and not lk.exists()                    # a CPU generator ignores a configured folder
+    monkeypatch.delenv("RENDER_QA_GPU_LOCK")
+    with sw.default_lock("t", True) as held:
+        assert held is None                                        # no folder: unlocked, no error
+
+
+def test_a7_18_replay_takes_the_lock_once_and_writes_nothing(tmp_path):                                    # X10, X16
+    a = make_a7(tmp_path)
+    res = go(a, 2)
+    arc = a.open()
+    locks = []
+
+    @contextlib.contextmanager
+    def lock(owner, needs_gpu):
+        locks.append((owner, needs_gpu))
+        yield None
+    objs = sorted(p.name for p in arc.store.all_objects())
+    n_events = len(a.env.events())
+    r = genrun.replay(arc, res.sweep_sha256, 12, slot=slot(), lock_factory=lock)      # a FAIL row: its clip is in no store
+    assert r.status == "reproduced" and len(locks) == 1
+    assert sorted(p.name for p in arc.store.all_objects()) == objs and len(a.env.events()) == n_events
+    assert not list((a.env.base / "archive").glob("replay-*"))
+
+
+def test_a7_18_the_code_never_writes_a_label_that_ranks_a_candidate(tmp_path):                            # X02
+    a = make_a7(tmp_path)
+    res = go(a, 4)
+    for mid in res.kept:
+        e = a.open().fold().entries[mid].latest["entry"]
+        assert e["tags"] == ["generated"] and e["group"] == "variant" and e["aliases"] == []
+        assert "picked" not in json.dumps(e) and "rank" not in e["title"]
