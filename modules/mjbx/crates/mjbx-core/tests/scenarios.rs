@@ -269,9 +269,95 @@ fn huge_frame_and_tick_values_are_errors_not_wraps() {
     let f = Fps::NTSC30;
     assert!(f.frame_to_tick(i64::MAX).is_err());
     assert!(f.frame_to_tick(i64::MIN).is_err());
+    assert!(matches!(f.frame_to_tick_pos(i64::MAX), Err(CoreError::TimeRange(_))));
+    assert!(matches!(f.frame_to_tick_pos(i64::MIN), Err(CoreError::TimeRange(_))));
     assert!(Fps::new(u32::MAX, 1).unwrap().tick_to_frame_floor(Tick(i64::MAX)).is_err());
     assert_eq!(Fps::new(u32::MAX, 1).unwrap().tick_to_frame_exact(Tick(i64::MAX)), None);
     assert!(f.frame_to_tick(1_000_000_000_000).is_ok());
+    assert!(f.frame_to_tick_pos(1_000_000_000_000).is_ok());
+}
+
+fn test_gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+#[test]
+fn frame_to_tick_pos_divisors_of_600_are_exact() {
+    let rates = [
+        (Fps::F24, 25i64),
+        (Fps::F25, 24),
+        (Fps::F30, 20),
+        (Fps::new(50, 1).unwrap(), 12),
+        (Fps::F60, 10),
+        (Fps::new(120, 1).unwrap(), 5),
+    ];
+    let limit: i64 = if cfg!(miri) { 50 } else { 500 };
+    let extra = [-(1i64 << 40), -1000, -1, 0, 1, 1000, 1i64 << 40];
+    for (fps, ticks_per_frame) in rates {
+        assert_eq!(time::RATE_HZ / i64::from(fps.num()), ticks_per_frame);
+        for k in (-limit..=limit).chain(extra) {
+            let (tick, rem, div) = fps.frame_to_tick_pos(k).unwrap();
+            assert_eq!(tick, Tick(k * ticks_per_frame), "{fps:?} k={k}");
+            assert_eq!(rem, 0, "{fps:?} k={k}");
+            assert_eq!(div, 1, "{fps:?} k={k}");
+        }
+    }
+}
+
+#[test]
+fn frame_to_tick_pos_ntsc_exact_and_reduced() {
+    let ntsc_rates = [Fps::NTSC24, Fps::NTSC30, Fps::NTSC60, Fps::new(120000, 1001).unwrap()];
+    let range_hi: i64 = if cfg!(miri) { 200 } else { 2_000 };
+    let extra = [-1000i64, -50, -1, 0, 1, 50, 1000, 1i64 << 40, -(1i64 << 40)];
+
+    for fps in ntsc_rates {
+        let num = i128::from(fps.num());
+        let den = i128::from(fps.den());
+        for k in (-200..=range_hi).chain(extra) {
+            let (tick, rem, div) = fps.frame_to_tick_pos(k).unwrap();
+            assert!(div >= 1, "{fps:?} k={k}");
+            assert!(rem < div, "{fps:?} k={k}: rem={rem} div={div}");
+            assert_eq!(test_gcd(rem, div), 1, "{fps:?} k={k}: rem={rem} div={div}");
+            if rem == 0 {
+                assert_eq!(div, 1, "{fps:?} k={k}");
+            }
+            // Exact algebraic identity: (floor + rem / div) = k * den * 600 / num
+            let lhs = (i128::from(tick.0) * i128::from(div) + i128::from(rem)) * num;
+            let rhs = i128::from(k) * den * i128::from(time::RATE_HZ) * i128::from(div);
+            assert_eq!(lhs, rhs, "{fps:?} k={k}: tick={} rem={rem} div={div}", tick.0);
+        }
+    }
+
+    // Spot-check concrete Euclidean floor values on 30000/1001 (20.02 = 20 + 1/50 ticks per frame).
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(0).unwrap(), (Tick(0), 0, 1));
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(1).unwrap(), (Tick(20), 1, 50));
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(50).unwrap(), (Tick(1001), 0, 1));
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(-1).unwrap(), (Tick(-21), 49, 50));
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(-50).unwrap(), (Tick(-1001), 0, 1));
+    assert_eq!(Fps::NTSC30.frame_to_tick_pos(-1000).unwrap(), (Tick(-20020), 0, 1));
+}
+
+#[test]
+fn frame_to_tick_pos_overflow_returns_time_range_error() {
+    let rates = [
+        Fps::F24,
+        Fps::F25,
+        Fps::F30,
+        Fps::new(50, 1).unwrap(),
+        Fps::F60,
+        Fps::new(120, 1).unwrap(),
+        Fps::NTSC24,
+        Fps::NTSC30,
+        Fps::NTSC60,
+        Fps::new(120000, 1001).unwrap(),
+    ];
+    for fps in rates {
+        assert!(matches!(fps.frame_to_tick_pos(i64::MAX), Err(CoreError::TimeRange(_))), "{fps:?} MAX");
+        assert!(matches!(fps.frame_to_tick_pos(i64::MIN), Err(CoreError::TimeRange(_))), "{fps:?} MIN");
+    }
 }
 
 #[test]

@@ -9,7 +9,10 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 from typing import Any, Iterator, Mapping, Sequence
+
+from .errors import UsageError
 
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 HEX16_RE = re.compile(r"[0-9a-f]{16}")
@@ -103,31 +106,51 @@ def look_id(sha256_hex: str) -> str:
 
 # ---------------------------------------------------------------- motion digest (motion-digest/2)
 
+class DigestError(UsageError, ValueError):
+    """Raised when an input to ``motion_digest`` violates the digest contract (exit 2)."""
+
+
 def motion_digest(arrays: Mapping[str, Any], *, model_sha256: str, joint_names: Sequence[str],
                   rate_hz: int = 600) -> str:
     """``motion-digest/2``: header (model hash, joint names, rate) plus every array, little-endian,
-    ``-0.0`` normalised to ``+0.0``, ``<U32`` names only, length-prefixed so member boundaries are unambiguous.
+    ``-0.0`` normalized to ``+0.0``, ``<U32`` names only, length-prefixed so member boundaries are unambiguous.
     ``arrays`` must not contain ``header_json``."""
     import numpy as np
+
+    if not isinstance(arrays, Mapping):
+        raise DigestError("arrays must be a mapping")
+    if not (isinstance(model_sha256, str) and HEX64_RE.fullmatch(model_sha256)):
+        raise DigestError("model_sha256 must be 64 hex")
+    if isinstance(rate_hz, bool) or not isinstance(rate_hz, int) or rate_hz <= 0:
+        raise DigestError("rate_hz must be a positive integer")
+    if (not isinstance(joint_names, Sequence)
+            or isinstance(joint_names, (str, bytes, bytearray))
+            or not all(isinstance(x, str) and x for x in joint_names)):
+        raise DigestError("joint_names must be a sequence of non-empty strings")
+    for name in arrays:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name) or name == "header_json":
+            raise DigestError("array name not allowed in a digest")
 
     h = hashlib.sha256()
     h.update(b"motion-digest/2\n")
     hdr = canonical_json({"model_sha256": model_sha256, "joint_names": list(joint_names), "rate_hz": rate_hz})
     h.update(len(hdr).to_bytes(8, "little") + hdr)
     for name in sorted(arrays):
-        if not re.fullmatch(r"[a-z0-9_]+", name) or name == "header_json":
-            raise ValueError("array name not allowed in a digest")
         a = np.asarray(arrays[name])
-        if a.dtype.byteorder == ">":
+        if a.dtype.kind in ("O", "V"):
+            raise DigestError(f"{name}: object and void dtypes are not allowed in a digest")
+        if a.dtype.byteorder == ">" or (a.dtype.byteorder == "=" and sys.byteorder == "big"):
             a = a.astype(a.dtype.newbyteorder("<"))
         if a.dtype.kind == "f":
-            a = a + 0.0
+            if not np.all(np.isfinite(a)):
+                raise DigestError(f"{name}: non-finite float values are not allowed in a digest")
+            a = (a + np.asarray(0, dtype=a.dtype)).astype(a.dtype, copy=False)
         if a.dtype.kind == "U" and a.dtype != np.dtype("<U32"):
-            raise ValueError("string arrays must be <U32")
+            raise DigestError(f"{name}: string arrays must be <U32")
         a = np.ascontiguousarray(a)
         raw = a.tobytes(order="C")
-        h.update(name.encode() + b"\0" + a.dtype.str.encode() + b"\0"
-                 + ",".join(map(str, a.shape)).encode() + b"\0")
+        h.update(name.encode("ascii") + b"\0" + a.dtype.str.encode("ascii") + b"\0"
+                 + ",".join(map(str, a.shape)).encode("ascii") + b"\0")
         h.update(len(raw).to_bytes(8, "little") + raw)
     return h.hexdigest()
 

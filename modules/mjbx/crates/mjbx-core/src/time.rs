@@ -193,6 +193,22 @@ impl Fps {
         Ok(TickSnap { tick: Tick(tick), exact: rem == 0, deviation_s: rem.abs() as f64 / (RATE_HZ as f64 * d as f64) })
     }
 
+    /// Exact position of frame `k` on the 600 Hz tick grid: `k * den * 600 / num = floor + rem / div`.
+    ///
+    /// Returns `(Tick(floor), rem, div)` in lowest terms (`0 <= rem < div`, `gcd(rem, div) == 1`, and
+    /// `rem == 0 => div == 1`). Negative `k` uses Euclidean floor division so `rem / div` is always in
+    /// `[0, 1)`. Errors when `floor` does not fit in `i64`.
+    pub fn frame_to_tick_pos(self, k: i64) -> Result<(Tick, u32, u32)> {
+        let n = k as i128 * self.den as i128 * RATE_HZ as i128;
+        let d = self.num as i128;
+        let floor = n.div_euclid(d);
+        let rem = n.rem_euclid(d) as u64;
+        let div = self.num as u64;
+        let g = gcd(rem, div);
+        let tick = i64::try_from(floor).map_err(|_| CoreError::TimeRange(format!("frame {k} as a tick position")))?;
+        Ok((Tick(tick), (rem / g) as u32, (div / g) as u32))
+    }
+
     /// Frame index of a tick when the tick sits exactly on a frame, else `None` (also `None` when the
     /// frame index does not fit in `i64`).
     pub fn tick_to_frame_exact(self, tick: Tick) -> Option<i64> {
