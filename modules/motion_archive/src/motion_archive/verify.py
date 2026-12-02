@@ -39,6 +39,8 @@ def _git(base: Path, *args: str) -> tuple[int, str]:
 
 def collect_refs(ev: dict, into: set, deferred: set) -> None:
     refs = {s for _p, s, k in ids.iter_strings(ev) if not k and ids.SHA_REF_RE.fullmatch(s)}
+    if ev["event"] == "generate":                    # the sweep/1 recipe is named by a bare hash: it is reachable, not an orphan
+        refs.add(ids.sha_ref(ev["sweep_sha256"]))
     if ev["event"] == "add" and ev["entry"].get("objects") == "deferred":
         deferred.update(refs)
     else:
@@ -129,8 +131,13 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
         import sys
         sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
         cyc = any(dfs(n) for n in list(graph) if n not in color)
-        gates.append(_g("AR06", "lineage is acyclic and parents exist", "FAIL" if (miss_par or cyc) else "PASS",
-                        len(miss_par) + (1 if cyc else 0), "== 0", {"missing_parents": miss_par[:10], "cycle": cyc}))
+        # a ``generate`` event names the entries it kept; one that is not in the archive is an unfinished acceptance
+        # (run ``generate`` with the same request again to finish it): a warning, not an error
+        unfinished = sorted(k[:10] for g in f.effective_events("generate") for k in g["kept"] if k not in f.entries)
+        gates.append(_g("AR06", "lineage is acyclic and parents exist",
+                        "FAIL" if (miss_par or cyc) else ("WARN" if unfinished else "PASS"),
+                        len(miss_par) + (1 if cyc else 0), "== 0",
+                        {"missing_parents": miss_par[:10], "cycle": cyc, "generate_kept_missing": unfinished[:10]}))
     else:
         gates.append(_g("AR06", "lineage is acyclic and parents exist", "NOTM"))
     # AR07 -------------------------------------------------------------------------------------------
