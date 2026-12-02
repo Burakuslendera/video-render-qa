@@ -15,8 +15,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod adaptive;
 pub mod bake;
+pub mod fk;
 pub mod plan;
 pub mod readback;
+pub mod reduce;
 pub mod rig;
 pub mod transfer;

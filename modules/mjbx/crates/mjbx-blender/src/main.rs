@@ -3,6 +3,7 @@
 //! ```text
 //! mjbx-blender plan         --rig R --clip C.npz --out-dir D [--scene-fps F] [--frame-start N] [--stride K]
 //!                           [--name X] [--sidecar S | --no-sidecar] [--report P] [--overwrite]
+//!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--no-dense-fallback]]
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
@@ -21,7 +22,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_raw, sample_frames};
+use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
 use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
+use mjbx_blender::reduce::ReduceOpts;
 use mjbx_blender::readback::{parse_readback, verify_apply};
 use mjbx_blender::rig::RigDesc;
 use mjbx_blender::transfer::check_dense_transfer_slices;
@@ -38,6 +41,8 @@ use serde_json::json;
 const USAGE: &str = "usage:
   mjbx-blender plan --rig <rig.json> --clip <clip.npz> --out-dir <dir> [--scene-fps <fps>] [--frame-start <n>]
                     [--stride <k>] [--name <name>] [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
+                    [--mode dense|adaptive [--eps-mm <mm>] [--alpha <a>] [--dp-window <ticks>] [--r-floor-m <m>]
+                     [--no-dense-fallback]]
   mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
   mjbx-blender export-plan --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json> [--overwrite]
   mjbx-blender finish --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>] [--report <file>] [--overwrite]
@@ -184,8 +189,11 @@ fn parse_fps(s: &str) -> Result<Fps, Fail> {
 fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     let a = parse(
         args,
-        &["rig", "clip", "out-dir", "scene-fps", "frame-start", "stride", "name", "sidecar", "report"],
-        &["no-sidecar", "overwrite"],
+        &[
+            "rig", "clip", "out-dir", "scene-fps", "frame-start", "stride", "name", "sidecar", "report", "mode", "eps-mm",
+            "alpha", "dp-window", "r-floor-m",
+        ],
+        &["no-sidecar", "overwrite", "no-dense-fallback"],
     )?;
     let (rig_p, clip_p, dir) =
         (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("clip")?), PathBuf::from(a.need("out-dir")?));
@@ -223,15 +231,72 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
             )));
         }
     };
-    let opt = ImportOpts { scene_fps, frame_start, stride, name: a.opt.get("name").cloned() };
-    let plan = plan_import(&cf, &rig, &opt)?;
-    fs::create_dir_all(&dir).map_err(|e| io_err("cannot create", &dir, e))?;
-    let header = plan.header_text()?;
-    let npz_out = write_npz(&plan.arrays()?)?;
+    let name = a.opt.get("name").cloned();
     let mut inputs = BTreeMap::new();
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
-    let r = &plan.report;
+    let mode = a.opt.get("mode").map_or("dense", String::as_str);
+    let adaptive_opts = ["eps-mm", "alpha", "dp-window", "r-floor-m"].iter().any(|k| a.opt.contains_key(*k)) || a.flag("no-dense-fallback");
+    let (files, doc) = match mode {
+        "dense" => {
+            if adaptive_opts {
+                return Err(Fail::Usage("--eps-mm, --alpha, --dp-window, --r-floor-m and --no-dense-fallback need --mode adaptive".into()));
+            }
+            let opt = ImportOpts { scene_fps, frame_start, stride, name };
+            let plan = plan_import(&cf, &rig, &opt)?;
+            plan_outputs(&plan, &rig, &dir, inputs, None)?
+        }
+        "adaptive" => {
+            if stride != 1 {
+                return Err(Fail::Usage("--mode adaptive keys every tick of the clip; --stride must be 1".into()));
+            }
+            let num = |k: &str, d: f64| -> Result<f64, Fail> {
+                a.opt.get(k).map_or(Ok(d), |s| s.parse().map_err(|_| Fail::Usage(format!("--{k} {s:?} is not a number"))))
+            };
+            let def = ReduceOpts::default();
+            let reduce = ReduceOpts {
+                eps_mm: num("eps-mm", def.eps_mm)?,
+                alpha: num("alpha", def.alpha)?,
+                dp_window: a.opt.get("dp-window").map_or(Ok(def.dp_window), |s| s.parse()).map_err(|_| Fail::Usage("--dp-window".into()))?,
+                r_floor_m: num("r-floor-m", def.r_floor_m)?,
+                ..def
+            };
+            let ao = AdaptiveOpts { reduce, dense_fallback: !a.flag("no-dense-fallback") };
+            match plan_adaptive(&cf, &rig, scene_fps, frame_start, name, &ao)? {
+                AdaptiveOutcome::Adaptive(p) => adaptive_outputs(&p, &rig, &dir, inputs)?,
+                AdaptiveOutcome::Dense { plan, reason } => {
+                    plan_outputs(&plan, &rig, &dir, inputs, Some((&reason, ao.reduce.eps_mm)))?
+                }
+                AdaptiveOutcome::Failed { reason, max_mm, iters } => {
+                    // nothing is written: a failed reduction leaves no plan that looks current
+                    let gate = Gate::new("RD01", "adaptive reduction converged", Status::Fail)
+                        .rule("every tick within eps_safe of the dense truth; without --no-dense-fallback the dense plan is written instead")
+                        .with("reason", json!(reason))
+                        .with("max_mm", json!(max_mm))
+                        .with("iters", json!(iters));
+                    let doc = GateDoc { tool: "mjbx-blender plan".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates: vec![gate] };
+                    if let Some(r) = &report_p {
+                        write_all(&[(r.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
+                    }
+                    return Ok(print_doc(&doc)?);
+                }
+            }
+        }
+        other => return Err(Fail::Usage(format!("--mode {other:?}: expected dense or adaptive"))),
+    };
+    fs::create_dir_all(&dir).map_err(|e| io_err("cannot create", &dir, e))?;
+    let mut files = files;
+    if let Some(r) = &report_p {
+        files.push((r.clone(), doc.to_text()?.into_bytes()));
+    }
+    write_all(&files, a.flag("overwrite"))?;
+    Ok(print_doc(&doc)?)
+}
+
+type Outputs = (Vec<(PathBuf, Vec<u8>)>, GateDoc);
+
+/// The IP01-IP06 gates both plan versions report.
+fn ip_gates(r: &serde_json::Value, props: &mjbx_blender::plan::Props, keys_total: usize, hinge_values: usize) -> Result<Vec<Gate>, IoError> {
     let clamped = r["clamped_samples_total"]
         .as_u64()
         .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamped_samples_total"))?;
@@ -239,21 +304,21 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
         .get("clamp_max_excess_rad")
         .filter(|v| v.is_object())
         .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamp_max_excess_rad"))?;
-    let gates = vec![
+    Ok(vec![
         Gate::new("IP01", "clip and rig accepted", Status::Pass)
             .rule("clip rev 1 or 2 valid, every clip joint is a hinge of the rig")
             .with("keys", r["keys"].clone())
             .with("clip_frames", r["clip_frames"].clone()),
         Gate::new("IP02", "key frames distinct in float32", Status::Pass)
             .rule("strictly increasing after the float32 cast Blender stores")
-            .with("compared", r["keys"].clone())
-            .with("total", r["keys"].clone()),
+            .with("compared", json!(keys_total))
+            .with("total", json!(keys_total)),
         Gate::new("IP03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
             .rule("samples outside the MuJoCo range are written at the range edge and counted")
-            .with("clamped", json!(plan.props.clamped_at_import))
+            .with("clamped", json!(props.clamped_at_import))
             .with("max_excess_rad", clamp_excess.clone())
-            .with("compared", json!(plan.frames.len() * rig.hinges().len()))
-            .with("total", json!(plan.frames.len() * rig.hinges().len())),
+            .with("compared", json!(hinge_values))
+            .with("total", json!(hinge_values)),
         Gate::new("IP04", "root quaternion hemisphere", Status::Pass)
             .rule("consecutive keys have a non-negative dot product")
             .with("flips", r["quaternion_sign_flips"].clone()),
@@ -266,15 +331,68 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
             if r["dropped_tail_frames"].as_u64().unwrap_or(0) > 0 { Status::Warn } else { Status::Pass },
         )
         .with("dropped", r["dropped_tail_frames"].clone()),
-    ];
+    ])
+}
+
+fn plan_outputs(
+    plan: &Plan,
+    rig: &RigDesc,
+    dir: &Path,
+    inputs: BTreeMap<String, String>,
+    fallback: Option<(&str, f64)>,
+) -> Result<Outputs, IoError> {
+    let header = plan.header_text()?;
+    let npz_out = write_npz(&plan.arrays()?)?;
+    let mut gates = ip_gates(&plan.report, &plan.props, plan.frames.len(), plan.frames.len() * rig.hinges().len())?;
+    if let Some((reason, eps)) = fallback {
+        // the reduction did not converge: the dense plan is a valid answer, but it is not what was asked for
+        gates.push(
+            Gate::new("RD01", "adaptive reduction converged", Status::Warn)
+                .rule("every tick within eps_safe of the dense truth; the dense plan was written instead")
+                .with("fallback_to_dense", json!(true))
+                .with("reason", json!(reason))
+                .with("eps_mm", json!(eps)),
+        );
+    }
     let doc =
         GateDoc { tool: "mjbx-blender plan".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates };
-    let mut files = vec![(plan_json.clone(), header.into_bytes()), (plan_npz.clone(), npz_out)];
-    if let Some(r) = &report_p {
-        files.push((r.clone(), doc.to_text()?.into_bytes()));
-    }
-    write_all(&files, a.flag("overwrite"))?;
-    Ok(print_doc(&doc)?)
+    Ok((vec![(dir.join("plan.json"), header.into_bytes()), (dir.join("plan.npz"), npz_out)], doc))
+}
+
+fn adaptive_outputs(
+    plan: &AdaptivePlan,
+    rig: &RigDesc,
+    dir: &Path,
+    inputs: BTreeMap<String, String>,
+) -> Result<Outputs, IoError> {
+    let header = plan.header_text()?;
+    let npz_out = write_npz(&plan.arrays()?)?;
+    let keys: usize = plan.channels.iter().map(|c| c.ticks.len()).sum();
+    let mut gates = ip_gates(&plan.report, &plan.props, keys, plan.n_ticks * rig.hinges().len())?;
+    let red = &plan.report["reduction"];
+    let eps_safe = red["eps_safe_mm"].as_f64().unwrap_or(f64::NAN);
+    let final_max = red["final_max_mm_f32_sim"].as_f64().unwrap_or(f64::NAN);
+    gates.push(
+        Gate::measured("RD01", "adaptive reduction converged", if final_max <= eps_safe { Status::Pass } else { Status::Fail }, final_max)
+            .rule("every tick of the clip within eps_safe of the dense truth (float32 simulated); this is the reducer's own closed loop, Blender measures it again (AT01)")
+            .with("eps_mm", red["eps_mm"].clone())
+            .with("eps_safe_mm", json!(eps_safe))
+            .with("fk_iters", red["fk_iters"].clone()),
+    );
+    gates.push(
+        Gate::new("RD02", "keys against dense keys", Status::Info)
+            .with("keys", json!(keys))
+            .with("dense_keys", red["keys_dense"].clone())
+            .with("ratio", json!(plan.report["reduction"]["keys_dense"].as_f64().unwrap_or(0.0) / keys as f64)),
+    );
+    gates.push(
+        Gate::new("RD03", "pinned ticks", Status::Info)
+            .with("count", plan.report["pinned"]["count"].clone())
+            .with("sources", plan.report["pinned"]["sources"].clone()),
+    );
+    let doc =
+        GateDoc { tool: "mjbx-blender plan".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates };
+    Ok((vec![(dir.join("plan.json"), header.into_bytes()), (dir.join("plan.npz"), npz_out)], doc))
 }
 
 fn read_dir_npz(dir: &Path, name: &str) -> Result<BTreeMap<String, mjbx_io::npy::NpyArray>, IoError> {
@@ -292,14 +410,23 @@ fn cmd_verify_apply(args: &[String]) -> Result<i32, Fail> {
         refuse_inputs(&[o.as_path()], &refs)?;
     }
     let ptext = read_text(&pd.join("plan.json"))?;
-    let plan = Plan::from_parts(&ptext, &read_dir_npz(&pd, "plan.npz")?)?;
+    let plan_arrays = read_dir_npz(&pd, "plan.npz")?;
     let rtext = read_text(&rd.join("readback.json"))?;
     let rb = parse_readback(&rtext)?;
     let arrays = read_dir_npz(&rd, "readback.npz")?;
     let mut inputs = BTreeMap::new();
     inputs.insert("plan.json".into(), sha256_hex(ptext.as_bytes()));
     inputs.insert("readback.json".into(), sha256_hex(rtext.as_bytes()));
-    let doc = verify_apply(&plan, &rb, &arrays, inputs)?;
+    let schema = serde_json::from_str::<serde_json::Value>(&ptext)
+        .ok()
+        .and_then(|v| v.get("schema").and_then(|s| s.as_str().map(str::to_string)));
+    let doc = if schema.as_deref() == Some(mjbx_blender::adaptive::ADAPTIVE_SCHEMA) {
+        let plan = AdaptivePlan::from_parts(&ptext, &plan_arrays)?;
+        mjbx_blender::adaptive::verify_adaptive(&plan, &rb, &arrays, inputs)?
+    } else {
+        let plan = Plan::from_parts(&ptext, &plan_arrays)?;
+        verify_apply(&plan, &rb, &arrays, inputs)?
+    };
     if let Some(o) = &out {
         write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
     }
