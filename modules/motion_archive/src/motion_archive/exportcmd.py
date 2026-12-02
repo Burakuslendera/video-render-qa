@@ -117,7 +117,8 @@ def blender_scripts_dir() -> Path:
 
 def script_hashes(folder: Path) -> dict:
     out: dict[str, Any] = {k: ids.sha256_file(folder / f) for k, f in SCRIPT_FILES.items()}
-    out["render_preview"] = None            # the preview renderer belongs to the workflow package (A6)
+    rp = folder / "render_preview.py"
+    out["render_preview"] = ids.sha256_file(rp) if rp.is_file() else None     # the preview renderer (A6)
     out["support"] = {k: ids.sha256_file(folder / f) for k, f in SUPPORT_FILES.items()}
     return out
 

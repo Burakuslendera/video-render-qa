@@ -1,9 +1,8 @@
 """Command line: ``motion-archive``. Exit codes are documented in the README.
 
-There is deliberately no ``select`` or ``choose`` command in this package: those decisions are written by the
-workflow package (A6) on top of ``human.py``, and only with a valid human confirmation. ``import-legacy approve``
-is the one decision command here (it approves an import plan, never a motion for a video) and it needs the same
-confirmation. Nothing here ever picks an archived motion on its own.
+The decision commands (``select``, ``choose``, ``retract`` of a decision, ``import-legacy approve``) write only with a
+valid human confirmation (``human.py``). ``select`` and ``choose`` live in ``workflow_cli.py`` (A6); they have no
+automatic mode and refuse a non-interactive call. Nothing here ever picks an archived motion on its own.
 """
 from __future__ import annotations
 
@@ -21,6 +20,7 @@ from .adapters import resolve as resolve_adapter
 from .addcmd import AddRequest, add_motion
 from .archive import Archive
 from .generate import cli as gen_cli
+from . import workflow_cli as wf_cli
 from .errors import (EXIT_FAIL, EXIT_INTERNAL, EXIT_INTERRUPT, EXIT_OK, EXIT_USAGE, ArchiveError, ConfigError,
                      GateFailure, UsageError)
 from .lock import DEFAULT_WAIT_S
@@ -482,6 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     lockopt(dd)
     dd.add_argument("video")
     gen_cli.add_parser(sub)
+    wf_cli.add_parsers(sub, lockopt)
     sub.add_parser("gc")
     return p
 
@@ -503,6 +504,11 @@ def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=N
             return {"plan": cmd_import_plan, "apply": cmd_import_apply}[args.icmd](args, out)
         if args.cmd == "generate":
             return gen_cli.cmd_generate(args, out, _open)
+        if args.cmd in ("select", "choose"):
+            return {"select": wf_cli.cmd_select, "choose": wf_cli.cmd_choose}[args.cmd](args, out, _open, stdin, stdout)
+        if args.cmd in ("candidates", "preview", "slot", "suitability"):
+            return {"candidates": wf_cli.cmd_candidates, "preview": wf_cli.cmd_preview, "slot": wf_cli.cmd_slot,
+                    "suitability": wf_cli.cmd_suitability}[args.cmd](args, out, _open)
         if args.cmd == "config" and args.action == "set" and args.value is None:
             raise UsageError("config set needs KEY VALUE")
         fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,

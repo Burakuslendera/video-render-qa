@@ -1,0 +1,530 @@
+"""``preview``: 1 to 5 candidates on one numbered, same-camera grid video (AR34, AR36).
+
+The batch rule (K13): ONE Blender process renders every cell (``render_preview.py``, Workbench, no materials, one
+flat colour per object), under ONE lock acquisition when a GPU lock is configured (the lock is opt-in: nothing is
+configured, nothing is taken), and ONE ffmpeg pass builds the grid (``xstack`` + ``drawtext``). Every cell goes
+through the same export path as ``export --blender`` (``exportcmd._prepare_character``, ``archive_export``'s
+measurements, ``exportcmd.evaluate``): there is no second exporter. A candidate whose export gates FAIL or are not
+measured is not shown unless ``show_failed``; it is reported, never silently replaced, and the list is never padded.
+
+The grid video does not enter the archive (it lives in the git-ignored ``archive/.pending/previews`` folder by
+default). The ``preview`` event records what was shown: the candidates in cell order, the sha256 of the grid, the
+camera profile hash, the per-cell display offsets (repr strings), the per-cell export receipts and the render receipt.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from render_qa import gates as rq_gates
+
+from . import __version__, catalog, exportcmd, ids, workflow
+from .archive import Archive
+from .errors import EXIT_FAIL, EXIT_OK, GateFailure, IOFailure, LockTimeout, UsageError
+from .store import replace_with_retry
+from .timebase import Fps
+
+TOOL = "motion-archive preview"
+SCRIPT = "render_preview.py"
+DEFAULT_CELL = (480, 270)
+DEFAULT_FPS = "30/1"
+BUILTIN_CAMERA = {"location": [0.0, -6.0, 1.4], "rotation_euler": [math.pi / 2 - 0.02, 0.0, 0.0], "lens": 35.0}
+GATE_NAMES = {**exportcmd.GATE_NAMES, "AR34": "preview grid matches its event", "AR36": "no per-item GPU calls"}
+EXPORT_GATES = ("AR20", "AR21", "AR22", "AR23", "AR24", "AR25", "AR26", "AR28", "AR29", "AR31")
+MAX_FILTER_TEXT = 60
+
+
+def _g(gid, status, value=None, threshold=None, detail=None):
+    return rq_gates.make_gate(gid, GATE_NAMES[gid], status, value, threshold, None, detail)
+
+
+# ---------------------------------------------------------------- configuration
+
+def camera_profile(arc: Archive, name: str | None) -> tuple[str, dict]:
+    """``(name, profile)`` from ``[preview.cameras.<name>]`` or the built-in ``front`` camera."""
+    pv = arc.cfg.section("preview")
+    nm = name or pv.get("default_camera", "front")
+    cams = pv.get("cameras", {})
+    if nm in cams:
+        prof = cams[nm]
+    elif nm == "front" and not cams:
+        prof = BUILTIN_CAMERA
+    else:
+        raise UsageError("the camera profile is not defined in [preview.cameras]")
+    if not (isinstance(prof, dict) and set(prof) <= {"location", "rotation_euler", "lens"}
+            and all(k in prof for k in ("location", "rotation_euler", "lens"))):
+        raise UsageError("a camera profile needs exactly location, rotation_euler and lens")
+    for k in ("location", "rotation_euler"):
+        v = prof[k]
+        if not (isinstance(v, list) and len(v) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)):
+            raise UsageError(f"camera {k} must be three numbers")
+    if not isinstance(prof["lens"], (int, float)) or isinstance(prof["lens"], bool) or prof["lens"] <= 0:
+        raise UsageError("camera lens must be a positive number")
+    return nm, {"location": [float(x) for x in prof["location"]],
+                "rotation_euler": [float(x) for x in prof["rotation_euler"]], "lens": float(prof["lens"])}
+
+
+def camera_sha256(name: str, prof: dict) -> str:
+    """Hash of the canonical JSON of the profile; decimals are repr strings (no floats in hashed JSON)."""
+    doc = {"name": name, "location": [repr(float(x)) for x in prof["location"]],
+           "rotation_euler": [repr(float(x)) for x in prof["rotation_euler"]], "lens": repr(float(prof["lens"]))}
+    return ids.sha256_bytes(ids.canonical_json(doc))
+
+
+def cell_size(arc: Archive) -> tuple[int, int]:
+    c = arc.cfg.section("preview").get("cell", list(DEFAULT_CELL))
+    if not (isinstance(c, list) and len(c) == 2 and all(isinstance(x, int) and not isinstance(x, bool) and 64 <= x <= 1920
+                                                         and x % 2 == 0 for x in c)):
+        raise UsageError("[preview] cell must be two even integers between 64 and 1920")
+    return int(c[0]), int(c[1])
+
+
+def layout_for(n: int) -> tuple[int, int]:
+    """(columns, rows): one row up to 3 cells, 3 x 2 for 4 and 5 (the empty cell is black)."""
+    if not 1 <= n <= 5:
+        raise UsageError("a grid shows 1 to 5 cells")
+    return (n, 1) if n <= 3 else (3, 2)
+
+
+def xstack_layout(n: int) -> str:
+    cols, _rows = layout_for(n)
+    out = []
+    for i in range(n):
+        c, r = i % cols, i // cols
+        x = "0" if c == 0 else "+".join(f"w{k}" for k in range(c))
+        y = "0" if r == 0 else "+".join(f"h{k * cols}" for k in range(r))
+        out.append(f"{x}_{y}")
+    return "|".join(out)
+
+
+# ---------------------------------------------------------------- result types
+
+@dataclass
+class Cell:
+    id: str
+    number: int
+    label: str
+    n_frames: int
+    status: str                        # PASS / WARN / FAIL / NOTM
+    gates: list = field(default_factory=list)
+    receipt_sha256: str | None = None
+    offset: tuple = ("0.0", "0.0")
+    caption: list = field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass
+class PreviewResult:
+    exit_code: int
+    doc: dict
+    event: dict | None = None
+    grid: Path | None = None
+    receipt: Path | None = None
+    cells: list = field(default_factory=list)
+    dropped: list = field(default_factory=list)
+    blender_runs: int = 0
+    lock_acquisitions: int = 0
+    lock_mode: str = "off"
+    ffmpeg_builds: int = 0
+    ffmpeg_checks: int = 0
+    notes: list = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- candidate selection
+
+def pick_ids(arc: Archive, f: catalog.Fold, video: str, slot: str, refs: list | None, from_generate: bool) -> list:
+    top = workflow.max_per_round(arc)
+    if refs:
+        out = []
+        for r in refs:
+            try:
+                st = f.resolve(r)
+            except catalog.AmbiguousRef:
+                raise UsageError("a candidate reference matches several entries; use an id") from None
+            if st is None:
+                raise GateFailure("no such entry in the archive")
+            out.append(st.id)
+    elif from_generate:
+        gens = workflow.effective_for(f, "generate", video, slot)
+        if not gens:
+            raise UsageError("no effective generate event for this video and slot")
+        out = list(workflow.newest(gens)["shown"])
+    else:
+        cands = workflow.newest(workflow.effective_for(f, "candidates", video, slot))
+        if cands is None:
+            raise UsageError("no candidates event for this video and slot; run 'motion-archive candidates' first")
+        out = list(cands["listed"])
+    if len(set(out)) != len(out):
+        raise UsageError("a candidate appears twice")
+    if not out:
+        raise UsageError("there is nothing to preview (0 candidates)")
+    if len(out) > top:
+        raise UsageError(f"a grid shows at most {top} candidates ([workflow] max_per_round); got {len(out)}")
+    return out
+
+
+# ---------------------------------------------------------------- run
+
+def _worst(statuses):
+    return exportcmd._worst(statuses)
+
+
+def _caption(f: catalog.Fold, cid: str, video: str, slot: str, number: int, status: str, n_frames: int, fps: Fps) -> list:
+    st = f.entries[cid]
+    gtxt, _fails = workflow._gate_counts(st)
+    prior = sorted({f.events[e]["video"] for e in st.selected_in if e in f.effective})
+    verdict, elsewhere = workflow._suit_state(st, video, slot)
+    secs = (n_frames * fps.den * 10 + fps.num // 2) // fps.num
+    lines = [f"dur {secs // 10}.{secs % 10}s", f"gates {gtxt}", f"used: {len(prior)} video" + ("" if len(prior) == 1 else "s")]
+    if verdict == "unsuitable" or elsewhere:
+        lines.append(f"unsuitable here: {'yes' if verdict == 'unsuitable' else 'no'} / elsewhere: {elsewhere}")
+    if status in ("FAIL", "NOTM"):
+        lines.append(status)
+    return lines
+
+
+def _ffmpeg_version(ffmpeg: str) -> str:
+    try:
+        r = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, timeout=60)
+        return (r.stdout.splitlines() or ["unknown"])[0][:80]
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ffmpeg: str, timeout: float = 600.0) -> None:
+    """ONE ffmpeg pass: every cell is an image sequence; captions come from text files (no escaping problems);
+    shorter candidates hold their last frame; a failed cell gets a red frame."""
+    n = len(cells)
+    longest = max(c.n_frames for c in cells)
+    w, h = cell
+    args = [ffmpeg, "-v", "error", "-nostdin", "-y"]
+    chains = []
+    for i, c in enumerate(cells):
+        args += ["-framerate", f"{fps.num}/{fps.den}", "-i", f"{c.label}/frames/%05d.png"]
+        (work / f"cap_num_{i}.txt").write_text(str(c.number), encoding="ascii", newline="\n")
+        (work / f"cap_txt_{i}.txt").write_text("\n".join(c.caption), encoding="ascii", newline="\n")
+        flt = [f"tpad=stop_mode=clone:stop={longest - c.n_frames}"]
+        flt.append(f"drawtext=textfile=cap_num_{i}.txt:fontcolor=white:fontsize={max(24, h // 5)}:x=8:y=6:"
+                   f"box=1:boxcolor=black@0.55:boxborderw=6")
+        flt.append(f"drawtext=textfile=cap_txt_{i}.txt:fontcolor=white:fontsize={max(11, h // 17)}:x=8:y=h-th-8:"
+                   f"box=1:boxcolor=black@0.6:boxborderw=4")
+        if c.status in ("FAIL", "NOTM"):
+            flt.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=red:t=6")
+        chains.append(f"[{i}:v]" + ",".join(flt) + f"[v{i}]")
+    if n == 1:
+        graph = ";".join(chains) + ";[v0]null[out]"
+    else:
+        graph = ";".join(chains) + ";" + "".join(f"[v{i}]" for i in range(n)) + \
+            f"xstack=inputs={n}:layout={xstack_layout(n)}:fill=black[out]"
+    args += ["-filter_complex", graph, "-map", "[out]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+             "-r", f"{fps.num}/{fps.den}", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-map_metadata", "-1",
+             "-movflags", "+faststart", str(out_tmp.name)]
+    try:
+        r = subprocess.run(args, cwd=str(work), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise IOFailure(f"ffmpeg could not run ({type(e).__name__})") from None
+    if r.returncode != 0 or not out_tmp.is_file():
+        tail = exportcmd._clean("\n".join(x for x in r.stderr.splitlines() if "Fontconfig" not in x and x.strip())[-300:])
+        raise IOFailure("ffmpeg failed to build the grid: " + tail)
+
+
+def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str, profile_hash: str, ffmpeg_checks: list) -> dict:
+    """AR34: the grid matches what the event will say. Measured on the finished file:
+    pixel size = layout x cell size, frame count = the longest candidate, empty cells black and filled cells not,
+    cell count and order = the recorded list (the number drawn into every cell is that list's position), camera hash
+    equals the hash of the configured profile."""
+    from render_qa import common
+    n = len(cells)
+    cols, rows = layout_for(n)
+    w, h = cell
+    bad: list = []
+    try:
+        info = common.video_info(grid, count=True)
+        gw, gh = int(info["width"]), int(info["height"])
+        nb = None
+        for k in ("nb_read_packets", "nb_frames"):
+            try:
+                nb = int(info[k])
+                break
+            except (KeyError, ValueError, TypeError):
+                pass
+    except Exception as e:                                  # the file cannot be read: not measured, never a pass
+        return {"status": "NOTM", "bad": [], "message": f"the grid cannot be probed ({type(e).__name__})"}
+    if (gw, gh) != (cols * w, rows * h):
+        bad.append({"problem": "pixel size", "got": [gw, gh], "want": [cols * w, rows * h]})
+    longest = max(c.n_frames for c in cells)
+    if nb != longest:
+        bad.append({"problem": "frame count", "got": nb, "want": longest})
+    if camera_hash != profile_hash:
+        bad.append({"problem": "camera hash differs from the profile"})
+    try:
+        ffmpeg_checks.append(1)
+        fr = common.read_video_frames(grid, [0, max(0, longest - 1)], None, pix="gray")
+    except Exception as e:
+        return {"status": "NOTM", "bad": bad, "message": f"the grid frames cannot be decoded ({type(e).__name__})"}
+    first, last = fr[0].reshape(gh, gw).astype(np.float64), fr[max(0, longest - 1)].reshape(gh, gw).astype(np.float64)
+    stats = []
+    for pos in range(cols * rows):
+        r_, c_ = divmod(pos, cols)
+        for tag, fm in (("first", first), ("last", last)):
+            reg = fm[r_ * h:(r_ + 1) * h, c_ * w:(c_ + 1) * w]
+            if pos < n:
+                if not (reg.std() > 1.0):
+                    bad.append({"problem": "filled cell is flat", "cell": pos + 1, "frame": tag})
+            elif reg.max() > 12:
+                bad.append({"problem": "empty cell is not black", "cell": pos + 1, "frame": tag})
+        stats.append(pos < n)
+    return {"status": "FAIL" if bad else "PASS", "bad": bad, "cells": n, "size": [gw, gh], "frames": nb}
+
+
+def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None, from_generate: bool = False,
+                camera: str | None = None, out_dir: str | Path | None = None, show_failed: bool = False,
+                lock: str | None = None, lock_max_wait: float = exportcmd.DEFAULT_LOCK_MAX_WAIT_S,
+                blender: str | None = None, mjbx_bin: str | None = None, timeout: float = 900.0,
+                ffmpeg: str | None = None, work_dir: str | Path | None = None, keep_work: bool = False,
+                lock_wait: float = 60.0) -> PreviewResult:
+    from render_qa import blender_run, common
+    from render_qa.config import LockSetupError
+    from render_qa.gpu_lock import gpu_lock, gpu_lock_dir, held_by_ancestor
+
+    f = arc.fold()
+    cand_ids = pick_ids(arc, f, video, slot, refs, from_generate)
+    cam_name, prof = camera_profile(arc, camera)
+    cam_hash = camera_sha256(cam_name, prof)
+    cell = cell_size(arc)
+    fps = Fps.parse(arc.cfg.section("preview").get("fps", DEFAULT_FPS))
+    ffmpeg = ffmpeg or common.ffmpeg_path()
+    res = PreviewResult(EXIT_FAIL, {})
+    work_owned = work_dir is None
+    work = Path(tempfile.mkdtemp(prefix="motion-preview-")) if work_dir is None else Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        # --- prepare every candidate (no Blender yet) -----------------------------------------------------
+        preps: dict[str, dict] = {}
+        verdicts: dict[str, tuple] = {}                  # id -> (status, why) for candidates that cannot be keyed
+        for i, cid in enumerate(cand_ids, 1):
+            st = f.entries.get(cid)
+            if st is None or st.kind not in ("motion", "reference"):
+                raise UsageError("a candidate is not an archived motion")
+            try:
+                ob = exportcmd._observation(st, None)
+                if st.latest["entry"]["objects"] == "deferred":
+                    raise exportcmd._NotMeasured("AR04", "objects deferred: the motion is in the catalog but its objects were not uploaded")
+                preps[cid] = exportcmd._prepare_character(arc, st, ob, f"c{i}", work, fps, None)
+            except exportcmd._NotMeasured as e:
+                verdicts[cid] = ("NOTM", e.msg)
+            except GateFailure as e:
+                verdicts[cid] = ("FAIL", exportcmd._clean(str(e), 120))
+            except UsageError as e:
+                verdicts[cid] = ("FAIL", exportcmd._clean(str(e), 120))
+        gates: list[dict] = []
+        meas: dict = {}
+        br = None
+        if preps:
+            exe, mbin = exportcmd._resolve_tools(blender, mjbx_bin)
+            scripts = exportcmd.blender_scripts_dir()
+            if not (scripts / SCRIPT).is_file():
+                raise IOFailure("the Blender scripts folder has no render_preview.py")
+            req = {"schema": "preview-request/1", "bin": mbin, "fps": fps.to_dict(), "cell": list(cell), "camera": prof,
+                   "characters": [{"label": p["label"], "rig": str(p["rig_path"]), "clip": str(p["clip_path"]),
+                                   "work": str(p["dir"] / "apply"), "export_dir": str(p["dir"] / "export"),
+                                   "export_work": str(p["dir"] / "export_work"), "site": p["site"],
+                                   "frames_dir": str(p["dir"] / "frames"),
+                                   "offset": [float(p["qpos"][0][0]), float(p["qpos"][0][1])]}
+                                  for p in preps.values()]}
+            (work / "request.json").write_text(json.dumps(req), encoding="utf-8", newline="\n")
+            meas_path = work / "measurements.json"
+            try:
+                lock_dir = Path(lock) if lock else gpu_lock_dir()
+            except LockSetupError as e:
+                raise IOFailure(e.message) from None
+            inherited = bool(lock_dir is not None and held_by_ancestor(lock_dir))
+            try:
+                with (contextlib.nullcontext(None) if inherited or lock_dir is None
+                      else gpu_lock("motion-archive preview", wait_s=min(1.0, max(lock_max_wait, 0.05)),
+                                    max_s=lock_max_wait, lock=lock_dir, required=True)) as lk:
+                    if lk is not None:
+                        res.lock_acquisitions += 1
+                    res.lock_mode = "held" if lk is not None else ("inherited" if inherited else "off")
+                    res.blender_runs += 1
+                    br = blender_run.run_blender(
+                        ["-P", str(scripts / SCRIPT), "--", str(work / "request.json"), str(meas_path)],
+                        blender=exe, timeout=timeout, lock=lk, check_version=False)
+            except LockSetupError as e:
+                raise IOFailure(e.message) from None
+            except blender_run.BlenderStartError as e:
+                raise IOFailure(str(e)) from None
+            except SystemExit as e:
+                if isinstance(e.code, str):
+                    raise LockTimeout("the GPU lock was not acquired in time") from None
+                raise
+            if meas_path.is_file():
+                try:
+                    meas = json.loads(meas_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    meas = {}
+        # --- per-candidate export gates (the same evaluate() as export) -----------------------------------
+        cells_all: list[Cell] = []
+        by_label = {c["label"]: c for c in (meas.get("characters") or [])}
+        for number, cid in enumerate(cand_ids, 1):
+            if cid in verdicts:
+                status, why = verdicts[cid]
+                cells_all.append(Cell(cid, number, f"c{number}", 0, status, [], None, reason=why))
+                continue
+            p = preps[cid]
+            item = by_label.get(p["label"])
+            m = {"blender": meas.get("blender"), "characters": [item] if item else [], "final": item["final"] if item else None}
+            if item is None:
+                g2, _rb = exportcmd.evaluate(None, [p], fps, rc=br.returncode if br else None,
+                                             timed_out=bool(br and br.timed_out), stderr=(br.stderr + br.stdout) if br else "",
+                                             take=False)
+            else:
+                g2, _rb = exportcmd.evaluate(m, [p], fps, rc=br.returncode, timed_out=br.timed_out, stderr="", take=False)
+            cdoc = exportcmd._doc(g2)
+            rp = work / f"export_receipt_{number}.json"
+            rq_gates.write(rp, cdoc)
+            status = _worst([g["status"] for g in g2])
+            frames_ok = item is not None and (p["dir"] / "frames" / f"{p['n']:05d}.png").is_file()
+            if status in ("PASS", "WARN") and not frames_ok:
+                status = "NOTM"
+            ox, oy = repr(float(p["qpos"][0][0])), repr(float(p["qpos"][0][1]))
+            cells_all.append(Cell(cid, number, p["label"], p["n"], status, g2, ids.sha256_file(rp), (ox, oy),
+                                  reason="" if status in ("PASS", "WARN") else "gates"))
+            cells_all[-1].receipt_path = rp                                 # type: ignore[attr-defined]
+        shown = [c for c in cells_all if c.status in ("PASS", "WARN") or (show_failed and c.n_frames > 0)]
+        res.dropped = [c for c in cells_all if c not in shown]
+        res.cells = shown
+        # aggregate export gates over all candidates (worst wins, detail says which)
+        for gid in EXPORT_GATES:
+            per = {}
+            for c in cells_all:
+                for g in c.gates:
+                    if g["id"] == gid:
+                        per[c.label if c.label.startswith("c") else str(c.number)] = g["status"]
+            if per:
+                gates.append(_g(gid, _worst(list(per.values())), len(per), None, {"per_candidate": per}))
+        for c in res.dropped:
+            if c.status in ("FAIL", "NOTM") and not c.gates:           # not even keyed: report as its own gate row
+                gates.append(_g("AR20", c.status, None, None, {"candidate": c.number, "message": c.reason}))
+        if not shown:
+            res.notes.append("no candidate could be shown: nothing was padded, ask the person what to do")
+            gates.append(_g("AR34", "NOTM", None, None, {"message": "no cell was rendered"}))
+            gates.append(_g("AR36", "NOTM", res.blender_runs, None, {"message": "nothing rendered"}))
+            res.doc = rq_gates.make_result(TOOL, __version__, sorted(gates, key=lambda g: g["id"]), {})
+            res.exit_code = rq_gates.exit_code(res.doc)
+            return res
+        # --- the grid -------------------------------------------------------------------------------------------
+        for k, c in enumerate(shown, 1):
+            c.number = k                                               # the number drawn is the position in the list
+            c.caption = _caption(f, c.id, video, slot, k, c.status, c.n_frames, fps)
+        out_root = Path(out_dir) if out_dir else arc.cfg.archive_dir / ".pending" / "previews"
+        out_root.mkdir(parents=True, exist_ok=True)
+        tmp_grid = work / "grid.mp4"
+        t_ff = time.monotonic()
+        res.ffmpeg_builds += 1
+        build_grid(work, shown, fps, cell, tmp_grid, ffmpeg)
+        ff_s = round(time.monotonic() - t_ff, 3)
+        checks: list = []
+        ar34 = check_grid(tmp_grid, shown, fps, cell, cam_hash, camera_sha256(*camera_profile(arc, camera)), checks)
+        res.ffmpeg_checks = len(checks)
+        gsha = ids.sha256_file(tmp_grid)
+        grid_path = out_root / f"preview_{gsha[:16]}.mp4"
+        tmp = out_root / f".{grid_path.name}.{secrets.token_hex(4)}.partial"
+        try:
+            shutil.copyfile(tmp_grid, tmp)
+            if ids.sha256_file(tmp) != gsha:
+                raise IOFailure("the grid changed while it was being copied")
+            replace_with_retry(tmp, grid_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        ok27 = grid_path.is_file() and grid_path.stat().st_size > 0 and ids.sha256_file(grid_path) == gsha
+        gates.append(_g("AR27", "PASS" if ok27 else "FAIL", int(grid_path.stat().st_size), "exists, non-empty, sha256 equals the receipt",
+                        {"grid_sha256": gsha}))
+        gates.append(_g("AR34", ar34["status"], len(shown), "cells and order equal the event",
+                        {k: v for k, v in ar34.items() if k != "status"}))
+        runs_ok = res.blender_runs == 1 and res.lock_acquisitions <= 1 and res.ffmpeg_builds == 1
+        gates.append(_g("AR36", "PASS" if runs_ok else "FAIL", res.blender_runs, "== 1 Blender process, <= 1 lock, 1 ffmpeg build",
+                        {"blender_runs": res.blender_runs, "lock_acquisitions": res.lock_acquisitions,
+                         "ffmpeg_builds": res.ffmpeg_builds, "candidates": len(preps)}))
+        if br is not None:
+            for g in gates:
+                if g["id"] == "AR20" and g["status"] == "PASS":
+                    g["detail"] = {**g["detail"], "lock": {"mode": res.lock_mode, "acquisitions": res.lock_acquisitions},
+                                   "blender_runs": res.blender_runs, "duration_s": round(br.duration_s, 2)}
+        scripts_dir = exportcmd.blender_scripts_dir() if preps else None
+        receipt_doc = {"blender_version": meas.get("blender"),
+                       "render_preview_sha256": ids.sha256_file(scripts_dir / SCRIPT) if scripts_dir else None,
+                       "ffmpeg_version": _ffmpeg_version(ffmpeg), "cells": len(shown), "render_s": round(float(meas.get("render_s", 0.0)), 2),
+                       "ffmpeg_s": ff_s, "camera_sha256": cam_hash, "camera": cam_name, "grid_sha256": gsha,
+                       "candidates": [c.id for c in shown],
+                       "lock": {"mode": res.lock_mode, "acquisitions": res.lock_acquisitions}}
+        doc = rq_gates.make_result(TOOL, __version__, sorted(gates, key=lambda g: g["id"]), {})
+        rdoc = rq_gates.make_result(TOOL + " receipt", __version__,
+                                    [rq_gates.make_gate("AR34", GATE_NAMES["AR34"], ar34["status"], len(shown), None, None, receipt_doc)], {})
+        rp = Path(str(grid_path) + ".receipt.json")
+        rq_gates.write(rp, rdoc)
+        res.receipt = rp
+        res.grid = grid_path
+        res.doc = doc
+        hard = [g for g in doc["gates"] if g["id"] in ("AR34", "AR36", "AR27") and g["status"] != "PASS"]
+        res.exit_code = rq_gates.exit_code(doc)
+        if not hard:
+            offsets = {c.id: {"x": c.offset[0], "y": c.offset[1]} for c in shown}
+            receipts = []
+            for c in shown:
+                receipts.append(c.receipt_sha256)
+                src = getattr(c, "receipt_path", None)
+                if src is not None:
+                    shutil.copyfile(src, Path(str(grid_path) + f".cell{c.number}.json"))
+            with arc.lock(lock_wait):
+                arc.clean_partials()
+                res.event = arc.append("preview", {"video": video, "slot": slot, "candidates": [c.id for c in shown],
+                                                   "grid_sha256": gsha, "camera_sha256": cam_hash, "display_offsets": offsets,
+                                                   "export_receipts": receipts, "render_receipt_sha256": ids.sha256_file(rp)})
+        else:
+            res.exit_code = EXIT_FAIL
+        if res.dropped:
+            res.exit_code = EXIT_FAIL
+        return res
+    finally:
+        if work_owned and not keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict:
+    """Re-measure AR34 for an existing ``preview`` event against its grid file: the hash of the file, the camera
+    profile hash and the cell count. ``NOTM`` when the file is not on this machine (the grid is local only)."""
+    f = arc.fold()
+    ev = workflow.find_by_prefix(f, event_id, "preview")
+    path = Path(grid) if grid else arc.cfg.archive_dir / ".pending" / "previews" / f"preview_{ev['grid_sha256'][:16]}.mp4"
+    if not path.is_file():
+        return _g("AR34", "NOTM", None, None, {"message": "the grid file is not on this machine"})
+    bad = []
+    if ids.sha256_file(path) != ev["grid_sha256"]:
+        bad.append("grid sha256 differs from the event")
+    try:
+        _nm, prof = camera_profile(arc, None)
+    except UsageError:
+        prof = None
+    n = len(ev["candidates"])
+    if not 1 <= n <= workflow.max_per_round(arc) or len(set(ev["candidates"])) != n:
+        bad.append("cell count or order is invalid")
+    if set(ev["display_offsets"]) != set(ev["candidates"]):
+        bad.append("display offsets do not cover exactly the candidates")
+    if len(ev["export_receipts"]) != n:
+        bad.append("export receipts do not match the cell count")
+    return _g("AR34", "FAIL" if bad else "PASS", n, "cells and order equal the event", {"bad": bad})

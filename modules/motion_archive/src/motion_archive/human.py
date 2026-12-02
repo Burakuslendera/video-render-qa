@@ -290,7 +290,8 @@ def _real_console(f) -> bool:
 
 
 def _interactive(stdin, stdout) -> bool:
-    if os.environ.get(HOOK_ENV) == "1" and _isatty(stdin) and _isatty(stdout):
+    # the test hook only works inside a pytest process: setting the variable in an agent's shell changes nothing
+    if os.environ.get(HOOK_ENV) == "1" and "pytest" in sys.modules and _isatty(stdin) and _isatty(stdout):
         return True
     return _real_console(stdin) and _real_console(stdout)
 
