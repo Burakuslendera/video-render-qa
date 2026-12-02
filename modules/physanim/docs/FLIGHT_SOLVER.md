@@ -477,21 +477,24 @@ Held-out sets 4 and 5 (one run each of the frozen code, 07c75d0 run beside it, s
 gates 14 -> 38, lost 0, gained 24. Failures of the head: set 4 seed 1 (F02 9.9 %, status ok), set 5 seed 1 (F04, status
 `not_converged`; main also fails F04 there). No other gate fails; no `implausible`.
 
-Pad sweep (sets 0-2, 60 candidates per pad, all-gates passes; the whole 0.01 s grid 0.20-0.25 plus 0.18 / 0.26 / 0.28 / 0.30 are
-in the audit trail, see the PR body; pads outside 0.20-0.25 are listed there):
+Pad sweep (sets 0-2, 60 candidates per pad, all-gates passes; the 0.01 s grid 0.20-0.26 plus 0.18 and 0.30; 0.19, 0.27-0.29
+were not run):
 
 | pad (s) | set 0 | set 1 | set 2 | total |
 | --- | --- | --- | --- | --- |
+| 0.18 | 13 | 18 | 15 | 46 |
 | 0.20 (first version) | 15 | 19 | 17 | 51 |
 | 0.21 | 18 | 19 | 18 | 55 |
 | 0.22 | 20 | 19 | 18 | 57 |
 | **0.23 (rule)** | 20 | 20 | 19 | 59 |
 | 0.24 | 20 | 20 | 19 | 59 |
 | 0.25 | 20 | 20 | 19 | 59 |
+| 0.26 | 20 | 20 | 19 | 59 |
+| 0.30 | 20 | 20 | 20 | 60 |
 
 Stability, stated before the sweep: strict-stable means identical per-seed verdicts at pad -0.01, pad, pad +0.01. The
-verdicts are identical on all 60 candidates at 0.23, 0.24 and 0.25: 0.24 is strict-stable, and the rule value 0.23 is
-the lower edge of that band: 0.22 differs from it on two seeds (set 1 seed 4 and set 2 seed 10 fail at 0.20-0.22 and pass at
+verdicts are identical on all 60 candidates at 0.23, 0.24, 0.25 and 0.26 (0.30 differs on one seed, set 2 seed 2, which passes there): 0.24 and 0.25 are strict-stable, and the rule value 0.23 is
+the lower edge of that band 0.23-0.26: 0.22 differs from it on two seeds (set 1 seed 4 and set 2 seed 10 fail at 0.20-0.22 and pass at
 0.23-0.25), so 0.23 itself is NOT strict-stable (its lower neighbour flips), it is count-stable (per-set counts differ by
 <= 1 and none is below main). Below the band the verdicts keep moving with the pad: 0.20 vs 0.23 differs on 8 candidates
 (set 0 seeds 1, 3, 5, 16, 17; set 1 seed 4; set 2 seeds 10, 19), 0.21 vs 0.23 on 4. The rule asks for 133 samples
