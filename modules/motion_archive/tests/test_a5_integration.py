@@ -965,3 +965,15 @@ def test_r1_m10_bind_over_an_lfs_pointer_is_notm_and_writes_nothing(env):
     doc = json.loads(p.read_text())
     assert r.code == 1 and gate(doc, "AS02")["status"] == "NOTM"
     assert not out.exists() or not any(out.iterdir())
+
+
+@needs_lfs
+def test_r1_m2_an_unreadable_remote_is_not_measured(gitenv):
+    e = repo_env(gitenv)
+    add_remote(gitenv, e)
+    assert e.add(1).code == 0
+    assert e.run("sync").code == 0
+    git(e.base, "remote", "set-url", "origin", str(gitenv / "no-such-remote.git"))
+    top = repo.toplevel(e.base)
+    res = repo.remote_lfs_check(top, "origin", "main", "archive/objects")
+    assert res["remote_lfs_measured"] is False and res["lfs_missing_remote"] is None

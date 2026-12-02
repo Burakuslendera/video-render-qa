@@ -82,7 +82,7 @@ MUTANTS = [
     ("R09", "delivery.py", "        ok = l1_sha in inputs.get(chosen, set())", "        ok = False", "r1_b1", "derive loses the sha256 class"),
     ("R10", "binding.py", 'basis=e.get("inputs_basis"))', 'basis="opened")', "r1_m3", "verify ignores the recorded basis"),
     ("R11", "repo.py", "measured\"\n            return res",
-     "measured\"\n            pass", "r1_m2_sync_push_that", "an unreadable remote counts as measured"),
+     "measured\"\n            pass", "r1_m2_an_unreadable", "an unreadable remote counts as measured"),
     ("R12", "budget.py", "    share = total / quota if quota else 1.0", "    share = total / quota if quota else 0.0", "r1_m10_a_zero", "quota 0 reads as an empty share"),
 ]
 
