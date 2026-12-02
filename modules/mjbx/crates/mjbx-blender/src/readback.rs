@@ -120,17 +120,16 @@ pub(crate) fn gate_enum_tables(rb: &Readback) -> Gate {
             }
         }
     }
-    
-        Gate::new(
-            "W06",
-            "enum tables equal the compiled table",
-            if tables_checked == 0 { Status::Notm } else { status_of(table_errors.is_empty()) },
-        )
-        .rule("the table Blender reports at run time equals mjbx-core::blender_enum")
-        .with("compared", json!(tables_checked))
-        .with("total", json!(3))
-        .with("errors", json!(table_errors))
-    
+
+    Gate::new(
+        "W06",
+        "enum tables equal the compiled table",
+        if tables_checked == 0 { Status::Notm } else { status_of(table_errors.is_empty()) },
+    )
+    .rule("the table Blender reports at run time equals mjbx-core::blender_enum")
+    .with("compared", json!(tables_checked))
+    .with("total", json!(3))
+    .with("errors", json!(table_errors))
 }
 
 pub(crate) fn gate_scene(plan: &SceneSpec, rb: &Readback) -> Gate {
@@ -146,13 +145,12 @@ pub(crate) fn gate_scene(plan: &SceneSpec, rb: &Readback) -> Gate {
     .filter(|(_, ok)| !ok)
     .map(|(n, _)| *n)
     .collect();
-    
-        Gate::new("W07", "scene rate and range", status_of(scene_diffs.is_empty()))
-            .rule("fps, fps_base (as float32), frame_start and frame_end equal the plan")
-            .with("compared", json!(4))
-            .with("total", json!(4))
-            .with("differs", json!(scene_diffs))
-    
+
+    Gate::new("W07", "scene rate and range", status_of(scene_diffs.is_empty()))
+        .rule("fps, fps_base (as float32), frame_start and frame_end equal the plan")
+        .with("compared", json!(4))
+        .with("total", json!(4))
+        .with("differs", json!(scene_diffs))
 }
 
 pub(crate) fn gate_markers(plan_markers: &[Marker], rb: &Readback) -> Gate {
@@ -174,11 +172,10 @@ pub(crate) fn gate_markers(plan_markers: &[Marker], rb: &Readback) -> Gate {
 
 pub(crate) fn gate_write_order(rb: &Readback) -> Gate {
     let want_order = ["co", "interpolation", "handle_types", "handles", "update", "readback"];
-    
-        Gate::new("W10", "write order", if rb.write_order == want_order { Status::Info } else { Status::Fail })
+
+    Gate::new("W10", "write order", if rb.write_order == want_order { Status::Info } else { Status::Fail })
             .rule("self-attested by the writer, not measured: a different order FAILs, the expected one is INFO.                    Expected: co, interpolation, handle types, handle coordinates, update(), read back (the handle                    steps do not run for LINEAR curves)")
             .with("reported", json!(rb.write_order))
-    
 }
 
 /// Compare. `inputs` maps file names to sha256 for the document.

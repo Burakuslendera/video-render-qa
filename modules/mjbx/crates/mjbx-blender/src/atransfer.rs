@@ -148,7 +148,12 @@ impl Acc {
         if self.n == 0 {
             Slice { max_mm: None, mean_mm: None, compared: 0, total: self.total }
         } else {
-            Slice { max_mm: Some(self.max), mean_mm: Some(self.sum / self.n as f64), compared: self.n, total: self.total }
+            Slice {
+                max_mm: Some(self.max),
+                mean_mm: Some(self.sum / self.n as f64),
+                compared: self.n,
+                total: self.total,
+            }
         }
     }
 }
@@ -248,9 +253,10 @@ pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) 
     };
     // AT01: every render frame
     let g01 = if inp.stride.is_none() {
-        Gate::new("AT01", "render frame max error (mm)", Status::Notm)
-            .rule(ADAPTIVE_THRESHOLD_TEXT)
-            .with("reason", json!("the clip ticks are not on a whole-tick scene frame grid: render frames were not measured"))
+        Gate::new("AT01", "render frame max error (mm)", Status::Notm).rule(ADAPTIVE_THRESHOLD_TEXT).with(
+            "reason",
+            json!("the clip ticks are not on a whole-tick scene frame grid: render frames were not measured"),
+        )
     } else {
         let status = classify_adaptive(render.max_mm, render.compared, render.total);
         let g = match render.max_mm {
@@ -266,9 +272,15 @@ pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) 
         let (status, why) = if inp.foot_flags_known {
             (Status::Skip, "the clip has no contact frame, event or foot flag edge to pin")
         } else if inp.allow_unknown_contacts {
-            (Status::Skip, "the clip has no contact source and its foot flags were never measured (accepted by --allow-unknown-contacts)")
+            (
+                Status::Skip,
+                "the clip has no contact source and its foot flags were never measured (accepted by --allow-unknown-contacts)",
+            )
         } else {
-            (Status::Notm, "the clip has no contact source and its foot flags were never measured: contact frames could not be pinned")
+            (
+                Status::Notm,
+                "the clip has no contact source and its foot flags were never measured: contact frames could not be pinned",
+            )
         };
         Gate::new("AT02", "pinned tick max error (mm)", status)
             .rule(ADAPTIVE_THRESHOLD_TEXT)
@@ -292,17 +304,26 @@ pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) 
     .with("compared", json!(all.compared))
     .with("total", json!(all.total))
     .with("mean_mm", all.mean_mm.map_or(Value::Null, |m| json!(m)))
-    .with("note", json!("information only: the adaptive mode is judged on render frames (AT01) and shutter samples (MB01)"));
+    .with(
+        "note",
+        json!("information only: the adaptive mode is judged on render frames (AT01) and shutter samples (MB01)"),
+    );
     gates.push(g03);
     gates.push(motion_blur_gate(inp, k, &bn)?);
-    let doc = GateDoc { tool: "mjbx-blender check-adaptive".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates };
+    let doc = GateDoc {
+        tool: "mjbx-blender check-adaptive".into(),
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        inputs,
+        gates,
+    };
     doc.validate()?;
     Ok(doc)
 }
 
 fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<Gate> {
     let name = "shutter sample max error (mm)";
-    let notm = |why: String| Gate::new("MB01", name, Status::Notm).rule(ADAPTIVE_THRESHOLD_TEXT).with("reason", json!(why));
+    let notm =
+        |why: String| Gate::new("MB01", name, Status::Notm).rule(ADAPTIVE_THRESHOLD_TEXT).with("reason", json!(why));
     let Some(mb) = &inp.motion_blur else {
         return Ok(notm("the scene's motion blur state was not read".into()));
     };
@@ -334,7 +355,11 @@ fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<G
     // the times Blender was asked for must be the ones this gate defines: a shorter or shifted list is not "all"
     let times_ok = bfr.len() == times.len() && bfr.iter().zip(&times).all(|(a, b)| a.to_bits() == b.to_bits());
     if !times_ok {
-        return Ok(notm(format!("the measured shutter times ({} samples) are not the {} the scene defines", bfr.len(), times.len())));
+        return Ok(notm(format!(
+            "the measured shutter times ({} samples) are not the {} the scene defines",
+            bfr.len(),
+            times.len()
+        )));
     }
     let mut acc = Acc::new(times.len() * k);
     for s in 0..bs {

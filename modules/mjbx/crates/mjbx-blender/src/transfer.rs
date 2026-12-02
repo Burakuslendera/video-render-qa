@@ -65,7 +65,10 @@ fn cross(msg: impl Into<String>) -> IoError {
     IoError::data(Stage::Cross, msg)
 }
 
-pub(crate) fn extract_pair<'a>(archive: &'a BTreeMap<String, NpyArray>, label: &str) -> Result<(&'a NpyArray, &'a NpyArray)> {
+pub(crate) fn extract_pair<'a>(
+    archive: &'a BTreeMap<String, NpyArray>,
+    label: &str,
+) -> Result<(&'a NpyArray, &'a NpyArray)> {
     for key in archive.keys() {
         if key != "names" && key != "pos" {
             return Err(structure(format!("{label}: unexpected array {key:?}, expected only \"names\" and \"pos\"")));

@@ -64,7 +64,9 @@ pub fn samples_from_adaptive(plan: &AdaptivePlan, fk: &Fk) -> Result<Vec<PoseSam
     let r = clip_fps / scene_fps;
     let stride = r.round();
     if stride < 1.0 || (r - stride).abs() > 1e-9 * r.max(1.0) {
-        return Err(rules(format!("the clip rate {clip_fps} is not a whole multiple of the scene rate {scene_fps}: render frames fall between ticks")));
+        return Err(rules(format!(
+            "the clip rate {clip_fps} is not a whole multiple of the scene rate {scene_fps}: render frames fall between ticks"
+        )));
     }
     let stride = stride as usize;
     if plan.channels.len() != ROOT_CHANNELS + fk.hinges.len() {
@@ -145,7 +147,10 @@ fn layout(fk: &Fk) -> Result<Layout> {
             if let Some(prev) = parent_of_hinge.insert(h, p)
                 && prev != p
             {
-                return Err(rules(format!("hinge {:?} has two different parents on two body chains", fk.hinges[h].name)));
+                return Err(rules(format!(
+                    "hinge {:?} has two different parents on two body chains",
+                    fk.hinges[h].name
+                )));
             }
         }
     }
@@ -332,7 +337,10 @@ fn num_array<const N: usize>(v: &Value, what: &str) -> Result<Option<[f64; N]>> 
     let a = v.as_array().filter(|a| a.len() == N).ok_or_else(|| structure(format!("{what} is not an array of {N}")))?;
     let mut out = [0.0; N];
     for (i, x) in a.iter().enumerate() {
-        out[i] = x.as_f64().filter(|x| x.is_finite()).ok_or_else(|| structure(format!("{what}[{i}] is not a finite number")))?;
+        out[i] = x
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| structure(format!("{what}[{i}] is not a finite number")))?;
     }
     Ok(Some(out))
 }
@@ -369,14 +377,17 @@ pub fn read_glb(bytes: &[u8]) -> Result<GltfRead> {
             return Err(structure("only dense FLOAT accessors are supported"));
         }
         let count = a["count"].as_u64().ok_or_else(|| structure("accessor without count"))? as usize;
-        let v = doc["bufferViews"].get(a["bufferView"].as_u64().ok_or_else(|| structure("accessor without bufferView"))? as usize)
+        let v = doc["bufferViews"]
+            .get(a["bufferView"].as_u64().ok_or_else(|| structure("accessor without bufferView"))? as usize)
             .ok_or_else(|| structure("bad bufferView"))?;
         if v.get("byteStride").is_some_and(|s| !s.is_null()) {
             return Err(structure("strided buffer views are not supported"));
         }
         let off = v["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let raw = bin.get(off..off + count * comps * 4).ok_or_else(|| structure("accessor reads outside the buffer"))?;
-        let vals: Vec<f64> = raw.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        let raw =
+            bin.get(off..off + count * comps * 4).ok_or_else(|| structure("accessor reads outside the buffer"))?;
+        let vals: Vec<f64> =
+            raw.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
         if vals.iter().any(|x| !x.is_finite()) {
             return Err(structure("an accessor holds a non-finite number"));
         }
@@ -414,7 +425,9 @@ pub fn read_glb(bytes: &[u8]) -> Result<GltfRead> {
             return Err(structure(format!("track {k:?} has {} values for {ns} samples", v.len())));
         }
     }
-    let scene_nodes = doc["scenes"].get(doc["scene"].as_u64().unwrap_or(0) as usize).and_then(|s| s["nodes"].as_array())
+    let scene_nodes = doc["scenes"]
+        .get(doc["scene"].as_u64().unwrap_or(0) as usize)
+        .and_then(|s| s["nodes"].as_array())
         .ok_or_else(|| structure("no scene"))?;
     // leaves by key
     let mut keyed: Vec<(String, usize)> = Vec::new();
@@ -429,7 +442,10 @@ pub fn read_glb(bytes: &[u8]) -> Result<GltfRead> {
         let mut world: BTreeMap<usize, Mat> = BTreeMap::new();
         let mut stack: Vec<(usize, Mat)> = Vec::new();
         for r in scene_nodes {
-            stack.push((r.as_u64().ok_or_else(|| structure("bad scene node"))? as usize, trs([0.0; 3], [0.0, 0.0, 0.0, 1.0])?));
+            stack.push((
+                r.as_u64().ok_or_else(|| structure("bad scene node"))? as usize,
+                trs([0.0; 3], [0.0, 0.0, 0.0, 1.0])?,
+            ));
         }
         let mut guard = 0usize;
         while let Some((i, parent)) = stack.pop() {
@@ -561,17 +577,18 @@ pub fn gate_import(
     truth: &BTreeMap<String, mjbx_io::npy::NpyArray>,
     inputs: BTreeMap<String, String>,
 ) -> Result<GateDoc> {
-    let side = |a: &BTreeMap<String, mjbx_io::npy::NpyArray>, label: &str| -> Result<(Vec<String>, Vec<usize>, Vec<f64>)> {
-        if a.keys().any(|k| k != "names" && k != "pos") {
-            return Err(structure(format!("{label}: expected only names and pos")));
-        }
-        let names = a.get("names").ok_or_else(|| structure(format!("{label}: no names")))?.strings()?;
-        let pos = a.get("pos").ok_or_else(|| structure(format!("{label}: no pos")))?;
-        if pos.shape.len() != 3 || pos.shape[1] != names.len() || pos.shape[2] != 3 {
-            return Err(structure(format!("{label}: pos shape {:?} for {} names", pos.shape, names.len())));
-        }
-        Ok((names, pos.shape.clone(), pos.f64s()?))
-    };
+    let side =
+        |a: &BTreeMap<String, mjbx_io::npy::NpyArray>, label: &str| -> Result<(Vec<String>, Vec<usize>, Vec<f64>)> {
+            if a.keys().any(|k| k != "names" && k != "pos") {
+                return Err(structure(format!("{label}: expected only names and pos")));
+            }
+            let names = a.get("names").ok_or_else(|| structure(format!("{label}: no names")))?.strings()?;
+            let pos = a.get("pos").ok_or_else(|| structure(format!("{label}: no pos")))?;
+            if pos.shape.len() != 3 || pos.shape[1] != names.len() || pos.shape[2] != 3 {
+                return Err(structure(format!("{label}: pos shape {:?} for {} names", pos.shape, names.len())));
+            }
+            Ok((names, pos.shape.clone(), pos.f64s()?))
+        };
     let (bn, bs, bp) = side(blender, "blender")?;
     let (tn, ts, tp) = side(truth, "truth")?;
     if bn != tn || bs != ts {
@@ -586,7 +603,8 @@ pub fn gate_import(
     for s in 0..bs[0] {
         for o in 0..bs[1] {
             let i = (s * bs[1] + o) * 3;
-            let d = ((bp[i] - tp[i]).powi(2) + (bp[i + 1] - tp[i + 1]).powi(2) + (bp[i + 2] - tp[i + 2]).powi(2)).sqrt();
+            let d =
+                ((bp[i] - tp[i]).powi(2) + (bp[i + 1] - tp[i + 1]).powi(2) + (bp[i + 2] - tp[i + 2]).powi(2)).sqrt();
             if d.is_finite() {
                 compared += 1;
                 max_m = max_m.max(d);
@@ -613,7 +631,12 @@ pub fn gate_import(
     .with("unit", json!("m"))
     .with("tol_m", json!(ROUNDTRIP_TOL_M))
     .with("objects_not_imported", json!(absent));
-    let doc = GateDoc { tool: "mjbx-blender check-gltf-import".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates: vec![g] };
+    let doc = GateDoc {
+        tool: "mjbx-blender check-gltf-import".into(),
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        inputs,
+        gates: vec![g],
+    };
     doc.validate()?;
     Ok(doc)
 }

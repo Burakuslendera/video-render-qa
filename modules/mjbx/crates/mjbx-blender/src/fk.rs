@@ -74,7 +74,11 @@ pub fn rodrigues(p: [f64; 3], a: [f64; 3], u: [f64; 3], theta: f64) -> [f64; 3] 
     let r = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
     let ur = cross(u, r);
     let k = dot(u, r) * (1.0 - c);
-    [a[0] + r[0] * c + ur[0] * s + u[0] * k, a[1] + r[1] * c + ur[1] * s + u[1] * k, a[2] + r[2] * c + ur[2] * s + u[2] * k]
+    [
+        a[0] + r[0] * c + ur[0] * s + u[0] * k,
+        a[1] + r[1] * c + ur[1] * s + u[1] * k,
+        a[2] + r[2] * c + ur[2] * s + u[2] * k,
+    ]
 }
 
 /// `q` normalised; an error for a zero or non-finite quaternion.

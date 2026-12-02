@@ -96,3 +96,74 @@ pub fn parse_rb(v: &Value) -> Readback {
 
 pub const REV1: u32 = REV_1;
 pub const REV2: u32 = REV_2;
+
+// --- package D7: a rig with geoms and sites, and a wiggly signal -------------------------------------------------
+
+/// A three body chain: torso (root, elbow), thigh (hip), shin (knee). Geoms and a site hang on every body.
+pub fn chain_rig_value() -> Value {
+    let hinge = |name: &str, body: &str, adr: usize, q0: f64, lo: f64, hi: f64, anchor: [f64; 3], axis: [f64; 3]| {
+        json!({"name": name, "body": body, "type": "hinge", "qposadr": adr, "qpos0": q0, "range": [lo, hi],
+               "pos": anchor, "axis": axis, "rest_anchor": anchor, "rest_axis": axis})
+    };
+    let geom = |name: &str, body: &str, pos: [f64; 3]| {
+        json!({"name": name, "body": body, "type": "sphere", "size": [0.05], "rgba": [1.0, 1.0, 1.0, 1.0], "pos": pos,
+               "quat": [1.0, 0.0, 0.0, 0.0], "local_pos": pos, "local_quat": [1.0, 0.0, 0.0, 0.0]})
+    };
+    json!({"format": "physanim-rig", "rev": 1, "source": "test", "nq": 10,
+           "qpos0": [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0],
+           "root_body": "torso", "root_z_qpos0": 0.9,
+           "bodies": [
+               {"name": "torso", "parent": null, "pos": [0.0, 0.0, 0.9], "quat": [1.0, 0.0, 0.0, 0.0], "joints": ["root", "elbow"]},
+               {"name": "thigh", "parent": "torso", "pos": [0.0, 0.1, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "joints": ["hip"]},
+               {"name": "shin", "parent": "thigh", "pos": [0.0, 0.0, -0.4], "quat": [1.0, 0.0, 0.0, 0.0], "joints": ["knee"]}],
+           "joints": [
+               {"name": "root", "body": "torso", "type": "free", "qposadr": 0, "qpos0": null, "range": [-12.0, 12.0],
+                "pos": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "rest_anchor": [0.0, 0.0, 0.0], "rest_axis": [0.0, 0.0, 1.0]},
+               hinge("elbow", "torso", 7, 0.2, -1.0, 1.0, [0.2, 0.0, 0.3], [0.0, 1.0, 0.0]),
+               hinge("hip", "thigh", 8, 0.0, -2.0, 2.0, [0.0, 0.1, 0.0], [1.0, 0.0, 0.0]),
+               hinge("knee", "shin", 9, 0.0, -2.0, 2.0, [0.0, 0.1, -0.4], [1.0, 0.0, 0.0])],
+           "geoms": [geom("torso_g", "torso", [0.0, 0.0, 0.3]), geom("thigh_g", "thigh", [0.0, 0.1, -0.2]),
+                     geom("shin_g", "shin", [0.0, 0.1, -0.6])],
+           "sites": [{"name": "tip", "body": "shin", "pos": [0.0, 0.1, -0.9], "quat": [1.0, 0.0, 0.0, 0.0],
+                      "local_pos": [0.0, 0.1, -0.9], "local_quat": [1.0, 0.0, 0.0, 0.0]}]})
+}
+
+pub fn chain_rig() -> RigDesc {
+    RigDesc::from_json(&chain_rig_value().to_string()).unwrap()
+}
+
+/// A wiggly dense signal: `n x 10` values (7 root + elbow, hip, knee), continuous quaternions.
+pub fn wiggle(n: usize) -> Vec<f64> {
+    let mut v = Vec::with_capacity(n * 10);
+    for i in 0..n {
+        let t = i as f64 / 600.0;
+        let yaw = 2.0 * t + 0.2 * (9.0 * t).sin();
+        let pitch = 0.15 * (5.0 * t).sin();
+        let (cy, sy, cp, sp) = ((yaw / 2.0).cos(), (yaw / 2.0).sin(), (pitch / 2.0).cos(), (pitch / 2.0).sin());
+        // yaw about z, then pitch about y: q = qz * qy
+        let q = [cy * cp, -sy * sp, cy * sp, sy * cp];
+        v.extend_from_slice(&[0.8 * t + 0.02 * (7.0 * t).sin(), 0.3 * (3.0 * t).sin(), 0.9 + 0.05 * (11.0 * t).sin()]);
+        v.extend_from_slice(&q);
+        v.extend_from_slice(&[0.2 + 0.5 * (4.0 * t).sin(), 0.8 * (6.0 * t).sin(), 0.9 * (8.0 * t + 1.0).sin().abs()]);
+    }
+    v
+}
+
+pub fn frames(n: usize) -> Vec<f64> {
+    (0..n).map(|i| 2.0 + i as f64 * 0.05).collect()
+}
+
+pub fn wiggly_clip(n: usize) -> mjbx_io::clipfile::ClipFile {
+    let mut cf = synthetic_clip(n, REV_2, false, false).unwrap();
+    // the synthetic foot flags toggle every two ticks, which pins every tick; one stance and one flight edge instead
+    cf.clip.foot_contact_left = (0..n).map(|i| i < n / 3).collect();
+    cf.clip.foot_contact_right = (0..n).map(|i| i >= 2 * n / 3).collect();
+    for i in 0..n {
+        let t = i as f64 / 600.0;
+        cf.clip.root_pos[i][0] = 0.8 * t + 0.02 * (7.0 * t).sin();
+        for (k, name) in ["elbow", "hip", "knee"].iter().enumerate() {
+            cf.clip.joints.get_mut(*name).unwrap()[i] = 0.7 * ((12.0 + 5.0 * k as f64) * t).sin();
+        }
+    }
+    cf
+}

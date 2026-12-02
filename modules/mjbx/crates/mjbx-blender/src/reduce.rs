@@ -54,7 +54,14 @@ pub struct ReduceOpts {
 
 impl Default for ReduceOpts {
     fn default() -> ReduceOpts {
-        ReduceOpts { eps_mm: 1.0, alpha: 0.5, dp_window: 192, min_sep: 10, max_iters: 200, r_floor_m: DEFAULT_R_FLOOR_M }
+        ReduceOpts {
+            eps_mm: 1.0,
+            alpha: 0.5,
+            dp_window: 192,
+            min_sep: 10,
+            max_iters: 200,
+            r_floor_m: DEFAULT_R_FLOOR_M,
+        }
     }
 }
 
@@ -79,7 +86,9 @@ impl ReduceOpts {
         if ok {
             Ok(())
         } else {
-            Err(rules(format!("reduce options out of range: {self:?} (eps in (0, 1] mm, alpha in (0, 1], window 2..=256)")))
+            Err(rules(format!(
+                "reduce options out of range: {self:?} (eps in (0, 1] mm, alpha in (0, 1], window 2..=256)"
+            )))
         }
     }
 }
@@ -289,7 +298,8 @@ fn dp_window(cache: &mut Cache, y: &[f64], lo: usize, orig: &[usize], tau: f64) 
     }
     let cands: Vec<usize> = cand.into_iter().collect();
     let nc = cands.len();
-    let next_orig = |k: usize| -> Option<usize> { orig.iter().position(|&o| o == k).and_then(|i| orig.get(i + 1)).copied() };
+    let next_orig =
+        |k: usize| -> Option<usize> { orig.iter().position(|&o| o == k).and_then(|i| orig.get(i + 1)).copied() };
     const INF: usize = usize::MAX / 2;
     let mut cnt = vec![INF; nc];
     let mut err = vec![f64::INFINITY; nc];
@@ -472,7 +482,8 @@ fn finish_curve(c: &Curve, y: &[f64], tick_frames: &[f64]) -> ChannelCurve {
     let hf0 = if m > 1 { (frames[1] - frames[0]) / 3.0 } else { 1.0 / 3.0 };
     hl[0] = [frames[0] - hf0, if m > 1 { values[0] - (hr[0][1] - values[0]) } else { values[0] }];
     let hfe = if m > 1 { (frames[m - 1] - frames[m - 2]) / 3.0 } else { 1.0 / 3.0 };
-    hr[m - 1] = [frames[m - 1] + hfe, if m > 1 { values[m - 1] + (values[m - 1] - hl[m - 1][1]) } else { values[m - 1] }];
+    hr[m - 1] =
+        [frames[m - 1] + hfe, if m > 1 { values[m - 1] + (values[m - 1] - hl[m - 1][1]) } else { values[m - 1] }];
     ChannelCurve { ticks: c.ticks.clone(), frames, values, hl, hr }
 }
 
@@ -578,7 +589,11 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
     let nc = ROOT_CHANNELS + nh;
     let k = fk.objects.len();
     if n < 2 || sig.values.len() != n * nc || sig.tick_frames.len() != n {
-        return Err(rules(format!("reduce: {n} ticks, {} values, {} frames for {nc} channels", sig.values.len(), sig.tick_frames.len())));
+        return Err(rules(format!(
+            "reduce: {n} ticks, {} values, {} frames for {nc} channels",
+            sig.values.len(),
+            sig.tick_frames.len()
+        )));
     }
     if sig.values.iter().chain(sig.tick_frames).any(|v| !v.is_finite()) {
         return Err(rules("reduce: the dense signals hold a non-finite number"));
@@ -599,7 +614,8 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
     let schn: Vec<Vec<usize>> = (0..nc).map(|c| schneider(&mut cache, &y[c], taus[c], sig.pinned)).collect();
     let keys_schneider: usize = schn.iter().map(Vec::len).sum();
     // stage 3
-    let dp: Vec<Vec<usize>> = (0..nc).map(|c| dp_all(&mut cache, &y[c], &schn[c], sig.pinned, taus[c], opt.dp_window)).collect();
+    let dp: Vec<Vec<usize>> =
+        (0..nc).map(|c| dp_all(&mut cache, &y[c], &schn[c], sig.pinned, taus[c], opt.dp_window)).collect();
     let keys_dp: usize = dp.iter().map(Vec::len).sum();
     let mut curves: Vec<Curve> = (0..nc).map(|c| build(&mut cache, &y[c], &dp[c])).collect();
     let mut hat: Vec<Vec<f64>> = vec![vec![0.0; n]; nc];
@@ -658,7 +674,8 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
             let rp = [hat[0][t], hat[1][t], hat[2][t]];
             let rq_raw = [hat[3][t], hat[4][t], hat[5][t], hat[6][t]];
             let theta: Vec<f64> = (0..nh).map(|h| fk.theta_of(h, hat[ROOT_CHANNELS + h][t])).collect();
-            let anc: Vec<usize> = (0..ROOT_CHANNELS).chain(fk.objects[obj].chain.iter().map(|&h| ROOT_CHANNELS + h)).collect();
+            let anc: Vec<usize> =
+                (0..ROOT_CHANNELS).chain(fk.objects[obj].chain.iter().map(|&h| ROOT_CHANNELS + h)).collect();
             let mut scores: Vec<(f64, usize)> = Vec::new();
             for &c in &anc {
                 if sets[c].contains(&t) {
@@ -678,7 +695,8 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
                 }
                 let q2 = normalised(&rq2)?;
                 let prest = fk.world(obj, rp2, &q2, &th2);
-                let contrib = (phat[0] - prest[0]) * dir[0] + (phat[1] - prest[1]) * dir[1] + (phat[2] - prest[2]) * dir[2];
+                let contrib =
+                    (phat[0] - prest[0]) * dir[0] + (phat[1] - prest[1]) * dir[1] + (phat[2] - prest[2]) * dir[2];
                 scores.push((contrib, c));
             }
             if scores.is_empty() {
@@ -709,7 +727,11 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
             }
         }
         if dirty.is_empty() {
-            return Ok(Reduction::NoConverge { reason: "stage 4 stalled: no channel can take a new key".into(), max_mm: cur_max, iters });
+            return Ok(Reduction::NoConverge {
+                reason: "stage 4 stalled: no channel can take a new key".into(),
+                max_mm: cur_max,
+                iters,
+            });
         }
         for &c in &dirty {
             let ks: Vec<usize> = sets[c].iter().copied().collect();

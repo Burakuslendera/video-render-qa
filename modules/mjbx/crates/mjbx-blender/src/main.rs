@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_raw, sample_frames};
 use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
+use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_raw, sample_frames};
 use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
-use mjbx_blender::reduce::ReduceOpts;
 use mjbx_blender::readback::{parse_readback, verify_apply};
+use mjbx_blender::reduce::ReduceOpts;
 use mjbx_blender::rig::RigDesc;
 use mjbx_blender::transfer::check_dense_transfer_slices;
 use mjbx_core::time::Fps;
@@ -202,8 +202,20 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     let a = parse(
         args,
         &[
-            "rig", "clip", "out-dir", "scene-fps", "frame-start", "stride", "name", "sidecar", "report", "mode", "eps-mm",
-            "alpha", "dp-window", "r-floor-m",
+            "rig",
+            "clip",
+            "out-dir",
+            "scene-fps",
+            "frame-start",
+            "stride",
+            "name",
+            "sidecar",
+            "report",
+            "mode",
+            "eps-mm",
+            "alpha",
+            "dp-window",
+            "r-floor-m",
         ],
         &["no-sidecar", "overwrite", "no-dense-fallback"],
     )?;
@@ -248,11 +260,14 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
     let mode = a.opt.get("mode").map_or("dense", String::as_str);
-    let adaptive_opts = ["eps-mm", "alpha", "dp-window", "r-floor-m"].iter().any(|k| a.opt.contains_key(*k)) || a.flag("no-dense-fallback");
+    let adaptive_opts = ["eps-mm", "alpha", "dp-window", "r-floor-m"].iter().any(|k| a.opt.contains_key(*k))
+        || a.flag("no-dense-fallback");
     let (files, doc) = match mode {
         "dense" => {
             if adaptive_opts {
-                return Err(Fail::Usage("--eps-mm, --alpha, --dp-window, --r-floor-m and --no-dense-fallback need --mode adaptive".into()));
+                return Err(Fail::Usage(
+                    "--eps-mm, --alpha, --dp-window, --r-floor-m and --no-dense-fallback need --mode adaptive".into(),
+                ));
             }
             let opt = ImportOpts { scene_fps, frame_start, stride, name };
             let plan = plan_import(&cf, &rig, &opt)?;
@@ -263,13 +278,19 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                 return Err(Fail::Usage("--mode adaptive keys every tick of the clip; --stride must be 1".into()));
             }
             let num = |k: &str, d: f64| -> Result<f64, Fail> {
-                a.opt.get(k).map_or(Ok(d), |s| s.parse().map_err(|_| Fail::Usage(format!("--{k} {s:?} is not a number"))))
+                a.opt
+                    .get(k)
+                    .map_or(Ok(d), |s| s.parse().map_err(|_| Fail::Usage(format!("--{k} {s:?} is not a number"))))
             };
             let def = ReduceOpts::default();
             let reduce = ReduceOpts {
                 eps_mm: num("eps-mm", def.eps_mm)?,
                 alpha: num("alpha", def.alpha)?,
-                dp_window: a.opt.get("dp-window").map_or(Ok(def.dp_window), |s| s.parse()).map_err(|_| Fail::Usage("--dp-window".into()))?,
+                dp_window: a
+                    .opt
+                    .get("dp-window")
+                    .map_or(Ok(def.dp_window), |s| s.parse())
+                    .map_err(|_| Fail::Usage("--dp-window".into()))?,
                 r_floor_m: num("r-floor-m", def.r_floor_m)?,
                 ..def
             };
@@ -286,7 +307,12 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                         .with("reason", json!(reason))
                         .with("max_mm", json!(max_mm))
                         .with("iters", json!(iters));
-                    let doc = GateDoc { tool: "mjbx-blender plan".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates: vec![gate] };
+                    let doc = GateDoc {
+                        tool: "mjbx-blender plan".into(),
+                        tool_version: env!("CARGO_PKG_VERSION").into(),
+                        inputs,
+                        gates: vec![gate],
+                    };
                     if let Some(r) = &report_p {
                         write_all(&[(r.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
                     }
@@ -308,7 +334,12 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
 type Outputs = (Vec<(PathBuf, Vec<u8>)>, GateDoc);
 
 /// The IP01-IP06 gates both plan versions report.
-fn ip_gates(r: &serde_json::Value, props: &mjbx_blender::plan::Props, keys_total: usize, hinge_values: usize) -> Result<Vec<Gate>, IoError> {
+fn ip_gates(
+    r: &serde_json::Value,
+    props: &mjbx_blender::plan::Props,
+    keys_total: usize,
+    hinge_values: usize,
+) -> Result<Vec<Gate>, IoError> {
     let clamped = r["clamped_samples_total"]
         .as_u64()
         .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamped_samples_total"))?;
@@ -663,7 +694,8 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
     };
     let motion_blur = mb_p.as_deref().map(read_motion_blur).transpose()?;
     let sources = &plan.report["pinned"]["sources"];
-    let contact_pins: usize = ["contact", "events", "foot_edges"].iter().map(|k| sources[*k].as_u64().unwrap_or(0) as usize).sum();
+    let contact_pins: usize =
+        ["contact", "events", "foot_edges"].iter().map(|k| sources[*k].as_u64().unwrap_or(0) as usize).sum();
     let mut inputs = BTreeMap::new();
     inputs.insert("plan.json".into(), sha256_hex(ptext.as_bytes()));
     inputs.insert("blender.npz".into(), sha256_hex(&bb));
@@ -688,7 +720,10 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
 }
 
 /// Poses of the plan in `dir` at its render frames, the scene rate and the clip name.
-fn plan_poses(dir: &Path, fk: &mjbx_blender::fk::Fk) -> Result<(Vec<mjbx_blender::gltf::PoseSample>, f64, String, String), Fail> {
+fn plan_poses(
+    dir: &Path,
+    fk: &mjbx_blender::fk::Fk,
+) -> Result<(Vec<mjbx_blender::gltf::PoseSample>, f64, String, String), Fail> {
     let ptext = read_text(&dir.join("plan.json"))?;
     let arrays = read_dir_npz(dir, "plan.npz")?;
     let schema = serde_json::from_str::<serde_json::Value>(&ptext)
@@ -697,7 +732,12 @@ fn plan_poses(dir: &Path, fk: &mjbx_blender::fk::Fk) -> Result<(Vec<mjbx_blender
     if schema.as_deref() == Some(mjbx_blender::adaptive::ADAPTIVE_SCHEMA) {
         let plan = AdaptivePlan::from_parts(&ptext, &arrays)?;
         let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
-        Ok((mjbx_blender::gltf::samples_from_adaptive(&plan, fk)?, fps, plan.name.clone(), sha256_hex(ptext.as_bytes())))
+        Ok((
+            mjbx_blender::gltf::samples_from_adaptive(&plan, fk)?,
+            fps,
+            plan.name.clone(),
+            sha256_hex(ptext.as_bytes()),
+        ))
     } else {
         let plan = Plan::from_parts(&ptext, &arrays)?;
         let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
@@ -707,7 +747,8 @@ fn plan_poses(dir: &Path, fk: &mjbx_blender::fk::Fk) -> Result<(Vec<mjbx_blender
 
 fn cmd_export_gltf(args: &[String]) -> Result<i32, Fail> {
     let a = parse(args, &["rig", "plan-dir", "out", "expected-out"], &["overwrite"])?;
-    let (rig_p, pd, out) = (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("out")?));
+    let (rig_p, pd, out) =
+        (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("out")?));
     let expected_p = a.opt.get("expected-out").map(PathBuf::from);
     let ins = [rig_p.clone(), pd.join("plan.json"), pd.join("plan.npz")];
     let refs: Vec<&Path> = ins.iter().map(PathBuf::as_path).collect();
@@ -740,10 +781,14 @@ fn cmd_export_gltf(args: &[String]) -> Result<i32, Fail> {
         let mut files = vec![(out, glb)];
         if let Some(e) = &expected_p {
             // the poses' forward kinematics, for a second reader (Blender's own glTF importer) to compare with
-            let pos: Vec<f64> = mjbx_blender::gltf::expected_positions(&fk, &samples).into_iter().flatten().flatten().collect();
+            let pos: Vec<f64> =
+                mjbx_blender::gltf::expected_positions(&fk, &samples).into_iter().flatten().flatten().collect();
             let mut arr = BTreeMap::new();
             arr.insert("names".to_string(), mjbx_io::npy::NpyArray::from_strings(&fk.keys())?);
-            arr.insert("pos".to_string(), mjbx_io::npy::NpyArray::from_f64(&[samples.len(), fk.objects.len(), 3], &pos)?);
+            arr.insert(
+                "pos".to_string(),
+                mjbx_io::npy::NpyArray::from_f64(&[samples.len(), fk.objects.len(), 3], &pos)?,
+            );
             let fr: Vec<f64> = samples.iter().map(|s| s.frame).collect();
             arr.insert("frames".to_string(), mjbx_io::npy::NpyArray::from_f64(&[fr.len()], &fr)?);
             files.push((e.clone(), write_npz(&arr)?));
@@ -755,7 +800,8 @@ fn cmd_export_gltf(args: &[String]) -> Result<i32, Fail> {
 
 fn cmd_check_gltf(args: &[String]) -> Result<i32, Fail> {
     let a = parse(args, &["rig", "plan-dir", "glb", "out"], &["overwrite"])?;
-    let (rig_p, pd, glb_p) = (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("glb")?));
+    let (rig_p, pd, glb_p) =
+        (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("glb")?));
     let out = a.opt.get("out").map(PathBuf::from);
     if let Some(o) = &out {
         refuse_inputs(&[o.as_path()], &[rig_p.as_path(), glb_p.as_path()])?;

@@ -23,9 +23,7 @@ use serde_json::{Value, json};
 
 use crate::fk::Fk;
 use crate::plan::{ImportOpts, Marker, Plan, Props, SceneSpec, plan_import};
-use crate::readback::{
-    Readback, gate_enum_tables, gate_markers, gate_scene, gate_write_order, read_f32s, read_u8s,
-};
+use crate::readback::{Readback, gate_enum_tables, gate_markers, gate_scene, gate_write_order, read_f32s, read_u8s};
 use crate::reduce::{ChannelCurve, DenseSignals, ReduceOpts, Reduction, reduce};
 use crate::rig::RigDesc;
 
@@ -143,7 +141,8 @@ pub fn pinned_ticks(cf: &ClipFile) -> (BTreeSet<usize>, PinSources) {
         }
     }
     src.events = set.len() - before;
-    let known = cf.meta_extra.get("import").and_then(|i| i.get("foot_contact_flags")).and_then(Value::as_str) != Some("none");
+    let known =
+        cf.meta_extra.get("import").and_then(|i| i.get("foot_contact_flags")).and_then(Value::as_str) != Some("none");
     if known {
         let before = set.len();
         for flags in [&c.foot_contact_left, &c.foot_contact_right] {
@@ -278,13 +277,18 @@ impl AdaptivePlan {
         for (i, (c, ch)) in self.curves.iter().zip(&self.channels).enumerate() {
             let m = ch.ticks.len();
             if c.column != i || c.interpolation != "BEZIER" || c.handle_type != "FREE" || c.n_keys != m || m < 2 {
-                return Err(rules(format!("curve {i}: column {}, {} {}, {} keys declared, {m} held", c.column, c.interpolation, c.handle_type, c.n_keys)));
+                return Err(rules(format!(
+                    "curve {i}: column {}, {} {}, {} keys declared, {m} held",
+                    c.column, c.interpolation, c.handle_type, c.n_keys
+                )));
             }
             if ch.frames.len() != m || ch.values.len() != m || ch.hl.len() != m || ch.hr.len() != m {
                 return Err(rules(format!("curve {i}: array lengths differ")));
             }
             if ch.ticks.windows(2).any(|w| w[1] <= w[0]) || ch.ticks[0] != 0 || ch.ticks[m - 1] != self.n_ticks - 1 {
-                return Err(rules(format!("curve {i}: ticks are not strictly increasing from the first to the last tick")));
+                return Err(rules(format!(
+                    "curve {i}: ticks are not strictly increasing from the first to the last tick"
+                )));
             }
             let all = ch.frames.iter().chain(&ch.values).chain(ch.hl.iter().flatten()).chain(ch.hr.iter().flatten());
             if all.clone().any(|v| !v.is_finite()) {
@@ -366,7 +370,12 @@ impl AdaptivePlan {
         for (i, c) in h.curves.iter().enumerate() {
             let m = c.n_keys;
             let ticks_a = get(format!("c{i}_ticks"))?;
-            let (fa, va, la, ra) = (get(format!("c{i}_frames"))?, get(format!("c{i}_values"))?, get(format!("c{i}_hl"))?, get(format!("c{i}_hr"))?);
+            let (fa, va, la, ra) = (
+                get(format!("c{i}_frames"))?,
+                get(format!("c{i}_values"))?,
+                get(format!("c{i}_hl"))?,
+                get(format!("c{i}_hr"))?,
+            );
             if ticks_a.shape != [m] || fa.shape != [m] || va.shape != [m] || la.shape != [m, 2] || ra.shape != [m, 2] {
                 return Err(rules(format!("curve {i}: array shapes do not match n_keys {m}")));
             }
@@ -376,7 +385,13 @@ impl AdaptivePlan {
                 .into_iter()
                 .map(|t| usize::try_from(t).map_err(|_| rules(format!("curve {i}: negative tick"))))
                 .collect::<Result<_>>()?;
-            channels.push(ChannelCurve { ticks, frames: fa.f64s()?, values: va.f64s()?, hl: pair(la.f64s()?), hr: pair(ra.f64s()?) });
+            channels.push(ChannelCurve {
+                ticks,
+                frames: fa.f64s()?,
+                values: va.f64s()?,
+                hl: pair(la.f64s()?),
+                hr: pair(ra.f64s()?),
+            });
         }
         let p = AdaptivePlan {
             name: h.name,
@@ -456,7 +471,13 @@ pub fn verify_adaptive(
         };
         let (co, hl, hr) = (read_f32s(co, &names[0])?, read_f32s(hl, &names[2])?, read_f32s(hr, &names[3])?);
         let (ipv, hltv, hrtv) = (read_u8s(ipa, &names[1])?, read_u8s(hlt, &names[4])?, read_u8s(hrt, &names[5])?);
-        if co.len() != 2 * m || hl.len() != 2 * m || hr.len() != 2 * m || ipv.len() != m || hltv.len() != m || hrtv.len() != m {
+        if co.len() != 2 * m
+            || hl.len() != 2 * m
+            || hr.len() != 2 * m
+            || ipv.len() != m
+            || hltv.len() != m
+            || hrtv.len() != m
+        {
             missing.push(i);
             continue;
         }
@@ -464,7 +485,9 @@ pub fn verify_adaptive(
             bad_ip += 1;
         }
         cmp_enum += 1;
-        if ht.verify_readback(&vec![want_ht; m], &hltv).is_err() || ht.verify_readback(&vec![want_ht; m], &hrtv).is_err() {
+        if ht.verify_readback(&vec![want_ht; m], &hltv).is_err()
+            || ht.verify_readback(&vec![want_ht; m], &hrtv).is_err()
+        {
             bad_ht += 1;
         }
         cmp_ht += 1;
@@ -489,26 +512,38 @@ pub fn verify_adaptive(
         }
     }
     gates.push(
-        Gate::new("W03", "key frames equal float32(plan)", if cmp_keys == 0 { Status::Notm } else { status_of(cmp_keys == total_keys && max_df == 0.0) })
-            .rule("Blender holds exactly the float32 of every planned frame, per curve")
-            .with("compared", json!(cmp_keys))
-            .with("total", json!(total_keys))
-            .with("max_abs_diff_frames", if cmp_keys == 0 { Value::Null } else { json!(max_df) })
-            .with("curves_without_arrays", json!(missing)),
+        Gate::new(
+            "W03",
+            "key frames equal float32(plan)",
+            if cmp_keys == 0 { Status::Notm } else { status_of(cmp_keys == total_keys && max_df == 0.0) },
+        )
+        .rule("Blender holds exactly the float32 of every planned frame, per curve")
+        .with("compared", json!(cmp_keys))
+        .with("total", json!(total_keys))
+        .with("max_abs_diff_frames", if cmp_keys == 0 { Value::Null } else { json!(max_df) })
+        .with("curves_without_arrays", json!(missing)),
     );
     gates.push(
-        Gate::new("W04", "key values equal float32(plan)", if cmp_keys == 0 { Status::Notm } else { status_of(cmp_keys == total_keys && max_dv == 0.0) })
-            .rule("Blender holds exactly the float32 of every planned value")
-            .with("compared", json!(cmp_keys))
-            .with("total", json!(total_keys))
-            .with("max_abs_diff", if cmp_keys == 0 { Value::Null } else { json!(max_dv) }),
+        Gate::new(
+            "W04",
+            "key values equal float32(plan)",
+            if cmp_keys == 0 { Status::Notm } else { status_of(cmp_keys == total_keys && max_dv == 0.0) },
+        )
+        .rule("Blender holds exactly the float32 of every planned value")
+        .with("compared", json!(cmp_keys))
+        .with("total", json!(total_keys))
+        .with("max_abs_diff", if cmp_keys == 0 { Value::Null } else { json!(max_dv) }),
     );
     gates.push(
-        Gate::new("W05", "interpolation enum read back", if cmp_enum == 0 { Status::Notm } else { status_of(cmp_enum == nc && bad_ip == 0) })
-            .rule("every key of every curve reads back BEZIER (table value)")
-            .with("compared", json!(cmp_enum))
-            .with("total", json!(nc))
-            .with("curves_with_wrong_values", json!(bad_ip)),
+        Gate::new(
+            "W05",
+            "interpolation enum read back",
+            if cmp_enum == 0 { Status::Notm } else { status_of(cmp_enum == nc && bad_ip == 0) },
+        )
+        .rule("every key of every curve reads back BEZIER (table value)")
+        .with("compared", json!(cmp_enum))
+        .with("total", json!(nc))
+        .with("curves_with_wrong_values", json!(bad_ip)),
     );
     gates.push(gate_enum_tables(rb));
     gates.push(gate_scene(&plan.scene, rb));
@@ -530,11 +565,15 @@ pub fn verify_adaptive(
             .with("curves_with_wrong_types", json!(bad_ht)),
     );
     gates.push(
-        Gate::new("W12", "handle coordinates equal float32(plan)", if cmp_h == 0 { Status::Notm } else { status_of(cmp_h == total_keys && max_dh == 0.0) })
-            .rule("both handles of every key hold exactly the float32 of the planned coordinates (delta == 0.0)")
-            .with("compared", json!(cmp_h))
-            .with("total", json!(total_keys))
-            .with("max_abs_diff", if cmp_h == 0 { Value::Null } else { json!(max_dh) }),
+        Gate::new(
+            "W12",
+            "handle coordinates equal float32(plan)",
+            if cmp_h == 0 { Status::Notm } else { status_of(cmp_h == total_keys && max_dh == 0.0) },
+        )
+        .rule("both handles of every key hold exactly the float32 of the planned coordinates (delta == 0.0)")
+        .with("compared", json!(cmp_h))
+        .with("total", json!(total_keys))
+        .with("max_abs_diff", if cmp_h == 0 { Value::Null } else { json!(max_dh) }),
     );
     gates.push(
         Gate::new(
@@ -547,7 +586,12 @@ pub fn verify_adaptive(
         .with("total", json!(pin_total))
         .with("pinned_ticks", json!(plan.pinned_ticks.len())),
     );
-    let doc = GateDoc { tool: "mjbx-blender verify-apply".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates };
+    let doc = GateDoc {
+        tool: "mjbx-blender verify-apply".into(),
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        inputs,
+        gates,
+    };
     doc.validate()?;
     Ok(doc)
 }
