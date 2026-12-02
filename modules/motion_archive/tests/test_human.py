@@ -373,8 +373,9 @@ def test_a1_28_no_command_or_code_path_selects_for_you(env):
         for m in re.finditer(r"""append\(\s*["'](select|choice|plan-approve)["']""", text):
             writers.append((p.name, m.group(1)))
     # A3 owns exactly one decision writer: `import-legacy approve` (importer.approve_plan), which goes through the same
-    # confirmation-checked Archive.append. No other module may write a decision.
-    assert writers == [("importer.py", "plan-approve")], writers
+    # confirmation-checked Archive.append. No other module may write a decision (A6 adds select and choose).
+    # A6 owns the other two: `select` and `choose` (workflow.record_select / record_choice), both behind the same writer.
+    assert sorted(writers) == [("importer.py", "plan-approve"), ("workflow.py", "choice"), ("workflow.py", "select")], writers
     # read-only commands never write a line
     arc, mids, pv, sel = _decision_env(env)
     n = len(env.lines())
