@@ -121,7 +121,7 @@ def test_verify_ar32_and_orphans_after_full_import(tmp_path, monkeypatch):
     a = make_a3(tmp_path, monkeypatch)
     write_clip(a.legacy, "one")
     write_clip(a.legacy, "two", bad=True)
-    d = a.delivery("vid", [a.use("one.npz"), a.use("two.npz")])
+    d = a.delivery("vid", **a.chain("vid", ["one.npz", "two.npz"]))
     sha, r = a.full("--delivery", d)
     assert r.code == 0, r
     code, v = verify_doc(a.env)

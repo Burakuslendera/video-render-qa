@@ -113,7 +113,10 @@ class KeyMap:
             if isinstance(t, Mapping) and set(t) == {"redacted"} and isinstance(t["redacted"], str) \
                     and ids.HEX64_RE.fullmatch(t["redacted"]):
                 continue
-            if isinstance(t, Mapping) and "dropped" in t and set(t) <= {"dropped", "recompute"}:
+            if isinstance(t, Mapping) and "dropped" in t and set(t) <= {"dropped", "recompute", "sha256"}:
+                if "sha256" in t and not (t["dropped"] == "absolute_path" and isinstance(t["sha256"], str)
+                                          and ids.HEX64_RE.fullmatch(t["sha256"])):
+                    raise UsageError("a dropped leaf may carry a sha256 only for an absolute_path drop")
                 if t["dropped"] not in DROP_REASONS:
                     raise UsageError("a dropped leaf has a reason outside the closed list: "
                                      + ", ".join(DROP_REASONS))
@@ -137,7 +140,7 @@ def auto_key_map(source: Path, doc: Any, *, rules=None, location: str = "legacy"
     new_doc = json.loads(json.dumps(doc))
     for ptr, val in leaves(doc).items():
         if isinstance(val, str) and _PATHLIKE.search(val):
-            targets[ptr] = {"dropped": "absolute_path", "recompute": None}
+            targets[ptr] = {"dropped": "absolute_path", "recompute": None, "sha256": leaf_sha256(val)}
             _set_pointer(new_doc, ptr, None, remove=True)
         elif rules is not None and (
                 (isinstance(val, str) and rules.check_text(val, location))

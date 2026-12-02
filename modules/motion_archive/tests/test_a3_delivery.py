@@ -33,14 +33,14 @@ def test_broken_hash_falls_to_path_weak_then_approved(tmp_path, monkeypatch):
     a = make_a3(tmp_path, monkeypatch)
     write_clip(a.legacy, "good")
     write_clip(a.legacy, "broken")
-    d = a.delivery("vid", [a.use("good.npz"), a.use("broken.npz", sha="00" * 32)])
+    d = a.delivery("vid", **a.chain("vid", ["good.npz", "broken.npz"], bad={"broken.npz": "00" * 32}))
     r = a.plan("--delivery", d)
     assert r.code == 0 and "weak evidence" in r.out
     sha = a.plan_sha(r)
     doc = a.plan_doc(sha)
     byref = {c["ref"]: c for c in doc["candidates"]}
     assert byref[_ref("broken.npz")]["weak"] == [_ref("broken.npz")] and byref[_ref("good.npz")]["weak"] == []
-    assert byref[_ref("broken.npz")]["evidence_chain"][0]["class"] == "path"
+    assert byref[_ref("broken.npz")]["evidence_chain"][-1]["class"] == "path"
     assert byref[_ref("broken.npz")]["group"] == "used"
     assert a.approve(sha).code == 0
     r, out = _apply_json(a, sha)
@@ -55,11 +55,11 @@ def test_broken_hash_falls_to_path_weak_then_approved(tmp_path, monkeypatch):
 def test_strong_delivery_is_pass(tmp_path, monkeypatch):
     a = make_a3(tmp_path, monkeypatch)
     write_clip(a.legacy, "good")
-    d = a.delivery("vid", [a.use("good.npz")])
+    d = a.delivery("vid", **a.chain("vid", ["good.npz"]))
     sha = a.plan_sha(a.plan("--delivery", d))
     a.approve(sha)
     r, out = _apply_json(a, sha)
-    assert r.code == 0 and _g(out, "AR32")["status"] == "PASS" and _g(out, "AR32")["detail"]["strong"] == 1
+    assert r.code == 0 and _g(out, "AR32")["status"] == "PASS" and _g(out, "AR32")["detail"]["strong"] == 2
     code, v = verify_doc(a.env)
     assert code == 0 and gate(v, "AR32")["status"] == "PASS"
 
@@ -67,7 +67,7 @@ def test_strong_delivery_is_pass(tmp_path, monkeypatch):
 def test_used_candidate_with_failing_gate_still_enters(tmp_path, monkeypatch):
     a = make_a3(tmp_path, monkeypatch)
     write_clip(a.legacy, "shipped", bad=True)
-    d = a.delivery("vid", [a.use("shipped.npz")])
+    d = a.delivery("vid", **a.chain("vid", ["shipped.npz"]))
     sha = a.plan_sha(a.plan("--delivery", d))
     doc = a.plan_doc(sha)
     assert doc["candidates"][0]["group"] == "used" and doc["candidates"][0]["gates"]["T01"]["verdict"] == "FAIL"
@@ -97,7 +97,7 @@ def test_objects_named_only_by_other_objects_are_not_orphans(tmp_path, monkeypat
     a = make_a3(tmp_path, monkeypatch)
     write_clip(a.legacy, "good")
     write_clip(a.legacy, "other")
-    d = a.delivery("vid", [a.use("good.npz")])
+    d = a.delivery("vid", **a.chain("vid", ["good.npz"]))
     sha, r = a.full("--delivery", d)
     assert r.code == 0
     code, v = verify_doc(a.env)
@@ -142,7 +142,8 @@ def _content_setup(tmp_path, monkeypatch, offset=300, claim="content", mutate=No
     dp = a.env.work / "content.json"
     dp.write_text(json.dumps(doc), encoding="utf-8")
     link = {"from": a.ref("trk.npz"), "to": a.ref("src056.npz"), "evidence": {"class": claim, "doc_path": "content.json"}}
-    d = a.delivery("vid", [a.use("trk.npz")], [link])
+    ch = a.chain("vid", ["trk.npz"])
+    d = a.delivery("vid", ch["uses"], [*ch["links"], link], output=ch["output"])
     return a, d, dp
 
 
@@ -154,7 +155,7 @@ def test_content_evidence_strong_link_makes_source_used(tmp_path, monkeypatch):
     by = {c["ref"]: c for c in doc["candidates"]}
     src = by[_ref("src056.npz")]
     assert src["group"] == "used" and src["weak"] == []
-    assert [e["class"] for e in src["evidence_chain"]] == ["sha256", "content"]
+    assert [e["class"] for e in src["evidence_chain"]] == ["sha256", "sha256", "content"]
     assert all(e["grade"] == "strong" for e in src["evidence_chain"])
 
 
@@ -201,7 +202,7 @@ def test_partial_or_malformed_content_doc_is_exit_2(tmp_path, monkeypatch, edit)
 def test_content_without_document_is_exit_2(tmp_path, monkeypatch):
     a, d, dp = _content_setup(tmp_path, monkeypatch)
     m = json.loads(d.read_text())
-    del m["links"][0]["evidence"]["doc_path"]
+    del m["links"][-1]["evidence"]["doc_path"]
     d.write_text(json.dumps(m), encoding="utf-8")
     assert a.plan("--delivery", d).code == 2
 

@@ -18,6 +18,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import mmap
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,12 +171,53 @@ def _resolve(arc: Archive, ref: Mapping[str, Any]) -> Path | None:
     return p if p.is_file() else None
 
 
-def _sha_ok(arc: Archive, refs: Sequence[Mapping[str, Any]]) -> bool:
-    for r in refs:
-        p = _resolve(arc, r)
-        if p is None or ids.sha256_file(p) != r["sha256"]:
-            return False
-    return True
+def _file_matches(arc: Archive, ref: Mapping[str, Any]) -> tuple[Path, str] | None:
+    """The real file of a reference and its real hash, only when that hash equals the declared one."""
+    p = _resolve(arc, ref)
+    if p is None:
+        return None
+    real = ids.sha256_file(p)
+    return (p, real) if real == ref["sha256"] else None
+
+
+_HEX64_TOKEN = re.compile(rb"(?<![0-9A-Fa-f])[0-9a-f]{64}(?![0-9A-Fa-f])")
+
+
+def embedded_hashes(path: Path) -> set[str]:
+    """Every complete 64-hex lowercase token a file carries: its raw bytes, and (for an ``.npz``) the text members
+    that a compressed archive hides from a raw scan. Used to find the hash of one end of a link in the other end."""
+    out: set[str] = set()
+    if path.stat().st_size == 0:
+        return out
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        out.update(m.group().decode("ascii") for m in _HEX64_TOKEN.finditer(mm))
+    if path.suffix == ".npz":
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                for k in z.files:
+                    a = z[k]
+                    if a.dtype.kind in "US" and a.size <= 4096:
+                        for t in np.asarray(a).ravel().tolist():
+                            raw = t.encode("ascii", "ignore") if isinstance(t, str) else bytes(t)
+                            out.update(m.group().decode("ascii") for m in _HEX64_TOKEN.finditer(raw))
+        except Exception:                                   # an unreadable archive adds nothing beyond the raw scan
+            pass
+    return out
+
+
+def _sha_proven(arc: Archive, via: str, refs: Sequence[Mapping[str, Any]], output_sha256: str) -> bool:
+    """Is the ``sha256`` claim of a use or link measured on the real files?
+
+    use   the real file is the delivered output: its hash equals the declared one AND ``output_sha256``.
+    link  both real files match their declared hashes, and either they are byte-equal copies or the hash of the
+          ``to`` file appears (a complete 64-hex token) inside the ``from`` file."""
+    found = [_file_matches(arc, r) for r in refs]
+    if any(f is None for f in found):
+        return False
+    if via == "use":
+        return found[0][1] == output_sha256
+    (fp, fh), (_tp, th) = found
+    return fh == th or th in embedded_hashes(fp)
 
 
 def _load_array(arc: Archive, side: Mapping[str, Any], by_key: Mapping[str, Mapping]) -> np.ndarray | None:
@@ -190,8 +233,9 @@ def _load_array(arc: Archive, side: Mapping[str, Any], by_key: Mapping[str, Mapp
 
 
 def _grade_evidence(arc: Archive, ev: Mapping[str, Any], base_dir: Path, refs: Sequence[Mapping[str, Any]],
-                    by_key: Mapping[str, Mapping]) -> tuple[dict, dict | None]:
-    """Effective evidence of one use or link, and the evidence document to store (if any)."""
+                    by_key: Mapping[str, Mapping], *, via: str, output_sha256: str) -> tuple[dict, dict | None]:
+    """Effective evidence of one use or link, and the evidence document to store (if any). ``via`` is ``use`` or
+    ``link``; a claim the engine cannot measure on the real files falls to ``path`` (weak)."""
     if not isinstance(ev, Mapping) or ev.get("class") not in CLASSES:
         raise UsageError("evidence.class must be one of " + ", ".join(CLASSES))
     claimed = ev["class"]
@@ -207,9 +251,14 @@ def _grade_evidence(arc: Archive, ev: Mapping[str, Any], base_dir: Path, refs: S
         if doc is None:
             raise UsageError("content evidence needs an evidence-content/1 document (doc_path)")
         validate_content_doc(doc)
+        if via != "link":
+            raise UsageError("content evidence compares the two ends of a link; it cannot be used on a use")
+        ends = {ref_key(r) for r in refs}
+        if len(ends) != 2 or {doc["a"]["ref"], doc["b"]["ref"]} != ends:
+            raise UsageError("evidence-content/1 must compare exactly the two ends of the link it is attached to")
         arrays = [_load_array(arc, doc[k], by_key) for k in ("a", "b")]
         good = False
-        if doc["equal"] and all(a is not None for a in arrays):
+        if doc["equal"] and all(_file_matches(arc, r) is not None for r in refs) and all(a is not None for a in arrays):
             again = compare_content(arrays[0], arrays[1], doc["offset"])
             good = again["equal"] and again["rows_total"] == doc["rows_total"]
         eff = "content" if good else "path"
@@ -219,7 +268,7 @@ def _grade_evidence(arc: Archive, ev: Mapping[str, Any], base_dir: Path, refs: S
         validate_frames_doc(doc)
         eff = "frames"                                       # AR32 fails it when match is similar or hashes differ
     elif claimed == "sha256":
-        eff = "sha256" if _sha_ok(arc, refs) else "path"
+        eff = "sha256" if _sha_proven(arc, via, refs, output_sha256) else "path"
     else:
         eff = claimed
     out: dict[str, Any] = {"class": eff, "doc": None}
@@ -262,10 +311,12 @@ def normalise_delivery(arc: Archive, manifest: Path, *, store: bool = True) -> D
         for side in ("from", "to"):
             _check_ref(lk.get(side) if isinstance(lk, Mapping) else None, "link")
             by_key[ref_key(lk[side])] = lk[side]
+        if ref_key(lk["from"]) == ref_key(lk["to"]):
+            raise UsageError("a link needs two different references")
     evidence_docs: list[dict] = []
 
-    def one(ev, refs):
-        e, d = _grade_evidence(arc, ev, base_dir, refs, by_key)
+    def one(ev, refs, via):
+        e, d = _grade_evidence(arc, ev, base_dir, refs, by_key, via=via, output_sha256=m["output_sha256"])
         if d is not None:
             evidence_docs.append(d)
             e["_doc"] = d
@@ -273,10 +324,10 @@ def normalise_delivery(arc: Archive, manifest: Path, *, store: bool = True) -> D
 
     uses, links = [], []
     for u in uses_in:
-        uses.append({"ref": _norm_ref(arc, u["ref"]), "kind": u["kind"], "evidence": one(u["evidence"], [u["ref"]])})
+        uses.append({"ref": _norm_ref(arc, u["ref"]), "kind": u["kind"], "evidence": one(u["evidence"], [u["ref"]], "use")})
     for lk in links_in:
         links.append({"from": _norm_ref(arc, lk["from"]), "to": _norm_ref(arc, lk["to"]),
-                      "evidence": one(lk["evidence"], [lk["from"], lk["to"]])})
+                      "evidence": one(lk["evidence"], [lk["from"], lk["to"]], "link")})
     # evidence documents become objects; the delivery names them by hash
     cache: dict[str, dict] = {}
     for item in [*uses, *links]:
@@ -394,7 +445,13 @@ def chains(arc: Archive, docs: Sequence[Mapping[str, Any]], cache: Mapping[str, 
 
 
 def weak_edges(chain: Sequence[Edge]) -> list[Edge]:
-    return [e for e in chain if e.grade != "strong"]
+    """Weak links: the owner may approve each one with ``weak_ok``."""
+    return [e for e in chain if e.grade == "weak"]
+
+
+def bad_edges(chain: Sequence[Edge]) -> list[Edge]:
+    """Links that can never be approved: ``invalid`` (a document contradicts the claim) or ``notm`` (not measured)."""
+    return [e for e in chain if e.grade in ("invalid", "notm")]
 
 
 def ar32(arc: Archive, docs: Sequence[Mapping[str, Any]], weak_ok: set[str],

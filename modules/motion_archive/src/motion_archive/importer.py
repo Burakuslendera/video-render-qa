@@ -98,6 +98,7 @@ class Row:
     bytes: int
     gates: str
     weak: int
+    bad: int = 0
 
 
 @dataclass
@@ -108,6 +109,7 @@ class PlanResult:
     ar38: dict
     event: dict
     notes: list = field(default_factory=list)
+    ar32: dict | None = None
 
 
 # ---------------------------------------------------------------- plan
@@ -168,8 +170,10 @@ def make_plan(arc: Archive, adapter: Any, root_name: str, delivery_files: Sequen
         totals[pc["group"]] += 1
         if pc["group"] in GROUPS_IN:
             totals["bytes"] += pc["bytes"]
+    ar32 = dlv.ar32(arc, [d.doc for d in dels], set(), ev_cache)          # informational: no weak link approved yet
     doc = {"schema": "import-plan/1", "adapter": adapter.name, "root": root_name,
            "deliveries": sorted(d.sha for d in dels), "candidates": results, "totals": totals,
+           "ar32_at_plan": {"status": ar32["status"], "detail": ar32.get("detail")},
            "applies": {k: list(v) for k, v in sorted(gcfg.applies.items())}}
     body = _json_bytes(doc)
     require_clean(arc.store.lint(body, "json", "import plan"))
@@ -189,7 +193,7 @@ def make_plan(arc: Archive, adapter: Any, root_name: str, delivery_files: Sequen
     cdir.mkdir(parents=True, exist_ok=True)
     for hexd, data in cache.items():
         (cdir / f"{hexd}.json").write_bytes(data)
-    return PlanResult(sha, doc, rows, ar38, ev)
+    return PlanResult(sha, doc, rows, ar38, ev, ar32=ar32)
 
 
 def _mk(p: Path) -> bool:
@@ -250,18 +254,20 @@ def _evaluate(arc, adapter, gcfg: GateConfig, root: Path, root_name: str, c: Can
     ref = candidate_ref(root_name, c.rel_path)
     chain = reach.get(ref)
     weak: list[str] = []
+    bad: list[str] = []
     if chain is not None:
         group, reason = "used", "used by a delivery"
         weak = sorted({e.to for e in dlv.weak_edges(chain)})
+        bad = sorted({e.to for e in dlv.bad_edges(chain)})
     applicable = gcfg.applies_for(c.kind)
     pc = {"ref": ref, "kind": c.kind, "group": group, "reason": reason,
           "gates": {k: _brief(v) for k, v in sorted(summ.items()) if k in applicable},
           "gate_docs": {k: v["doc"] for k, v in sorted(summ.items()) if v.get("doc") and k in applicable},
           "evidence_chain": [{"to": e.to, "class": e.cls, "grade": e.grade} for e in (chain or [])],
-          "weak": weak, "bytes": int(nbytes), "originals": _originals_info(root, rec), "motions": motions_out,
+          "weak": weak, "unapprovable": bad, "bytes": int(nbytes), "originals": _originals_info(root, rec), "motions": motions_out,
           "take_id": take_id}
     row = Row(ref, c.rel_path, c.kind, group, reason, int(nbytes),
-              " ".join(f"{k}={v['verdict']}" for k, v in sorted(summ.items()) if k in applicable), len(weak))
+              " ".join(f"{k}={v['verdict']}" for k, v in sorted(summ.items()) if k in applicable), len(weak), len(bad))
     return pc, row, summ, docs
 
 
@@ -283,6 +289,11 @@ def approve_plan(arc: Archive, plan_hex: str, *, weak_ok: Sequence[str] = (), dr
     plan = _load_plan(arc, plan_hex)
     refs = {c["ref"] for c in plan["candidates"]}
     weak_known = {w for c in plan["candidates"] for w in c["weak"]}
+    never = {w for c in plan["candidates"] for w in c.get("unapprovable", [])}
+    for w in weak_ok:
+        if w in never:
+            raise UsageError("a weak_ok entry names a link whose evidence is invalid or not measured; "
+                             "such a link can never be approved")
     for r in drop:
         if r not in refs:
             raise UsageError("a drop entry names no candidate of the plan")
@@ -316,6 +327,7 @@ def _load_plan(arc: Archive, plan_hex: str) -> dict:
 class ApplyResult:
     added: list = field(default_factory=list)        # [(candidate ref, [entry ids], [new flags])]
     blocked: list = field(default_factory=list)
+    invalid: list = field(default_factory=list)      # candidates whose evidence is invalid or not measured
     dropped: list = field(default_factory=list)
     gates: list = field(default_factory=list)
     report: dict = field(default_factory=dict)
@@ -386,6 +398,8 @@ def apply_plan(arc: Archive, plan_hex: str, *, lock_wait: float = 60.0, workers:
             continue
         if pc["ref"] in drop:
             res.dropped.append(pc["ref"])
+        elif any(e["grade"] in ("invalid", "notm") for e in pc["evidence_chain"]) or pc.get("unapprovable"):
+            res.invalid.append(pc["ref"])                    # AR32 FAIL: never taken, whatever was approved
         elif any(w not in weak_ok for w in pc["weak"]):
             res.blocked.append(pc["ref"])
         else:
@@ -451,11 +465,20 @@ def apply_plan(arc: Archive, plan_hex: str, *, lock_wait: float = 60.0, workers:
         zname = f"originals-{plan_hex[:12]}.zip"
         zinfo = normalise.write_originals_zip(zip_dir / zname, members) if members else None
         zip_sha = zinfo["sha256"] if zinfo else ids.sha256_bytes(b"")
+        members_doc = {"schema": "import-report/1", "plan": "sha256:" + plan_hex, "originals_zip_sha256": zip_sha,
+                       "members": zinfo["members"] if zinfo else [], "candidates_written": len(loaded),
+                       "blocked": len(res.blocked), "invalid_evidence": len(res.invalid), "dropped": len(res.dropped),
+                       "ar16": {"ok": ar16.ok, "leaves": ar16.leaves}}
+        report_body = _json_bytes(members_doc)
+        require_clean(arc.store.lint(report_body, "json", "import report"))
+        with arc.lock(lock_wait):
+            arc.clean_partials()
+            report_ref = arc.store.put(report_body, "json", label="import report")
         # ---- write -------------------------------------------------------------------------------------
         n_new = n_existing = clashes = 0
         for pc, rec, l0, mbytes, cw, infos, gate_files in loaded:
             made = _write_candidate(arc, plan_hex, pc, rec, l0, mbytes, cw, infos, gate_files, root, root_name, zip_sha,
-                                    lock_wait)
+                                    lock_wait, report_ref)
             res.added.append((pc["ref"], [m[0] for m in made], [m[1] for m in made]))
             n_new += sum(1 for m in made if m[1])
             n_existing += sum(1 for m in made if not m[1])
@@ -465,9 +488,9 @@ def apply_plan(arc: Archive, plan_hex: str, *, lock_wait: float = 60.0, workers:
         res.gates.append(_ar38(fp_before == fp_after, zip_ok))
         res.zip_sha256 = zip_sha
         res.report = {"schema": "import-report/1", "new": n_new, "existing": n_existing, "alias_clashes": clashes,
-                      "blocked": len(res.blocked), "dropped": len(res.dropped), "ar16": ar16.as_detail(),
+                      "blocked": len(res.blocked), "invalid_evidence": len(res.invalid), "dropped": len(res.dropped), "ar16": ar16.as_detail(),
                       "bytes": sum(pc["bytes"] for pc, *_ in loaded), "originals_zip_sha256": zip_sha,
-                      "originals_zip_members": len(zinfo["members"]) if zinfo else 0,
+                      "originals_zip_members": len(zinfo["members"]) if zinfo else 0, "report_object": report_ref,
                       "next": "run the restore drill after this first import (README: drill)"}
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -483,7 +506,8 @@ class ApplyAbort(ArchiveError):
         super().__init__("AR16 failed: the normalisation does not cover every leaf; nothing was written")
 
 
-def _write_candidate(arc, plan_hex, pc, rec, l0, mbytes, cw, infos, gate_files, root, root_name, zip_sha, lock_wait):
+def _write_candidate(arc, plan_hex, pc, rec, l0, mbytes, cw, infos, gate_files, root, root_name, zip_sha, lock_wait,
+                     report_ref):
     """Write one candidate. Returns ``[(entry id, is_new, alias_clash 0/1)]``."""
     group = pc["group"]
     plan_ref = "sha256:" + plan_hex
@@ -493,7 +517,7 @@ def _write_candidate(arc, plan_hex, pc, rec, l0, mbytes, cw, infos, gate_files, 
         norm_refs.append(arc.store.put(_json_bytes(km.new_doc), "json", label="normalised record"))
     kdoc = normalise.key_map_doc(rec.key_map.values(), None)
     kref = arc.store.put(_json_bytes(kdoc), "json", label="key map")
-    refs = {"key_map": kref, "normalised": norm_refs}
+    refs = {"key_map": kref, "normalised": norm_refs, "import_report": report_ref}
     out = []
     prov = _provenance(rec, plan_ref, zip_sha, refs)
     pfile = cw / "prov.json"

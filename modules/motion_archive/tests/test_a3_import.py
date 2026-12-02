@@ -39,7 +39,7 @@ def test_plan_counts_and_source_tree_untouched(tmp_path, monkeypatch):
         write_clip(a.legacy, f"stable{i}")
     for i in range(3):
         write_clip(a.legacy, f"excl{i}", bad=True)
-    d = a.delivery("vid", [a.use(f"used{i}.npz") for i in range(3)])
+    d = a.delivery("vid", **a.chain("vid", [f"used{i}.npz" for i in range(3)]))
     before = normalise.tree_fingerprint(a.legacy)
     r = a.plan("--delivery", d)
     assert r.code == 0, r

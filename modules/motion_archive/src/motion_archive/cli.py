@@ -256,6 +256,11 @@ def cmd_import_plan(args, out: _Out) -> int:
     weak = sorted({w for c in res.doc["candidates"] for w in c["weak"]})
     if weak:
         out.say("weak evidence (the owner approves each one with --weak-ok): " + ", ".join(weak))
+    bad = sorted({w for c in res.doc["candidates"] for w in c.get("unapprovable", [])})
+    if bad:
+        out.say("invalid or unmeasured evidence (cannot be approved; these candidates are never imported): " + ", ".join(bad))
+    if res.ar32 is not None:
+        out.say(f"AR32 {res.ar32['status']} delivery evidence at plan time (no weak link approved yet)")
     out.say(f"AR38 {res.ar38['status']} originals untouched")
     if args.json:
         rq_gates.write(args.json, rq_gates.make_result("motion-archive import-legacy plan", __version__, [res.ar38]))
@@ -265,13 +270,18 @@ def cmd_import_plan(args, out: _Out) -> int:
 
 def cmd_import_approve(args, out: _Out, stdin, stdout) -> int:
     arc = _open(args)
-    want = human.expected_typed({"event": "plan-approve", "plan_sha256": args.plan})
+    wo, dr = sorted(set(args.weak_ok or [])), sorted(set(args.drop or []))
+    want = human.expected_typed({"event": "plan-approve", "plan_sha256": args.plan, "weak_ok": wo, "drop": dr})
     if arc.cfg.human_mode == "log":
         if not args.quote or not args.quote_at:
             raise human.ConfirmationRefused("log mode needs --quote and --quote-at")
         conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
     else:
-        conf = human.prompt_terminal(f"Type the first 8 characters of the plan id ({want}) to approve it: ",
+        for label, items in (("weak links you accept (--weak-ok)", wo), ("candidates you drop (--drop)", dr)):
+            if items:
+                out.say(f"{label}: " + ", ".join(items))
+        what = "the plan id prefix and the decision code" if (wo or dr) else "the first 8 characters of the plan id"
+        conf = human.prompt_terminal(f"Type {what} ({want}) to approve exactly this decision: ",
                                      stdin=stdin, stdout=stdout)
     ev = importer.approve_plan(arc, args.plan, weak_ok=args.weak_ok or [], drop=args.drop or [], confirmation=conf,
                                lock_wait=args.lock_wait)
@@ -294,6 +304,8 @@ def cmd_import_apply(args, out: _Out) -> int:
         out.say(f"imported {ref}: " + ", ".join(f"{i} ({'new' if n else 'existing'})" for i, n in zip(entry_ids, flags)))
     for ref in res.blocked:
         out.say(f"not imported (weak evidence is not approved): {ref}")
+    for ref in res.invalid:
+        out.say(f"not imported (evidence is invalid or not measured; it cannot be approved): {ref}")
     for ref in res.dropped:
         out.say(f"dropped by the owner: {ref}")
     out.say(json.dumps(res.report, sort_keys=True))
@@ -301,7 +313,7 @@ def cmd_import_apply(args, out: _Out) -> int:
         rq_gates.write(args.json, doc)
     if args.report:
         Path(args.report).write_text(json.dumps(res.report, sort_keys=True, indent=1) + "\n", encoding="utf-8")
-    return EXIT_OK if rq_gates.exit_code(doc) == 0 and not res.blocked else EXIT_FAIL
+    return EXIT_OK if rq_gates.exit_code(doc) == 0 and not res.blocked and not res.invalid else EXIT_FAIL
 
 
 def cmd_delivery(args, out: _Out) -> int:

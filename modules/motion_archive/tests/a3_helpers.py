@@ -79,8 +79,12 @@ class A3Env:
 
     def approve(self, sha, *extra, typed=None):
         from conftest import FakeTTY
+        from motion_archive import human
+        wo = [extra[i + 1] for i, x in enumerate(extra) if x == "--weak-ok"]
+        dr = [extra[i + 1] for i, x in enumerate(extra) if x == "--drop"]
+        want = human.expected_typed({"event": "plan-approve", "plan_sha256": sha, "weak_ok": wo, "drop": dr})
         return self.env.run("import-legacy", "approve", "--plan", sha, *extra,
-                            stdin=FakeTTY((typed or sha[:8]) + "\n"), stdout=FakeTTY())
+                            stdin=FakeTTY((typed or want) + "\n"), stdout=FakeTTY())
 
     def apply(self, sha, *extra):
         return self.env.run("import-legacy", "apply", "--plan", sha, *extra)
@@ -99,7 +103,7 @@ class A3Env:
         p = open_archive(self.env).store.find(sha)
         return json.loads(p.read_bytes())
 
-    def delivery(self, name, uses, links=(), output=None):
+    def delivery(self, name, uses=(), links=(), output=None):
         import json
         doc = {"schema": "delivery/1", "name": name, "output_sha256": output or "ab" * 32,
                "approved": {"by": "owner", "at": "2026-12-01T10:00:00Z", "note": "toy delivery"},
@@ -107,6 +111,23 @@ class A3Env:
         p = self.env.work / f"{name}.delivery.json"
         p.write_text(json.dumps(doc), encoding="utf-8")
         return p
+
+    def chain(self, name, rels, *, bad=(), cls="sha256") -> dict:
+        """A delivery whose output file is a stand-in video in the legacy root. The video names the hash of every
+        clip in ``rels`` (so the engine can find it there) and each clip is linked from the video. ``bad`` maps a
+        clip to a wrong declared hash. Returns the keyword arguments of ``delivery``."""
+        from motion_archive import ids
+        NL = chr(10)
+        video = self.legacy / f"{name}.video.txt"
+        video.write_text(NL.join(ids.sha256_file(self.legacy / r) for r in rels) + NL, encoding="ascii")
+        vrel = video.name
+        links = []
+        for r in rels:
+            ref = self.ref(r)
+            if r in dict(bad):
+                ref["sha256"] = dict(bad)[r]
+            links.append({"from": self.ref(vrel), "to": ref, "evidence": {"class": cls}})
+        return {"uses": [self.use(vrel, kind="plan")], "links": links, "output": ids.sha256_file(video)}
 
     def ref(self, rel):
         from motion_archive import ids
@@ -165,6 +186,8 @@ class Adp(PhysanimClipAdapter):
         if mode == "two_parts":
             import copy
             rec.motions.append(copy.deepcopy(rec.motions[0]))
+        if mode == "touch":
+            (self._root / "touched.bin").write_bytes(os.urandom(8))
         if mode == "nomodel":
             rec.model_xml = None
         if mode == "badl0":

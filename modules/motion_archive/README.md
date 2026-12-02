@@ -118,8 +118,11 @@ motion-archive import-legacy apply --plan <sha256> --json apply.json
   appear on the console only. `--scan GLOB` narrows the candidates; `--expect REL:GATE=VERDICT` is a known-answer
   check (the plan fails when a named candidate does not get that verdict).
 * **approve** records a `plan-approve` decision with a human confirmation (terminal or log mode, like `retract`).
-  `--weak-ok REF` approves a weak delivery link, `--drop REF` leaves a candidate out. Without a valid confirmation the
-  event is inert and `apply` refuses the plan.
+  `--weak-ok REF` approves a weak delivery link, `--drop REF` leaves a candidate out. The confirmation is bound to
+  these lists: in terminal mode the typed text is the plan prefix plus a short code of the two lists (the prompt shows
+  it), in log mode the quote must name every `--weak-ok` and `--drop` id. A link whose evidence is invalid or not
+  measured can never be approved, and its candidate is never imported. Without a valid confirmation the event is
+  inert and `apply` refuses the plan.
 * **apply** re-hashes every source, checks AR16 and lint for the whole batch, writes the zip, and only then the
   objects and catalog lines. A source that changed since the plan, an AR16 failure or a blocked zip write stops it
   before the first object (exit 1, 1 and 3). Re-applying the same plan creates no new entry.
@@ -149,9 +152,11 @@ or a missing row is `NOTM` and keeps the candidate out of the stable group. The 
 
 `delivery add MANIFEST` and `delivery derive VIDEO` record `delivery/1` documents. A delivery lists the records an
 approved output used and the links between them; every use and link has an evidence class: `sha256` (the engine
-re-hashes the file), `content` (whole rows, all rows; the engine re-runs the comparison), `frames` (at least 8
+re-hashes the real files: a use is the delivered output itself; a link needs equal files or the hash of the `to`
+file inside the `from` file), `content` (whole rows, all rows; the document must compare exactly the link's two
+ends and the engine re-runs the comparison), `frames` (at least 8
 pre-encode frames equal to the decoded delivery frames) are strong; `similar` and `path` are weak and never
-promoted. A manual delivery counts only under a confirmed `plan-approve` that lists it; a derived one only while the
+promoted. A claim the engine cannot measure on the real files falls to `path`. A manual delivery counts only under a confirmed `plan-approve` that lists it; a derived one only while the
 `select` decisions it comes from are effective. AR32 grades the result.
 
 Adapters implement `scan(root) -> [Candidate]` and `load(candidate) -> LegacyRecord` (`adapters/__init__.py`).
