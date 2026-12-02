@@ -91,12 +91,22 @@ def cmd_init(args, out: _Out) -> int:
         body = ("\n".join(have) + "\n" if have else "") + "\n".join(add) + "\n"
         ga.write_text(body, encoding="utf-8", newline="\n")
     out.say(f"initialised archive '{args.name}' in {args.root}/")
+    from . import gitsetup
+    top = repo.toplevel(base)
+    if top is None:
+        out.say("not inside a git work tree: run 'git init' and 'git lfs install --local --skip-repo', then init again")
+        return EXIT_OK
+    res = gitsetup.ensure_objects_not_ignored(cfg, top)
+    if res["ignored_after"]:
+        raise GateFailure("git still ignores archive objects (" + ", ".join(res["ignored_after"]) +
+                          "); an ignore rule outside .gitignore wins. Objects would not be committed")
+    if res["written"]:
+        out.say("added the objects exception to .gitignore (measured with git check-ignore)")
     return EXIT_OK
 
 
-def cmd_add(args, out: _Out) -> int:
-    arc = _open(args)
-    req = AddRequest(
+def _add_request(args) -> AddRequest:
+    return AddRequest(
         l1=Path(args.l1), model=Path(args.model), l0=Path(args.l0),
         rig=Path(args.rig) if args.rig else None, events=Path(args.events) if args.events else None,
         run_json=Path(args.run_json) if args.run_json else None,
@@ -105,7 +115,11 @@ def cmd_add(args, out: _Out) -> int:
         sources=args.source or [], gates=[Path(g) for g in args.gates or []], title=args.title,
         aliases=args.alias or [], tags=args.tag or [], group=args.group, parents=args.parent or [],
         default_fps=args.default_fps, deferred=args.deferred_objects, deferred_reason=args.deferred_reason)
-    res = add_motion(arc, req, lock_wait=args.lock_wait)
+
+
+def cmd_add(args, out: _Out) -> int:
+    arc = _open(args)
+    res = add_motion(arc, _add_request(args), lock_wait=args.lock_wait)
     out.say(("new" if res.new else "existing") + " " + res.entry_id)
     return EXIT_OK
 
@@ -144,7 +158,10 @@ def cmd_retract(args, out: _Out, stdin, stdout) -> int:
 
 def _row(arc: Archive, st) -> list[str]:
     v = ops.entry_view(arc, st)
-    return [v["id"], v["kind"], v["status"], v["quality"], v["group"], ",".join(v["aliases"]) or "-", v["title"]]
+    row = [v["id"], v["kind"], v["status"], v["quality"], v["group"], ",".join(v["aliases"]) or "-", v["title"]]
+    if v["objects"] == "deferred":
+        row.append("deferred")          # the objects were not uploaded: this entry is not backed up
+    return row
 
 
 def cmd_ls(args, out: _Out) -> int:
@@ -217,6 +234,10 @@ def cmd_sync(args, out: _Out) -> int:
     arc = _open(args)
     res = repo.sync(arc, message=args.message, push=args.push)
     out.say(json.dumps(res, sort_keys=True))
+    if res.get("pushed") and (not res.get("remote_lfs_measured") or res.get("lfs_missing_remote")):
+        out.err("sync: pushed, but the remote LFS objects are " + ("missing" if res.get("remote_lfs_measured")
+                else "not measured") + "; exit 1 (nothing is reported as backed up)")
+        return EXIT_FAIL
     return EXIT_OK
 
 
@@ -351,25 +372,42 @@ def cmd_delivery(args, out: _Out) -> int:
     return EXIT_OK
 
 
+def cmd_drill(args, out: _Out) -> int:
+    from . import drillcmd
+    if args.quick:
+        raise UsageError("drill always runs a full verify; --quick does not exist for a drill")
+    arc = _open(args)
+    doc = drillcmd.run_drill(arc, args.remote, args.id, work=Path(args.work) if args.work else None,
+                             blender=args.blender_exe, mjbx_bin=args.mjbx_bin, timeout=args.timeout,
+                             lock_wait=args.lock_wait)
+    for st in doc["gates"][0]["detail"]["steps"]:
+        out.say(f"  {st['step']:15} {st['status']}")
+    return _write_gate_doc(args.json, doc, out)
+
+
+def cmd_stage(args, out: _Out) -> int:
+    from . import binding, stagecmd
+    arc = _open(args)
+    if args.scmd == "archive":
+        doc = stagecmd.archive_stage(arc, _add_request(args), lock_wait=args.lock_wait)
+    elif args.scmd == "bind":
+        export_kw = {"blender": args.blender_exe, "mjbx_bin": args.mjbx_bin, "timeout": args.timeout,
+                     "lock": args.lock, "lock_max_wait": args.lock_max_wait}
+        doc = binding.bind(arc, args.video, Path(args.out), slots=args.slot, blend=not args.no_blend,
+                           export_kw=export_kw)
+    else:
+        doc = binding.record_render(arc, args.video, Path(args.output), Path(args.run_json),
+                                    bind_inputs=Path(args.bind_inputs) if args.bind_inputs else None,
+                                    lock_wait=args.lock_wait)
+    return _write_gate_doc(args.json, doc, out)
+
+
 def cmd_gc(args, out: _Out) -> int:
     out.err("gc does not exist: the archive never deletes anything")
     return EXIT_USAGE
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="motion-archive", description=__doc__)
-    p.add_argument("--version", action="version", version=__version__)
-    p.add_argument("--archive", help="folder that holds motion-archive.toml (default: $MOTION_ARCHIVE or search upward)")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    def lockopt(sp):
-        sp.add_argument("--lock-wait", type=float, default=DEFAULT_WAIT_S, help="seconds to wait for the writer lock")
-
-    sp = sub.add_parser("init")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--root", default="archive")
-    sp = sub.add_parser("add")
-    lockopt(sp)
+def _add_arguments(sp) -> None:
     sp.add_argument("--l1", required=True)
     sp.add_argument("--model", required=True)
     sp.add_argument("--l0", required=True)
@@ -391,6 +429,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--default-fps")
     sp.add_argument("--deferred-objects", action="store_true")
     sp.add_argument("--deferred-reason")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="motion-archive", description=__doc__)
+    p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--archive", help="folder that holds motion-archive.toml (default: $MOTION_ARCHIVE or search upward)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def lockopt(sp):
+        sp.add_argument("--lock-wait", type=float, default=DEFAULT_WAIT_S, help="seconds to wait for the writer lock")
+
+    sp = sub.add_parser("init")
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--root", default="archive")
+    sp = sub.add_parser("add")
+    lockopt(sp)
+    _add_arguments(sp)
     sp = sub.add_parser("annotate")
     lockopt(sp)
     sp.add_argument("--target", required=True)
@@ -481,6 +536,40 @@ def build_parser() -> argparse.ArgumentParser:
     dd = dsub2.add_parser("derive")
     lockopt(dd)
     dd.add_argument("video")
+    sp = sub.add_parser("drill", help="restore the archive from the remote into an empty folder and measure it (AR30)")
+    lockopt(sp)
+    sp.add_argument("--remote", required=True, help="remote URL or path to clone")
+    sp.add_argument("--id", required=True, help="entry id whose export proves the restore (no motion is selected by this)")
+    sp.add_argument("--work", help="an empty folder outside the repository (default: a new temporary folder)")
+    sp.add_argument("--quick", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--blender-exe")
+    sp.add_argument("--mjbx-bin")
+    sp.add_argument("--timeout", type=float, default=240.0)
+    sp.add_argument("--json")
+    sp = sub.add_parser("stage", help="pipeline stages: archive a run, bind a video to its recorded choices, record a render")
+    ssub = sp.add_subparsers(dest="scmd", required=True)
+    sa = ssub.add_parser("archive")
+    lockopt(sa)
+    _add_arguments(sa)
+    sa.add_argument("--json", help="write the stage receipt (gate-result/1; detail.entry_id)")
+    sb = ssub.add_parser("bind")
+    sb.add_argument("--video", required=True)
+    sb.add_argument("--slot", action="append", help="only these slots (default: every slot with a recorded choice)")
+    sb.add_argument("--out", required=True, help="folder that receives the bound files and bind-inputs.json")
+    sb.add_argument("--no-blend", action="store_true", help="do not build the .blend (the receipt says SKIP, not PASS)")
+    sb.add_argument("--blender-exe")
+    sb.add_argument("--mjbx-bin")
+    sb.add_argument("--timeout", type=float, default=240.0)
+    sb.add_argument("--lock", metavar="DIR")
+    sb.add_argument("--lock-max-wait", type=float, default=600.0)
+    sb.add_argument("--json")
+    sr = ssub.add_parser("render")
+    lockopt(sr)
+    sr.add_argument("--video", required=True)
+    sr.add_argument("--output", required=True, help="the rendered file")
+    sr.add_argument("--run-json", required=True, help="the render's run.json; its inputs are compared with the bound choices")
+    sr.add_argument("--bind-inputs", help="bind-inputs.json of the bind stage (vouches for the .blend hashes)")
+    sr.add_argument("--json")
     gen_cli.add_parser(sub)
     sub.add_parser("gc")
     return p
@@ -508,7 +597,7 @@ def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=N
         fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,
               "search": cmd_search, "show": cmd_show, "verify": cmd_verify, "doctor": cmd_doctor, "sync": cmd_sync,
               "config": cmd_config, "decisions": cmd_decisions, "delivery": cmd_delivery, "export": cmd_export,
-              "gc": cmd_gc}[args.cmd]
+              "drill": cmd_drill, "stage": cmd_stage, "gc": cmd_gc}[args.cmd]
         return fn(args, out)
     except ArchiveError as e:
         out.err(f"error: {e}")

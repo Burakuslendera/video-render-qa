@@ -228,7 +228,8 @@ _EVENTS: dict[str, dict[str, tuple[Spec, bool]]] = {
                     "verdict": (enum("suitable", "unsuitable"), R), "reason": (enum(*REASONS), R), "note": (_note, O)},
     "drill": {"result": (sha, R), "verdict": (ne, R)},
     "render": {"video": (ne, R), "output_sha256": (hex64, R),
-               "inputs": (lst(obj({"id": (eid, R), "sha256": (hex64, R)})), R), "run_digest": (opt(hex64), R)},
+               "inputs": (lst(obj({"id": (eid, R), "sha256": (hex64, R)})), R), "run_digest": (opt(hex64), R),
+               "inputs_basis": (enum("opened"), O)},
 }
 
 

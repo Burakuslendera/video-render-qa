@@ -1,0 +1,23 @@
+# Example pipeline manifest (pipeline-run) for the archive stages. Commands are argument lists, no shell.
+# Order: run the work, pass its gates, archive it; later bind the recorded choices, render, compare.
+# Do NOT make `bind` and `render` mandatory in a project until the project's render reads its motion from the bound
+# files and writes `inputs` and `inputs_basis = "opened"` into its run.json: before that AR40 is at most WARN
+# ("declared only") and a derived delivery is weak evidence (deliberately).
+[pipeline]
+name = "example"
+repo = "."
+
+[[stage]]
+name = "archive"
+command = ["motion-archive", "stage", "archive", "--l1", "{in:clip}", "--model", "model.xml", "--l0", "l0.json",
+           "--provenance", "prov.json", "--gates", "{in:gates}", "--json", "{out:receipt}"]
+inputs = { clip = "out/clip.npz", gates = "out/gates.json" }
+outputs = { receipt = "out/archive.json" }
+gate = "receipt"
+
+[[stage]]
+name = "bind"
+command = ["motion-archive", "stage", "bind", "--video", "my-video", "--out", "build/bind", "--json", "{out:receipt}"]
+outputs = { receipt = "out/bind.json" }
+gate = "receipt"
+after = ["archive"]
