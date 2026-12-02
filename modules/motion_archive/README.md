@@ -75,6 +75,30 @@ Optional, removable, local only. `human.build_mark(select_event, preview_event)`
 from metadata. The publish/export step is responsible for stripping it from outputs that leave the
 machine.
 
+## Motion L1, time base and reuse metadata (A2)
+
+- `motion-l1/1` (`l1.py`): writer, reader and validator; the file is written to a temporary name in the
+  same folder and renamed, so a crash never leaves a half-written clip. `motion-digest/2` (`ids.py`) is a
+  frozen encoding: a change of label, header, shape text, length prefix or byte order changes every motion
+  id, so it is pinned by a known-answer test (`tests/test_a2_round1.py`) and needs a `digest_rev` bump.
+- Time (`timebase.py`): exact rational frame rates, positions on the 600 Hz grid by integer arithmetic,
+  linear resampling for positions and hinges, slerp for the root quaternion, plain slicing for rates that
+  divide 600. `num` and `den` must fit in u32 and tick positions in i64, like `mjbx-core`. The golden files
+  under `modules/mjbx/crates/mjbx-core/tests/golden/` are checked by both Rust and Python; the 252 Blender
+  pairs come from a Blender 5.3.0 readback capture (`blender_fps_252_source.json`).
+- **Contact flags when resampling** (owner decision: keep, documented here). Resampled `contact_flags`
+  take the flag of the nearest 600 Hz tick; a frame exactly half way between two ticks (it happens at
+  30000/1001, for example frames 25, 75, 125) takes the later tick. A short contact between two frames can
+  therefore disappear. The `contacts` intervals in `reuse/1` are always computed from the full 600 Hz flags,
+  never from resampled ones.
+- **Loop flag** (owner decision: keep, documented here). `loop.loopable` is true only when all three hold:
+  root position error <= 0.05 m, root rotation error <= 0.1 rad, and the largest hinge angle difference
+  between the first and last sample <= 0.1 rad. The hinge error is not reported in the document, so
+  `loopable` can be false while `pos_err_m` and `rot_err_rad` both look small. The tolerances can be changed
+  by the caller of `compute_reuse`; the document does not record them.
+- `reuse/1` decimals are `repr` strings (no floats in hashed JSON); `-0.0` and a `default_fps` that is not
+  in lowest terms are refused by `validate_reuse`.
+
 ## Commands and exit codes
 
 `init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
