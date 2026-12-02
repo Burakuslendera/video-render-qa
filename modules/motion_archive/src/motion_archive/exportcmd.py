@@ -24,6 +24,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,7 @@ class ExportResult:
     lock_mode: str = "off"
     blender_runs: int = 0
     lock_acquisitions: int = 0
+    lock_wait_s: float = 0.0
     work: Path | None = None
     notes: list = field(default_factory=list)
 
@@ -190,6 +192,10 @@ def _children_of_take(f: catalog.Fold, take_id: str) -> list[catalog.EntryState]
 def _label(s: str) -> str:
     out = re.sub(r"[^A-Za-z0-9_-]", "_", s)
     return out[:40] or "char"
+
+
+AR39_AUTHENTICITY = ("valid, effective, confirmed select event (terminal or decisions-file confirmation); "
+                     "no signature is used, by owner decision of 2026-11-30")
 
 
 def _check_binding(f: catalog.Fold, st: catalog.EntryState, video: str, slot: str) -> dict | None:
@@ -328,6 +334,10 @@ def evaluate(meas: dict | None, preps: list[dict], fps: Fps, *, rc: int | None, 
     chars = meas["characters"]
     final = meas["final"]
     by_label = {c["label"]: c for c in chars}
+    # a take: the delivered (assembled) file is measured again in the same Blender process
+    fin = {c["label"]: c for c in final.get("characters", []) if "pose" in c} if take else {}
+    bad_fin = [p["label"] for p in preps if take and p["label"] not in fin]
+    fchars = [fin[p["label"]] for p in preps if p["label"] in fin]
     # AR21 / AR22 / AR28: the scene of every character, and the final scene of a take
     bad21, bad22, bad28, worst28 = [], [], [], 0.0
     for p in preps:
@@ -348,6 +358,10 @@ def evaluate(meas: dict | None, preps: list[dict], fps: Fps, *, rc: int | None, 
         if span != p["n"] or keys["min"] != p["n"] or keys["max"] != p["n"] or c["export"]["samples"] != p["n"]:
             bad22.append({"label": p["label"], "range": span, "expected": p["n"], "keys": keys,
                           "exported": c["export"]["samples"]})
+        if take and p["label"] in fin:
+            fk = fin[p["label"]]["pose"]["key_counts"]
+            if fk["min"] != p["n"] or fk["max"] != p["n"]:
+                bad22.append({"label": p["label"], "problem": "assembled file key count", "keys": fk, "expected": p["n"]})
         steps = sc["frame_end"] - sc["frame_start"]
         dev = abs(steps * float(sc["fps_base"]) / float(sc["fps"]) - steps * fps.den / fps.num)
         worst28 = max(worst28, dev)
@@ -366,14 +380,16 @@ def evaluate(meas: dict | None, preps: list[dict], fps: Fps, *, rc: int | None, 
                     {"expected": {p["label"]: p["n"] for p in preps}, "bad": bad22}))
     # AR23: F-curve values, matrix_basis, and the pose after the range constraints, against the planned values
     parts = {"fcurve_ulp": 0.0, "basis_eps32": 0.0, "post_eps32": 0.0}
-    for c in chars:
+    for c in chars + fchars:
         ps = c["pose"]
         parts["fcurve_ulp"] = max(parts["fcurve_ulp"], ps["fcurve"]["max_ulp"])
         parts["basis_eps32"] = max(parts["basis_eps32"], ps["basis"]["max_eps32"])
         parts["post_eps32"] = max(parts["post_eps32"], ps["post"]["max_eps32"])
     worst = max(parts.values())
-    gates.append(_g("AR23", "PASS" if worst <= ULP_BUDGET else "FAIL", round(worst, 3), f"<= {ULP_BUDGET:g} (float32 ulp)",
-                    {**{k: round(v, 3) for k, v in parts.items()},
+    ar23_bad = worst > ULP_BUDGET or bool(bad_fin)
+    gates.append(_g("AR23", "FAIL" if ar23_bad else "PASS", round(worst, 3), f"<= {ULP_BUDGET:g} (float32 ulp)",
+                    {**{k: round(v, 3) for k, v in parts.items()}, "assembled_file_measured": bool(take and not bad_fin),
+                     "assembled_file_missing": bad_fin,
                      "worst_post": [c["pose"]["post"]["worst"] for c in chars][:3]}))
     # AR24: ID types
     counts = {k: v for k, v in final["ids"].items() if k != "all_ids"}
@@ -417,7 +433,7 @@ def evaluate(meas: dict | None, preps: list[dict], fps: Fps, *, rc: int | None, 
     # AR29 / AR31 and the read-back hashes
     readback: dict[str, str] = {}
     v_status, v_detail, clamped_total, clamped_detail, unread = [], {}, 0, {}, []
-    clamp_eps = max((c["pose"]["clamp"]["max_eps32"] for c in chars), default=0.0)
+    clamp_eps = max((c["pose"]["clamp"]["max_eps32"] for c in chars + fchars), default=0.0)
     src_oor = {p["label"]: p["source_out_of_range"] for p in preps if p["source_out_of_range"]}
     for p in preps:
         ex = _load_exported(p["dir"], p["label"])
@@ -475,7 +491,24 @@ def _place(built: Path, out: Path) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ run
-def export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | None = None, obs: str | None = None,
+def export_blender(arc: Archive, ref: str, out_path: str | Path, **kw) -> ExportResult:
+    """``export --blender``. Whenever the run does not end with exit 0 (also on usage, I/O and lock errors), an
+    earlier output of the same name is renamed to ``.stale`` so that it cannot look current."""
+    def stale() -> None:
+        o = Path(out_path)
+        if o.is_file():
+            os.replace(o, str(o) + ".stale")
+    try:
+        res = _export_blender(arc, ref, out_path, **kw)
+    except BaseException:
+        stale()
+        raise
+    if res.exit_code != EXIT_OK:
+        stale()
+    return res
+
+
+def _export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | None = None, obs: str | None = None,
                    for_video: str | None = None, slot: str | None = None, lock: str | None = None,
                    lock_max_wait: float = DEFAULT_LOCK_MAX_WAIT_S, blender: str | None = None,
                    mjbx_bin: str | None = None, timeout: float = DEFAULT_TIMEOUT_S, site: str | None = None,
@@ -507,7 +540,8 @@ def export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | N
             gates.append(_g("AR39", "FAIL", 0, ">= 1 valid select",
                             {"video": for_video, "slot": slot, "selected_in": len(st.selected_in)}))
             return ExportResult(EXIT_FAIL, _doc(gates))
-        gates.append(_g("AR39", "PASS", 1, ">= 1 valid select", bound))
+        gates.append(_g("AR39", "PASS", 1, ">= 1 valid select",
+                        {**bound, "authenticity": AR39_AUTHENTICITY}))
     if st.kind == "take":
         members = _children_of_take(f, st.id)
         if not members:
@@ -564,10 +598,12 @@ def export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | N
             raise IOFailure(e.message) from None
         inherited = bool(lock_dir is not None and held_by_ancestor(lock_dir))
         res = ExportResult(EXIT_OK, {}, out_path=out)
+        t_lock = time.monotonic()
         try:
             with (contextlib.nullcontext(None) if inherited or lock_dir is None
                   else gpu_lock("motion-archive export", wait_s=min(1.0, max(lock_max_wait, 0.05)),
                                 max_s=lock_max_wait, lock=lock_dir, required=True)) as lk:
+                res.lock_wait_s = round(time.monotonic() - t_lock, 3)
                 if lk is not None:
                     res.lock_acquisitions += 1
                 res.lock_mode = "held" if lk is not None else ("inherited" if inherited else "off")
@@ -613,8 +649,10 @@ def export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | N
                        "blend_sha256": blend_sha, "blender_version": (meas or {}).get("blender"),
                        "scripts": script_hashes(scripts), "engine": engine_info(), "readback_sha256": readback,
                        "resample": {p["label"]: p["resample"] for p in preps}, "bound": bound,
+                       "observations": {p["label"]: {"entry_id": m.id, "obs_id": p["obs_id"]}
+                                        for m, p in zip(members, preps)},
                        "lock": {"mode": res.lock_mode, "acquisitions": res.lock_acquisitions},
-                       "blender_runs": res.blender_runs, "characters": [p["label"] for p in preps],
+                       "lock_wait_s": res.lock_wait_s, "blender_runs": res.blender_runs, "characters": [p["label"] for p in preps],
                        "rig_derived": {p["label"]: p["rig_derived"] for p in preps},
                        "foot_flags_assigned": {p["label"]: p["foot_flags_named"] for p in preps}}
             if st.kind == "take":

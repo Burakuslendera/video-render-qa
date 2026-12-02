@@ -224,6 +224,7 @@ def test_a4_09_nested_lock_and_busy_lock(world, tmp_path):
         assert p.returncode == 0, p.stderr[-800:] + p.stdout[-800:]
         doc = json.loads((tmp_path / "n.json").read_text(encoding="utf-8"))
         assert gate(doc, "AR20")["detail"]["lock"] == {"mode": "inherited", "acquisitions": 0}
+        assert gate(doc, "AR27")["detail"]["lock_wait_s"] < 5.0           # no waiting on the parent's lock
         assert (tmp_path / "n.blend").exists()
 
 
@@ -286,7 +287,7 @@ def test_a4_12_receipt_is_reproducible(world, tmp_path):
 
 
 # ------------------------------------------------------------------------------------------ take
-def test_a4_13_take_two_characters_and_a_ball(tmp_path):
+def _make_take(tmp_path):
     from motion_archive import ids
     from motion_archive.addcmd import AddRequest, add_motion
     env = make_env(tmp_path)
@@ -310,6 +311,11 @@ def test_a4_13_take_two_characters_and_a_ball(tmp_path):
                          rig=d / "rig.json", events=d / "events.json")
         kids.append(add_motion(arc, req).entry_id)
         arc.prepare = orig
+    return env, arc, tid
+
+
+def test_a4_13_take_two_characters_and_a_ball(tmp_path):
+    env, arc, tid = _make_take(tmp_path)
     r = exportcmd.export_blender(arc, tid, tmp_path / "take.blend", timeout=200)
     assert r.exit_code == EXIT_OK, show(r)
     g = gate(r.doc, "AR25")["detail"]
@@ -317,6 +323,8 @@ def test_a4_13_take_two_characters_and_a_ball(tmp_path):
     assert gate(r.doc, "AR26")["detail"]["expected"] == 4
     det = gate(r.doc, "AR27")["detail"]
     assert det["characters"] == ["A", "B"] and "ball" in det
+    assert set(det["observations"]) == {"A", "B"} and all(v["obs_id"] and v["entry_id"] for v in det["observations"].values())
+    assert gate(r.doc, "AR23")["detail"]["assembled_file_measured"] is True
     assert gate(r.doc, "AR24")["status"] == "PASS"
 
 
@@ -376,6 +384,17 @@ def test_a4_15_for_video_needs_a_recorded_select(tmp_path):
     assert r.exit_code == EXIT_FAIL and gate(r.doc, "AR39")["status"] == "FAIL"        # the rejected one is not bound
     r = exportcmd.export_blender(arc, mids[0], tmp_path / "o4.blend", timeout=200)
     assert gate(r.doc, "AR27")["detail"]["bound"] == "unbound"
+    # a choice recorded for ANOTHER slot of the same video does not bind this slot (audit mutant X08)
+    with arc.lock():
+        pv2 = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
+                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                     "render_receipt_sha256": h})
+        arc.append("select", {**select_fields(pv2, mids[1], [mids[0]], TERMINAL("2")), "slot": "slot2"})
+    r = exportcmd.export_blender(arc, mids[1], tmp_path / "o6.blend", for_video="vid", slot="slot1", timeout=200)
+    assert r.exit_code == EXIT_FAIL and gate(r.doc, "AR39")["status"] == "FAIL"
+    r = exportcmd.export_blender(arc, mids[1], tmp_path / "o7.blend", for_video="vid", slot="slot2", timeout=200)
+    d39 = gate(r.doc, "AR39")
+    assert r.exit_code == EXIT_OK and d39["status"] == "PASS" and "no signature" in d39["detail"]["authenticity"]
     with pytest.raises(Exception) as ei:
         exportcmd.export_blender(arc, mids[0], tmp_path / "o5.blend", for_video="vid")
     assert getattr(ei.value, "code", None) == EXIT_USAGE
@@ -408,3 +427,38 @@ def test_a4_not_measured_gate_blocks_the_output(world, monkeypatch):
     r = run(world, name="blocked.blend")
     assert r.exit_code == EXIT_FAIL and not (world[3] / "blocked.blend").exists()
     assert gate(r.doc, "AR27")["status"] == "NOTM" and gate(r.doc, "AR29")["status"] == "NOTM"
+
+
+# ------------------------------------------------------------------------------------------ audit round 1
+def test_a4_take_assembled_file_is_measured(tmp_path):
+    """The file that is delivered is measured again after the merge: wiping the animation in the merge (audit
+    mutant X12) or breaking the scene rate of the merged scene is caught, and no output is placed."""
+    env, arc, tid = _make_take(tmp_path)
+    r = exportcmd.export_blender(arc, tid, tmp_path / "t1.blend", timeout=200, faults={"assembled": {"clear_anim": True}})
+    d23 = gate(r.doc, "AR23")
+    assert r.exit_code == EXIT_FAIL and d23["status"] == "FAIL" and d23["detail"]["assembled_file_missing"] == ["A", "B"]
+    assert not (tmp_path / "t1.blend").exists()
+    r = exportcmd.export_blender(arc, tid, tmp_path / "t2.blend", timeout=200, faults={"assembled": {"fps_base": 1.0}})
+    assert r.exit_code == EXIT_FAIL and gate(r.doc, "AR21")["status"] == "FAIL"
+    assert any(b["label"] == "(take scene)" for b in gate(r.doc, "AR21")["detail"]["bad"])
+
+
+def test_a4_09_constraint_narrowed_after_keying_is_seen_by_the_delta_alone(world):
+    """M09: keys stay in range, export_clip clamps nothing, the source is in range; only the pose after the Limit
+    Rotation constraint differs from matrix_basis."""
+    r = run(world, faults={"narrow": {"bone": "knee_r", "max_x": 0.8982}})
+    d31 = gate(r.doc, "AR31")
+    assert d31["status"] == "FAIL" and r.exit_code == EXIT_FAIL
+    assert not d31["detail"]["clamped"] and not d31["detail"]["source_out_of_range"]
+    assert d31["detail"]["pose_after_constraint_vs_matrix_basis_eps32"] > 1000
+    assert not (world[3] / "o.blend").exists()
+
+
+def test_a4_readback_hashes_follow_the_motion(world):
+    """The receipt hashes are of the read-back arrays: a different motion gives different hashes."""
+    env, mid, arc, tmp = world
+    mid2 = S.add_entry(env, "other", amp=0.5)
+    a = run(world, name="h1.blend")
+    b = exportcmd.export_blender(open_archive(env), mid2, tmp / "h2.blend", timeout=200)
+    ha, hb = gate(a.doc, "AR27")["detail"]["readback_sha256"], gate(b.doc, "AR27")["detail"]["readback_sha256"]
+    assert set(ha) == set(hb) and any(ha[k] != hb[k] for k in ha)

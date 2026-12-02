@@ -309,3 +309,69 @@ def test_inherited_lock_is_not_taken_again(tmp_path, monkeypatch):
     r = exportcmd.export_blender(arc, mid, tmp_path / "o.blend", lock=str(lockdir))
     assert (r.lock_mode, r.lock_acquisitions, stub.locks[-1]) == ("inherited", 0, None)
     assert not lockdir.exists()
+
+
+# ------------------------------------------------------------------------------------------ audit round 1
+def test_array_hash_covers_the_bytes():
+    import hashlib
+    a = np.arange(6, dtype=np.float64).reshape(2, 3)
+    b = a.copy()
+    b[1, 2] += 1e-9
+    assert exportcmd._array_sha(a) != exportcmd._array_sha(b)
+    assert exportcmd._array_sha(a) == hashlib.sha256(f"{a.dtype.str}|{a.shape}|".encode("ascii") + a.tobytes()).hexdigest()
+
+
+def test_sibling_process_with_a_copied_environment_does_not_inherit_the_lock(tmp_path, monkeypatch):
+    """Audit mutant X04: a process that is not a descendant of the holder must wait for the lock, even when it has
+    the holder's environment variable (a copied environment is not inheritance)."""
+    import subprocess
+    import sys
+    from render_qa import blender_run
+    from render_qa.gpu_lock import HELD_ENV
+    _tools(monkeypatch)
+    env = make_env(tmp_path)
+    mid = S.add_entry(env, "sib")
+    stub = _Stub()
+    monkeypatch.setattr(blender_run, "run_blender", stub)
+    lockdir = tmp_path / "gl"
+    child = ("import sys\nimport render_qa.gpu_lock as gl\n"
+             "nonce = 'abc123def456'\n"
+             "with gl.gpu_lock('holder', wait_s=0.2, max_s=30, lock=sys.argv[1]) as lk:\n"
+             "    o = dict(gl.read_lock_owner(__import__('pathlib').Path(sys.argv[1])), owner='holder [' + nonce + ']')\n"
+             "    lk.record = o\n    gl._write_owner(__import__('pathlib').Path(sys.argv[1]), o)\n"
+             "    print('ready', flush=True)\n    sys.stdin.read()\n")
+    e = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    p = subprocess.Popen([sys.executable, "-c", child, str(lockdir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True, env=e)
+    try:
+        assert p.stdout.readline().strip() == "ready"
+        monkeypatch.setenv(HELD_ENV, f"{os.path.abspath(lockdir)}|abc123def456")
+        code = cli.main(["--archive", str(env.base), "export", mid, "--blender", "--out", str(tmp_path / "o.blend"),
+                         "--lock", str(lockdir), "--lock-max-wait", "1"])
+        assert code == EXIT_LOCK and stub.calls == 0
+    finally:
+        p.stdin.close()
+        p.wait(timeout=30)
+
+
+def test_an_earlier_output_is_stale_on_every_failing_path(tmp_path, monkeypatch):
+    _tools(monkeypatch)
+    env = make_env(tmp_path)
+    mid = S.add_entry(env, "st")
+    out = tmp_path / "o.blend"
+
+    def seed():
+        out.write_bytes(b"old")
+        Path(str(out) + ".stale").unlink(missing_ok=True)
+
+    seed()                                                                  # AR39: no recorded choice
+    assert cli.main(["--archive", str(env.base), "export", mid, "--blender", "--out", str(out), "--for-video", "v",
+                     "--slot", "s"]) == EXIT_FAIL
+    assert not out.exists() and Path(str(out) + ".stale").read_bytes() == b"old"
+    seed()                                                                  # usage error
+    assert cli.main(["--archive", str(env.base), "export", mid, "--blender", "--out", str(out), "--obs", "zzzz"]) == EXIT_USAGE
+    assert not out.exists() and Path(str(out) + ".stale").is_file()
+    seed()                                                                  # tool missing (exit 3)
+    monkeypatch.setenv("RENDER_QA_BLENDER", str(tmp_path / "missing.exe"))
+    assert cli.main(["--archive", str(env.base), "export", mid, "--blender", "--out", str(out)]) == EXIT_IO
+    assert not out.exists() and Path(str(out) + ".stale").is_file()

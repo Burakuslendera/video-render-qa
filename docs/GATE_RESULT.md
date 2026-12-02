@@ -123,7 +123,7 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR33` | human decisions are confirmed: every `plan-approve`, `choice`, `select` and the retract of one carries a valid `human-confirmation/1` (terminal: consistent typed text; log: quote and timestamp found verbatim in the user's file, `NOTM` when the file is not configured). There is no signature | A1 |
 | `AR34`-`AR37` | preview grid, sweep coverage, GPU batching, representatives | A6, A7 |
 | `AR38` | originals untouched and zipped | A3 |
-| `AR39` | binding has a recorded choice | A4, A5 |
+| `AR39` | binding has a recorded choice (a valid, effective, confirmed `select`; no signature is used, by owner decision of 2026-11-30) | A4, A5 |
 | `AR40` | render inputs equal bound entries | A5 |
 | `AR41` | `INFO`: LFS bandwidth is not measurable locally (never a pass) | A1 |
 

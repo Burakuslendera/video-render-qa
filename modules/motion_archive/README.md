@@ -121,12 +121,13 @@ the nearest `motion-archive.toml` from the current folder up to the repository r
 
 ```sh
 motion-archive export <entry-or-take-id> --blender --out FILE.blend [--fps 30000/1001] [--obs EVENT]
-    [--for-video VIDEO --slot SLOT] [--site NAME] [--lock [DIR]] [--lock-max-wait SECONDS]
+    [--for-video VIDEO --slot SLOT] [--site NAME] [--lock DIR] [--lock-max-wait SECONDS]
     [--blender-exe PATH] [--mjbx-bin PATH] [--timeout SECONDS] [--json PATH]
 ```
 
 One Blender process builds the rig (`materials="none"`), applies the clip, runs `export_clip` and reads the
-result back; the scene is saved only when every gate that was measured passed. The receipt is written next to
+result back; the file is placed only when no gate failed and none stayed not measured. For a take the merged file that is
+delivered is measured again in the same process. The receipt is written next to
 the output as `FILE.blend.receipt.json` (AR20-AR31). A take id exports all its characters into one scene.
 `--fps` takes a rational (`30000/1001`) or an integer; decimals are refused (exit 2). The intermediate
 `physanim-clip` file is rev 1.
@@ -134,6 +135,10 @@ the output as `FILE.blend.receipt.json` (AR20-AR31). A take id exports all its c
 Exit codes: 0 done; 1 a gate FAILed or was not measured (also a missing or pointer object); 2 usage (for
 example observations that disagree without `--obs`, `--for-video` without `--slot`); 3 Blender, `mjbx` binary
 or script folder missing, or the configured lock folder cannot be used; 75 the configured lock timed out.
+
+`--for-video/--slot` bind the export to a recorded `select`. The binding is a valid, effective, confirmed select event
+(terminal or decisions-file confirmation); no cryptographic or ssh signature is used or checked, by owner decision of
+2026-11-30 (AR39 detail says so). On any exit other than 0 an earlier output of the same name is renamed to `.stale`.
 
 GPU lock: off by default. It is honoured when configured (`--lock`, `RENDER_QA_GPU_LOCK` or `paths.gpu_lock`):
 one process, one lock; an inherited lock is not taken again. The lock mode (`off`, `held`, `inherited`) is

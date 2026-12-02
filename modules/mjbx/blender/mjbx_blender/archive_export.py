@@ -112,10 +112,18 @@ def measure_pose(arm, head, frames, values):
                 clamp_err.append(abs(got - math.atan2(mb[2][1], mb[1][1])))
                 if worst_post is None or e > worst_post["abs"]:
                     worst_post = {"bone": name, "frame_index": k, "abs": e, "want": want, "got": got}
-            if root_loc:
+            if root_loc or root_quat:
                 mb = arm.pose.bones["root"].matrix_basis
                 for i, col in root_loc.items():
                     basis_err.append(abs(float(mb[i][3]) - float(values[k, col])))
+                if len(root_quat) == 4:
+                    want = np.array([float(values[k, root_quat[i]]) for i in range(4)])
+                    want = want / np.linalg.norm(want)
+                    q = mb.to_quaternion()
+                    got = np.array([q.w, q.x, q.y, q.z])
+                    if float(np.dot(got, want)) < 0:
+                        got = -got
+                    basis_err.extend(float(abs(got[i] - want[i])) for i in range(4))
     finally:
         sc.frame_set(saved[0], subframe=saved[1])
     scale = lambda e: float(np.max(np.asarray(e) / EPS32)) if len(e) else 0.0
@@ -137,6 +145,11 @@ def apply_pre_faults(arm, faults, ci):
                 for kp in fc.keyframe_points:
                     kp.co[1] = kp.co[1] + float(f["amplitude"]) * float(rng.choice([-1.0, 1.0]))
                 fc.update()
+    f = faults.get("narrow")            # a Limit Rotation constraint narrowed after keying (keys stay in range)
+    if f and int(f.get("char", 0)) == ci:
+        for c in arm.pose.bones[f["bone"]].constraints:
+            if c.type == "LIMIT_ROTATION":
+                c.max_x = float(f["max_x"])
     f = faults.get("push")
     if f and int(f.get("char", 0)) == ci:
         for fc in transfer._fcurve_lookup(arm).values():
@@ -196,7 +209,7 @@ def snapshot():
             "objects": sorted(o.name for o in bpy.data.objects), "has_ball": "ball" in bpy.data.objects}
 
 
-def assemble(chars, out_blend, fps_info):
+def assemble(chars, out_blend, fps_info, before_save=None):
     """A take: one empty file, every character's rig (already keyed, measured and saved on its own) in its own
     collection with its own name prefix, plus the empty object ``ball`` (the ball track is not carried here)."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -229,6 +242,8 @@ def assemble(chars, out_blend, fps_info):
     for ch in chars:
         for m in ch["markers"]:
             sc.timeline_markers.new(f'{ch["label"]}:{m["name"]}', frame=m["frame"])
+    if before_save is not None:
+        before_save()
     bpy.ops.wm.save_as_mainfile(filepath=out_blend)
 
 
@@ -268,14 +283,33 @@ def run(req):
             blend = os.path.join(ch["work"], "character.blend")
             bpy.ops.wm.save_as_mainfile(filepath=blend)
             chars.append({"label": ch["label"], "blend": blend, "markers": snap["markers"],
-                          "frame_end": snap["scene"]["frame_end"]})
+                          "frame_end": snap["scene"]["frame_end"], "arm": arm.name, "head": head,
+                          "frames": frames, "values": values})
         elif ci == len(req["characters"]) - 1:
             bpy.ops.wm.save_as_mainfile(filepath=req["out_blend"])
             out["final"] = snapshot()
     if req.get("take"):
         s0 = out["characters"][0]["snapshot"]["scene"]
-        assemble(chars, req["out_blend"], s0)
+        measured = []
+
+        def measure_assembled():
+            """The file that is delivered is measured again, in this process, just before it is saved."""
+            if "fps_base" in (faults.get("assembled") or {}):
+                bpy.context.scene.render.fps_base = float(faults["assembled"]["fps_base"])
+            if (faults.get("assembled") or {}).get("clear_anim"):
+                for o in bpy.data.objects:
+                    if o.type == "ARMATURE":
+                        o.animation_data_clear()
+            for ch in chars:
+                a = bpy.data.objects[f'{ch["label"]}.{ch["arm"]}']
+                try:
+                    measured.append({"label": ch["label"], "pose": measure_pose(a, ch["head"], ch["frames"], ch["values"])})
+                except Exception as e:                    # e.g. no action left: reported, never a pass
+                    measured.append({"label": ch["label"], "error": f"{type(e).__name__}: {str(e)[:160]}"})
+
+        assemble(chars, req["out_blend"], s0, measure_assembled)
         out["final"] = snapshot()
+        out["final"]["characters"] = measured
     out["wrote"] = req["out_blend"]
     return out
 
