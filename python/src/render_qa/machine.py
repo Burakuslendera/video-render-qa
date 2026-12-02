@@ -232,6 +232,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None) -
         "gpu_utilization_peak_pct": gpu_util,
         "gpu_processes": _gpu_processes(),
         "gpu_lock": lock_state,
+        "gpu_lock_folder": str(lock) if lock is not None else None,   # None: no lock opted in (the default)
         "render_processes": render,
         "blender_gui": blender_gui,
         "game_processes": games,
@@ -252,7 +253,7 @@ def main(argv=None):
     d = machine_state(a.interval)
     z = envelope("machine-idle", result=RESULT_PASS if d["idle"] else RESULT_FAIL,
                  summary="machine idle" if d["idle"] else "; ".join(d["blockers"]),
-                 criterion="CPU<=20%, GPU<=20%, no render process, no busy game, GPU lock free", machine=d)
+                 criterion="CPU<=20%, GPU<=20%, no render process, no busy game, GPU lock free (only when a lock folder is set: the lock is opt-in)", machine=d)
     write_json(z, a.output)
     return 0 if d["idle"] else 1
 

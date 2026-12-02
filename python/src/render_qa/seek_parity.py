@@ -20,6 +20,7 @@ operators; arguments containing them are rejected instead of being silently chan
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import sys
@@ -29,6 +30,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config
+from .gpu_lock import RC_LOCK_SETUP, LockSetupError, held_by_ancestor
 from .proctree import run_tracked
 from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, gpu_lock, image_sequence,
                      machine_record, npx_path, read_image_rgb, utf8_stdout, write_json)
@@ -129,7 +131,7 @@ def main(argv=None, runner=_run):
         prog="seek-parity",
         description="Remotion: the still produced by `remotion still --frame=N` is compared pixel by pixel with "
                     "frame N of a sequential render. Without --sequence-dir, frames 0..maxN are rendered with "
-                    "--sequence. Renders run under the GPU lock. GPU flags are forwarded to every render.")
+                    "--sequence. Renders run under the GPU lock only if one is set (opt-in). GPU flags are forwarded to every render.")
     ap.add_argument("--composition", "-c", required=True, help="Remotion composition id")
     ap.add_argument("--frames", default=d["frames"],
                     help=f"comma-separated frame list (config seek_parity.frames; default {config.DEFAULT_SEEK_FRAMES}: "
@@ -151,7 +153,9 @@ def main(argv=None, runner=_run):
     ap.add_argument("--concurrency", type=int, help="--concurrency for the sequential render")
     ap.add_argument("--props", help="--props JSON file or text (forwarded to both renders)")
     ap.add_argument("--fps", type=float, default=d["fps"], help="only used to report frame times")
-    ap.add_argument("--no-lock", action="store_true", help="do not take the GPU lock (only if you already hold it)")
+    ap.add_argument("--no-lock", action="store_true",
+                    help="never take the GPU lock, even when a lock folder is set (the lock is opt-in: without "
+                         "RENDER_QA_GPU_LOCK / paths.gpu_lock the renders run unlocked anyway)")
     add_common_args(ap)
     a = ap.parse_args(argv)
 
@@ -184,7 +188,16 @@ def main(argv=None, runner=_run):
     check_cmd_shim_args(npx, shared + [a.composition, str(work)])
     timings = {}
     commands = []
-    with gpu_lock(f"seek-parity {a.composition}", enabled=not a.no_lock) as lock:
+    stack = contextlib.ExitStack()
+    try:
+        # opt-in lock; a parent that already holds this very lock (gpu-run, a studio wrapper) is not waited for
+        inherited = not a.no_lock and held_by_ancestor()
+        lock = stack.enter_context(gpu_lock(f"seek-parity {a.composition}", enabled=not a.no_lock and not inherited))
+    except LockSetupError as e:
+        print(f"seek-parity: {e.message}", file=sys.stderr, flush=True)
+        return RC_LOCK_SETUP      # nothing was rendered: never a result
+    lock_mode = "held" if lock is not None else ("inherited" if inherited else "off")
+    with stack:
         waited = round(lock.waited_s, 2) if lock else None
         if a.sequence_dir:
             seq = Path(a.sequence_dir)
@@ -225,7 +238,7 @@ def main(argv=None, runner=_run):
                  data={"composition": a.composition, "project": str(project), "sequence_dir": str(seq),
                        "sequence_source": "provided (flags unknown)" if a.sequence_dir else "rendered",
                        "warnings": warnings,
-                       "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "timings": timings,
+                       "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "gpu_lock_mode": lock_mode, "timings": timings,
                        "frames": results, "log": str(log)})
     write_json(z, a.output)
     return 0 if ok else 1

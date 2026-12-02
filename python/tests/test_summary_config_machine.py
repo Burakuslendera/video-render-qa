@@ -44,8 +44,7 @@ def test_envelope_keys():
 
 def test_config_defaults_have_no_fixed_drive_or_user_path(tmp_path, monkeypatch):
     monkeypatch.delenv("RENDER_QA_GPU_LOCK")
-    lock = config.gpu_lock_dir()
-    assert lock.name == "gpu.lock" and lock.parent.name == "render-qa"
+    assert config.gpu_lock_setting() is None      # the GPU lock is opt-in: no setting, no default folder
     assert config.work_dir() == Path("out") / "render-qa"
     assert config.font_dir() is None
     d = config.seek_parity_defaults()
@@ -62,7 +61,7 @@ def test_config_file_and_env_precedence(tmp_path, monkeypatch):
     config.load_file.cache_clear()
     monkeypatch.delenv("RENDER_QA_GPU_LOCK")
     # file values are relative to the config file
-    assert config.work_dir() == root / "from-file" and config.gpu_lock_dir() == root / "file-lock"
+    assert config.work_dir() == root / "from-file" and config.gpu_lock_setting() == root / "file-lock"
     # environment values are relative to the current directory
     monkeypatch.setenv("RENDER_QA_WORK_DIR", "from-env")
     assert config.work_dir().resolve() == root / "from-env"
@@ -86,7 +85,7 @@ def test_config_is_found_in_a_parent_directory_and_paths_follow_it(tmp_path, mon
     monkeypatch.delenv("RENDER_QA_GPU_LOCK")
     config.load_file.cache_clear()
     assert config.find_config_file() == root / "render-qa.toml"
-    assert config.gpu_lock_dir() == root / "state" / "gpu.lock"  # not <cwd>/state/gpu.lock
+    assert config.gpu_lock_setting() == root / "state" / "gpu.lock"  # not <cwd>/state/gpu.lock
     assert config.seek_parity_defaults()["frames"] == "5,2"
 
 

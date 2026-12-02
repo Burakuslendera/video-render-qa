@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .. import __version__, config, gates, provenance
-from ..gpu_lock import HELD_ENV, _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock, held_by_ancestor
+from ..gpu_lock import (HELD_ENV, LockSetupError, _exit_on_termination_signals, _try_lock_fd, _unlock_fd, gpu_lock,
+                        held_by_ancestor)
 from ..proctree import run_tracked
 from . import atomic, keying
 from .manifest import Manifest, Stage, norm_path
@@ -535,13 +536,22 @@ class Runner:
                         rc = run_tracked(argv, cwd=str(self.m.base), stdout=logf, env=env, timeout_s=stage.timeout_s)
                     elif stage.lock == "gpu":
                         nonce = secrets.token_hex(6)
+                        # opt-in lock: held only when --gpu-lock DIR, RENDER_QA_GPU_LOCK or paths.gpu_lock is set;
+                        # otherwise lk is None and the stage runs unlocked (still a tracked tree, same exit codes)
                         with gpu_lock(f"pipeline-run:{stage.name} [{nonce}]", wait_s=self.o.lock_wait_s,
                                       max_s=self.o.lock_max_wait_s, lock=self.o.gpu_lock_path) as lk:
-                            env[HELD_ENV] = f"{os.path.abspath(lk.path)}|{nonce}"   # the stage must not wait for us
+                            if lk is not None:
+                                env[HELD_ENV] = f"{os.path.abspath(lk.path)}|{nonce}"   # the stage must not wait for us
+                                env["RENDER_QA_GPU_LOCK"] = os.path.abspath(lk.path)    # same folder for nested tools
+                            else:
+                                res.notes.append("GPU lock: not opted in, the stage ran unlocked (other jobs may "
+                                                 "have shared the GPU)")
                             rc = run_tracked(argv, cwd=str(self.m.base), stdout=logf, lock=lk, env=env,
                                              timeout_s=stage.timeout_s)
                     else:
                         rc = run_tracked(argv, cwd=str(self.m.base), stdout=logf, env=env, timeout_s=stage.timeout_s)
+                except LockSetupError as e:
+                    problem = f"GPU lock could not be set up (stage not run): {e.message}"   # NOTM, never a pass
                 except SystemExit as e:
                     if not isinstance(e.code, str):
                         raise                           # a termination signal: the caller cleans up
@@ -665,7 +675,10 @@ class Runner:
         interrupted = False
         with contextlib.ExitStack() as locks, _exit_on_termination_signals():
             if not self.o.dry_run:
-                ldir = config.gpu_lock_dir().parent / "pipeline-locks"
+                # output-path locks are not the GPU lock: they stay (next to the GPU lock folder if one is set,
+                # else in the per-user state dir) so two pipeline-runs never write the same files
+                _gl = config.gpu_lock_setting()
+                ldir = (_gl.parent if _gl is not None else config.state_dir()) / "pipeline-locks"
                 _prune_lock_files(ldir)
                 keys = {hashlib.sha256(norm_path(p).encode("utf-8", "surrogateescape")).hexdigest()[:32]
                         for p in (self.m.path, *[q for s in self.m.stages for q in s.outputs.values()])}

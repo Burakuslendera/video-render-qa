@@ -41,7 +41,7 @@ name = "render"
 command = ["node", "scripts/render.mjs", "--out", "{out:video}"]
 inputs  = ["out/track.bin"]
 outputs = { video = "out/clip.mp4" }
-lock = "gpu"                # take the engine GPU lock (waits, releases on failure, Ctrl+C and SIGTERM)
+lock = "gpu"                # take the engine GPU lock IF one is opted in (waits, releases on failure, Ctrl+C and SIGTERM)
 timeout_s = 3600
 env = { STUDIO_PROFILE = "final" }
 ```
@@ -239,8 +239,13 @@ Cache safety (issue #46):
 
 ## GPU lock
 
-A `lock = "gpu"` stage takes the engine lock (`render_qa.gpu_lock`, the same directory as `gpu-run`;
-`RENDER_QA_GPU_LOCK`, `[paths] gpu_lock`, or `--gpu-lock`). It retries every `--lock-wait` seconds up to
+The GPU lock is **opt-in** (see [CONFIG.md](CONFIG.md)). A `lock = "gpu"` stage takes the engine lock
+(`render_qa.gpu_lock`, the same directory as `gpu-run`) only when a folder is set: `--gpu-lock DIR`,
+`RENDER_QA_GPU_LOCK` or `[paths] gpu_lock`. With none of them the stage runs **unlocked**: it does not wait, does
+not fail, and is still run as a tracked process tree with the same exit codes, timeout and gate handling; the stage
+carries a note ("GPU lock: not opted in ...") because timings can be noisy when other jobs share the GPU. A lock
+folder that cannot be created makes the stage NOTM ("GPU lock could not be set up"; the command did not run), never
+an unlocked run. Opted in, it retries every `--lock-wait` seconds up to
 `--lock-max-wait`; then the stage is NOTM ("GPU lock not acquired") and the lock of the other holder is left alone.
 The command runs as a tracked process tree, so the lock is not reclaimed while any of its processes runs. The lock
 is released after success, failure, timeout and catchable signals.
@@ -269,7 +274,7 @@ excluded from the source-tree hash): `state.json`, `stages/NAME/run.json`, `stag
 stages), `logs/NAME.log`, `table.md`, `table.json` (`pipeline-table/1`), `gate-result.json` (`gate-result/1`, ids
 `PL01...`), `pipeline.lock` (one run per work directory), `stale/NAME/` (outputs moved aside; leftovers of an earlier run are moved to `_eski/`, never deleted).
 A second OS lock on the manifest and on every output path (under the engine's state directory) refuses two runs
-with different `--work` directories on the same files (exit 3). Those lock files live in `pipeline-locks/` next to the GPU lock; ones untouched for 30 days and not held are
+with different `--work` directories on the same files (exit 3). Those lock files live in `pipeline-locks/` next to the GPU lock folder (when one is set; else in the per-user state directory); ones untouched for 30 days and not held are
 moved to `pipeline-locks/_eski/`.
 
 ## Privacy of the table files

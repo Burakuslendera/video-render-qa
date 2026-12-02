@@ -10,14 +10,14 @@ The Python tools (`python/`) read settings in this order; the first hit wins:
 4. built-in default
 
 No machine-specific path is built in. Relative paths from the config file are resolved against the
-directory of that file, so every subdirectory sees the same paths (in particular the same GPU lock).
+directory of that file, so every subdirectory sees the same paths (in particular the same GPU lock folder, when you opt in).
 Relative paths from environment variables and the defaults are resolved against the current directory.
 
 ## Settings
 
 | Setting | Env variable | Config key | Default |
 | --- | --- | --- | --- |
-| GPU lock directory | `RENDER_QA_GPU_LOCK` | `paths.gpu_lock` | per-user state dir: `%LOCALAPPDATA%/render-qa/gpu.lock` (Windows), `$XDG_STATE_HOME/render-qa/gpu.lock` or `~/.local/state/render-qa/gpu.lock` |
+| GPU lock directory (opt-in) | `RENDER_QA_GPU_LOCK` | `paths.gpu_lock` | **none: no lock is used** (see "GPU lock: off by default" below) |
 | Work directory (seek-parity stills, sequences) | `RENDER_QA_WORK_DIR` | `paths.work_dir` | `out/render-qa` |
 | Font directory for PNG charts | `RENDER_QA_FONT_DIR` | `paths.font_dir` | none: Pillow's built-in font |
 | Font file names | - | `fonts.regular`, `fonts.bold` | `JetBrainsMono-Regular.ttf`, `JetBrainsMono-Bold.ttf` |
@@ -34,8 +34,44 @@ Relative paths from environment variables and the defaults are resolved against 
 | Input JSON key renames | - | `input.key_aliases` (table old = "new") | none |
 | Config file location | `RENDER_QA_CONFIG` | - | `render-qa.toml` here or in a parent directory, up to the repository root |
 
-The GPU lock must be the same path for every agent and checkout that shares a GPU, which is why its
-default is per user rather than per repository.
+## GPU lock: off by default, opt-in
+
+**Default: no lock.** With no lock setting every job runs without the GPU lock: it does not wait, does not fail
+and does not warn, and any number of jobs may use the GPU at the same time. That is an accepted mode, not an
+error. There is no built-in lock folder (an earlier per-user default folder turned the lock on by itself and was
+removed).
+
+**What counts as "set"** (the lock is used only then):
+
+1. `gpu-run --lock DIR` or `pipeline-run --gpu-lock DIR` (a flag names the folder), else
+2. the environment variable `RENDER_QA_GPU_LOCK`, else
+3. `paths.gpu_lock` in `render-qa.toml`.
+
+A blank value (empty or only spaces) counts as not set. A `paths.gpu_lock` that is not a string is an error
+(exit 3), never silently "no lock". The first hit wins. Relative paths: see above.
+
+**Tools that take a flag.** `blender-run --gpu-lock` and `resource-sampler --gpu-lock` mean "I want the lock": they
+need a folder from (2) or (3) and exit 3 without one (Blender / the measured command did not run, a FAIL
+envelope is written); without the flag they run unlocked. `seek-parity` and `pipeline-run` (`lock = "gpu"` stages)
+take the lock only when a folder is set; `seek-parity --no-lock` switches it off even then. `gpu-run` with no folder
+runs its commands unlocked and prints one calm line saying so; exit codes, 127 and the tracked process tree are
+the same as with the lock.
+
+**Opted in, the lock behaves as before:** one holder per folder, stale detection, nesting through
+`STUDIO_GPU_LOCK_HELD` (the holder also hands its folder to its children in `RENDER_QA_GPU_LOCK`), exit 75 when it
+is not acquired within the wait. New: a lock folder that cannot be created (a file in the way, no permission, disk
+full) or a lock path that is a file is **exit 3** with nothing run, never a hang and never an unlocked run.
+
+For agents and checkouts that should exclude each other, set the same `RENDER_QA_GPU_LOCK` (or the same
+`paths.gpu_lock`) everywhere.
+
+**Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
+determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under
+concurrent load: the JSON of `blender-run` and `seek-parity` records `gpu_lock_mode` (`held`, `inherited` or `off`),
+the machine record has `gpu_lock_folder` (null = no lock opted in) and the GPU utilisation before the run
+(`resource-sampler` also flags `[machine was NOT idle]`), and a `pipeline-run` stage that ran unlocked carries a
+note. Absence of the lock is not evidence of a quiet machine: when timing matters, opt in to the lock or check
+that nothing else runs.
 
 `input.key_aliases` lets head-angle-error and audio-sync read files written with other key names
 (for example by an exporter in another language) without converting them. Renames apply to every
@@ -62,7 +98,7 @@ object key in the loaded JSON; an existing key with the new name is never overwr
 
 ```toml
 [paths]
-gpu_lock = "../.locks/gpu"          # relative to this file; shares one lock between sibling projects
+gpu_lock = "../.locks/gpu"          # OPT-IN: relative to this file; shares one lock between sibling projects (omit it: no lock)
 work_dir = "out/render-qa"
 font_dir = "assets/fonts"
 

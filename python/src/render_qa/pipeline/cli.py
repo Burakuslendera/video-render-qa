@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="seconds between attempts while the GPU lock is busy (default 30)")
     ap.add_argument("--lock-max-wait", type=float, default=3600.0, metavar="S",
                     help="give up on the GPU lock after this many seconds; the stage is then NOTM (default 3600)")
-    ap.add_argument("--gpu-lock", metavar="DIR", help="GPU lock directory (default: the shared engine lock)")
+    ap.add_argument("--gpu-lock", metavar="DIR", help="opt in to the GPU lock in this directory (default: RENDER_QA_GPU_LOCK or paths.gpu_lock; if none is set, lock = \"gpu\" stages run unlocked)")
     return ap
 
 
