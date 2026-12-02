@@ -186,7 +186,7 @@ def test_m2_one_quote_confirms_one_decision_only(tmp_path):
         with pytest.raises(human.ConfirmationRefused, match="already confirm"):
             arc.append("select", select_fields(pv, mids[0], [mids[1]], conf))
     # a forged second use is inert and AR33 fails; the earliest keeps the quote
-    forge(e, "select", select_fields(pv, mids[0], [mids[2]], conf), created="2026-12-02T00:00:00Z")
+    forge(e, "select", select_fields(pv, mids[0], [mids[2]], conf), created="2099-01-01T00:00:00Z")
     f = arc.fold()
     assert f.entries[mids[0]].selected_in == [first["event_id"]]
     assert gate(verify_doc(e)[1], "AR33")["status"] == "FAIL"
