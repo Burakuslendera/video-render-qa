@@ -139,8 +139,9 @@ def auto_key_map(source: Path, doc: Any, *, rules=None, location: str = "legacy"
         if isinstance(val, str) and _PATHLIKE.search(val):
             targets[ptr] = {"dropped": "absolute_path", "recompute": None}
             _set_pointer(new_doc, ptr, None, remove=True)
-        elif isinstance(val, str) and rules is not None and (
-                rules.check_text(val, location) or rules.check_text(ptr.rsplit("/", 1)[-1], location)):
+        elif rules is not None and (
+                (isinstance(val, str) and rules.check_text(val, location))
+                or any(rules.check_text(k.replace("~1", "/").replace("~0", "~"), location) for k in ptr.split("/")[1:])):
             targets[ptr] = {"redacted": leaf_sha256(val)}
             _set_pointer(new_doc, ptr, None, remove=True)
         else:

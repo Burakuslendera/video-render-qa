@@ -15,6 +15,7 @@ lists it; a derived one only while the ``select`` decisions it derives from are 
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from collections import deque
@@ -303,9 +304,12 @@ def _json_bytes(doc: Any) -> bytes:
     return (json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
 
 
-def add_delivery_event(arc: Archive, d: DeliveryDoc, *, origin: str = "manual", lock_wait: float = 60.0) -> dict:
-    with arc.lock(lock_wait):
-        arc.clean_partials()
+def add_delivery_event(arc: Archive, d: DeliveryDoc, *, origin: str = "manual", lock_wait: float = 60.0,
+                       locked: bool = False) -> dict:
+    """Record a delivery. ``locked`` is true when the caller already holds the writer lock."""
+    with (contextlib.nullcontext() if locked else arc.lock(lock_wait)):
+        if not locked:
+            arc.clean_partials()
         ref = "sha256:" + d.sha
         for e in arc.fold().effective_events("delivery"):
             if e["doc"] == ref and e["origin"] == origin:

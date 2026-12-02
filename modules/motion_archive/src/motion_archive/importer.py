@@ -181,7 +181,7 @@ def make_plan(arc: Archive, adapter: Any, root_name: str, delivery_files: Sequen
         arc.clean_partials()
         for f in delivery_files:                             # evidence and delivery documents become objects now
             d = dlv.normalise_delivery(arc, Path(f), store=True)
-            dlv.add_delivery_event(arc, d, origin="manual", lock_wait=lock_wait)
+            dlv.add_delivery_event(arc, d, origin="manual", lock_wait=lock_wait, locked=True)
         ref = arc.store.put(body, "json", label="import plan")
         ev = arc.append("plan", {"doc": ref, "totals": totals})
     sha = ref[7:]
@@ -527,7 +527,7 @@ def _write_candidate(arc, plan_hex, pc, rec, l0, mbytes, cw, infos, gate_files, 
                 {"label": part.label, "adapter": plan_ref}))]
         req = AddRequest(l1=p, model=mf, l0=l0f, provenance=pfile, sources=sources,
                          gates=_files_for(gate_files, _motion_docs(pc, part)), title=None,
-                         aliases=aliases, group=group, parents=mparents, kind=kind,
+                         aliases=aliases, group=group, parents=mparents, kind=kind, redact_sources=True,
                          take=({"id": take["id"], "label": part.label} if take else None))
         r = add_motion(arc, req, lock_wait=lock_wait)
         out.append((r.entry_id, r.new, clash))
@@ -553,7 +553,7 @@ def _add_take(arc, rec, l0, mbytes, group, pc, prov, sources, gate_files, root_n
     pf.write_bytes(_json_bytes(prov))
     ns = type("R", (), {"provenance": pf})()
     prov = _provenance_explicit(arc, ns)
-    prov["source_paths"] = _source_paths(arc, sources)
+    prov["source_paths"] = _source_paths(arc, sources, True)
     summaries: dict[str, dict] = {}
     objs = [(tb, "npz", "take"), (mbytes, "xml", "model"), (_json_bytes(l0), "json", "L0 source")]
     for gp in gate_files:

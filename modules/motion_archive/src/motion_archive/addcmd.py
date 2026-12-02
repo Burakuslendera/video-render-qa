@@ -50,6 +50,7 @@ class AddRequest:
     deferred_reason: str | None = None
     kind: str = "motion"                                   # "motion" or "reference" (a reference classifies with its own gates)
     take: dict | None = None                               # {id, label}: the take a motion was extracted from
+    redact_sources: bool = False                           # legacy import: a source file name never enters the catalog
 
 
 @dataclass
@@ -112,7 +113,7 @@ def _check_nullable(repo: dict, what: str) -> None:
         raise UsageError(f"provenance {what}: a null value needs a reason")
 
 
-def _source_paths(arc: Archive, specs: list[str]) -> list[dict]:
+def _source_paths(arc: Archive, specs: list[str], redact: bool = False) -> list[dict]:
     out = []
     for spec in specs:
         root, sep, rel = spec.partition(":")
@@ -124,7 +125,7 @@ def _source_paths(arc: Archive, specs: list[str]) -> list[dict]:
         if not f.is_file():
             raise IOFailure("a --source file does not exist")
         digest = ids.sha256_file(f)
-        if arc.rules.check_text(rel_posix, "source path", virtual_path=f"{arc.rules.archive_root}/catalog/x.jsonl"):
+        if redact or arc.rules.check_text(rel_posix, "source path", virtual_path=f"{arc.rules.archive_root}/catalog/x.jsonl"):
             out.append({"root": root, "path_sha256": ids.sha256_bytes(rel_posix.encode()),
                         "path_redacted": True, "sha256": digest})
         else:
@@ -247,7 +248,7 @@ def add_motion(arc: Archive, req: AddRequest, *, lock_wait: float = 60.0) -> Add
     else:
         prov = _provenance_explicit(arc, req)
         if req.sources:
-            prov["source_paths"] = list(prov.get("source_paths", [])) + _source_paths(arc, req.sources)
+            prov["source_paths"] = list(prov.get("source_paths", [])) + _source_paths(arc, req.sources, req.redact_sources)
     summaries: dict[str, dict] = {}
     for gp in req.gates:
         try:

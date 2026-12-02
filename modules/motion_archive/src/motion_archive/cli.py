@@ -306,14 +306,16 @@ def cmd_import_apply(args, out: _Out) -> int:
 
 def cmd_delivery(args, out: _Out) -> int:
     arc = _open(args)
-    if args.dcmd == "add":
-        d = dlv.normalise_delivery(arc, Path(args.manifest))
-        dlv.add_delivery_event(arc, d, origin="manual", lock_wait=args.lock_wait)
-        out.say(f"delivery sha256:{d.sha} recorded; it counts only under a confirmed plan-approve that lists it")
-    else:
-        d = dlv.derive_delivery(arc, args.video, lock_wait=args.lock_wait)
-        dlv.add_delivery_event(arc, d, origin="derived", lock_wait=args.lock_wait)
-        out.say(f"delivery sha256:{d.sha} derived from the confirmed choices of the video")
+    with arc.lock(args.lock_wait):
+        arc.clean_partials()
+        if args.dcmd == "add":
+            d = dlv.normalise_delivery(arc, Path(args.manifest))
+            dlv.add_delivery_event(arc, d, origin="manual", locked=True)
+            out.say(f"delivery sha256:{d.sha} recorded; it counts only under a confirmed plan-approve that lists it")
+        else:
+            d = dlv.derive_delivery(arc, args.video)
+            dlv.add_delivery_event(arc, d, origin="derived", locked=True)
+            out.say(f"delivery sha256:{d.sha} derived from the confirmed choices of the video")
     return EXIT_OK
 
 

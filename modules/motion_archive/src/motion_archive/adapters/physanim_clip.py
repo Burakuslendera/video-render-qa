@@ -58,6 +58,10 @@ class PhysanimClipAdapter:
         t = np.asarray(clip["t"], dtype=np.float64)
         names = self._joint_names(clip, meta)
         n = len(t)
+        shapes_ok = (t.ndim == 1 and n >= 2 and clip["root_pos"].shape == (n, 3) and clip["root_quat"].shape == (n, 4)
+                     and all(np.asarray(clip["q_" + nm]).shape == (n,) for nm in names))
+        if not shapes_ok:
+            raise AdapterError("the clip arrays do not have matching lengths")
         qpos = np.zeros((n, 7 + len(names)))
         qpos[:, 0:3] = clip["root_pos"]
         qpos[:, 3:7] = clip["root_quat"]
