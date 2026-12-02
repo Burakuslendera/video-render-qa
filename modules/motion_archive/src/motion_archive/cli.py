@@ -1,7 +1,8 @@
 """Command line: ``motion-archive``. Exit codes are documented in the README.
 
-There is deliberately no ``select``, ``choose`` or ``plan-approve`` command in this package: decision
-events are written by the workflow package (A6) on top of ``human.py``, and only with a valid human
+There is deliberately no ``select`` or ``choose`` command in this package: those decisions are written by the
+workflow package (A6) on top of ``human.py``, and only with a valid human confirmation. ``import-legacy approve``
+is the one decision command here (it approves an import plan, never a motion for a video) and it needs the same
 confirmation. Nothing here ever picks an archived motion on its own.
 """
 from __future__ import annotations
@@ -14,7 +15,9 @@ from typing import Sequence
 
 from render_qa import gates as rq_gates
 
-from . import __version__, catalog, config as cfgmod, decisions, human, ops, repo, verify as verifymod
+from . import (__version__, catalog, config as cfgmod, decisions, delivery as dlv, human, importer, ops, repo,
+               verify as verifymod)
+from .adapters import resolve as resolve_adapter
 from .addcmd import AddRequest, add_motion
 from .archive import Archive
 from .errors import (EXIT_FAIL, EXIT_INTERNAL, EXIT_INTERRUPT, EXIT_OK, EXIT_USAGE, ArchiveError, ConfigError,
@@ -252,6 +255,101 @@ def cmd_export(args, out: _Out) -> int:
     return code
 
 
+def _print_gates(doc: dict, out: _Out) -> None:
+    for g in doc["gates"]:
+        out.say(f"{g['id']} {g['status']:5} {g['name']}" + ("" if g.get("value") is None else f"  [{g.get('value')}]"))
+
+
+def cmd_import_plan(args, out: _Out) -> int:
+    arc = _open(args)
+    adapter = resolve_adapter(args.adapter, arc.cfg)
+    res = importer.make_plan(arc, adapter, args.root, [Path(p) for p in args.delivery or []],
+                             scan_globs=args.scan or [], expects=args.expect or [], workers=args.workers,
+                             lock_wait=args.lock_wait)
+    out.say(f"plan {res.sha}")
+    out.say("group\tkind\tbytes\tweak\tgates\tcandidate\treason")
+    for r in res.rows:
+        out.say(f"{r.group}\t{r.kind}\t{r.bytes}\t{r.weak}\t{r.gates or '-'}\t{r.rel_path}\t{r.reason}")
+    t = res.doc["totals"]
+    out.say(f"used {t['used']}  stable {t['stable']}  excluded {t['excluded']}  bytes {t['bytes']}")
+    weak = sorted({w for c in res.doc["candidates"] for w in c["weak"]})
+    if weak:
+        out.say("weak evidence (the owner approves each one with --weak-ok): " + ", ".join(weak))
+    bad = sorted({w for c in res.doc["candidates"] for w in c.get("unapprovable", [])})
+    if bad:
+        out.say("invalid or unmeasured evidence (cannot be approved; these candidates are never imported): " + ", ".join(bad))
+    if res.ar32 is not None:
+        out.say(f"AR32 {res.ar32['status']} delivery evidence at plan time (no weak link approved yet)")
+    out.say(f"AR38 {res.ar38['status']} originals untouched")
+    if args.json:
+        rq_gates.write(args.json, rq_gates.make_result("motion-archive import-legacy plan", __version__, [res.ar38]))
+    out.say("owner decides: review the table, then run 'motion-archive import-legacy approve --plan " + res.sha + "'")
+    return EXIT_OK
+
+
+def cmd_import_approve(args, out: _Out, stdin, stdout) -> int:
+    arc = _open(args)
+    wo, dr = sorted(set(args.weak_ok or [])), sorted(set(args.drop or []))
+    want = human.expected_typed({"event": "plan-approve", "plan_sha256": args.plan, "weak_ok": wo, "drop": dr})
+    if arc.cfg.human_mode == "log":
+        if not args.quote or not args.quote_at:
+            raise human.ConfirmationRefused("log mode needs --quote and --quote-at")
+        conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
+    else:
+        for label, items in (("weak links you accept (--weak-ok)", wo), ("candidates you drop (--drop)", dr)):
+            if items:
+                out.say(f"{label}: " + ", ".join(items))
+        what = "the plan id prefix and the decision code" if (wo or dr) else "the first 8 characters of the plan id"
+        conf = human.prompt_terminal(f"Type {what} ({want}) to approve exactly this decision: ",
+                                     stdin=stdin, stdout=stdout)
+    ev = importer.approve_plan(arc, args.plan, weak_ok=args.weak_ok or [], drop=args.drop or [], confirmation=conf,
+                               lock_wait=args.lock_wait)
+    out.say("approved " + ev["plan_sha256"])
+    return EXIT_OK
+
+
+def cmd_import_apply(args, out: _Out) -> int:
+    arc = _open(args)
+    try:
+        res = importer.apply_plan(arc, args.plan, lock_wait=args.lock_wait, workers=args.workers)
+    except importer.ApplyAbort as e:
+        _print_gates(e.result.doc(), out)
+        if args.json:
+            rq_gates.write(args.json, e.result.doc())
+        raise
+    doc = res.doc()
+    _print_gates(doc, out)
+    for ref, entry_ids, flags in res.added:
+        out.say(f"imported {ref}: " + ", ".join(f"{i} ({'new' if n else 'existing'})" for i, n in zip(entry_ids, flags)))
+    for ref in res.blocked:
+        out.say(f"not imported (weak evidence is not approved): {ref}")
+    for ref in res.invalid:
+        out.say(f"not imported (evidence is invalid or not measured; it cannot be approved): {ref}")
+    for ref in res.dropped:
+        out.say(f"dropped by the owner: {ref}")
+    out.say(json.dumps(res.report, sort_keys=True))
+    if args.json:
+        rq_gates.write(args.json, doc)
+    if args.report:
+        Path(args.report).write_text(json.dumps(res.report, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+    return EXIT_OK if rq_gates.exit_code(doc) == 0 and not res.blocked and not res.invalid else EXIT_FAIL
+
+
+def cmd_delivery(args, out: _Out) -> int:
+    arc = _open(args)
+    with arc.lock(args.lock_wait):
+        arc.clean_partials()
+        if args.dcmd == "add":
+            d = dlv.normalise_delivery(arc, Path(args.manifest))
+            dlv.add_delivery_event(arc, d, origin="manual", locked=True)
+            out.say(f"delivery sha256:{d.sha} recorded; it counts only under a confirmed plan-approve that lists it")
+        else:
+            d = dlv.derive_delivery(arc, args.video)
+            dlv.add_delivery_event(arc, d, origin="derived", locked=True)
+            out.say(f"delivery sha256:{d.sha} derived from the confirmed choices of the video")
+    return EXIT_OK
+
+
 def cmd_gc(args, out: _Out) -> int:
     out.err("gc does not exist: the archive never deletes anything")
     return EXIT_USAGE
@@ -350,6 +448,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--mjbx-bin", help="mjbx-blender executable (else $MJBX_BLENDER_BIN)")
     sp.add_argument("--timeout", type=float, default=240.0, help="seconds before the Blender process tree is ended")
     sp.add_argument("--json", help="write the gate-result/1 document here")
+    sp = sub.add_parser("import-legacy")
+    isub = sp.add_subparsers(dest="icmd", required=True)
+    ip = isub.add_parser("plan")
+    lockopt(ip)
+    ip.add_argument("--delivery", action="append", help="delivery/1 manifest (repeatable)")
+    ip.add_argument("--adapter", required=True)
+    ip.add_argument("--root", required=True, help="named root from [roots]")
+    ip.add_argument("--scan", action="append", help="glob on the path relative to the root (repeatable)")
+    ip.add_argument("--expect", action="append", help="known answer: relative/path:GATE=VERDICT (repeatable)")
+    ip.add_argument("--workers", type=int, default=0)
+    ip.add_argument("--json")
+    ia = isub.add_parser("approve")
+    lockopt(ia)
+    ia.add_argument("--plan", required=True)
+    ia.add_argument("--weak-ok", action="append")
+    ia.add_argument("--drop", action="append")
+    ia.add_argument("--quote")
+    ia.add_argument("--quote-at")
+    iy = isub.add_parser("apply")
+    lockopt(iy)
+    iy.add_argument("--plan", required=True)
+    iy.add_argument("--workers", type=int, default=0)
+    iy.add_argument("--json")
+    iy.add_argument("--report")
+    sp = sub.add_parser("delivery")
+    dsub2 = sp.add_subparsers(dest="dcmd", required=True)
+    da = dsub2.add_parser("add")
+    lockopt(da)
+    da.add_argument("manifest")
+    dd = dsub2.add_parser("derive")
+    lockopt(dd)
+    dd.add_argument("video")
     sub.add_parser("gc")
     return p
 
@@ -365,11 +495,16 @@ def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=N
     try:
         if args.cmd == "retract":
             return cmd_retract(args, out, stdin, stdout)
+        if args.cmd == "import-legacy":
+            if args.icmd == "approve":
+                return cmd_import_approve(args, out, stdin, stdout)
+            return {"plan": cmd_import_plan, "apply": cmd_import_apply}[args.icmd](args, out)
         if args.cmd == "config" and args.action == "set" and args.value is None:
             raise UsageError("config set needs KEY VALUE")
         fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,
               "search": cmd_search, "show": cmd_show, "verify": cmd_verify, "doctor": cmd_doctor, "sync": cmd_sync,
-              "config": cmd_config, "decisions": cmd_decisions, "export": cmd_export, "gc": cmd_gc}[args.cmd]
+              "config": cmd_config, "decisions": cmd_decisions, "delivery": cmd_delivery, "export": cmd_export,
+              "gc": cmd_gc}[args.cmd]
         return fn(args, out)
     except ArchiveError as e:
         out.err(f"error: {e}")

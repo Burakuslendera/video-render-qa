@@ -53,7 +53,8 @@ def expected_typed(event: Mapping[str, Any], *, preview_candidates: list | None 
 
     select        position (1-based) of the chosen id in the preview's candidate list
     choice        ``0`` for ``stop``, else the number of candidates to generate
-    plan-approve  the first 8 characters of ``plan_sha256``
+    plan-approve  the first 8 characters of ``plan_sha256``; when the decision names ``weak_ok`` or ``drop`` ids,
+                  ``-`` and 8 hex characters of their digest are added, so the typed text binds the whole decision
     retract       the first 8 characters of the target event id
     """
     kind = event.get("event")
@@ -69,11 +70,25 @@ def expected_typed(event: Mapping[str, Any], *, preview_candidates: list | None 
         return str(n) if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else None
     if kind == "plan-approve":
         p = event.get("plan_sha256")
-        return p[:8] if isinstance(p, str) and len(p) >= 8 else None
+        if not (isinstance(p, str) and len(p) >= 8):
+            return None
+        wo, dr = _plan_lists(event)
+        return p[:8] + (("-" + _lists_digest(wo, dr)) if (wo or dr) else "")
     if kind == "retract":
         t = target_event_id if target_event_id is not None else event.get("target_event")
         return t[:8] if isinstance(t, str) and len(t) >= 8 else None
     return None
+
+
+def _plan_lists(event: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    return (sorted({str(x) for x in event.get("weak_ok") or []}), sorted({str(x) for x in event.get("drop") or []}))
+
+
+def _lists_digest(weak_ok: list[str], drop: list[str]) -> str:
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps({"weak_ok": weak_ok, "drop": drop}, sort_keys=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()[:8]
 
 
 # ---------------------------------------------------------------- structure
@@ -162,10 +177,17 @@ def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expe
         out.append("confirmation.quote_at must look like a timestamp (for example 2026-12-01 10:00 or 01.12.2026 10.00)")
     if len(q.strip()) < QUOTE_MIN:
         out.append(f"confirmation.quote must have at least {QUOTE_MIN} characters")
+    if event.get("event") == "plan-approve" and isinstance(event.get("plan_sha256"), str):
+        expected = event["plan_sha256"][:8]               # a quote names the plan and, below, every id; no typed code
     if expected is None:
         out.append("the expected answer of this decision cannot be derived")
     elif not _has_token(q, expected):
         out.append("the quote does not contain the answer this decision expects")
+    if event.get("event") == "plan-approve":
+        for ref in sum(_plan_lists(event), []):          # each weak_ok and drop id must be named, one by one
+            if not _has_token(q, ref):
+                out.append("the quote does not name every weak_ok and drop id of this decision")
+                break
     if event.get("event") in ("choice", "select"):
         for k in ("video", "slot"):
             if not _has_token(q, str(event.get(k))):
@@ -184,7 +206,14 @@ def english_statement(event: Mapping[str, Any], typed: str) -> str:
     elif kind == "choice":
         body = f"answer {event.get('answer')} (n={event.get('n')}) given for video {event.get('video')}, slot {event.get('slot')}"
     elif kind == "plan-approve":
+        wo, dr = _plan_lists(event)
         body = f"plan {str(event.get('plan_sha256'))[:8]} approved"
+        for label, items in (("weak links accepted", wo), ("candidates dropped", dr)):
+            if items:
+                more = f" and {len(items) - 20} more" if len(items) > 20 else ""
+                body += f"; {label}: " + ", ".join(items[:20]) + more
+        if wo or dr:
+            body += f"; decision code {_lists_digest(wo, dr)}"
     elif kind == "retract":
         body = f"retraction of event {str(event.get('target_event'))[:8]} confirmed"
     else:
