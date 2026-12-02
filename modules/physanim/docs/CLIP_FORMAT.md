@@ -73,7 +73,7 @@ Written keys: `format` (`"physanim-clip"`), `rev` (1), `name`, `fps`, `frames`, 
 | `scene_frame_start` | Blender frame that became clip frame 0 |
 | `contact_frame_outside_range` | true if the rig's contact frame lies outside the exported range (then `contact_frame` is -1) |
 | `foot_contact_frames` | number of flagged frames per foot |
-| `foot_contact_padded` | per flag array, frames the rig had no flag for (written as False) |
+| `foot_contact_padded` | integer: number of frames the rig had no flag for (written as False). Before the `mjbx-blender` exporter (D5) this was a dict per flag array; readers should accept both |
 | `clamped_samples` | per hinge, samples clamped into the MuJoCo range |
 | `rig_source`, `exporter` | where the rig and the file came from |
 | `meta` | free-form, carried from the key table |

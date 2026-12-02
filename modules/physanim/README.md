@@ -19,10 +19,11 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
   supportable neighbouring stance, solved for a batch of candidates, plus the acceptance gates and the batch
   generator / sweep selection ([docs/FLIGHT_SOLVER.md](docs/FLIGHT_SOLVER.md)).
 
-The module is self-contained: it does not import anything from the rest of this repository and can be
-copied out on its own. It is scene-agnostic: it works with MJCF models whose joints are one free root joint
-plus hinges (hinge `ref` values included, tested by the Blender round trip); ball and slide joints are not
-supported yet.
+The `physanim` Python package is self-contained: it does not import anything from the rest of this repository
+and can be copied out on its own (the thin Blender wrappers in `blender/` delegate to
+`modules/mjbx/blender/mjbx_blender`). It is scene-agnostic: it works with MJCF models whose joints are one
+free root joint plus hinges (hinge `ref` values included, tested by the Blender round trip); ball and slide
+joints are not supported yet.
 
 ## Requirements
 
@@ -48,7 +49,7 @@ uv sync                 # or: pip install -e .   (pytest: uv sync --group dev)
 # 1. rig description of your model (MuJoCo environment)
 physanim dump-rig character.xml rig.json
 
-# 2. key a clip (or a key table) onto a fresh rig and save a .blend (Blender)
+# 2. key a physanim-clip (.npz) onto a fresh rig and save a .blend (Blender)
 blender -b -P blender/apply_clip.py -- rig.json walk.npz walk.blend
 #    ... edit the animation in Blender ...
 
@@ -61,8 +62,11 @@ physanim verify character.xml out/walk.npz
 physanim check character.xml out/walk.npz --config check.json -o out/walk.check.json
 ```
 
-`blender -b -P blender/build_rig.py -- rig.json rig.blend` builds the rig alone. Every command prints a
-JSON report; `validate`, `verify` and `check` exit 0 on PASS (or INFO), 1 on FAIL, 2 on bad input.
+`blender -b -P blender/build_rig.py -- rig.json rig.blend` builds the rig alone. The scripts under
+`modules/physanim/blender/` are thin wrappers delegating to `modules/mjbx/blender/mjbx_blender` and require
+`MJBX_BLENDER_BIN` pointing to the built `mjbx-blender` executable (`cargo build -p mjbx-blender`);
+`apply_clip.py` takes only `physanim-clip` `.npz` input. Every command prints a JSON report; `validate`,
+`verify` and `check` exit 0 on PASS (or INFO), 1 on FAIL, 2 on bad input.
 
 From Python:
 
@@ -95,7 +99,7 @@ modules/physanim/
   src/physanim/   clip.py (format), model.py (MuJoCo layout, clip <-> qpos, rig dump), spline.py,
                   geometry.py, verify.py, feasibility.py, kinks.py, cli.py,
                   flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep)
-  blender/        build_rig.py, apply_clip.py, export_clip.py
+  blender/        build_rig.py, apply_clip.py, export_clip.py (thin wrappers -> modules/mjbx/blender/mjbx_blender)
   tests/          synthetic toy biped (toy_model.py) and synthetic clips only
   docs/           CLIP_FORMAT.md, FEASIBILITY.md, FLIGHT_SOLVER.md, KINKS.md, REFERENCE600.md, REFERENCES.md
 ```
@@ -103,16 +107,19 @@ modules/physanim/
 ## Tests
 
 ```sh
-uv sync --group dev                                          # includes psutil, which the Blender launcher needs
-uv run pytest                                                # or: python -m pytest
-RENDER_QA_BLENDER=/path/to/blender uv run pytest             # also runs the Blender round trip
+uv sync --group dev                                                                      # includes psutil, which the Blender launcher needs
+uv run pytest                                                                            # or: python -m pytest
+RENDER_QA_BLENDER=/path/to/blender MJBX_BLENDER_BIN=/path/to/mjbx-blender uv run pytest  # also runs the Blender round trip
 ```
 
 Tests that need MuJoCo are skipped when it is not installed. The Blender round trip starts Blender through
-`render_qa.blender_run` (the `python/` package of this repository, found automatically in a checkout). It runs
-when `RENDER_QA_BLENDER` (or the older `PHYSANIM_BLENDER`) names a Blender, or `blender` is on `PATH`; it is
-skipped only when there is none. If a variable is set but wrong, or the launcher cannot be imported, the tests
-fail instead of skipping.
+`render_qa.blender_run` (the `python/` package of this repository, found automatically in a checkout) and runs
+the thin wrappers in `modules/physanim/blender/` (which delegate to `modules/mjbx/blender/mjbx_blender`). It
+runs when `RENDER_QA_BLENDER` (or the older `PHYSANIM_BLENDER`) names a Blender, or `blender` is on `PATH`; it
+is skipped only when there is none. Running the Blender tests requires `MJBX_BLENDER_BIN` pointing to the
+built `mjbx-blender` executable (`cargo build -p mjbx-blender`). If a variable is set but wrong,
+`MJBX_BLENDER_BIN` is missing or invalid when Blender is configured, or the launcher cannot be imported, the
+tests fail instead of skipping.
 
 ## Status
 
@@ -142,7 +149,7 @@ Generalized from in-house scripts written for one character model. Changes while
 - any MJCF model with a free root and hinges, including hinges with a `ref` (no built-in model, body or
   site names); the contact site and the feet are parameters;
 - mannequin materials come from the MuJoCo geom colours; cylinders are supported; world bodies are left out;
-- `apply_clip.py` also accepts a clip `.npz`, so a clip can go MuJoCo -> Blender -> MuJoCo;
+- `apply_clip.py` takes a `physanim-clip` `.npz`, so a clip can go MuJoCo -> Blender -> MuJoCo;
 - the checker runs `mj_inverse` with contacts **and joint limits** disabled, takes body weight from the
   root subtree only, measures floating feet by the lowest point of the foot geoms, and uses not-a-knot
   spline ends by default (natural ends made ballistic clip ends look infeasible);

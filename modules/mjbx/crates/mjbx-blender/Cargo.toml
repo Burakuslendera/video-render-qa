@@ -1,0 +1,25 @@
+[package]
+name = "mjbx-blender"
+description = "Blender bridge of mjbx (package D5): every number the Blender glue writes or reads is computed here"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mjbx_blender"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mjbx-blender"
+path = "src/main.rs"
+
+[dependencies]
+mjbx-core = { path = "../mjbx-core" }
+mjbx-io = { path = "../mjbx-io" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true
