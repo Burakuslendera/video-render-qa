@@ -21,8 +21,7 @@ def g(*names):
     return [f"{G}::{n}" for n in names]
 
 
-AUTO_SELECT = '''    ev = arc.append("generate", {"video": choice["video"], "slot": choice["slot"], "choice": choice["event_id"],
-                                     "generator": gen.name, "sweep_sha256": sweep_sha, "shown": shown, "kept": kept})
+AUTO_SELECT = '''"shown": shown, "kept": kept})
         if shown:                                                  # MUTANT: pick the first candidate for the person
             from ..ids import canonical_line
             pv = arc.append("preview", {"video": choice["video"], "slot": choice["slot"], "candidates": shown,
@@ -33,7 +32,7 @@ AUTO_SELECT = '''    ev = arc.append("generate", {"video": choice["video"], "slo
                                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "1"}})
             with open(arc.part_path(sel["created_utc"]), "ab") as fh:
                 fh.write(canonical_line(sel))
-'''
+    return GenerateResult('''
 
 FILL = '''    for r in rows:                                                  # MUTANT: fill the list up with whatever is left
         if len(shortlist) < n and r.i not in shortlist:
@@ -42,9 +41,7 @@ FILL = '''    for r in rows:                                                  # 
 
 MUTANTS = [
     # id, file, old, new, tests, what it breaks
-    ("A01", "generate/run.py", '    ev = arc.append("generate", {"video": choice["video"], "slot": choice["slot"], "choice": choice["event_id"],\n'
-     '                                     "generator": gen.name, "sweep_sha256": sweep_sha, "shown": shown, "kept": kept})\n',
-     AUTO_SELECT.replace("    ev = arc.append", "        ev = arc.append", 1).replace("\n        if shown:", "\n        if shown:", 1),
+    ("A01", "generate/run.py", '"shown": shown, "kept": kept})\n    return GenerateResult(', AUTO_SELECT,
      g("test_a_run_adds_variants_and_one_generate_event_and_no_decision",
        "test_the_generator_package_writes_no_decision_and_has_no_select_or_choose"),
      "the generator writes a select for the first candidate (auto-selection)"),
@@ -114,6 +111,13 @@ MUTANTS = [
      g("test_a7_09_replay_reproduces_the_digest_and_reports_a_difference"), "the motion digest is not recorded for replay"),
     ("A30", "generate/sweep.py", '    if "FAIL" in vs:\n        return "FAIL", why', '    if False:\n        return "FAIL", why',
      g("test_a7_04_failed_combinations_are_recipe_rows_only"), "a FAIL gate is not a FAIL row"),
+    ("A31", "generate/sweep.py", "    shortfall = max(0, n - len(shortlist))",
+     "    for r in rows:\n        if len(shortlist) < n and r.passed and r.i not in shortlist:\n            shortlist.append(r.i)\n"
+     "    shortfall = max(0, n - len(shortlist))",
+     g("test_a7_08_few_niche_cells_are_reported_and_not_padded"),
+     "too few elites: the list is padded with passing candidates from filled cells (AR37 cannot see this)"),
+    ("A32", "generate/sweep.py", "    shortfall = max(0, n - len(shortlist))", "    shortfall = 0",
+     g("test_a7_08_fewer_passing_than_requested_are_reported_not_filled"), "the shortfall is not reported"),
 ]
 
 
