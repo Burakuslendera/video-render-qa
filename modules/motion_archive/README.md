@@ -102,7 +102,7 @@ machine.
 ## Commands and exit codes
 
 `init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
-`doctor`, `config get|set`, `decisions init`, `gc` (always exits 2).
+`doctor`, `config get|set`, `decisions init`, `export`, `gc` (always exits 2).
 
 | Code | Meaning |
 |---|---|
@@ -116,6 +116,29 @@ machine.
 
 Archive location: `--archive DIR` (the folder that holds `motion-archive.toml`) > `$MOTION_ARCHIVE` >
 the nearest `motion-archive.toml` from the current folder up to the repository root.
+
+## Export to Blender (A4)
+
+```sh
+motion-archive export <entry-or-take-id> --blender --out FILE.blend [--fps 30000/1001] [--obs EVENT]
+    [--for-video VIDEO --slot SLOT] [--site NAME] [--lock [DIR]] [--lock-max-wait SECONDS]
+    [--blender-exe PATH] [--mjbx-bin PATH] [--timeout SECONDS] [--json PATH]
+```
+
+One Blender process builds the rig (`materials="none"`), applies the clip, runs `export_clip` and reads the
+result back; the scene is saved only when every gate that was measured passed. The receipt is written next to
+the output as `FILE.blend.receipt.json` (AR20-AR31). A take id exports all its characters into one scene.
+`--fps` takes a rational (`30000/1001`) or an integer; decimals are refused (exit 2). The intermediate
+`physanim-clip` file is rev 1.
+
+Exit codes: 0 done; 1 a gate FAILed or was not measured (also a missing or pointer object); 2 usage (for
+example observations that disagree without `--obs`, `--for-video` without `--slot`); 3 Blender, `mjbx` binary
+or script folder missing, or the configured lock folder cannot be used; 75 the configured lock timed out.
+
+GPU lock: off by default. It is honoured when configured (`--lock`, `RENDER_QA_GPU_LOCK` or `paths.gpu_lock`):
+one process, one lock; an inherited lock is not taken again. The lock mode (`off`, `held`, `inherited`) is
+recorded in the receipt. Tools can be pointed to with `RENDER_QA_BLENDER`, `MJBX_BLENDER_BIN` and
+`MOTION_ARCHIVE_BLENDER_SCRIPTS`.
 
 ## Gates
 

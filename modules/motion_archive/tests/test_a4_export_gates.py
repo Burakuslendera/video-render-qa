@@ -165,6 +165,8 @@ def test_events_to_markers_exact_and_never_silent():
           {"kind": "d", "t_tick": 99}]
     marks, dropped = intermediate.events_to_markers(ev, 100, Fps.parse("30"), 10)
     assert [m["name"] for m in marks] == ["a", "b"] and marks[1]["frame"] == 1 and dropped == 2
+    marks, dropped = intermediate.events_to_markers([{"kind": "n", "t_tick": 114}], 0, Fps.parse("30"), 10)
+    assert marks == [{"frame": 6, "name": "n"}] and dropped == 0               # 5.7 frames rounds to 6, not floor 5
 
 
 # ------------------------------------------------------------------------------------------ objects, usage, exit codes
