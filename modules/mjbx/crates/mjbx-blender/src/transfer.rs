@@ -65,7 +65,7 @@ fn cross(msg: impl Into<String>) -> IoError {
     IoError::data(Stage::Cross, msg)
 }
 
-fn extract_pair<'a>(archive: &'a BTreeMap<String, NpyArray>, label: &str) -> Result<(&'a NpyArray, &'a NpyArray)> {
+pub(crate) fn extract_pair<'a>(archive: &'a BTreeMap<String, NpyArray>, label: &str) -> Result<(&'a NpyArray, &'a NpyArray)> {
     for key in archive.keys() {
         if key != "names" && key != "pos" {
             return Err(structure(format!("{label}: unexpected array {key:?}, expected only \"names\" and \"pos\"")));
@@ -76,7 +76,7 @@ fn extract_pair<'a>(archive: &'a BTreeMap<String, NpyArray>, label: &str) -> Res
     Ok((names, pos))
 }
 
-fn parse_names(arr: &NpyArray, label: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_names(arr: &NpyArray, label: &str) -> Result<Vec<String>> {
     if arr.shape.len() != 1 {
         return Err(structure(format!("{label}.names: shape {:?}, expected 1D [k]", arr.shape)));
     }
@@ -87,7 +87,7 @@ fn parse_names(arr: &NpyArray, label: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn parse_pos(arr: &NpyArray, expected_k: usize, label: &str) -> Result<(usize, Vec<f64>)> {
+pub(crate) fn parse_pos(arr: &NpyArray, expected_k: usize, label: &str) -> Result<(usize, Vec<f64>)> {
     if arr.shape.len() != 3 {
         return Err(structure(format!("{label}.pos: shape {:?}, expected 3D [n, k, 3]", arr.shape)));
     }

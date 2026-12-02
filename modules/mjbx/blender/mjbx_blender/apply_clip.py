@@ -4,6 +4,7 @@ Usage (inside Blender, normally through ``render_qa.blender_run``)::
 
     blender -b --factory-startup -P apply_clip.py -- <rig.json> <clip.npz> <out.blend>
         [--scene-fps F] [--frame-start N] [--stride K] [--name NAME] [--work DIR] [--bin EXE]
+        [--mode dense|adaptive] [--eps-mm E] [--no-dense-fallback] [--allow-unknown-contacts]
 
 The clip is a ``physanim-clip`` rev 1 or rev 2 ``.npz`` (its ``.json`` sidecar is read when present). The
 numbers come from ``mjbx-blender plan``; this script writes them, in the fixed order, reads every curve back
@@ -25,17 +26,28 @@ from mjbx_blender import bridge, fcurves, transfer  # noqa: E402
 from mjbx_blender.rig import build_rig  # noqa: E402
 
 
+ADAPTIVE_SCHEMA = "mjbx-blender-plan/2"
+
+
 def _load_plan(work):
+    """``(head, arrays)``. A dense plan (``mjbx-blender-plan/1``) has ``frames`` and ``values`` shared by all curves; an
+    adaptive plan (``/2``) has ``c<i>_frames``, ``c<i>_values``, ``c<i>_hl`` and ``c<i>_hr`` per curve."""
     with open(os.path.join(work, "plan.json"), encoding="utf-8") as f:
         head = json.load(f)
     with np.load(os.path.join(work, "plan.npz"), allow_pickle=False) as z:
-        return head, z["frames"], z["values"]
+        return head, {k: z[k] for k in z.files}
 
 
 def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
-               name=None, work=None, materials="rgba"):
+               name=None, work=None, materials="rgba", mode="dense", eps_mm=None, dense_fallback=True,
+               allow_unknown_contacts=False):
     """Plan with Rust, key the clip, verify the write with Rust, save. Returns a dict of facts.
 
+    ``mode="adaptive"`` keys a few Bezier keys per channel instead of one key per tick (opt-in; ``eps_mm`` is the
+    world tolerance, at most 1). The adaptive gates ``AT01`` (every render frame), ``AT02`` (pinned ticks) and
+    ``MB01`` (shutter samples when the scene has motion blur) replace ``DT01``-``DT03``: no WARN band, a measurement
+    that is missing is an error. When the reduction does not converge the dense plan is written instead and the
+    result says so (``mode_effective``, ``fallback_to_dense``); ``dense_fallback=False`` raises instead.
     ``out_blend=None`` keys the clip into the current (fresh) scene and does not save: the caller goes on in the
     same Blender process (motion-archive ``export``: one process builds, keys, reads back and measures; it needs
     ``work``). ``materials`` goes to the rig builder (``"none"`` = texture-free rig).
@@ -45,7 +57,9 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
     """
     try:
         return _apply_clip(rig_json, clip_npz, out_blend, bin_path=bin_path, scene_fps=scene_fps,
-                           frame_start=frame_start, stride=stride, name=name, work=work, materials=materials)
+                           frame_start=frame_start, stride=stride, name=name, work=work, materials=materials,
+                           mode=mode, eps_mm=eps_mm, dense_fallback=dense_fallback,
+                           allow_unknown_contacts=allow_unknown_contacts)
     except BaseException:
         if out_blend:
             bridge.mark_stale([out_blend])
@@ -53,7 +67,12 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
 
 
 def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
-                name=None, work=None, materials="rgba"):
+                name=None, work=None, materials="rgba", mode="dense", eps_mm=None, dense_fallback=True,
+                allow_unknown_contacts=False):
+    if mode not in ("dense", "adaptive"):
+        raise ValueError(f"apply_clip: mode {mode!r} is not dense or adaptive")
+    if mode == "dense" and (eps_mm is not None or not dense_fallback or allow_unknown_contacts):
+        raise ValueError("apply_clip: eps_mm, dense_fallback and allow_unknown_contacts need mode='adaptive'")
     exe = bridge.find_bin(bin_path)
     if work is None and out_blend is None:
         raise ValueError("apply_clip: give work= when out_blend is None")
@@ -65,8 +84,16 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
         args += ["--scene-fps", scene_fps]
     if name:
         args += ["--name", name]
+    if mode == "adaptive":
+        args += ["--mode", "adaptive"]
+        if eps_mm is not None:
+            args += ["--eps-mm", eps_mm]
+        if not dense_fallback:
+            args += ["--no-dense-fallback"]
     bridge.run(exe, args)
-    head, frames, values = _load_plan(work)
+    head, plan_arrays = _load_plan(work)
+    adaptive = head["schema"] == ADAPTIVE_SCHEMA
+    fallback = mode == "adaptive" and not adaptive
     with open(rig_json, encoding="utf-8") as f:
         rig_text = f.read()
     desc = json.loads(rig_text)
@@ -75,14 +102,27 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     arm, info = build_rig(desc, materials=materials)
     tables = fcurves.enum_tables()
     act, slot, bag = fcurves.new_action_for(arm, head["name"])
-    n = len(frames)
     arrays = {}
     t0 = time.perf_counter()
-    for c in head["curves"]:
-        fc, rb = fcurves.write_curve(bag, c["path"], c["index"], frames, values[:, c["column"]], tables=tables,
-                                     interpolation=c["interpolation"])
-        arrays[f"c{c['column']}_co"] = rb["co"]
-        arrays[f"c{c['column']}_interp"] = rb["interp"]
+    if adaptive:
+        n = 0
+        for c in head["curves"]:
+            i = c["column"]
+            fc, rb = fcurves.write_curve(bag, c["path"], c["index"], plan_arrays[f"c{i}_frames"],
+                                         plan_arrays[f"c{i}_values"], tables=tables, interpolation=c["interpolation"],
+                                         handle_type=c["handle_type"], handle_left=plan_arrays[f"c{i}_hl"],
+                                         handle_right=plan_arrays[f"c{i}_hr"])
+            n += len(plan_arrays[f"c{i}_frames"])
+            for key in ("co", "interp", "hl", "hr", "hlt", "hrt"):
+                arrays[f"c{i}_{key}"] = rb[key]
+    else:
+        frames, values = plan_arrays["frames"], plan_arrays["values"]
+        n = len(frames)
+        for c in head["curves"]:
+            fc, rb = fcurves.write_curve(bag, c["path"], c["index"], frames, values[:, c["column"]], tables=tables,
+                                         interpolation=c["interpolation"])
+            arrays[f"c{c['column']}_co"] = rb["co"]
+            arrays[f"c{c['column']}_interp"] = rb["interp"]
     write_s = time.perf_counter() - t0
     sc = bpy.context.scene
     s = head["scene"]
@@ -116,26 +156,40 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     # the dense transfer measurement of every run (DT01-DT03): Blender at every clip tick against FK of the clip.
     # A FAIL, an unmeasured gate or a missing number stops the script before the .blend is saved.
     t0 = time.perf_counter()
-    tdoc = transfer.measure_apply(exe, work, sc, desc, clip_npz, head)
+    if adaptive:
+        tdoc = transfer.measure_apply_adaptive(exe, work, sc, desc, clip_npz, head, work,
+                                               allow_unknown_contacts=allow_unknown_contacts)
+    else:
+        tdoc = transfer.measure_apply(exe, work, sc, desc, clip_npz, head)
     transfer_s = time.perf_counter() - t0
     if out_blend:
         bpy.ops.wm.save_as_mainfile(filepath=out_blend)
     return {"keys": n, "curves": len(head["curves"]), "write_seconds": write_s, "rig": info, "gates": doc,
             "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work,
-            "armature": arm, "head": head}
+            "armature": arm, "head": head, "mode_effective": "adaptive" if adaptive else "dense",
+            "fallback_to_dense": fallback}
 
 
 def main(argv=None):
-    pos, opt, _ = bridge.split_options(bridge.script_args(argv or sys.argv),
-                                       {"scene-fps", "frame-start", "stride", "name", "work", "bin"})
+    pos, opt, flg = bridge.split_options(bridge.script_args(argv or sys.argv),
+                                       {"scene-fps", "frame-start", "stride", "name", "work", "bin", "mode", "eps-mm"},
+                                       {"no-dense-fallback", "allow-unknown-contacts"})
     if len(pos) != 3:
         raise SystemExit("usage: apply_clip.py -- <rig.json> <clip.npz> <out.blend> [options]")
     r = apply_clip(pos[0], pos[1], pos[2], bin_path=opt.get("bin"), scene_fps=opt.get("scene-fps"),
                    frame_start=int(opt.get("frame-start", 0)), stride=int(opt.get("stride", 1)),
-                   name=opt.get("name"), work=opt.get("work"))
+                   name=opt.get("name"), work=opt.get("work"), mode=opt.get("mode", "dense"),
+                   eps_mm=float(opt["eps-mm"]) if "eps-mm" in opt else None,
+                   dense_fallback="no-dense-fallback" not in flg,
+                   allow_unknown_contacts="allow-unknown-contacts" in flg)
     print("applied", r["report"].get("clip_frames"), "clip frames,", r["keys"], "keys,", r["curves"], "curves,",
           json.dumps({"write_s": round(r["write_seconds"], 4), "transfer_s": round(r["transfer_seconds"], 4)}))
-    print("transfer", bridge.format_transfer_summary(r["transfer"]))
+    if r["mode_effective"] == "adaptive":
+        print("transfer", bridge.format_adaptive_summary(r["transfer"]))
+    else:
+        print("transfer", bridge.format_transfer_summary(r["transfer"]))
+    if r["fallback_to_dense"]:
+        print("adaptive reduction did not converge: the dense plan was keyed instead (RD01 WARN in plan_gates.json)")
 
 
 if __name__ == "__main__":

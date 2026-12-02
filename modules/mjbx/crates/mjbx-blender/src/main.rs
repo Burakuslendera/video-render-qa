@@ -8,6 +8,9 @@
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
 //! mjbx-blender check-transfer --blender W.npz --truth T.npz (--stride K | --no-frame-slices) [--out P] [--overwrite]
+//! mjbx-blender check-adaptive --plan-dir D --blender W.npz --truth T.npz (--stride K | --no-frame-slices)
+//!                             [--motion-blur MB.json [--blender-shutter B.npz --truth-shutter T.npz]] [--out P]
+//! mjbx-blender shutter-plan   --motion-blur MB.json --frame-start N --frame-end M --out samples.json
 //! ```
 //!
 //! Every command prints a `gate-result/1` document. Exit codes: 0 PASS or WARN, 1 rejected input or FAIL,
@@ -47,7 +50,11 @@ const USAGE: &str = "usage:
   mjbx-blender export-plan --scene <scene.json> --density <k> [--rig <rig.json>] --out <samples.json> [--overwrite]
   mjbx-blender finish --rig <rig.json> --raw-dir <dir> --out <clip.npz> [--name <name>] [--report <file>] [--overwrite]
   mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices) [--out <report.json>]
-                      [--overwrite]";
+                      [--overwrite]
+  mjbx-blender check-adaptive --plan-dir <dir> --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
+                      [--motion-blur <mb.json> [--blender-shutter <b.npz> --truth-shutter <t.npz>]]
+                      [--allow-unknown-contacts] [--out <report.json>] [--overwrite]
+  mjbx-blender shutter-plan --motion-blur <mb.json> --frame-start <n> --frame-end <n> --out <samples.json> [--overwrite]";
 
 enum Fail {
     Usage(String),
@@ -567,6 +574,114 @@ fn cmd_check_transfer(args: &[String]) -> Result<i32, Fail> {
     Ok(print_doc(&doc)?)
 }
 
+fn read_motion_blur(path: &Path) -> Result<mjbx_blender::atransfer::MotionBlurState, IoError> {
+    let text = read_text(path)?;
+    json::parse_strict(&text, Stage::Sidecar)?;
+    serde_json::from_str(&text).map_err(|e| IoError::data(Stage::Rules, format!("{}: {e}", path.display())))
+}
+
+fn cmd_shutter_plan(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["motion-blur", "frame-start", "frame-end", "out"], &["overwrite"])?;
+    let (mp, op) = (PathBuf::from(a.need("motion-blur")?), PathBuf::from(a.need("out")?));
+    refuse_inputs(&[op.as_path()], &[mp.as_path()])?;
+    let int = |k: &str| -> Result<i64, Fail> { a.need(k)?.parse().map_err(|_| Fail::Usage(format!("--{k}"))) };
+    let (fs, fe) = (int("frame-start")?, int("frame-end")?);
+    let mb = read_motion_blur(&mp)?;
+    let (status, frames, reason) = match mb.use_motion_blur {
+        None => (Status::Notm, vec![], Some("use_motion_blur could not be read from the scene".to_string())),
+        Some(false) => (Status::Skip, vec![], Some("the scene reports use_motion_blur = false".to_string())),
+        Some(true) => match mjbx_blender::atransfer::shutter_times(fs, fe, &mb) {
+            Ok(t) => (Status::Pass, t, None),
+            Err(why) => (Status::Notm, vec![], Some(why)),
+        },
+    };
+    let doc = json!({"schema": "mjbx-blender-shutter/1", "n": frames.len(), "frames": frames, "reason": reason});
+    write_all(&[(op, json::dumps(&doc).into_bytes())], a.flag("overwrite"))?;
+    let mut gate = Gate::new("SP02", "shutter sample times defined", status).with("samples", json!(frames.len()));
+    if let Some(r) = reason {
+        gate = gate.with("reason", json!(r));
+    }
+    let g = GateDoc {
+        tool: "mjbx-blender shutter-plan".into(),
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        inputs: BTreeMap::new(),
+        gates: vec![gate],
+    };
+    Ok(print_doc(&g)?)
+}
+
+fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(
+        args,
+        &["plan-dir", "blender", "truth", "stride", "motion-blur", "blender-shutter", "truth-shutter", "out"],
+        &["overwrite", "no-frame-slices", "allow-unknown-contacts"],
+    )?;
+    let pd = PathBuf::from(a.need("plan-dir")?);
+    let (bp, tp) = (PathBuf::from(a.need("blender")?), PathBuf::from(a.need("truth")?));
+    let stride: Option<usize> = if a.flag("no-frame-slices") {
+        if a.opt.contains_key("stride") {
+            return Err(Fail::Usage("--stride and --no-frame-slices exclude each other".into()));
+        }
+        None
+    } else {
+        let st: usize = a.need("stride")?.parse().map_err(|_| Fail::Usage("--stride".into()))?;
+        if st < 1 {
+            return Err(IoError::data(Stage::Rules, "--stride must be at least 1").into());
+        }
+        Some(st)
+    };
+    let mb_p = a.opt.get("motion-blur").map(PathBuf::from);
+    let (bs_p, ts_p) = (a.opt.get("blender-shutter").map(PathBuf::from), a.opt.get("truth-shutter").map(PathBuf::from));
+    if bs_p.is_some() != ts_p.is_some() {
+        return Err(Fail::Usage("--blender-shutter and --truth-shutter go together".into()));
+    }
+    let out = a.opt.get("out").map(PathBuf::from);
+    if let Some(o) = &out {
+        let mut ins: Vec<&Path> = vec![&bp, &tp];
+        for p in [&mb_p, &bs_p, &ts_p].into_iter().flatten() {
+            ins.push(p);
+        }
+        refuse_inputs(&[o.as_path()], &ins)?;
+    }
+    let ptext = read_text(&pd.join("plan.json"))?;
+    let plan = AdaptivePlan::from_parts(&ptext, &read_dir_npz(&pd, "plan.npz")?)?;
+    let limits = Limits::default();
+    let (bb, tb) = (read_file(&bp, limits.max_file_bytes)?, read_file(&tp, limits.max_file_bytes)?);
+    let blender = read_npz(&bb, &limits)?;
+    let truth = read_npz(&tb, &limits)?;
+    let shutter = match (&bs_p, &ts_p) {
+        (Some(b), Some(t)) => Some((
+            read_npz(&read_file(b, limits.max_file_bytes)?, &limits)?,
+            read_npz(&read_file(t, limits.max_file_bytes)?, &limits)?,
+        )),
+        _ => None,
+    };
+    let motion_blur = mb_p.as_deref().map(read_motion_blur).transpose()?;
+    let sources = &plan.report["pinned"]["sources"];
+    let contact_pins: usize = ["contact", "events", "foot_edges"].iter().map(|k| sources[*k].as_u64().unwrap_or(0) as usize).sum();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("plan.json".into(), sha256_hex(ptext.as_bytes()));
+    inputs.insert("blender.npz".into(), sha256_hex(&bb));
+    inputs.insert("truth.npz".into(), sha256_hex(&tb));
+    let inp = mjbx_blender::atransfer::AdaptiveInput {
+        blender: &blender,
+        truth: &truth,
+        stride,
+        pinned: &plan.pinned_ticks,
+        contact_pins,
+        foot_flags_known: plan.props.foot_flags_known,
+        allow_unknown_contacts: a.flag("allow-unknown-contacts"),
+        frame_range: (plan.scene.frame_start, plan.scene.frame_end),
+        motion_blur,
+        shutter: shutter.as_ref().map(|(b, t)| (b, t)),
+    };
+    let doc = mjbx_blender::atransfer::evaluate_adaptive(&inp, inputs)?;
+    if let Some(o) = &out {
+        write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
+    }
+    Ok(print_doc(&doc)?)
+}
+
 fn real_main() -> Result<i32, Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -578,6 +693,8 @@ fn real_main() -> Result<i32, Fail> {
         "export-plan" => cmd_export_plan(rest),
         "finish" => cmd_finish(rest),
         "check-transfer" => cmd_check_transfer(rest),
+        "check-adaptive" => cmd_check_adaptive(rest),
+        "shutter-plan" => cmd_shutter_plan(rest),
         // proves the panic mapping: a panic is exit 4, not 101 (see `main`)
         "selftest-panic" => panic!("selftest-panic"),
         "--help" | "-h" | "help" => {

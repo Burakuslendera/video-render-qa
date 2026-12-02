@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 pub mod adaptive;
+pub mod atransfer;
 pub mod bake;
 pub mod fk;
 pub mod plan;
