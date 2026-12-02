@@ -71,9 +71,18 @@ def doctor(arc: Archive) -> dict:
         has = pre.is_file() and "lfs" in pre.read_text(errors="ignore")
         gates.append(_g("AD05", "pre-push hook runs git lfs pre-push", "PASS" if has else "WARN",
                         detail={"message": "sync --push does not rely on the hook"}))
+        from . import gitsetup
+        ign = gitsetup.ignored_probe_paths(cfg, top)
+        gates.append(_g("AD09", "archive objects are not ignored by git", "FAIL" if ign else "PASS", len(ign), "== 0",
+                        {"ignored_extensions": ign,
+                         "message": "run: motion-archive init (it adds the ignore exception) or add !/<root>/objects/** to .gitignore"
+                         if ign else "git check-ignore finds no ignore rule for archive objects"}))
+        drv = gitsetup.merge_driver_of_catalog(cfg, top)
+        gates.append(_g("AD10", "catalog parts merge as a union", "PASS" if drv == "union" else "FAIL", drv, "== union"))
     else:
         for gid, n in (("AD03", "LFS filter is configured"), ("AD04", "archive objects are routed to LFS"),
-                       ("AD05", "pre-push hook runs git lfs pre-push")):
+                       ("AD05", "pre-push hook runs git lfs pre-push"), ("AD09", "archive objects are not ignored by git"),
+                       ("AD10", "catalog parts merge as a union")):
             gates.append(_g(gid, n, "NOTM"))
     try:
         cfg.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -116,9 +125,56 @@ def _staged_objects(top: Path, rel_objects: str) -> list[str]:
     return [p for p in r.stdout.split("\0") if p]
 
 
+def _indexed_objects(top: Path, rel_objects: str) -> list[tuple[str, str]]:
+    """``[(blob sha, path)]`` of every file of the objects folder that the index holds (staged or committed)."""
+    r = git(top, "ls-files", "-s", "-z", "--", rel_objects, check=True)
+    out = []
+    for rec in r.stdout.split("\0"):
+        if not rec:
+            continue
+        meta, _, path = rec.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3:
+            out.append((parts[1], path))
+    return out
+
+
+def non_pointer_objects(top: Path, rel_objects: str) -> list[str]:
+    """Paths of the objects folder whose index blob is not an LFS pointer. This looks at the WHOLE index, not
+    only at what was staged just now: a plain blob that an earlier commit already holds must stop a push too."""
+    blobs = _indexed_objects(top, rel_objects)
+    if not blobs:
+        return []
+    inp = "".join(b + "\n" for b, _ in blobs)
+    chk = subprocess.run(["git", "-C", str(top), "cat-file", "--batch-check"], input=inp.encode("ascii"), capture_output=True)
+    if chk.returncode != 0:
+        raise GateFailure("sync: git cat-file failed while checking the objects")
+    bad = []
+    lines = chk.stdout.decode("ascii", "replace").splitlines()
+    if len(lines) != len(blobs):
+        raise GateFailure("sync: the object check returned an unexpected answer")
+    for (blob, path), line in zip(blobs, lines):
+        try:
+            size = int(line.split()[2])
+        except (IndexError, ValueError):
+            raise GateFailure("sync: the object check returned an unexpected answer") from None
+        if size >= 1024:
+            bad.append(path)
+            continue
+        data = subprocess.run(["git", "-C", str(top), "cat-file", "blob", blob], capture_output=True)
+        if data.returncode != 0 or not is_pointer(data.stdout):
+            bad.append(path)
+    return bad
+
+
 def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> dict:
-    """Stage the archive folder, refuse unless every staged object is an LFS pointer, commit, optionally
-    push and then confirm that the remote already has every LFS object. Hooks always run."""
+    """Stage the archive folder, refuse unless every object of the index is an LFS pointer, commit, optionally
+    push and then say honestly what was and was not measured. Hooks always run.
+
+    Refusals (exit 1, nothing committed): LFS routing or filter missing, objects ignored by git (they would be
+    left out without a word), a plain git blob among the objects, AR13 at FAIL.
+    """
+    from . import budget, gitsetup
     cfg = arc.cfg
     top = toplevel(cfg.base)
     if top is None:
@@ -131,16 +187,24 @@ def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> d
         raise GateFailure("sync: archive objects are not routed to LFS (check .gitattributes)")
     if not git(top, "config", "filter.lfs.clean").stdout.strip():
         raise GateFailure("sync: the LFS filter is not configured (run: git lfs install --local --skip-repo)")
+    ign = gitsetup.ignored_probe_paths(cfg, top)
+    hidden = git(top, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", rel_objects, check=True).stdout
+    hidden_objs = [h for h in hidden.split("\0") if h and not h.endswith(".partial")]
+    if ign or hidden_objs:
+        raise GateFailure("sync: git ignores archive objects, so they would not be committed "
+                          "(run: motion-archive init; nothing was staged)")
+    share = budget.measure(arc)
+    if share.status == "FAIL":
+        raise GateFailure(f"sync: AR13 FAIL, the LFS storage share is {share.share:.2f} of the quota; nothing was staged")
     git(top, "add", "--", archive_rel, check=True)
-    bad = []
-    for path in _staged_objects(top, rel_objects):
-        blob = subprocess.run(["git", "-C", str(top), "cat-file", "blob", f":{path}"], capture_output=True)
-        if blob.returncode != 0 or not is_pointer(blob.stdout):
-            bad.append(path)
+    bad = non_pointer_objects(top, rel_objects)
     if bad:
+        staged = set(_staged_objects(top, rel_objects))
         git(top, "reset", "-q", "--", archive_rel)
-        raise GateFailure(f"sync: {len(bad)} staged object(s) are not LFS pointers; nothing was committed")
-    result = {"committed": False, "pushed": False, "lfs_missing_remote": None}
+        raise GateFailure(f"sync: {len(bad)} object(s) are not LFS pointers ({len([b for b in bad if b in staged])} staged "
+                          "now); nothing was committed")
+    result = {"committed": False, "pushed": False, "lfs_missing_remote": None, "ar13": share.status,
+              "ar13_share": round(share.share, 6)}
     if git(top, "diff", "--cached", "--quiet", "--", archive_rel).returncode != 0:
         git(top, "commit", "-m", message, "--", archive_rel, check=True)
         result["committed"] = True
@@ -150,7 +214,8 @@ def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> d
         git(top, "push", remote, branch, check=True)
         result["pushed"] = True
         # Not measured: after the ref push a dry run compares equal refs and can never report a missing object, so
-        # the value stays null. The only guard is the exit code of `git lfs push` above (it raised on failure).
+        # the value stays null. The guards are the exit code of `git lfs push` above and the restore drill, which
+        # clones the remote and reads every object back (`motion-archive drill`).
         result["lfs_missing_remote"] = None
-        result["remote_lfs_check"] = "not measured; guarded by the exit code of git lfs push only"
+        result["remote_lfs_check"] = "not measured here; run motion-archive drill for a measured restore"
     return result
