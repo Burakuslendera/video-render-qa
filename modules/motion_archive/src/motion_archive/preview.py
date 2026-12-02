@@ -270,12 +270,13 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
         bad.append({"problem": "frame count", "got": nb, "want": longest})
     if camera_hash != profile_hash:
         bad.append({"problem": "camera hash differs from the profile"})
+    last_i = max(0, min(nb if nb is not None else longest, longest) - 1)
     try:
         ffmpeg_checks.append(1)
-        fr = common.read_video_frames(grid, [0, max(0, longest - 1)], None, pix="gray")
+        fr = common.read_video_frames(grid, [0, last_i], None, pix="gray")
     except Exception as e:
         return {"status": "NOTM", "bad": bad, "message": f"the grid frames cannot be decoded ({type(e).__name__})"}
-    first, last = fr[0].reshape(gh, gw).astype(np.float64), fr[max(0, longest - 1)].reshape(gh, gw).astype(np.float64)
+    first, last = fr[0].reshape(gh, gw).astype(np.float64), fr[last_i].reshape(gh, gw).astype(np.float64)
     stats = []
     for pos in range(cols * rows):
         r_, c_ = divmod(pos, cols)
@@ -288,6 +289,14 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
                 bad.append({"problem": "empty cell is not black", "cell": pos + 1, "frame": tag})
         stats.append(pos < n)
     return {"status": "FAIL" if bad else "PASS", "bad": bad, "cells": n, "size": [gw, gh], "frames": nb}
+
+
+def ar36_status(blender_runs: int, lock_acquisitions: int, ffmpeg_builds: int) -> str:
+    """AR36 for ``preview``: ONE Blender process for all cells, at most one lock acquisition, ONE ffmpeg build.
+    Nothing rendered is ``NOTM``, never a pass."""
+    if blender_runs == 0 or ffmpeg_builds == 0:
+        return "NOTM"
+    return "PASS" if blender_runs == 1 and lock_acquisitions <= 1 and ffmpeg_builds == 1 else "FAIL"
 
 
 def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None, from_generate: bool = False,
@@ -413,12 +422,11 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
             for c in cells_all:
                 for g in c.gates:
                     if g["id"] == gid:
-                        per[c.label if c.label.startswith("c") else str(c.number)] = g["status"]
+                        per[c.label] = g["status"]
+                if gid == "AR20" and not c.gates and c.status in ("FAIL", "NOTM"):     # not even keyed: never silently absent
+                    per[c.label] = c.status
             if per:
                 gates.append(_g(gid, _worst(list(per.values())), len(per), None, {"per_candidate": per}))
-        for c in res.dropped:
-            if c.status in ("FAIL", "NOTM") and not c.gates:           # not even keyed: report as its own gate row
-                gates.append(_g("AR20", c.status, None, None, {"candidate": c.number, "message": c.reason}))
         if not shown:
             res.notes.append("no candidate could be shown: nothing was padded, ask the person what to do")
             gates.append(_g("AR34", "NOTM", None, None, {"message": "no cell was rendered"}))
@@ -456,8 +464,8 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
                         {"grid_sha256": gsha}))
         gates.append(_g("AR34", ar34["status"], len(shown), "cells and order equal the event",
                         {k: v for k, v in ar34.items() if k != "status"}))
-        runs_ok = res.blender_runs == 1 and res.lock_acquisitions <= 1 and res.ffmpeg_builds == 1
-        gates.append(_g("AR36", "PASS" if runs_ok else "FAIL", res.blender_runs, "== 1 Blender process, <= 1 lock, 1 ffmpeg build",
+        gates.append(_g("AR36", ar36_status(res.blender_runs, res.lock_acquisitions, res.ffmpeg_builds), res.blender_runs,
+                        "== 1 Blender process, <= 1 lock, 1 ffmpeg build",
                         {"blender_runs": res.blender_runs, "lock_acquisitions": res.lock_acquisitions,
                          "ffmpeg_builds": res.ffmpeg_builds, "candidates": len(preps)}))
         if br is not None:

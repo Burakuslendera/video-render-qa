@@ -31,3 +31,16 @@ reference = []
 [human-choice]
 mode = "terminal"                   # "terminal" (default) or "log"; the per-user file may override it
 mark = true                         # write the optional human-choice/1 mark (local files only)
+
+[workflow]
+min_candidates = 3                  # below this the choice point adds "you may generate more"; nothing starts by itself
+max_per_round = 5                   # candidates per grid and per generate request
+
+[preview]
+fps = "30/1"
+cell = [480, 270]                   # even numbers
+default_camera = "front"
+[preview.cameras.front]
+location = [0.0, -6.0, 1.4]
+rotation_euler = [1.55, 0.0, 0.0]
+lens = 35

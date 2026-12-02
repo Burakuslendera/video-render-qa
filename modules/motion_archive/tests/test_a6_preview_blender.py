@@ -1,15 +1,20 @@
-"""A6 acceptance tests that run a real Blender (headless, factory settings) and a real ffmpeg: ``preview``.
+"""A6 acceptance tests that run a real Blender (headless, factory settings) and a real ffmpeg: ``preview`` and ``slot``.
 
 Needs ``RENDER_QA_BLENDER`` (Blender 5.x), ``MJBX_BLENDER_BIN`` (``cargo build -p mjbx-blender``), MuJoCo and ffmpeg.
 Without a configured Blender the module is skipped (visibly). A Blender that is configured but unusable fails.
+The expensive renders are shared by the tests of one fixture; Blender, lock and ffmpeg calls are counted here by
+wrapping the real functions, not taken from the result object.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest.importorskip("mujoco")
@@ -26,25 +31,287 @@ from conftest import FakeTTY, gate, make_env, open_archive  # noqa: E402
 from motion_archive import cli, human, preview as pvm, workflow as wf  # noqa: E402
 from motion_archive.errors import EXIT_FAIL, EXIT_OK, EXIT_USAGE  # noqa: E402
 
-
-@pytest.fixture(autouse=True)
-def _clean(monkeypatch):
-    monkeypatch.delenv("RENDER_QA_GPU_LOCK", raising=False)
-    monkeypatch.delenv("STUDIO_GPU_LOCK_HELD", raising=False)
+from render_qa import blender_run, common, gpu_lock  # noqa: E402
 
 
-def world(tmp_path, n=3, extra=""):
-    env = make_env(tmp_path, config_extra=extra)
-    mids = [S.add_entry(env, f"e{i}", events=S.EVENTS, n_ticks=241 + 120 * i, amp=0.6 + 0.2 * i) for i in range(n)]
+class Counters:
+    def __init__(self):
+        self.blender = 0
+        self.lock = 0
+        self.ffmpeg_builds = 0
+        self.ffmpeg_other = 0
+
+
+@pytest.fixture
+def counted(monkeypatch):
+    c = Counters()
+    real_run, real_lock, real_sub = blender_run.run_blender, gpu_lock.gpu_lock, subprocess.run
+
+    def run_blender(*a, **k):
+        c.blender += 1
+        return real_run(*a, **k)
+
+    def lock(*a, **k):
+        c.lock += 1
+        return real_lock(*a, **k)
+
+    def sub(args, *a, **k):
+        if isinstance(args, (list, tuple)) and args and "ffmpeg" in str(args[0]).lower() and "-filter_complex" in args:
+            c.ffmpeg_builds += 1
+        elif isinstance(args, (list, tuple)) and args and "ffmpeg" in str(args[0]).lower():
+            c.ffmpeg_other += 1
+        return real_sub(args, *a, **k)
+
+    monkeypatch.setattr(blender_run, "run_blender", run_blender)
+    monkeypatch.setattr(gpu_lock, "gpu_lock", lock)
+    monkeypatch.setattr(pvm.subprocess, "run", sub)
+    monkeypatch.setattr(common.subprocess, "run", sub)
+    return c
+
+
+def tty(env, *argv, typed: str):
+    out = FakeTTY()
+    r = env.run(*argv, stdin=FakeTTY(typed + "\n"), stdout=out)
+    r.out = out.getvalue()
+    return r
+
+
+def events(env, kind):
+    return [e for e in env.events() if e["event"] == kind]
+
+
+def ticks(arc, mid):
+    return open_archive_entry(arc, mid)["layers"]["L1"]["tick_count"]
+
+
+def open_archive_entry(arc, mid):
+    return arc.fold().entries[mid].latest["entry"]
+
+
+def grid_path(env, pv_event) -> Path:
+    return env.base / "archive" / ".pending" / "previews" / f"preview_{pv_event['grid_sha256'][:16]}.mp4"
+
+
+# ------------------------------------------------------------------------------------------------ fixtures
+@pytest.fixture(scope="module")
+def five(tmp_path_factory):
+    """Five candidates of different lengths, rendered by the default ``slot`` command under a configured lock."""
+    tmp = tmp_path_factory.mktemp("a6five")
+    env = make_env(tmp)
+    mids = [S.add_entry(env, f"e{i}", events=S.EVENTS, n_ticks=241 + 90 * i, amp=0.5 + 0.1 * i) for i in range(5)]
+    c = Counters()
+    real_run, real_lock, real_sub = blender_run.run_blender, gpu_lock.gpu_lock, subprocess.run
+    mp = pytest.MonkeyPatch()
+
+    def run_blender(*a, **k):
+        c.blender += 1
+        return real_run(*a, **k)
+
+    def lock(*a, **k):
+        c.lock += 1
+        return real_lock(*a, **k)
+
+    def sub(args, *a, **k):
+        if isinstance(args, (list, tuple)) and args and "ffmpeg" in str(args[0]).lower() and "-filter_complex" in args:
+            c.ffmpeg_builds += 1
+        elif isinstance(args, (list, tuple)) and args and "ffmpeg" in str(args[0]).lower():
+            c.ffmpeg_other += 1
+        return real_sub(args, *a, **k)
+
+    mp.setattr(blender_run, "run_blender", run_blender)
+    mp.setattr(gpu_lock, "gpu_lock", lock)
+    mp.setattr(pvm.subprocess, "run", sub)
+    mp.setattr(common.subprocess, "run", sub)
+    lockdir = tmp / "gpulock"
+    try:
+        r = env.run("slot", "vid", "jump", "--lock", lockdir, "--json", env.work / "slot.json", "--timeout", "900")
+    finally:
+        mp.undo()
+    pv = events(env, "preview")
+    return {"env": env, "mids": mids, "r": r, "c": c, "pv": pv[0] if pv else None, "lockdir": lockdir,
+            "doc": json.loads((env.work / "slot.json").read_text(encoding="utf-8")) if (env.work / "slot.json").exists() else None}
+
+
+def _frames_rgb(path, idxs):
+    info = common.video_info(path)
+    w, h = int(info["width"]), int(info["height"])
+    fr = common.read_video_frames(path, idxs, None, pix="rgb24")
+    return {k: v.reshape(h, w, 3) for k, v in fr.items()}
+
+
+# ------------------------------------------------------------------------------------------------ A6.1 / A6.4 / A6.5
+def test_a6_01_slot_runs_candidates_preview_then_stops_at_the_choice_point(five):
+    env, r = five["env"], five["r"]
+    assert r.code == EXIT_OK, r
+    assert r.out.rstrip().splitlines()[-1].startswith("owner decides:")
+    assert not events(env, "select") and not events(env, "choice")             # nothing was decided
+    assert len(events(env, "candidates")) == 1 and len(events(env, "preview")) == 1
+    assert five["pv"]["candidates"] == events(env, "candidates")[0]["listed"] and len(five["pv"]["candidates"]) == 5
+
+
+def test_a6_04_one_blender_process_one_lock_one_ffmpeg_build_ar36_pass(five):
+    c, doc = five["c"], five["doc"]
+    assert (c.blender, c.lock, c.ffmpeg_builds) == (1, 1, 1)
+    g = gate(doc, "AR36")
+    assert g["status"] == "PASS" and g["detail"]["blender_runs"] == 1 and g["detail"]["lock_acquisitions"] == 1
+    assert g["detail"]["ffmpeg_builds"] == 1 and g["detail"]["candidates"] == 5
+    assert gate(doc, "AR20")["detail"]["lock"]["mode"] == "held"
+
+
+def test_a6_04_five_cells_sit_in_a_3x2_grid_with_the_empty_cell_black(five):
+    env, pv = five["env"], five["pv"]
+    info = common.video_info(grid_path(env, pv))
+    assert (int(info["width"]), int(info["height"])) == (1440, 540)
+    f0 = _frames_rgb(grid_path(env, pv), [0])[0]
+    assert f0[270:540, 960:1440].max() <= 20                                # the sixth cell is black
+    for pos in range(5):
+        r_, c_ = divmod(pos, 3)
+        assert f0[r_ * 270:(r_ + 1) * 270, c_ * 480:(c_ + 1) * 480].std() > 3
+
+
+def test_a6_05_ar34_cells_order_camera_and_hold(five):
+    env, pv, doc = five["env"], five["pv"], five["doc"]
+    assert gate(doc, "AR34")["status"] == "PASS" and gate(doc, "AR34")["detail"]["cells"] == 5
+    arc = open_archive(env)
+    prof = pvm.camera_profile(arc, None)
+    assert pv["camera_sha256"] == pvm.camera_sha256(*prof)
+    gp = grid_path(env, pv)
+    assert hashlib.sha256(gp.read_bytes()).hexdigest() == pv["grid_sha256"]
+    assert set(pv["display_offsets"]) == set(pv["candidates"])
+    assert all(isinstance(v["x"], str) and isinstance(v["y"], str) for v in pv["display_offsets"].values())
+    assert env.run("preview", "vid", "jump", "--recheck", pv["event_id"]).code == 0          # re-measured from the stored grid
+    # the shortest candidate holds its last frame: its cell is identical over the last 10 frames
+    n_total = int(common.video_info(gp, count=True)["nb_read_packets"])
+    shortest = min(range(5), key=lambda i: ticks(arc, pv["candidates"][i]))
+    r_, c_ = divmod(shortest, 3)
+    fr = _frames_rgb(gp, list(range(n_total - 10, n_total)))
+    def spread(rr, cc):
+        cs = [fr[k][rr * 270:(rr + 1) * 270, cc * 480:(cc + 1) * 480].astype(int) for k in sorted(fr)]
+        return max(int(np.abs(cs[i + 1] - cs[i]).max()) for i in range(len(cs) - 1))
+
+    # the codec is lossy, so "identical" is measured as a difference of a few levels at most (the frames before the
+    # hold differ by more than 40 levels); the hold itself is exact before encoding (tpad stop_mode=clone)
+    assert spread(r_, c_) <= 10
+    longest = max(range(5), key=lambda i: ticks(arc, pv["candidates"][i]))
+    assert spread(*divmod(longest, 3)) > 40                                             # the longest one still moves
+
+
+def test_a6_05_receipts_hash_to_the_event_and_carry_no_path(five):
+    env, pv = five["env"], five["pv"]
+    gp = grid_path(env, pv)
+    rp = Path(str(gp) + ".receipt.json")
+    assert hashlib.sha256(rp.read_bytes()).hexdigest() == pv["render_receipt_sha256"]
+    assert len(pv["export_receipts"]) == 5
+    for k, h in enumerate(pv["export_receipts"], 1):
+        assert hashlib.sha256(Path(str(gp) + f".cell{k}.json").read_bytes()).hexdigest() == h
+    detail = json.loads(rp.read_text(encoding="utf-8"))["gates"][0]["detail"]
+    assert detail["cells"] == 5 and detail["render_s"] > 0 and detail["blender_version"].startswith("5.")      # time measured, recorded
+    assert detail["render_preview_sha256"] == hashlib.sha256(
+        (Path(os.environ["MJBX_BLENDER_BIN"]).parents[0] and exportcmd_scripts() / "render_preview.py").read_bytes()).hexdigest()
+    for p in [rp, *[Path(str(gp) + f".cell{k}.json") for k in range(1, 6)]]:
+        text = p.read_text(encoding="utf-8")
+        assert "\\\\" not in text and ":/" not in text
+
+
+def exportcmd_scripts():
+    from motion_archive import exportcmd
+    return exportcmd.blender_scripts_dir()
+
+
+def test_a6_every_cell_went_through_the_export_gates(five):
+    doc = five["doc"]
+    for gid in ("AR20", "AR21", "AR22", "AR23", "AR24", "AR25", "AR28", "AR29", "AR31"):
+        g = gate(doc, gid)
+        assert g["status"] in ("PASS", "WARN") and len(g["detail"]["per_candidate"]) == 5, gid
+    assert gate(doc, "AR27")["status"] == "PASS"
+
+
+# ------------------------------------------------------------------------------------------------ choice after the grid
+def test_a6_choice_after_the_grid_binds_the_export_and_the_mark_never_enters_the_output(five):
+    env, mids, pv = five["env"], five["mids"], five["pv"]
+    r = tty(env, "select", "vid", "jump", "--why", "smoothest landing", "--reject-reason", "context_mismatch", typed="3")
+    assert r.code == EXIT_OK, r
+    sel = events(env, "select")[0]
+    chosen = pv["candidates"][2]
+    assert sel["chosen"] == chosen and sel["preview"] == pv["event_id"] and sel["confirmation"]["mode"] == "terminal"
+    assert len(events(env, "suitability")) == 5                                    # one reason + four rejections
+    out = env.work / "chosen.blend"
+    r = env.run("export", chosen, "--blender", "--for-video", "vid", "--slot", "jump", "--out", out, "--timeout", "600")
+    assert r.code == EXIT_OK, r
+    other = pv["candidates"][0]
+    r2 = env.run("export", other, "--blender", "--for-video", "vid", "--slot", "jump", "--out", env.work / "no.blend")
+    assert r2.code == EXIT_FAIL and "AR39" in r2.out
+    # the human-choice mark is local: it is not in the delivered file or its receipt
+    mark = human.build_mark(sel, pv, total=5)
+    assert human.validate_mark(mark) == []
+    data = out.read_bytes()                                                       # the delivered file
+    assert b"human-choice" not in data and sel["event_id"].encode() not in data and b"decision_id" not in data
+    rec = Path(str(out) + ".receipt.json").read_bytes()                           # its local receipt names the select it is bound to,
+    assert b"human-choice" not in rec and b"decision_id" not in rec               # but carries no mark
+    from motion_archive.verify import run_verify  # noqa: F401
+    assert not any("human-choice" in json.dumps(e) for e in env.events())          # not in the catalog either
+
+
+# ------------------------------------------------------------------------------------------------ one candidate, no lock
+def test_a6_03_one_candidate_is_a_valid_grid_and_no_lock_is_taken_unless_configured(tmp_path, counted):
+    env = make_env(tmp_path)
+    mid = S.add_entry(env, "solo", events=S.EVENTS)
     arc = open_archive(env)
     wf.list_candidates(arc, "vid", "jump", {})
-    return env, mids, open_archive(env)
+    r = env.run("preview", "vid", "jump", "--json", env.work / "p.json", "--timeout", "600")
+    assert r.code == EXIT_OK, r
+    pv = events(env, "preview")[0]
+    assert pv["candidates"] == [mid]
+    assert (counted.blender, counted.lock, counted.ffmpeg_builds) == (1, 0, 1)          # LOCK-OFF: nothing taken
+    doc = json.loads((env.work / "p.json").read_text(encoding="utf-8"))
+    assert gate(doc, "AR36")["detail"]["lock_acquisitions"] == 0 and gate(doc, "AR20")["detail"]["lock"]["mode"] == "off"
+    info = common.video_info(grid_path(env, pv))
+    assert (int(info["width"]), int(info["height"])) == (480, 270)
+    assert tty(env, "select", "vid", "jump", "--why", "only one available", typed="1").code == EXIT_OK
+    assert env.run("export", mid, "--blender", "--for-video", "vid", "--slot", "jump", "--out", env.work / "s.blend",
+                   "--timeout", "600").code == EXIT_OK                               # A6.10
 
 
-def test_scratch_preview_three(tmp_path):
-    env, mids, arc = world(tmp_path)
-    r = pvm.run_preview(arc, "vid", "jump", out_dir=tmp_path / "out", timeout=600)
-    for g in r.doc["gates"]:
-        print(g["id"], g["status"], g["value"], json.dumps(g["detail"])[:300])
-    print(r.exit_code, r.grid, r.blender_runs, r.ffmpeg_builds, [ (c.id, c.status) for c in r.cells], r.notes)
-    assert r.exit_code == 0
+# ------------------------------------------------------------------------------------------------ failures are shown red or not at all
+def test_a6_failed_candidates_are_reported_never_padded_and_marked_red_on_request(tmp_path):
+    env = make_env(tmp_path)
+    good1 = S.add_entry(env, "g1", events=S.EVENTS)
+    good2 = S.add_entry(env, "g2", events=S.EVENTS, amp=0.8)
+    bad = S.add_entry(env, "b1", events=S.EVENTS, knee_over=0.4)                       # clamped samples: AR31 FAIL
+    d = S.make_files(env, "dfr", events=S.EVENTS, amp=0.7)
+    r = env.run(*S.add_args(d, events=True), "--deferred-objects", "--deferred-reason", "not uploaded")
+    assert r.code == 0, r
+    deferred = r.out.split()[-1]
+    arc = open_archive(env)
+    wf.list_candidates(arc, "vid", "jump", {})
+    ids = [good1, good2, bad, deferred]
+    r = env.run("preview", "vid", "jump", "--ids", *ids, "--json", env.work / "a.json", "--timeout", "900")
+    assert r.code == EXIT_FAIL, r                                                    # something could not be shown: a person must look
+    pv = events(env, "preview")[0]
+    assert set(pv["candidates"]) == {good1, good2} and "ask the person first" in r.out
+    doc = json.loads((env.work / "a.json").read_text(encoding="utf-8"))
+    assert gate(doc, "AR31")["status"] == "FAIL" and gate(doc, "AR34")["status"] == "PASS"
+    r = env.run("preview", "vid", "jump", "--ids", *ids, "--show-failed", "--out", env.work / "o2", "--timeout", "900")
+    pv2 = events(env, "preview")[1]
+    assert set(pv2["candidates"]) == {good1, good2, bad} and deferred not in pv2["candidates"] and r.code == EXIT_FAIL
+    cell = pv2["candidates"].index(bad)
+    gp = env.work / "o2" / f"preview_{pv2['grid_sha256'][:16]}.mp4"
+    f0 = _frames_rgb(gp, [0])[0]
+    x0 = cell * 480
+    border = f0[135, x0 + 2]
+    assert int(border[0]) > 180 and int(border[1]) < 90 and int(border[2]) < 90, border         # the red frame of a failed cell
+    ok_cell = pv2["candidates"].index(good1)
+    ok_border = f0[135, ok_cell * 480 + 2]
+    assert not (int(ok_border[0]) > 180 and int(ok_border[1]) < 90)
+
+
+def test_a6_nothing_shown_is_not_a_pass(tmp_path):
+    env = make_env(tmp_path)
+    d = S.make_files(env, "dfr", events=S.EVENTS)
+    r = env.run(*S.add_args(d, events=True), "--deferred-objects", "--deferred-reason", "not uploaded")
+    mid = r.out.split()[-1]
+    wf.list_candidates(open_archive(env), "vid", "jump", {})
+    r = env.run("preview", "vid", "jump", "--json", env.work / "n.json")
+    assert r.code == EXIT_FAIL and not events(env, "preview")
+    doc = json.loads((env.work / "n.json").read_text(encoding="utf-8"))
+    assert gate(doc, "AR34")["status"] == "NOTM" and gate(doc, "AR36")["status"] == "NOTM"

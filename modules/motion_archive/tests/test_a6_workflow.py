@@ -1,0 +1,604 @@
+"""A6 acceptance tests that need no Blender: candidates, the choice point, suitability, the refusal of every
+non-human path. (The grid itself is rendered by ``test_a6_preview_blender.py``.)
+
+Owner decisions under test: the choice is always made locally (terminal: a real console, the number typed by
+hand; decisions file: a quote found verbatim); nothing auto-selects; no signing; too few candidates are never padded."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import conftest
+from conftest import FakeTTY, TERMINAL, entry_ids, forge, gate, make_env, open_archive, setup_preview, verify_doc
+from motion_archive import catalog, human, preview as pvm, workflow as wf
+from motion_archive.errors import EXIT_FAIL, EXIT_IO, EXIT_OK, EXIT_USAGE
+
+SRC = Path(conftest.SRC) / "motion_archive"
+CTX = '\n[context]\nsport = ["tennis", "golf"]\nscene = ["court"]\n'
+
+
+def tty(env, *argv, typed: str):
+    """Run the CLI the way a person at a console does (test-hook streams)."""
+    out = FakeTTY()
+    r = env.run(*argv, stdin=FakeTTY(typed + "\n"), stdout=out)
+    r.out = out.getvalue()
+    return r
+
+
+def select_args(*extra, why="best arm swing for this scene"):
+    return ["select", "vid", "slot1", "--why", why, *extra]
+
+
+def events(env, kind):
+    return [e for e in env.events() if e["event"] == kind]
+
+
+@pytest.fixture
+def pv(env):
+    arc, mids, pvev = setup_preview(env, 3)
+    return env, mids, pvev
+
+
+# ---------------------------------------------------------------- A6.1 / A6.2 no automatic path
+
+@pytest.mark.parametrize("cmd", [["select", "vid", "slot1", "--why", "x"], ["choose", "vid", "slot1", "stop"],
+                                 ["slot", "vid", "slot1"]])
+@pytest.mark.parametrize("flag", ["--auto", "--yes", "--auto-select", "--no-confirm", "-y"])
+def test_a6_02_no_auto_flag_exists(env, cmd, flag):
+    r = env.run(*cmd, flag)
+    assert r.code == EXIT_USAGE
+    assert not events(env, "select") and not events(env, "choice")
+
+
+def test_a6_02_auto_setting_is_an_unknown_key(env):
+    for key in ("human-choice.auto", "workflow.auto_select", "human-choice.confirm"):
+        assert env.run("config", "set", key, "true").code == EXIT_USAGE
+    p = env.base / "motion-archive.toml"
+    p.write_text(p.read_text(encoding="utf-8") + "\n[workflow]\nauto_select = true\n", encoding="utf-8")
+    assert env.run("ls").code == EXIT_USAGE
+
+
+def test_a6_no_option_or_environment_variable_in_the_source_skips_the_confirmation():
+    """The decision writers have exactly one gate; nothing in the new modules reads an environment variable."""
+    for name in ("workflow.py", "workflow_cli.py"):
+        text = (SRC / name).read_text(encoding="utf-8")
+        assert "os.environ" not in text and "getenv" not in text, name
+
+
+# ---------------------------------------------------------------- terminal mode: a real console only
+
+def test_a6_09_terminal_select_with_a_console_writes_the_event(pv):
+    env, mids, pvev = pv
+    r = tty(env, *select_args("--reject-reason", "camera", "--note", "wrong angle"), typed="2")
+    assert r.code == EXIT_OK, r
+    sel = events(env, "select")
+    assert len(sel) == 1 and sel[0]["chosen"] == mids[1] and sel[0]["confirmation"]["mode"] == "terminal"
+    assert sel[0]["confirmation"]["typed"] == "2"
+    assert [x["id"] for x in sel[0]["rejected"]] == [mids[0], mids[2]]
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "PASS" and code == 0                 # a confirmed decision passes (no signature involved)
+
+
+def test_a6_09_non_tty_is_refused_in_process_and_writes_nothing(pv):
+    env, mids, _ = pv
+    from io import StringIO
+    for stdin in (StringIO("2\n"), None):
+        r = env.run(*select_args(), stdin=stdin if stdin else StringIO(""), stdout=StringIO())
+        assert r.code == EXIT_USAGE, r
+    assert not events(env, "select")
+    r = env.run("choose", "vid", "slot1", "stop", stdin=StringIO("0\n"), stdout=StringIO())
+    assert r.code == EXIT_USAGE and not events(env, "choice")
+
+
+def test_a6_09_non_tty_is_refused_in_a_real_subprocess_even_with_the_test_hook(pv):
+    """A separate process with piped stdin: refused (exit 2), nothing written. The test hook is ignored outside pytest."""
+    env, mids, _ = pv
+    e = dict(os.environ, MOTION_ARCHIVE_TEST_HOOKS="1")
+    for argv in (select_args("--number", "2"), ["choose", "vid", "slot1", "stop"]):
+        p = subprocess.run([sys.executable, "-m", "motion_archive", "--archive", str(env.base), *argv], input="2\n0\n",
+                           capture_output=True, text=True, env=e, timeout=120)
+        assert p.returncode == EXIT_USAGE, (p.stdout, p.stderr)
+    assert not events(env, "select") and not events(env, "choice")
+
+
+def test_a6_09_a_typed_number_that_is_not_a_candidate_is_refused(pv):
+    env, mids, _ = pv
+    for typed in ("0", "4", "x", "2.0", ""):
+        r = tty(env, *select_args(), typed=typed)
+        assert r.code == EXIT_USAGE, (typed, r)
+    assert not events(env, "select")
+
+
+def test_a6_09_number_flag_must_match_what_is_typed(pv):
+    env, mids, _ = pv
+    assert tty(env, *select_args("--number", "3"), typed="2").code == EXIT_USAGE
+    assert not events(env, "select")
+    assert tty(env, *select_args("--number", "2"), typed="2").code == EXIT_OK
+
+
+def test_a6_09_digits_typed_in_another_script_are_stored_as_ascii(pv):
+    env, mids, _ = pv
+    assert tty(env, *select_args(), typed=chr(0x662)).code == EXIT_OK                   # Arabic-Indic two
+    assert events(env, "select")[0]["confirmation"]["typed"] == "2" and events(env, "select")[0]["chosen"] == mids[1]
+
+
+# ---------------------------------------------------------------- decisions-file mode
+
+def log_env(tmp_path, text):
+    env = make_env(tmp_path, "logrepo")
+    f = tmp_path / "outside" / "decisions.txt"
+    f.parent.mkdir()
+    f.write_text(text, encoding="utf-8")
+    assert env.run("decisions", "init", f).code == 0
+    return env, f
+
+
+def test_a6_log_mode_quote_found_in_the_file_is_accepted_and_the_mode_is_recorded(tmp_path):
+    q = "use candidate 2 for video vid slot slot1, it fits"
+    env, f = log_env(tmp_path, f"2026-12-02 10:00 owner: {q}\n")
+    for i in range(3):
+        assert env.add(i).code == 0
+    open_archive(env)
+    arc = open_archive(env)
+    h = "a" * 64
+    mids = entry_ids(env)
+    with arc.lock():
+        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
+                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
+    r = env.run(*select_args("--number", "2", "--quote", q, "--quote-at", "2026-12-02 10:00"))
+    assert r.code == EXIT_OK, r
+    sel = events(env, "select")[0]
+    assert sel["confirmation"]["mode"] == "log" and sel["chosen"] == mids[1]
+
+
+def test_a6_log_mode_quote_not_in_the_file_is_refused(tmp_path):
+    env, f = log_env(tmp_path, "2026-12-02 10:00 owner: something else entirely\n")
+    for i in range(2):
+        assert env.add(i).code == 0
+    arc, mids = open_archive(env), entry_ids(env)
+    h = "a" * 64
+    with arc.lock():
+        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
+                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
+    q = "use candidate 1 for video vid slot slot1, it fits"
+    for extra in (["--quote", q, "--quote-at", "2026-12-02 10:00"], ["--quote", q], []):
+        r = env.run(*select_args("--number", "1", *extra))
+        assert r.code == EXIT_USAGE, (extra, r)
+    assert not events(env, "select")
+
+
+def test_a6_log_mode_missing_file_is_an_explicit_error(tmp_path):
+    env, f = log_env(tmp_path, "2026-12-02 10:00 owner: use candidate 1 for video vid slot slot1 ok\n")
+    for i in range(2):
+        assert env.add(i).code == 0
+    arc, mids = open_archive(env), entry_ids(env)
+    h = "a" * 64
+    with arc.lock():
+        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
+                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
+    f.unlink()
+    r = env.run(*select_args("--number", "1", "--quote", "use candidate 1 for video vid slot slot1 ok",
+                             "--quote-at", "2026-12-02 10:00"))
+    assert r.code == EXIT_USAGE and "cannot be read" in r.err
+    assert not events(env, "select")
+
+
+# ---------------------------------------------------------------- A6.6 preview is required, the list is the list
+
+def test_a6_06_select_without_a_preview_is_refused(env):
+    for i in range(2):
+        assert env.add(i).code == 0
+    r = tty(env, *select_args(), typed="1")
+    assert r.code == EXIT_USAGE and "preview" in r.err
+    assert not events(env, "select")
+
+
+def test_a6_06_a_forged_select_for_an_id_outside_the_preview_is_inert(pv):
+    env, mids, pvev = pv
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": "m_" + "7" * 24,
+                          "rejected": [], "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "1"}})
+    f = open_archive(env).fold()
+    assert not f.effective_events("select")
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "FAIL" and code == 1
+
+
+def test_a6_06_a_preview_of_another_video_does_not_serve(pv):
+    env, mids, pvev = pv
+    r = tty(env, "select", "other", "slot1", "--why", "x", typed="1")
+    assert r.code == EXIT_USAGE and not events(env, "select")
+
+
+# ---------------------------------------------------------------- A6.7 / A6.11 rejection and suitability
+
+def test_a6_11_select_writes_one_suitability_note_per_rejected_and_one_for_the_reason(pv):
+    env, mids, _ = pv
+    assert tty(env, *select_args("--reject-reason", "context_mismatch", "--note", "other scene"), typed="1").code == 0
+    suit = events(env, "suitability")
+    assert len(suit) == 3
+    bad = {s["target"]: s for s in suit if s["verdict"] == "unsuitable"}
+    assert set(bad) == {mids[1], mids[2]} and all(s["reason"] == "context_mismatch" and s["note"] == "other scene" for s in bad.values())
+    good = [s for s in suit if s["verdict"] == "suitable"]
+    assert len(good) == 1 and good[0]["target"] == mids[0] and good[0]["note"] == "best arm swing for this scene"
+    for m in mids:                                                   # nothing was deleted: every entry still resolves
+        assert env.run("show", m).code == 0
+    v = json.loads(env.run("show", mids[1]).out)
+    assert v["suitability"][0]["verdict"] == "unsuitable" and v["rejected_in"]
+
+
+def test_a6_why_is_required_and_english_ascii(pv):
+    env, mids, _ = pv
+    assert env.run("select", "vid", "slot1").code == EXIT_USAGE
+    assert tty(env, "select", "vid", "slot1", "--why", "   ", typed="1").code == EXIT_USAGE
+    assert tty(env, "select", "vid", "slot1", "--why", "g" + chr(0xfc) + "zel", typed="1").code == EXIT_USAGE
+    assert tty(env, *select_args("--reject-reason", "weird"), typed="1").code == EXIT_USAGE
+    assert not events(env, "select")
+
+
+def test_a6_07_rejected_candidate_is_not_listed_again_unless_asked(pv):
+    env, mids, _ = pv
+    assert tty(env, *select_args(), typed="1").code == 0
+    r = env.run("candidates", "vid", "slot1")
+    ids_ = [ln.split("\t")[1] for ln in r.out.splitlines() if ln.startswith(("1\t", "2\t", "3\t"))]
+    assert ids_ == [mids[0]] and "hidden: 2" in r.out
+    r = env.run("candidates", "vid", "slot1", "--include-rejected")
+    lines = [ln for ln in r.out.splitlines() if ln[:2] in ("1\t", "2\t", "3\t")]
+    assert len(lines) == 3 and sum("rejected here before" in ln for ln in lines) == 2
+    r = env.run("candidates", "other-video", "slot1")                 # elsewhere: listed, with the note as information
+    lines = [ln for ln in r.out.splitlines() if ln[:2] in ("1\t", "2\t", "3\t")]
+    assert len(lines) == 3 and not any("rejected here before" in ln for ln in lines)
+    assert any("elsewhere: 1" in ln for ln in lines)
+
+
+def test_a6_retracting_a_select_needs_a_human_and_frees_the_rejected(pv):
+    env, mids, _ = pv
+    assert tty(env, *select_args(), typed="2").code == 0
+    sel = events(env, "select")[0]
+    r = env.run("retract", "--event", sel["event_id"][:12], "--reason", "changed my mind")           # no console: refused
+    assert r.code == EXIT_USAGE
+    assert tty(env, "retract", "--event", sel["event_id"][:12], "--reason", "changed my mind", typed=sel["event_id"][:8]).code == 0
+    assert wf.rejected_ids(open_archive(env).fold(), "vid", "slot1") == set()
+
+
+def test_a6_11_suitability_command_marks_and_ranking_follows_but_removes_nothing(pv):
+    env, mids, _ = pv
+    assert env.run("suitability", mids[0], "vid", "slot1", "--verdict", "unsuitable", "--reason", "camera", "--note", "front view").code == 0
+    assert env.run("suitability", mids[2], "vid", "slot1", "--verdict", "suitable", "--reason", "other").code == 0
+    r = env.run("candidates", "vid", "slot1")
+    rows = [ln.split("\t")[1] for ln in r.out.splitlines() if ln[:2] in ("1\t", "2\t", "3\t")]
+    assert rows == [mids[2], mids[1], mids[0]]                       # suitable first, unsuitable last, all three present
+    assert env.run("suitability", mids[1], "vid", "slot1", "--verdict", "maybe", "--reason", "camera").code == EXIT_USAGE
+
+
+# ---------------------------------------------------------------- candidates: ranking, context, no padding
+
+def test_a6_candidates_never_pad_and_record_what_was_listed(tmp_path):
+    env = make_env(tmp_path, config_extra=CTX)
+    for i in range(2):
+        assert env.add(i).code == 0
+    r = env.run("candidates", "vid", "slot1")
+    assert r.code == 0 and sum(1 for ln in r.out.splitlines() if ln[:2] in ("1\t", "2\t", "3\t")) == 2
+    ev = events(env, "candidates")[0]
+    assert len(ev["listed"]) == 2 and ev["ranking_rule"].startswith("ar-rank/1")
+
+
+def test_a6_candidates_limit_above_the_round_maximum_is_refused(env):
+    assert env.add(0).code == 0
+    assert env.run("candidates", "vid", "slot1", "--limit", "6").code == EXIT_USAGE
+    assert env.run("candidates", "vid", "slot1", "--limit", "0").code == EXIT_USAGE
+    assert env.run("candidates", "vid", "slot1", "--limit", "1").code == EXIT_OK
+
+
+def test_a6_candidates_context_is_a_closed_vocabulary_and_narrows(tmp_path):
+    env = make_env(tmp_path, config_extra=CTX)
+    mids = []
+    for i in range(3):
+        assert env.add(i).code == 0
+    mids = entry_ids(env)
+    arc = open_archive(env)
+    with arc.lock():
+        arc.append("context", {"target": mids[0], "context": {"sport": "tennis"}})
+        arc.append("context", {"target": mids[1], "context": {"sport": "golf"}})
+    assert env.run("candidates", "vid", "slot1", "--context", "sport=cricket").code == EXIT_USAGE
+    assert env.run("candidates", "vid", "slot1", "--context", "colour=red").code == EXIT_USAGE
+    r = env.run("candidates", "vid", "slot1", "--context", "sport=tennis")
+    assert [ln.split("\t")[1] for ln in r.out.splitlines() if ln[:2] in ("1\t", "2\t")] == [mids[0]]
+
+
+def test_a6_16_empty_archive_none_found_then_choose_generate_on_the_empty_listing(env):
+    r = env.run("slot", "vid", "slot1")
+    assert r.code == EXIT_FAIL and "none found" in r.out and "owner decides" in r.out
+    cand = events(env, "candidates")
+    assert len(cand) == 1 and cand[0]["listed"] == []
+    assert not events(env, "preview")                                   # nothing to render, no Blender needed
+    r = tty(env, "choose", "vid", "slot1", "generate", "2", "--basis", cand[0]["event_id"], typed="2")
+    assert r.code == EXIT_OK, r
+    ch = events(env, "choice")[0]
+    assert ch["answer"] == "generate" and ch["n"] == 2 and ch["basis"] == {"kind": "candidates", "event_id": cand[0]["event_id"]}
+    assert ch["confirmation"]["mode"] == "terminal"
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "PASS"
+
+
+def test_a6_16_a_full_candidates_listing_cannot_be_a_basis(env):
+    assert env.add(0).code == 0
+    env.run("candidates", "vid", "slot1")
+    full = events(env, "candidates")[0]
+    r = tty(env, "choose", "vid", "slot1", "generate", "2", "--basis", full["event_id"], typed="2")
+    assert r.code == EXIT_USAGE and not events(env, "choice")
+    # a forged choice with that basis is inert and AR33 fails
+    forge(env, "choice", {"video": "vid", "slot": "slot1", "basis": {"kind": "candidates", "event_id": full["event_id"]},
+                          "answer": "generate", "n": 2,
+                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "2"}})
+    assert not open_archive(env).fold().effective_events("choice")
+
+
+def test_a6_16_preview_is_still_required_for_select_on_an_empty_archive(env):
+    env.run("slot", "vid", "slot1")
+    assert tty(env, *select_args(), typed="1").code == EXIT_USAGE
+
+
+def test_a6_choose_validates_counts_and_the_typed_text(env):
+    env.run("slot", "vid", "slot1")
+    cand = events(env, "candidates")[0]["event_id"]
+    assert tty(env, "choose", "vid", "slot1", "generate", "6", typed="6").code == EXIT_USAGE
+    assert tty(env, "choose", "vid", "slot1", "generate", typed="1").code == EXIT_USAGE
+    assert tty(env, "choose", "vid", "slot1", "stop", "3", typed="3").code == EXIT_USAGE
+    assert tty(env, "choose", "vid", "slot1", "generate", "2", typed="3").code == EXIT_USAGE      # typed differs
+    assert not events(env, "choice")
+    assert tty(env, "choose", "vid", "slot1", "stop", typed="0").code == EXIT_OK
+    assert events(env, "choice")[0]["answer"] == "stop" and events(env, "choice")[0]["n"] == 0
+
+
+# ---------------------------------------------------------------- A6.8 / A6.12 / A6.13 unconfirmed decisions are inert
+
+def test_a6_08_unconfirmed_select_is_inert_ar33_fails_and_export_for_video_refuses(pv):
+    env, mids, pvev = pv
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[0], "rejected": []})
+    f = open_archive(env).fold()
+    assert not f.effective_events("select") and f.entries[mids[0]].selected_in == []
+    code, doc = verify_doc(env)
+    assert code == 1 and gate(doc, "AR33")["status"] == "FAIL"
+    r = env.run("export", mids[0], "--blender", "--for-video", "vid", "--slot", "slot1", "--out", env.work / "x.blend")
+    assert r.code == EXIT_FAIL and "AR39" in r.out and "FAIL" in r.out
+
+
+def test_a6_12_unconfirmed_generate_request_is_no_request(env):
+    env.run("slot", "vid", "slot1")
+    cand = events(env, "candidates")[0]["event_id"]
+    ev = forge(env, "choice", {"video": "vid", "slot": "slot1", "basis": {"kind": "candidates", "event_id": cand},
+                               "answer": "generate", "n": 2})
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "FAIL"
+    r = env.run("generate", "--choice", ev["event_id"])
+    assert r.code == EXIT_FAIL and "no recorded human request" in r.err
+
+
+def test_a6_13_confirmed_request_without_a_generator_exits_3(env):
+    env.run("slot", "vid", "slot1")
+    cand = events(env, "candidates")[0]["event_id"]
+    assert tty(env, "choose", "vid", "slot1", "generate", "2", "--basis", cand, typed="2").code == 0
+    ch = events(env, "choice")[0]
+    r = env.run("generate", "--choice", ch["event_id"])
+    assert r.code == EXIT_IO and "no generator configured" in r.err
+
+
+def test_a6_17_unconfirmed_retract_of_a_select_changes_nothing_and_ar33_fails(pv):
+    env, mids, pvev = pv
+    assert tty(env, *select_args(), typed="1").code == 0
+    sel = events(env, "select")[0]
+    forge(env, "retract", {"target_event": sel["event_id"], "reason": "sneaky"}, created="2026-12-02T12:00:00Z")
+    f = open_archive(env).fold()
+    assert f.entries[mids[0]].selected_in == [sel["event_id"]]            # the select stays valid
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "FAIL"
+
+
+def test_a6_17_manual_delivery_without_a_confirmed_plan_changes_nothing(env):
+    """An unconfirmed manual ``delivery`` line is not counted (A3 rule, re-checked here for the workflow)."""
+    from motion_archive import delivery as dlv
+    forge(env, "delivery", {"doc": "sha256:" + "b" * 64, "name": "vid", "output_sha256": "c" * 64, "origin": "manual"})
+    arc = open_archive(env)
+    docs, _ = dlv.effective_deliveries(arc, arc.fold())
+    assert docs == []
+
+
+# ---------------------------------------------------------------- A6.10 one candidate is a valid choice
+
+def test_a6_10_a_single_candidate_can_be_selected(env):
+    assert env.add(0).code == 0
+    arc, mids = open_archive(env), entry_ids(env)
+    h = "a" * 64
+    with arc.lock():
+        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
+                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
+    r = tty(env, *select_args(), typed="1")
+    assert r.code == 0 and events(env, "select")[0]["rejected"] == []
+    assert open_archive(env).fold().entries[mids[0]].selected_in
+
+
+# ---------------------------------------------------------------- A6.3 counts (before any tool is needed)
+
+def test_a6_03_preview_count_limits_are_usage_errors_before_any_tool_runs(tmp_path):
+    env = make_env(tmp_path)
+    for i in range(6):
+        assert env.add(i).code == 0
+    mids = entry_ids(env)
+    r = env.run("preview", "vid", "slot1", "--ids", *mids)                  # 6
+    assert r.code == EXIT_USAGE and "at most 5" in r.err
+    r = env.run("preview", "vid", "slot1", "--ids", mids[0], mids[0])        # a duplicate
+    assert r.code == EXIT_USAGE
+    r = env.run("preview", "vid", "slot1")                                   # no candidates event
+    assert r.code == EXIT_USAGE
+    env.run("candidates", "vid", "slot1", "--limit", "1")
+    arc = open_archive(env)
+    with arc.lock():
+        arc.append("candidates", {"video": "v2", "slot": "s", "context": {}, "listed": [], "ranking_rule": "x"})
+    r = env.run("preview", "v2", "s")                                        # 0
+    assert r.code == EXIT_USAGE and "0 candidates" in r.err
+    assert not events(env, "preview")
+
+
+def test_a6_preview_geometry_pure_functions():
+    assert pvm.layout_for(1) == (1, 1) and pvm.layout_for(3) == (3, 1) and pvm.layout_for(4) == (3, 2) and pvm.layout_for(5) == (3, 2)
+    assert pvm.xstack_layout(5) == "0_0|w0_0|w0+w1_0|0_h0|w0_h0"
+    assert pvm.xstack_layout(2) == "0_0|w0_0"
+    with pytest.raises(Exception):
+        pvm.layout_for(6)
+    with pytest.raises(Exception):
+        pvm.layout_for(0)
+
+
+def test_a6_camera_hash_is_stable_has_no_floats_and_changes_with_the_profile(env):
+    n1, p1 = pvm.camera_profile(open_archive(env), None)
+    h1 = pvm.camera_sha256(n1, p1)
+    assert h1 == pvm.camera_sha256(n1, dict(p1))
+    p2 = {**p1, "lens": 50.0}
+    assert pvm.camera_sha256(n1, p2) != h1
+    p = env.base / "motion-archive.toml"
+    p.write_text(p.read_text(encoding="utf-8") + '\n[preview]\ndefault_camera = "side"\n[preview.cameras.side]\n'
+                 'location = [6.0, 0.0, 1.4]\nrotation_euler = [1.55, 0.0, 1.57]\nlens = 35\n', encoding="utf-8")
+    n3, p3 = pvm.camera_profile(open_archive(env), None)
+    assert n3 == "side" and pvm.camera_sha256(n3, p3) != h1
+    with pytest.raises(Exception):
+        pvm.camera_profile(open_archive(env), "missing")
+
+
+def test_a6_preview_recheck_is_notm_when_the_grid_is_not_on_this_machine(pv):
+    env, mids, pvev = pv
+    r = env.run("preview", "vid", "slot1", "--recheck", pvev["event_id"], "--json", env.work / "r.json")
+    assert r.code == EXIT_FAIL and "NOTM" in r.out                      # unmeasured is never a pass
+
+
+# ---------------------------------------------------------------- the human-choice mark stays local
+
+def test_a6_mark_has_no_personal_data_and_can_be_stripped(pv):
+    env, mids, pvev = pv
+    assert tty(env, *select_args(), typed="1").code == 0
+    sel = events(env, "select")[0]
+    mark = human.build_mark(sel, pvev, total=3)
+    assert human.validate_mark(mark) == [] and "quote" not in json.dumps(mark) and "typed" not in json.dumps(mark)
+    meta = {"human-choice": mark, "other": 1}
+    assert human.strip_mark(meta) == {"other": 1}
+    assert human.build_mark(sel, pvev, enabled=False) is None
+
+
+# ---------------------------------------------------------------- A6.15 documentation
+
+RULE = ("Never auto-select. A human picks from a numbered same-camera grid. Generation runs only on request, as one batched "
+        "sweep. Choices, rejections and suitability notes are append-only. Only used and stable motions are archived.")
+
+
+def test_a6_15_readme_and_workflow_doc_carry_the_rule_paragraph_and_five_limits():
+    repo = Path(__file__).resolve().parents[3]
+    doc = (repo / "docs" / "MOTION_WORKFLOW.md").read_text(encoding="utf-8")
+    readme = (repo / "modules" / "motion_archive" / "README.md").read_text(encoding="utf-8")
+    assert RULE in doc and RULE in readme
+    limits = doc.split("## Honest limits", 1)[1].split("\n## ", 1)[0]
+    bullets = [ln for ln in limits.splitlines() if ln.startswith("- ")]
+    assert len(bullets) == 5 and any("AR36" in b for b in bullets)
+    assert all(ord(ch) < 128 for ch in doc + readme)
+    for word in ("sign", "signature"):                      # no signing anywhere in the workflow text
+        for ln in doc.splitlines():
+            assert not (word in ln.lower() and "no sign" not in ln.lower() and "signing" not in ln.lower()), ln
+
+
+def test_a6_example_config_loads_and_declares_the_preview_camera():
+    from motion_archive import config as cfgmod
+    p = Path(__file__).resolve().parents[1] / "examples" / "motion-archive.toml"
+    cfg = cfgmod.load(p)
+    assert cfg.section("workflow")["max_per_round"] == 5 and cfg.section("preview")["cell"] == [480, 270]
+
+
+# ---------------------------------------------------------------- AR36 / AR34 as pure functions
+
+@pytest.mark.parametrize("runs,locks,builds,want", [(1, 1, 1, "PASS"), (1, 0, 1, "PASS"), (5, 1, 1, "FAIL"), (1, 2, 1, "FAIL"),
+                                                    (1, 1, 2, "FAIL"), (0, 0, 0, "NOTM"), (1, 0, 0, "NOTM")])
+def test_a6_04_ar36_status_table(runs, locks, builds, want):
+    assert pvm.ar36_status(runs, locks, builds) == want
+
+
+def _synthetic_grid(path: Path, *, n_cells=5, frames=5, cell=(480, 270), flat_cell=None, lit_empty=False, size=None):
+    import numpy as np
+    cols, rows = pvm.layout_for(n_cells)
+    w, h = cell
+    rng = np.random.default_rng(1)
+    W, H = size or (cols * w, rows * h)
+    data = bytearray()
+    for _ in range(frames):
+        img = np.zeros((H, W, 3), np.uint8)
+        for pos in range(n_cells):
+            r, c = divmod(pos, cols)
+            blk = rng.integers(40, 220, (h, w, 3), dtype=np.uint8)
+            if flat_cell == pos:
+                blk[:] = 120
+            img[r * h:(r + 1) * h, c * w:(c + 1) * w] = blk
+        if lit_empty and n_cells < cols * rows:
+            r, c = divmod(n_cells, cols)
+            img[r * h:(r + 1) * h, c * w:(c + 1) * w] = 200
+        data += img.tobytes()
+    import shutil
+    p = subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                        "-r", "30", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10", str(path)],
+                       input=bytes(data), capture_output=True)
+    assert p.returncode == 0, p.stderr
+    return path
+
+
+def _cells(n, frames=5):
+    return [pvm.Cell(f"m_{i:024x}", i + 1, f"c{i + 1}", frames, "PASS") for i in range(n)]
+
+
+def test_a6_05_ar34_check_grid_passes_a_good_grid_and_fails_each_kind_of_mismatch(tmp_path):
+    fps = pvm.Fps.parse("30/1")
+    good = _synthetic_grid(tmp_path / "g.mp4")
+    h = "a" * 64
+    r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [])
+    assert r["status"] == "PASS" and r["cells"] == 5
+    assert pvm.check_grid(good, _cells(5), fps, (480, 270), h, "b" * 64, [])["status"] == "FAIL"            # camera hash
+    assert pvm.check_grid(good, _cells(5, frames=7), fps, (480, 270), h, h, [])["status"] == "FAIL"        # frame count
+    assert pvm.check_grid(good, _cells(4), fps, (480, 270), h, h, [])["status"] == "FAIL"                  # 4 cells: cell 5 should be black
+    assert pvm.check_grid(good, _cells(5), fps, (240, 270), h, h, [])["status"] in ("FAIL", "NOTM")        # wrong cell size
+    flat = _synthetic_grid(tmp_path / "f.mp4", flat_cell=2)
+    assert pvm.check_grid(flat, _cells(5), fps, (480, 270), h, h, [])["status"] == "FAIL"                  # a filled cell is flat
+    lit = _synthetic_grid(tmp_path / "l.mp4", lit_empty=True)
+    assert pvm.check_grid(lit, _cells(5), fps, (480, 270), h, h, [])["status"] == "FAIL"                   # the empty cell is lit
+    r = pvm.check_grid(tmp_path / "missing.mp4", _cells(5), fps, (480, 270), h, h, [])
+    assert r["status"] == "NOTM"                                                                             # unmeasured is never a pass
+
+
+# ---------------------------------------------------------------- the cloud and other markers cannot confirm
+
+@pytest.mark.parametrize("var", ["CI", "CLAUDE_CODE_REMOTE", "GITHUB_ACTIONS", "CLOUD", "MOTION_ARCHIVE_CONFIRM", "TERM_PROGRAM"])
+def test_a6_no_environment_marker_turns_a_call_into_a_confirmation(pv, monkeypatch, var):
+    from io import StringIO
+    env, mids, _ = pv
+    monkeypatch.setenv(var, "1")
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_HOOKS", "0")                 # the hook is off: a StringIO is no terminal
+    assert env.run(*select_args(), stdin=StringIO("1\n"), stdout=StringIO()).code == EXIT_USAGE
+    assert env.run("choose", "vid", "slot1", "stop", stdin=StringIO("0\n"), stdout=StringIO()).code == EXIT_USAGE
+    assert not events(env, "select") and not events(env, "choice")
+
+
+def test_a6_test_hook_is_ignored_outside_pytest():
+    code = ("import sys, io\nfrom motion_archive import human\n"
+            "class T(io.StringIO):\n    def isatty(self): return True\n"
+            "try:\n    human.terminal_confirmation('1', stdin=T(), stdout=T())\n    print('ACCEPTED')\n"
+            "except human.ConfirmationRefused:\n    print('REFUSED')\n")
+    e = dict(os.environ, MOTION_ARCHIVE_TEST_HOOKS="1")
+    pre = "import sys; sys.path[:0] = [" + repr(str(SRC.parent)) + "]" + chr(10)
+    p = subprocess.run([sys.executable, "-I", "-c", pre + code], capture_output=True, text=True, env=e, timeout=60)
+    assert p.stdout.strip() == "REFUSED", p
+
+
+def test_a6_candidates_command_writes_only_a_candidates_event(pv):
+    env, mids, _ = pv
+    before = {k: len(events(env, k)) for k in ("select", "choice", "preview", "suitability", "generate")}
+    assert env.run("candidates", "vid", "slot1").code == 0
+    after = {k: len(events(env, k)) for k in before}
+    assert after == before and len(events(env, "candidates")) == 1

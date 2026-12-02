@@ -75,6 +75,39 @@ Optional, removable, local only. `human.build_mark(select_event, preview_event)`
 from metadata. The publish/export step is responsible for stripping it from outputs that leave the
 machine.
 
+## The human-choice workflow (A6)
+
+Full text, including the honest limits: [docs/MOTION_WORKFLOW.md](../../docs/MOTION_WORKFLOW.md).
+
+Never auto-select. A human picks from a numbered same-camera grid. Generation runs only on request, as one batched sweep. Choices, rejections and suitability notes are append-only. Only used and stable motions are archived.
+
+```sh
+motion-archive slot VIDEO SLOT [--context sport=...]      # candidates, then the grid video, then stop: "owner decides"
+motion-archive candidates VIDEO SLOT [--limit N] [--include-rejected] [--duration S]
+motion-archive preview VIDEO SLOT [--ids ID...] [--from-generate] [--camera NAME] [--show-failed] [--recheck EVENT]
+motion-archive select VIDEO SLOT --why "reason" [--reject-reason R] [--note TEXT]   # the person picks (terminal or log mode)
+motion-archive choose VIDEO SLOT generate N | stop [--basis EVENT]                  # ask for new candidates, or stop
+motion-archive suitability ID VIDEO SLOT --verdict suitable|unsuitable --reason R   # a note; deletes nothing
+```
+
+* `select` and `choose` write only with a human confirmation (see "Confirmation modes"). There is no `--auto`, `--yes` or
+  setting; a call without a real terminal (terminal mode) or without a quote found in the decisions file (log mode)
+  exits 2 and writes nothing. The cloud and every agent can run `slot`, `candidates`, `preview` and `generate`; none of
+  them can write a choice. In log mode `--quote` and `--quote-at` carry the person's words (English) and their timestamp.
+* `preview` renders 1 to 5 candidates in one Blender process (`modules/mjbx/blender/mjbx_blender/render_preview.py`)
+  and builds one ffmpeg grid (`ffmpeg` on `PATH`). 0 or 6 candidates exit 2. Failed candidates are reported and not
+  shown (`--show-failed` marks them red); nothing is padded. AR34 and AR36 are measured on every run; `--recheck` re-measures
+  AR34 of an old event (`NOTM` when the grid file is not on this machine).
+* `slot` stops at the choice point. Fewer candidates than `[workflow] min_candidates` only adds a line that more may be
+  requested; generation never starts by itself.
+* `select` records `rejected` for every other candidate of the preview and one `suitability` note each (`--reject-reason`,
+  `--note`) plus a `suitable` note carrying `--why`. Rejected candidates are not listed again for the same video and
+  slot unless `--include-rejected`. A person retracts a select with `retract` (a confirmation is needed).
+* Camera: `[preview.cameras.NAME]` with `location`, `rotation_euler` and `lens`; without any profile the built-in `front`
+  camera is used. The profile's canonical hash is `camera_sha256`. Cell size and rate: `[preview] cell = [480, 270]`
+  (even numbers) and `fps = "30/1"`.
+* There is no signing, so there is no FIDO key test: AR33 and AR39 rest on a valid confirmation.
+
 ## Motion L1, time base and reuse metadata (A2)
 
 - `motion-l1/1` (`l1.py`): writer, reader and validator; the file is written to a temporary name in the
