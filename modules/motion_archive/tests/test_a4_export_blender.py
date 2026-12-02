@@ -342,7 +342,11 @@ def test_a4_14_observations_that_disagree_need_obs(tmp_path):
         exportcmd.export_blender(arc, mid, tmp_path / "o.blend")
     assert getattr(ei.value, "code", None) == EXIT_USAGE
     assert cli.main(["--archive", str(env.base), "export", mid, "--blender", "--out", str(tmp_path / "o.blend")]) == EXIT_USAGE
-    obs = [o["event_id"] for o in arc.fold().entries[mid].observations]
+    allobs = arc.fold().entries[mid].observations
+    with_rig = [o["event_id"] for o in allobs if o["entry"]["layers"].get("L2")]
+    no_rig = [o["event_id"] for o in allobs if not o["entry"]["layers"].get("L2")]
+    assert len(with_rig) == 1 and len(no_rig) == 1
+    obs = [no_rig[0], with_rig[0]]
     r = exportcmd.export_blender(arc, mid, tmp_path / "o.blend", obs=obs[1][:12], timeout=200)
     assert r.exit_code == EXIT_OK and gate(r.doc, "AR17")["status"] == "PASS"
     r = exportcmd.export_blender(arc, mid, tmp_path / "o2.blend", obs=obs[0][:12], timeout=200)   # derived rig
