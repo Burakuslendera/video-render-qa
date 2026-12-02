@@ -48,6 +48,8 @@ class AddRequest:
     default_fps: str | None = None
     deferred: bool = False
     deferred_reason: str | None = None
+    kind: str = "motion"                                   # "motion" or "reference" (a reference classifies with its own gates)
+    take: dict | None = None                               # {id, label}: the take a motion was extracted from
 
 
 @dataclass
@@ -289,13 +291,17 @@ def add_motion(arc: Archive, req: AddRequest, *, lock_wait: float = 60.0) -> Add
     if req.group not in GROUPS:
         raise UsageError("--group must be one of " + ", ".join(GROUPS))
     if req.group == "stable":
-        verdict, _ = quality.classify(summaries, cfg.applies("motion"))
+        verdict, _ = quality.classify(summaries, cfg.applies(req.kind))
         if verdict != "stable":
             raise UsageError("--group stable is refused: classify() does not call this clip stable")
-    entry = {"id": mid, "kind": "motion", "title": req.title or mid, "aliases": sorted(set(req.aliases)),
+    if req.kind not in ("motion", "reference"):
+        raise UsageError("kind must be motion or reference")
+    entry = {"id": mid, "kind": req.kind, "title": req.title or mid, "aliases": sorted(set(req.aliases)),
              "tags": sorted(set(req.tags)), "layers": layers, "parents": [_parse_parent(p) for p in req.parents],
              "provenance": prov, "gates": summaries, "quality_at_add": q, "default_fps": fps_obj,
              "group": req.group, "objects": "deferred" if req.deferred else "stored"}
+    if req.take:
+        entry["take"] = dict(req.take)
     if req.deferred:
         if not req.deferred_reason:
             raise UsageError("--deferred-objects needs --deferred-reason")
