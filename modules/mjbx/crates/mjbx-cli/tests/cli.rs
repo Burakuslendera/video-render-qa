@@ -484,3 +484,56 @@ fn check_output_is_byte_identical_across_runs() {
     assert_eq!(a.stdout, b.stdout);
     assert!(!a.stdout.is_empty());
 }
+
+fn sample_request() -> Value {
+    // two keys one 30 fps frame apart (21 samples on the 600 Hz grid), one hinge, one contact column
+    let q0 = [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let q1 = [0.1, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.3];
+    let data: Vec<f64> = q0.iter().chain(q1.iter()).copied().collect();
+    serde_json::json!({
+        "t0": 0.0, "n": 21, "key_t": [0.0, 1.0 / 30.0],
+        "key_q": {"rows": 2, "cols": 8, "data": data},
+        "tangent": "bessel", "qvel_fc_limit": false,
+        "contact_flags": {"rows": 21, "cols": 1, "data": vec![true; 21]},
+        "contact_names": ["foot"],
+        "meta": {"joint_names": ["h1"], "model_profile": {"legs": "athlete", "ranges": "tennis"},
+                 "model_digest": null, "clip_sha256": null, "pad_s": {"pre": 0.0, "post": 0.0},
+                 "sim_time_of_clip_zero_s": 0.0}
+    })
+}
+
+#[test]
+fn sample_writes_the_sampled_json_and_refuses_bad_requests() {
+    let d = tmp("sample");
+    let req = d.join("req.json");
+    fs::write(&req, sample_request().to_string()).unwrap();
+    // stdout form
+    let o = run(&["sample", "req.json"], &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["meta"]["source"], "mjbx-sample");
+    assert_eq!(doc["q"]["rows"], 21);
+    // --out writes the same bytes; a second write needs --overwrite
+    let o2 = run(&["sample", "req.json", "--out", "out.json"], &d);
+    assert_eq!(code(&o2), 0);
+    assert_eq!(fs::read(d.join("out.json")).unwrap(), o.stdout);
+    assert_ne!(code(&run(&["sample", "req.json", "--out", "out.json"], &d)), 0);
+    assert_eq!(code(&run(&["sample", "req.json", "--out", "out.json", "--overwrite"], &d)), 0);
+    // the output may not be the request
+    assert_eq!(code(&run(&["sample", "req.json", "--out", "req.json", "--overwrite"], &d)), 2);
+    // a sampler refusal (non-unit quaternion) is exit 1 and writes nothing
+    let mut bad = sample_request();
+    bad["key_q"]["data"][3] = serde_json::json!(1.05);
+    fs::write(d.join("bad.json"), bad.to_string()).unwrap();
+    let ob = run(&["sample", "bad.json", "--out", "bad_out.json"], &d);
+    assert_eq!(code(&ob), 1);
+    assert!(String::from_utf8_lossy(&ob.stderr).contains("sampler error"), "{}", String::from_utf8_lossy(&ob.stderr));
+    assert!(!d.join("bad_out.json").exists());
+    // an unknown key is refused (deny_unknown_fields), a missing file is exit 3, usage is exit 2
+    let mut typo = sample_request();
+    typo["strict_span"] = serde_json::json!([]);
+    fs::write(d.join("typo.json"), typo.to_string()).unwrap();
+    assert_eq!(code(&run(&["sample", "typo.json"], &d)), 1);
+    assert_eq!(code(&run(&["sample", "missing.json"], &d)), 3);
+    assert_eq!(code(&run(&["sample"], &d)), 2);
+}
