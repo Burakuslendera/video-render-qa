@@ -116,13 +116,13 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 % | A1 |
 | `AR14` | the stored clip is a valid `motion-l1/1` (`NOTM` with `--quick`) | A1 |
 | `AR15` | `run.json` digest and outputs match the entry | A1 |
-| `AR16` | normalisation covers every leaf of an imported record | A3 |
+| `AR16` | normalisation covers every leaf of an imported record: each leaf of an original JSON is mapped, dropped for a reason from a closed list (`absolute_path`, `machine_local`, `duplicate_of_field`, `derived_recomputable` with a re-run `recompute`), or kept only as a hash; floats compare by `repr` (`import-legacy apply`, before the first write) | A3 |
 | `AR17` | observations of one entry agree on L0 and L2 (`WARN`) | A1 |
 | `AR20`-`AR31` | Blender export gates | A4 |
-| `AR32` | delivery evidence grade | A3 |
+| `AR32` | delivery evidence grade: every link of an effective `delivery/1` is `sha256`, `content` or `frames` (strong) or a weak class listed in a confirmed `plan-approve.weak_ok`; `PASS`, `WARN` (approved weak links), `FAIL` (unapproved weak link, or a document that contradicts its class), `NOTM` (evidence document missing), `SKIP` (no effective delivery). Written by `import-legacy apply` and `verify` | A3 |
 | `AR33` | human decisions are confirmed: every `plan-approve`, `choice`, `select` and the retract of one carries a valid `human-confirmation/1` (terminal: consistent typed text; log: quote and timestamp found verbatim in the user's file, `NOTM` when the file is not configured). There is no signature | A1 |
 | `AR34`-`AR37` | preview grid, sweep coverage, GPU batching, representatives | A6, A7 |
-| `AR38` | originals untouched and zipped | A3 |
+| `AR38` | originals untouched and zipped: the source-tree fingerprint (relative path, size, mtime) is equal before and after, and the deterministic originals zip, read back, matches every member hash (`import-legacy plan` and `apply`) | A3 |
 | `AR39` | binding has a recorded choice | A4, A5 |
 | `AR40` | render inputs equal bound entries | A5 |
 | `AR41` | `INFO`: LFS bandwidth is not measurable locally (never a pass) | A1 |
