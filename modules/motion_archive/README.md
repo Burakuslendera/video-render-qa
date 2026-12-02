@@ -182,7 +182,9 @@ Shared helpers added for this package live inside `motion_archive` (`normalise.p
   when any blob of the objects folder in the index is not an LFS pointer (the whole index, not only new files), and
   when AR13 is at FAIL. After `--push` it measures the remote: an empty throwaway clone fetches the pushed commit and
   `git lfs fetch` must bring every pointed-to object with its declared size (`remote_lfs_measured`,
-  `lfs_missing_remote`). A missing object, or a check that could not run, is exit 1; the line `ar41` is an INFO
+  `lfs_missing_remote`). Only the objects this push adds are fetched (the pointers the old remote tip did not hold; the
+  first push, or an old tip not known here, measures all of them), so the cost is the size of the new objects once:
+  GitHub LFS bandwidth is counted per account, not per repository. A missing object, or a check that could not run, is exit 1; the line `ar41` is an INFO
   note that bandwidth is not measurable. The drill is the full restore measurement.
 * **AR13** is the share of `[budget] lfs_quota_gib` used by the objects: WARN from 0.5, FAIL from 0.9. AR41 is an
   INFO line (bandwidth cannot be measured locally) and is never a pass. At WARN a new run enters with
@@ -218,10 +220,15 @@ motion-archive stage render  --video V --output out.mp4 --run-json render/run.js
   `run.json` says `"inputs_basis": "opened"`, meaning it hashed the bytes it opened; only then is it PASS. The studio
   render does not say that yet, so its AR40 is WARN. Only the chosen L1/take hashes enter the catalog; hashes of
   bound `.blend` files are vouched for by the bind list at record time and are not stored, so a later `verify` and
-  `delivery derive` stay clean. `verify` runs AR40 over every `render` event against the choices of its time.
+  `delivery derive` stay clean. A render without `inputs_basis: "opened"` (a claim of the renderer itself, which the
+  engine cannot verify) gives `path` evidence in a derived delivery: AR32 is then WARN or FAIL, never PASS. `verify` runs AR40 over every `render` event against the choices of its time.
 * **`bind` is opt-in and stays opt-in.** No stage makes it mandatory. Make `bind` and `render` mandatory in a
   pipeline manifest only after the renderer reads its motion from the bound files and records
   `"inputs_basis": "opened"`; until then every render ends at most WARN at AR40. `examples/pipeline.toml` shows the order.
+* **Lint case folding.** `lint` folds case like the JavaScript leak-guard for the four characters that Python would
+  fold into ASCII (dotless i, dotted I, long s, Kelvin letter). It is not an exact copy: a range such as U+0100 to
+  U+017F matches ASCII i and I in Python but not in JavaScript, and a pattern `s` matches the long s in JavaScript
+  but not here (that letter is non-ASCII and caught by the ASCII rule anyway).
 
 ## Generators and the combination sweep (A7)
 

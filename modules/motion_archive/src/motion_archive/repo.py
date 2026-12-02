@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -167,49 +168,97 @@ def non_pointer_objects(top: Path, rel_objects: str) -> list[str]:
     return bad
 
 
-def remote_lfs_check(top: Path, remote: str, branch: str, rel_objects: str) -> dict:
-    """Light remote check after a push: fetch the pointed-to objects of ``remote/branch`` into an EMPTY throwaway LFS
-    store and count what arrived with the declared size. ``lfs_missing_remote`` is a number only when this was
-    measured; any failure to measure leaves it ``None`` and ``remote_lfs_measured`` false (the CLI exits 1)."""
+def _remote_tip(top: Path, remote: str, branch: str) -> str | None:
+    """The commit the remote branch points at now (None: no such branch yet, or the remote cannot be read)."""
+    r = git(top, "ls-remote", remote, f"refs/heads/{branch}")
+    if r.returncode != 0:
+        return None
+    first = r.stdout.split()
+    return first[0] if first and re.fullmatch(r"[0-9a-f]{40,64}", first[0]) else None
+
+
+def _tree_blobs(top: Path, rev: str, rel_objects: str) -> set[str] | None:
+    """Blob ids under the objects folder at ``rev``; None when ``rev`` is not known here."""
+    if git(top, "cat-file", "-e", rev + "^{commit}").returncode != 0:
+        return None
+    r = git(top, "ls-tree", "-r", "-z", rev, "--", rel_objects)
+    if r.returncode != 0:
+        return None
+    out = set()
+    for rec in r.stdout.split("\0"):
+        meta, _, _path = rec.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3:
+            out.add(parts[2])
+    return out
+
+
+def pushed_pointers(top: Path, rel_objects: str, old_tip: str | None) -> tuple[dict[str, tuple[str, int]], str]:
+    """``({path: (oid, size)}, scope)`` of the LFS pointers a push adds: those of the index whose blob the old remote tip
+    did not hold. Scope is ``"new"``, or ``"all"`` when the old tip is unknown (first push, or not fetched here)."""
+    old = _tree_blobs(top, old_tip, rel_objects) if old_tip else None
+    out: dict[str, tuple[str, int]] = {}
+    for blob, path in _indexed_objects(top, rel_objects):
+        if old is not None and blob in old:
+            continue
+        data = subprocess.run(["git", "-C", str(top), "cat-file", "blob", blob], capture_output=True).stdout
+        m_oid = re.search(rb"^oid sha256:([0-9a-f]{64})$", data, re.M)
+        m_sz = re.search(rb"^size (\d+)$", data, re.M)
+        if not (is_pointer(data) and m_oid and m_sz):
+            raise GateFailure("a committed object is not a well-formed LFS pointer")
+        out[path] = (m_oid.group(1).decode(), int(m_sz.group(1)))
+    return out, ("new" if old is not None else "all")
+
+
+def remote_lfs_check(top: Path, remote: str, branch: str, rel_objects: str, old_tip: str | None = None) -> dict:
+    """Light remote check after a push: fetch ONLY the objects this push added (``git lfs fetch --include`` into an
+    empty throwaway LFS store, shallow ``--depth 1`` branch fetch) and count what arrived with the declared size.
+    ``lfs_missing_remote`` is a number only when this was measured; any failure to measure leaves it ``None`` and
+    ``remote_lfs_measured`` false (the CLI exits 1). The cost is the size of the new objects, once, in LFS
+    bandwidth (GitHub counts it per account)."""
     import shutil
     import tempfile
-    from . import drillcmd
     res: dict = {"remote_lfs_measured": False, "lfs_missing_remote": None}
     tmp = tempfile.mkdtemp(prefix="ma-lfscheck-")
     try:
         try:
-            declared = drillcmd._pointer_oids(top, rel_objects)
+            added, scope = pushed_pointers(top, rel_objects, old_tip)
         except GateFailure as e:
             res["remote_lfs_note"] = str(e)[:120]
             return res
-        if not declared:
+        res["remote_lfs_scope"] = scope
+        if not added:
             res.update(remote_lfs_measured=True, lfs_missing_remote=0, remote_lfs_objects=0)
             return res
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         url = git(top, "remote", "get-url", remote).stdout.strip() or remote
         probe = Path(tmp, "probe")                       # an empty repository with an empty LFS store of its own
+
         def run(*a):
             return subprocess.run(["git", *a], capture_output=True, text=True, env=env)
         ok = (run("init", "-q", str(probe)).returncode == 0
               and run("-C", str(probe), "lfs", "install", "--local", "--skip-repo").returncode == 0
               and run("-C", str(probe), "remote", "add", "origin", url).returncode == 0
-              and run("-C", str(probe), "fetch", "-q", "origin", branch).returncode == 0)
+              and run("-C", str(probe), "fetch", "-q", "--depth", "1", "origin", branch).returncode == 0)
         head = run("-C", str(probe), "rev-parse", "FETCH_HEAD").stdout.strip() if ok else ""
         if not head:
             res["remote_lfs_note"] = "the remote could not be read; the remote objects were not measured"
             return res
-        r = run("-C", str(probe), "lfs", "fetch", "origin", head)
+        paths = sorted(added)
+        last = None
+        for i in range(0, len(paths), 40):                # chunks keep the command line short
+            last = run("-C", str(probe), "lfs", "fetch", "origin", head, "--include=" + ",".join(paths[i:i + 40]))
         store = {}
         root = probe / ".git" / "lfs" / "objects"
         if root.is_dir():
             for p in root.rglob("*"):
                 if p.is_file() and len(p.name) == 64:
                     store[p.name] = p.stat().st_size
-        missing = sorted(o for o, sz in declared.items() if store.get(o) != sz)
-        if r is not None and r.returncode != 0 and not store and "missing object" not in (r.stderr or ""):
+        missing = sorted(o for o, sz in added.values() if store.get(o) != sz)
+        if last is not None and last.returncode != 0 and not store and "missing object" not in (last.stderr or ""):
             res["remote_lfs_note"] = "git lfs fetch failed; the remote objects were not measured"
             return res
-        res.update(remote_lfs_measured=True, lfs_missing_remote=len(missing), remote_lfs_objects=len(declared))
+        res.update(remote_lfs_measured=True, lfs_missing_remote=len(missing), remote_lfs_objects=len(added))
         return res
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -258,9 +307,10 @@ def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> d
         result["committed"] = True
     if push:
         branch = git(top, "rev-parse", "--abbrev-ref", "HEAD", check=True).stdout.strip()
+        old_tip = _remote_tip(top, remote, branch)            # before the push: what the remote held until now
         git(top, "lfs", "push", remote, branch, check=True)     # objects first, so the remote never points at nothing
         git(top, "push", remote, branch, check=True)
         result["pushed"] = True
-        result.update(remote_lfs_check(top, remote, branch, rel_objects))
+        result.update(remote_lfs_check(top, remote, branch, rel_objects, old_tip))
         result["ar41"] = {"status": "INFO", "message": "LFS bandwidth is not measurable locally"}
     return result

@@ -548,7 +548,8 @@ def derive_delivery(arc: Archive, video: str, *, lock_wait: float = 60.0) -> Del
             raise GateFailure("a chosen entry is not in the catalog")
         l1 = st.latest["entry"]["layers"].get("L1") or st.latest["entry"]["layers"].get("L1take")
         l1_sha = ids.ref_hex(l1["object"])
-        ok = l1_sha in inputs.get(chosen, set())
+        # a render that only DECLARED its inputs (no "opened" basis) is not proof that the chosen bytes were read
+        ok = l1_sha in inputs.get(chosen, set()) and rnd.get("inputs_basis") == "opened"
         uses.append({"ref": {"root": "archive", "path_sha256": ids.sha256_bytes(chosen.encode()), "sha256": l1_sha},
                      "kind": "motion", "evidence": {"class": "sha256" if ok else "path", "doc": None}})
     doc = {"schema": SCHEMA, "name": video if ids.ALIAS_RE.fullmatch(video) else "video-" + ids.sha256_bytes(video.encode())[:12],

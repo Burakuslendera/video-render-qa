@@ -859,7 +859,7 @@ def test_r1_b1_a_bound_render_with_a_blend_hash_keeps_verify_and_derive_clean(en
 def test_r1_b1_derive_survives_a_render_event_that_lists_both_hashes(env):
     arc, mids, pv, sel = choose(env, 2, 0)
     with arc.lock():
-        arc.append("render", {"video": "vid", "output_sha256": "c" * 64, "run_digest": None,
+        arc.append("render", {"video": "vid", "output_sha256": "c" * 64, "run_digest": None, "inputs_basis": "opened",
                               "inputs": [{"id": mids[0], "sha256": l1_sha(arc, mids[0])},
                                          {"id": mids[0], "sha256": "b" * 64}]})
     from motion_archive import delivery
@@ -907,7 +907,7 @@ def test_r1_m1_archive_stage_without_gates_is_notm_and_writes_nothing(env):
 
 
 @needs_lfs
-def test_r1_m2_sync_push_measures_the_remote_and_exits_1_when_an_object_is_gone(gitenv):
+def test_r1_m2_sync_push_measures_the_remote_and_exits_1_when_an_object_is_gone(gitenv, monkeypatch):
     e = repo_env(gitenv)
     remote = add_remote(gitenv, e)
     assert e.add(1).code == 0
@@ -916,11 +916,16 @@ def test_r1_m2_sync_push_measures_the_remote_and_exits_1_when_an_object_is_gone(
     res = json.loads(r.out)
     assert res["remote_lfs_measured"] is True and res["lfs_missing_remote"] == 0
     assert res["ar41"]["status"] == "INFO"
-    # damage the remote: delete one stored LFS object, then push a new commit
-    objs = [p for p in (remote / "lfs").rglob("*") if p.is_file() and len(p.name) == 64]
-    assert objs
-    objs[0].unlink()
+    # damage the remote between the object upload and the check: one object this push added disappears
     assert e.add(2).code == 0
+    real = repo.remote_lfs_check
+
+    def damaging(top, remote_name, branch, rel, old_tip=None):
+        objs = [p for p in (remote / "lfs").rglob("*") if p.is_file() and len(p.name) == 64]
+        newest = max(objs, key=lambda p: p.stat().st_mtime)
+        newest.unlink()
+        return real(top, remote_name, branch, rel, old_tip)
+    monkeypatch.setattr(repo, "remote_lfs_check", damaging)
     r = e.run("sync", "--push")
     assert r.code == 1 and "missing" in r.err
     assert json.loads(r.out)["lfs_missing_remote"] >= 1
@@ -980,3 +985,78 @@ def test_r1_m2_an_unreadable_remote_is_not_measured(gitenv):
     top = repo.toplevel(e.base)
     res = repo.remote_lfs_check(top, "origin", "main", "archive/objects")
     assert res["remote_lfs_measured"] is False and res["lfs_missing_remote"] is None
+
+
+# ---- round 2
+def test_r2_m2_a_declared_only_render_gives_weak_delivery_evidence(env):
+    """The studio's real path: no inputs_basis. AR40 is WARN and the derived delivery is weak, never PASS."""
+    arc, mids, pv, sel = choose(env, 2, 0)
+    bi = env.work / "bind-inputs.json"
+    bi.write_text(json.dumps({"schema": "bind-inputs/1", "video": "vid", "inputs": [
+        {"id": mids[0], "sha256": "b" * 64, "role": "blend", "file": "x.blend"}]}), encoding="utf-8")
+    inputs = [{"id": mids[0], "sha256": l1_sha(arc, mids[0])}, {"id": mids[0], "sha256": "b" * 64}]
+    out = env.work / "o.mp4"
+    out.write_bytes(b"v")
+    rj = _run_json(env.work / "o.run.json", inputs, basis=None)
+    p = env.work / "o.json"
+    assert env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj, "--bind-inputs", bi,
+                   "--json", p).code == 0
+    assert gate(json.loads(p.read_text()), "AR40")["status"] == "WARN"
+    code, v = verify_doc(env)
+    assert gate(v, "AR40")["status"] == "WARN" and code == 0
+    from motion_archive import delivery
+    d = delivery.derive_delivery(arc, "vid")
+    assert [u["evidence"]["class"] for u in d.doc["uses"]] == ["path"]
+    assert env.run("delivery", "derive", "vid").code == 0
+    code, v = verify_doc(env)
+    assert gate(v, "AR32")["status"] in ("WARN", "FAIL") and gate(v, "AR32")["status"] != "PASS"
+
+
+@needs_lfs
+def test_r2_m1_a_second_push_measures_only_its_own_objects(gitenv):
+    e = repo_env(gitenv)
+    add_remote(gitenv, e)
+    for i in range(2):
+        assert e.add(i).code == 0
+    r1 = json.loads(e.run("sync", "--push").out)
+    assert r1["remote_lfs_scope"] == "all" and r1["remote_lfs_objects"] >= 2
+    n_first = r1["remote_lfs_objects"]
+    for i in range(2, 5):
+        assert e.add(i).code == 0
+    r = e.run("sync", "--push")
+    assert r.code == 0, r
+    r2 = json.loads(r.out)
+    assert r2["remote_lfs_scope"] == "new" and r2["lfs_missing_remote"] == 0
+    assert 0 < r2["remote_lfs_objects"] < n_first + r2["remote_lfs_objects"]
+    # a push that adds nothing measures nothing
+    r3 = json.loads(e.run("sync", "--push").out)
+    assert r3["remote_lfs_objects"] == 0 and r3["remote_lfs_measured"] is True
+
+
+@needs_lfs
+def test_r2_m1_only_new_objects_are_fetched_and_a_deleted_one_still_fails(gitenv, monkeypatch):
+    e = repo_env(gitenv)
+    remote = add_remote(gitenv, e)
+    assert e.add(1).code == 0
+    assert e.run("sync", "--push").code == 0
+    assert e.add(2).code == 0
+    seen = []
+    real = subprocess.run
+
+    def spy(cmd, *a, **k):
+        if isinstance(cmd, list) and "lfs" in cmd and "fetch" in cmd:
+            seen.append([c for c in cmd if c.startswith("--include=")])
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(subprocess, "run", spy)
+    r = e.run("sync", "--push")
+    monkeypatch.setattr(subprocess, "run", real)
+    assert r.code == 0, r
+    n_new = json.loads(r.out)["remote_lfs_objects"]
+    assert seen and sum(len(i[0].split(",")) for i in seen) == n_new          # only the new pointers were asked for
+    total = len([p for p in (e.base / "archive" / "objects").rglob("*") if p.is_file()])
+    assert n_new < total
+    # an OLD remote object that went missing is not this push's business (the drill measures the whole archive)
+    objs = [p for p in (remote / "lfs").rglob("*") if p.is_file() and len(p.name) == 64]
+    objs[0].unlink()
+    assert e.add(3).code == 0
+    assert e.run("sync", "--push").code == 0

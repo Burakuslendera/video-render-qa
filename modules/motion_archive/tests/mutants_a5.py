@@ -84,6 +84,16 @@ MUTANTS = [
     ("R11", "repo.py", "measured\"\n            return res",
      "measured\"\n            pass", "r1_m2_an_unreadable", "an unreadable remote counts as measured"),
     ("R12", "budget.py", "    share = total / quota if quota else 1.0", "    share = total / quota if quota else 0.0", "r1_m10_a_zero", "quota 0 reads as an empty share"),
+    # audit round 2
+    ("S01", "delivery.py", ' and rnd.get("inputs_basis") == "opened"', "", "r2_m2", "declared-only render gives strong delivery evidence"),
+    ("S02", "repo.py", "        if old is not None and blob in old:\n            continue", "        if False:\n            continue", "r2_m1",
+     "every pointer is measured again on each push"),
+    ("S03", "repo.py", "    old = _tree_blobs(top, old_tip, rel_objects) if old_tip else None", "    old = None", "r2_m1", "old tip ignored"),
+    ("S04", "repo.py", '"--depth", ', "", "r1_m2_sync_push_measures", "full history fetched (equivalent for the result)"),
+    ("S05", "repo.py", '"--include=" + ",".join(paths[i:i + 40])', '"--all"', "r2_m1_only", "fetch is not limited to the new objects"),
+    ("S06", "repo.py", "        old_tip = _remote_tip(top, remote, branch)", "        old_tip = None", "r2_m1", "old remote tip never read"),
+    ("S07", "repo.py", '    return first[0] if first and re.fullmatch(r"[0-9a-f]{40,64}", first[0]) else None', "    return None", "r2_m1", "remote tip lookup disabled"),
+    ("S08", "repo.py", "        missing = sorted(o for o, sz in added.values() if store.get(o) != sz)", "        missing = []", "r1_m2_sync_push_measures", "missing new object not counted"),
 ]
 
 

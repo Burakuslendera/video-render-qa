@@ -1,7 +1,8 @@
 # Example pipeline manifest (pipeline-run) for the archive stages. Commands are argument lists, no shell.
 # Order: run the work, pass its gates, archive it; later bind the recorded choices, render, compare.
-# Do NOT make `bind` and `render` mandatory in a project until the project's render writes `inputs`
-# into its run.json: before that AR40 is NOTM and every render stops there (deliberately).
+# Do NOT make `bind` and `render` mandatory in a project until the project's render reads its motion from the bound
+# files and writes `inputs` and `inputs_basis = "opened"` into its run.json: before that AR40 is at most WARN
+# ("declared only") and a derived delivery is weak evidence (deliberately).
 [pipeline]
 name = "example"
 repo = "."
