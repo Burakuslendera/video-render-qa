@@ -372,7 +372,9 @@ def test_a1_28_no_command_or_code_path_selects_for_you(env):
         text = p.read_text(encoding="utf-8")
         for m in re.finditer(r"""append\(\s*["'](select|choice|plan-approve)["']""", text):
             writers.append((p.name, m.group(1)))
-    assert writers == [], writers
+    # A3 owns exactly one decision writer: `import-legacy approve` (importer.approve_plan), which goes through the same
+    # confirmation-checked Archive.append. No other module may write a decision.
+    assert writers == [("importer.py", "plan-approve")], writers
     # read-only commands never write a line
     arc, mids, pv, sel = _decision_env(env)
     n = len(env.lines())

@@ -14,7 +14,7 @@ from typing import Any
 from render_qa import gates as rq_gates
 from render_qa import provenance as rq_prov
 
-from . import __version__, catalog, human, ids, quality
+from . import __version__, catalog, delivery, human, ids, quality
 from .archive import Archive
 from .errors import ConfigError
 from .l1_min import L1Invalid, load_l1
@@ -160,6 +160,7 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
                     bad_looks, "== 0", {"looks": looks}))
     # AR09 -------------------------------------------------------------------------------------------
     used = {ids.ref_hex(r) for r in refs | deferred}
+    used |= _nested_refs(by_hex, pointers, used)
     orphans = sorted(h for h in by_hex if h not in used)
     gates.append(_g("AR09", "no orphan objects", "WARN" if orphans else "PASS", len(orphans), "== 0",
                     {"orphans": [o[:12] for o in orphans[:10]]}))
@@ -176,11 +177,49 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
             gates.append(_g(gid, name, "NOTM", None, None, {"message": "the catalog could not be folded"}))
     # AR12 / AR13 / AR41 ---------------------------------------------------------------------------------
     gates.extend(_lfs_gates(arc, files, pointers))
+    # AR32 -------------------------------------------------------------------------------------------
+    if f is not None:
+        docs, weak_ok = delivery.effective_deliveries(arc, f)
+        gates.append(delivery.ar32(arc, docs, weak_ok))
+    else:
+        gates.append(_g("AR32", "delivery evidence grade", "NOTM", None, None, {"message": "the catalog could not be folded"}))
     # AR33 -------------------------------------------------------------------------------------------
     if f is not None:
         gates.append(_ar33(arc, f, events))
     gates.sort(key=lambda g: g["id"])
     return rq_gates.make_result(TOOL, __version__, gates, inputs)
+
+
+_NESTING_SCHEMAS = ("delivery/1", "import-plan/1", "key-map/1")
+
+
+def _nested_refs(by_hex, pointers, used) -> set:
+    """Objects that a delivery, import plan or key map document names (evidence documents, gate documents) are
+    reachable, not orphans: follow ``sha256:`` strings inside those documents."""
+    ptr = {p.name.split(".")[0] for p in pointers}
+    out: set = set()
+    todo = [h for h in used if h in by_hex and h not in ptr]
+    seen = set(todo)
+    while todo:
+        h = todo.pop()
+        p = by_hex[h]
+        if p.suffix != ".json" or p.stat().st_size > 4_000_000:
+            continue
+        try:
+            doc = json.loads(p.read_bytes())
+        except ValueError:
+            continue
+        if not (isinstance(doc, dict) and doc.get("schema") in _NESTING_SCHEMAS):
+            continue
+        for _path, s, is_key in ids.iter_strings(doc):
+            if not is_key and ids.SHA_REF_RE.fullmatch(s):
+                r = ids.ref_hex(s)
+                if r not in seen:
+                    seen.add(r)
+                    out.add(r)
+                    if r in by_hex:
+                        todo.append(r)
+    return out
 
 
 def _entry_gates(arc, f, by_hex, pointers, quick, gates):
