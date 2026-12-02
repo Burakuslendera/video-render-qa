@@ -404,6 +404,69 @@ the limit taken from the main input and 510.9 from the base clip), so the robust
 against 21 for the previous head and 5 for main: set 0 seed 19 (elbow_left peak acceleration 588 against 491
 rad/s^2; base limit 511, main limit 767).
 
+## Stance contact (C6a)
+
+Measured on 07c75d0 (fast-lane seeds 0-3): 36 of 60 candidates of sets 0-2 failed F03. Two regimes, one common root.
+
+- **Common root: the base clip sinks into the floor.** The flagged sole of the keys46 base is below the floor
+  (left foot: -24.7 mm before its landing flag, -14.9 mm at the flag, -5 mm still 14 samples later). The solver
+  tracks the stance-foot pose of the candidate, so every output, the passing reference included, keeps the flagged
+  stance foot about 15.8-17.4 mm under the floor; F03 only sees the unflagged samples next to it. The number was
+  not measured before: `run.json` now carries `stance_penetration` (deepest flagged sole below the floor over the
+  judged span, input and output: `{max_m, sample, foot}`; `null` when no flagged sample was measured, never 0).
+  It is a measurement, not a gate; no gate, threshold or tolerance changed.
+- **Regime A (crouch > 1).** Deeper knees and hips need more ankle dorsiflexion to keep the foot flat. The base left
+  ankle is within 0.03-0.06 rad of its -50 deg limit for ~110 samples; the scaled ankle is clamped while knee and hip
+  keep deepening, the input holds a foot that is not flat, and the solved foot tips onto its toes and sinks.
+  Measured: `crouch = 1` fixes 7 of 7 failing seeds, a root-height compensation of the input fixes 0 of 7 (the
+  pelvis height of the output follows from the stance feet and the joint angles, not from the input root height),
+  loosening the ankle limit fixes 2 of 7, tightening it at `crouch = 1` creates 5 of 5 failures.
+- **Regime B (window end).** The samples after a solve window are frozen at the base. The last window ends 90 samples
+  after the last flight; the left foot of the base is still 5 mm below the floor 14 samples after its landing flag
+  (flag sample 1089), so a window that ends right behind it leaves no room to lift the foot: the unflagged samples
+  before the landing sink to -5 .. -7 mm. `takeoff_shift = 0` fixes 5 of 5 (the window ends later).
+
+What was done (all in the generator; the solver, its rows, the gates and the reference solve are untouched):
+
+1. **Contact-aware stance targets** (`contact.floor_lift`, `perturb(feet=...)`): the stance-foot target of every
+   flagged, solver-free sample is raised by the depth of its sole below the floor (a root height offset of `q_feet`;
+   the foot orientation is unchanged), so the target rests on the floor. The unflagged samples are not constrained
+   by the target. Contact-aware retargeting in the sense of the footskate clean-up literature (Kovar, Schreiner and
+   Gleicher 2002: keep the planted foot at a consistent place; here the clip's own plant height is the error).
+2. **Limit-aware crouch** (`warp.limit_aware_gain`): the crouch envelope is multiplied by a gain in [0, 1] that keeps
+   every crouch dof `crouch_margin = 0.03` rad inside its range (the margin the base keeps at `crouch = 1`: 0.029-0.036
+   rad; the solver's soft limit band is 0.005 rad), eroded over `crouch_radius = 40` samples and Gaussian-smoothed
+   (sigma 10, support 40), so it is smooth and never above the raw gain. A first version with a plain
+   `smoothmin` cap made the input implausible (input stance Fz down to -9.8 BW, 2 of 3 seeds `implausible`).
+3. **Window pad of the generator** (`generate.CANDIDATE_PAD_S = 0.2`): candidates are solved with `pad_s >= 0.2`
+   (`FlightGenerator` replaces the config's `pad_s` by the larger one). `solve_batch` with the config as given, the
+   reference solve, is not changed.
+
+Measured results (fast lane, `fast_lane_params(20, seed)`, the same 2-way worker split for both, 07c75d0 against this head; sets 0-2
+tuned on, set 3 run once at the end; every gate counted over 20, all gates = F01-F06, C33, C35; F06 limit from the
+candidate's own input / from the main input / from the base clip):
+
+| set | ok / impl. / not conv. | F02 | F03 | F04 | F06 | all gates (own / main input / base) | lost | gained |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 20/0/0 -> 19/1/0 | 18 -> 16 | 11 -> 20 | 20 -> 19 | 20 -> 19 | 11 -> 15 / 11 -> 15 / 9 -> 14 | 3, 5, 17 | 4, 6, 7, 8, 9, 12, 15 |
+| 1 | 15/1/4 -> 20/0/0 | 18 -> 19 | 6 -> 20 | 15 -> 20 | 19 -> 20 | 5 -> 19 / 5 -> 19 / 2 -> 16 | none | 14 |
+| 2 | 18/0/2 -> 19/0/1 | 15 -> 17 | 7 -> 20 | 18 -> 19 | 20 -> 20 | 4 -> 17 / 4 -> 17 / 4 -> 17 | none | 13 |
+| 3 (held out) | 20/0/0 -> 20/0/0 | 17 -> 20 | 7 -> 20 | 20 -> 20 | 20 -> 20 | 6 -> 20 / 6 -> 20 / 5 -> 18 | none | 14 |
+
+- F03 fails per set on main -> this head: 9 -> 0, 14 -> 0, 13 -> 0, 13 -> 0 (49 of 80 -> 0 of 80).
+- Lost all-gates passes: set 0 seeds 3, 5, 17, all with `crouch` about 1 or below (0.90, 1.008, 0.91), so the limit-aware gain
+  does nothing there; F02 5.8-7.6 % on seeds 5 and 17 (main 4.2-4.5 %), F06 `dof_accel` 38.07 against the limit 36.69 on
+  seed 3 (a one-sample acceleration spike at the frozen window end, 4 % over). Single-candidate solves put each of the
+  two levers in turn on these seeds: the lift alone gives F02 9.9 % on seed 5, the longer pad alone 5.75 % on seed 17,
+  both together are implausible on seed 3 (F06 38.07 against 36.69) and pass on seeds 5 and 17 when solved alone. F02 of
+  these seeds moves in both directions with every perturbation of the input (issue #74 items 3-5).
+- The deepest flagged-sole penetration of the output (`stance_penetration.output`, mm; main -> this head): median 15.6 ->
+  5.2 (set 0), 15.8 -> 5.3 (set 1), 16.1 -> 5.4 (set 2), 15.4 -> 5.0 (set 3); the largest 17.4 -> 6.5. What is left sits at
+  the frozen window edges, where the output is the base. The solver input is unchanged (`input`, median 12-16, the base
+  keeps its depth there).
+- keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
+  (max difference 0.0) and the perturbation identity is exact.
+
 ## Follow-ups
 
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35

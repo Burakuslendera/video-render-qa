@@ -18,6 +18,7 @@ solved has ``l1 = None`` (its gates are then not measured).
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ import mujoco
 import numpy as np
 
 from ..reference import Reference600
+from .contact import floor_lift, sole_heights, stance_penetration
 from .measure import TOOL_VERSION, measure, output_reference
 from .phases import PhaseError, flights, shift_flags, windows
 from .solver import Candidate, SolveError, SolverConfig, _check_candidate, solve_batch
@@ -36,6 +38,7 @@ from .warp import (
     build_time_warp,
     clamp_joint_limits,
     delay_arm_dofs,
+    limit_aware_gain,
     resample_q,
     stance_envelope,
     warp_stance_flags,
@@ -50,6 +53,14 @@ from .warp import (
 #: measurement, not a guarantee: other bases and the corners of the accepted range can still be refused.
 MAX_TAKEOFF_SHIFT = 40
 MAX_ARM_PHASE = 40
+
+#: Solve-window pad (s) of the generator's candidates when the config asks for less. A perturbed candidate moves
+#: the contact flags and the stance poses; the base clip's sole is still sunk by up to 15 mm for ~30 samples after
+#: the last landing (the left foot of the keys46 base reaches the floor only ~0.034 s after its flag) and the samples
+#: beyond the window are frozen at those base values, so a window ending right behind the landing leaves no room to
+#: bring the foot to the floor (F03 regime B, FLIGHT_SOLVER.md "Stance contact"). The reference solve itself
+#: (``solve_batch`` with the config as given) is not affected.
+CANDIDATE_PAD_S = 0.2
 
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")
 
@@ -145,6 +156,9 @@ def perturb(
     crouch_blend: int = 60,
     arm_blend: int = 80,
     inset: int = 2,
+    crouch_margin: float | None = 0.03,
+    crouch_radius: int = 40,
+    feet=None,
     report: dict | None = None,
 ):
     """``(q, flags, q_feet)`` of the perturbed candidate.
@@ -204,7 +218,12 @@ def perturb(
         cols = [qa for qa, *_ in _dof_cols(m, crouch_dofs)]
         nz = w > 0.0
         if np.any(nz):
-            scale = 1.0 + (p.crouch - 1.0) * w[nz]
+            gain_stats: dict | None = None
+            gain = np.ones_like(w)
+            if crouch_margin is not None:                     # None: clamp only (the first version)
+                gain_stats = {}
+                gain = limit_aware_gain(m, q_warped, cols, w, p.crouch, crouch_margin, crouch_radius, stats=gain_stats)
+            scale = 1.0 + (p.crouch - 1.0) * (w * gain)[nz]
             for qa in cols:
                 q[nz, qa] = q[nz, qa] * scale
             clamp_joint_limits(m, q, cols=cols, rows=nz, stats=rep["clamp"]["crouch"])
@@ -214,7 +233,7 @@ def perturb(
             st_rows = np.any(flags, axis=1) & inner
             rep["crouch"] = {"blend": int(crouch_blend), "max_weight": float(w.max()),
                              "mean_stance_weight": float(w[st_rows].mean()) if np.any(st_rows) else None,
-                             "samples_ge_0.99": int((w >= 0.99).sum())}
+                             "samples_ge_0.99": int((w >= 0.99).sum()), "limit_gain": gain_stats}
 
     # Root C: C2 smootherstep smooth arm_phase delay
     if p.arm_phase != 0 and arm_dofs:
@@ -223,6 +242,19 @@ def perturb(
                            stats=rep["clamp"]["arm"])
         rep["arm"] = {"blend": int(arm_blend), "max_delay_samples": float(abs(p.arm_phase) * ww_a.max()),
                       "samples_full_delay": int((ww_a >= 0.99).sum())}
+
+    # Root D: the stance-foot targets rest on the floor (contact-aware targets, ``physanim.flight.contact``)
+    rep["floor_lift"] = None
+    if feet is not None:
+        low = sole_heights(m, q_warped, feet)
+        inner = np.zeros(base.n, dtype=bool)
+        for lo, hi in wins1:
+            inner[lo + edge: hi - edge + 1] = True               # the samples the solver may move
+        dz = floor_lift(low, flags, rows=inner)
+        for fi in range(F):
+            q_feet[fi, :, 2] += dz[:, fi]
+        rep["floor_lift"] = {"max_m": [float(dz[:, fi].max()) for fi in range(F)],
+                             "samples": [int((dz[:, fi] > 0).sum()) for fi in range(F)]}
 
     return np.ascontiguousarray(q), np.ascontiguousarray(flags), np.ascontiguousarray(q_feet)
 
@@ -250,7 +282,8 @@ class FlightGenerator:
         if not flights(base.contact_flags, cfg.min_air_samples):
             # every variant would be a solver "skip": nothing solved can never be an output that passes
             raise ValueError(f"base reference has no flight of >= {cfg.min_air_samples} samples: nothing to solve")
-        self.m, self.base, self.feet, self.cfg = model, base, tuple(feet), cfg
+        self.m, self.base, self.feet = model, base, tuple(feet)
+        self.cfg = dataclasses.replace(cfg, pad_s=max(cfg.pad_s, CANDIDATE_PAD_S))
         self.crouch_dofs, self.arm_dofs = tuple(crouch_dofs), tuple(arm_dofs)
         _dof_cols(model, self.crouch_dofs)
         _dof_cols(model, self.arm_dofs)
@@ -279,7 +312,7 @@ class FlightGenerator:
                 prep: dict = {}
                 q, flags, q_feet = perturb(self.m, self.base, pert, crouch_dofs=self.crouch_dofs, arm_dofs=self.arm_dofs,
                                            min_air=self.cfg.min_air_samples, pad=int(round(self.cfg.pad_s * 600)),
-                                           edge=self.cfg.edge, report=prep)
+                                           edge=self.cfg.edge, feet=self.feet, report=prep)
                 c = Candidate(q=q, flags=flags, q_feet=q_feet)
                 _check_candidate(c, self.m, len(self.feet), self.base.n)
                 built.append((ps, pert, c, prep))
@@ -315,7 +348,7 @@ class FlightGenerator:
         d.mkdir(parents=True, exist_ok=True)
         rec = {"index": ps.index, "values": ps.values, "seed": ps.seed, "status": r.status,
                "iterations": r.iterations, "compute_s": repr(float(r.compute_s)), "wall_share_s": repr(float(wall_each)),
-               "perturbation": prep}
+               "window_pad_s": self.cfg.pad_s, "perturbation": prep}
         l1 = None
         if r.q is not None and np.isfinite(r.q).all():
             prov = {"solver": "physanim.flight", "version": TOOL_VERSION, "status": r.status,
@@ -328,6 +361,7 @@ class FlightGenerator:
                               inputs={"l1": l1.name, "params_sha256": params_sha256(ps)})
                 (d / "gates.json").write_text(json.dumps(doc, indent=1, default=str))
                 rec["gates"] = {g["id"]: g["status"] for g in doc["gates"]}
+                rec["stance_penetration"] = self._penetration(c, ref)
             except Exception as ex:              # noqa: BLE001 - recorded, the candidate is then not measured
                 rec["error"] = f"{type(ex).__name__}: {ex}"
                 l1 = None
@@ -335,6 +369,17 @@ class FlightGenerator:
         rj.write_text(canon(rec))
         return Generated(ps.index, l1, {"values": ps.values, "seed": ps.seed}, rj,
                          [{"relation": "sweep", "params_sha256": params_sha256(ps)}], repr(float(r.compute_s)))
+
+    def _penetration(self, c, ref) -> dict:
+        """Deepest flagged-sole penetration (m) over the judged span, of the solver input and of the output;
+        a value that cannot be measured is ``None``."""
+        out = {}
+        for tag, q in (("input", c.q), ("output", ref.q)):
+            try:
+                out[tag] = stance_penetration(sole_heights(self.m, q, self.feet), c.flags, self.span)
+            except ValueError as ex:
+                raise AssertionError(f"stance penetration of the {tag}: {ex}") from ex
+        return out
 
     def descriptors(self, l1: Path) -> dict:
         ref = Reference600.load(l1)
