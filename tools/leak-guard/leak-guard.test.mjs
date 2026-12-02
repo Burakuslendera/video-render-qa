@@ -650,6 +650,8 @@ test("ruleExceptions: bad configuration fails loudly instead of allowing anythin
     "glob path": [{ path: "t/*.py", rules: ["e-mail address"] }],
     "directory path": [{ path: "t/", rules: ["e-mail address"] }],
     "directory path without a slash": [{ path: "t", rules: ["e-mail address"] }],
+    "trailing slash on a file": [{ path: EXC_FILE + "/", rules: ["e-mail address"] }],
+    "trailing backslash on a file": [{ path: EXC_FILE + "\\", rules: ["e-mail address"] }],
     "parent path": [{ path: "../x.py", rules: ["e-mail address"] }],
     "misspelled rule": [{ path: EXC_FILE, rules: ["e-mail adress"] }],
     "extraPattern text not configured": [{ path: EXC_FILE, rules: [{ extraPattern: "not-a-configured-pattern" }] }],
