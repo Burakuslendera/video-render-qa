@@ -340,8 +340,8 @@ fn cmd_sample(args: &[String]) -> Result<i32, Fail> {
     let bytes = read_file(req_path, Limits::default().max_file_bytes)?;
     let req: mjbx_sample::SampleRequest = serde_json::from_slice(&bytes)
         .map_err(|e| Fail::Io(IoError::data(Stage::Structure, format!("request is not a SampleRequest: {e}"))))?;
-    let out = mjbx_sample::sample(&req)
-        .map_err(|e| Fail::Io(IoError::data(Stage::Rules, format!("sampler error: {e}"))))?;
+    let out =
+        mjbx_sample::sample(&req).map_err(|e| Fail::Io(IoError::data(Stage::Rules, format!("sampler error: {e}"))))?;
     let text = serde_json::to_string(&out)
         .map_err(|e| Fail::Io(IoError::internal(Stage::Write, format!("cannot serialise the result: {e}"))))?;
     emit(&a, &text, &[req_path])?;
