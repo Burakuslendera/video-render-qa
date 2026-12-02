@@ -16,7 +16,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |
-| `gpu-run` | not a check: runs commands while holding the GPU lock (see below) |
+| `gpu-run` | not a check: runs commands, holding the GPU lock only when it is opted in (see below) |
 | `blender-run` | not a check: starts Blender headless with `-b --factory-startup -noaudio --python-exit-code 1`, records the Blender version, enforces a timeout (see below) |
 
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
@@ -48,12 +48,14 @@ machine-idle record). `resource-sampler` writes several files and takes `-d/--ou
 uv run gpu-run --owner "blender preview" -- blender -b scene.blend -a --next-- ffmpeg -i ... out.mp4
 ```
 
-Takes the shared GPU lock (path from [CONFIG.md](../docs/CONFIG.md)), runs every command in order as a
-tracked process tree, and releases the lock at the end, also on Ctrl+C or SIGTERM. Options: `--owner TEXT`
-(recorded in the lock), `--wait S` (retry interval, default 30), `--max-wait S` (default 6 h),
-`--stop-on-error`, `--no-job`. The commands inherit stdout and stderr. Exit code: the first non-zero exit
-code of the commands; 127 if a command could not be started, 2 for a usage error, 75 if the lock was not
-acquired within `--max-wait`.
+Runs every command in order as a tracked process tree. The GPU lock is **opt-in**: gpu-run takes it only when a
+folder is set (`--lock DIR`, `RENDER_QA_GPU_LOCK` or `paths.gpu_lock`, see [CONFIG.md](../docs/CONFIG.md)) and
+releases it at the end, also on Ctrl+C or SIGTERM. With no folder set the commands run unlocked at once (one
+stderr line says so; any number of jobs may share the GPU). Options: `--lock DIR`, `--owner TEXT` (recorded in
+the lock), `--wait S` (retry interval, default 30), `--max-wait S` (default 6 h), `--stop-on-error`, `--no-job`.
+The commands inherit stdout and stderr. Exit code: the first non-zero exit code of the commands; 127 if a command
+could not be started, 2 for a usage error, 3 if the lock folder cannot be created (nothing ran), 75 if the lock
+was not acquired within `--max-wait`.
 
 ## blender-run
 
@@ -63,10 +65,10 @@ RENDER_QA_BLENDER=/path/to/blender uv run blender-run --timeout 300 -o run.json 
 
 Starts Blender with `-b --factory-startup -noaudio --python-exit-code 1` on every call, so a script that
 raises makes the run fail. Options: `--blender EXE`, `--blend FILE`, `--timeout S` (default 600, 0 = none),
-`--gpu-lock` (hold the GPU lock), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
+`--gpu-lock` (hold the opt-in GPU lock: needs `RENDER_QA_GPU_LOCK` or `paths.gpu_lock`, exit 3 without a folder; without the flag Blender runs unlocked), `--quiet`, `-o`. The JSON envelope records the Blender path, version, the
 real exit code and the output tails; the output of Blender itself goes to stderr. Executable lookup:
 `--blender`, `$RENDER_QA_BLENDER`, `[blender] exe` in `render-qa.toml`, `$PHYSANIM_BLENDER`, then `blender`
-on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage or configuration error, 3 Blender not found, 4 timeout (process tree
+on `PATH`. Exit code: 0 ok, 1 Blender failed, 2 usage or configuration error, 3 Blender not found or the requested lock cannot be set up, 4 timeout (process tree
 killed), 75 GPU lock not acquired. From Python: `render_qa.blender_run.run_blender(args, blend=...)`.
 
 ## Development

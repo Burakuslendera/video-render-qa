@@ -1,4 +1,10 @@
-"""GPU lock: one GPU job at a time across agents and checkouts.
+"""GPU lock (OPT-IN): one GPU job at a time across the agents and checkouts that use the same folder.
+
+The lock is OFF by default. It is used only when the user sets a folder explicitly: the environment variable
+RENDER_QA_GPU_LOCK, the config key paths.gpu_lock, or a tool's own flag (gpu-run --lock DIR, pipeline-run
+--gpu-lock DIR). Without any of these every job runs unlocked and does not wait, fail or warn; any number of
+jobs may share the GPU. There is no built-in default folder (a per-user default used to turn the lock on by
+itself and was removed).
 
 The lock is a directory created atomically with mkdir. It holds `owner.json`:
   token        random id of this acquisition; only the holder of the token may update or release it
@@ -36,6 +42,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
+from .config import RC_LOCK_SETUP, LockSetupError  # noqa: F401  (re-exported: callers catch it from here)
 
 OWNER_FILE = "owner.json"
 HOLDER_NOTE_FILE = "sahip.txt"  # plain-text holder note written by every kind of lock holder (name kept for compatibility)
@@ -48,8 +55,13 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def gpu_lock_dir() -> Path:
-    return config.gpu_lock_dir()
+def gpu_lock_dir() -> Path | None:
+    """The lock folder the user set (env var or config key), or None: there is no default and no lock."""
+    return config.gpu_lock_setting()
+
+
+def _resolve(lock) -> Path | None:
+    return Path(lock) if lock else gpu_lock_dir()
 
 
 def process_record(pid: int | None = None) -> dict:
@@ -71,8 +83,8 @@ def process_record(pid: int | None = None) -> dict:
 def read_lock_owner(lock: Path | None = None):
     """None if the lock is free, {} if it has no owner file yet, UNREADABLE if the file cannot be read,
     else the owner record."""
-    lock = Path(lock or gpu_lock_dir())
-    if not lock.exists():
+    lock = _resolve(lock)
+    if lock is None or not lock.exists():
         return None
     f = lock / OWNER_FILE
     if not f.exists():
@@ -165,7 +177,9 @@ def held_by_ancestor(lock: Path | None = None, *, require_ancestor: bool = True)
     if "|" not in v:
         return False
     d, nonce = v.rsplit("|", 1)
-    lock = Path(lock or gpu_lock_dir())
+    lock = _resolve(lock)
+    if lock is None:
+        return False           # no lock folder is set here: nothing can be held for us
 
     def norm(x) -> str:
         x = os.path.abspath(str(x))
@@ -190,9 +204,9 @@ def alive_holders(owner: dict) -> list[str]:
 
 
 def lock_is_stale(lock: Path | None = None) -> tuple[bool, str]:
-    lock = Path(lock or gpu_lock_dir())
+    lock = _resolve(lock)
     owner = read_lock_owner(lock)
-    if owner is None:
+    if lock is None or owner is None:
         return False, "free"
     if owner is UNREADABLE:
         return False, "owner file unreadable; treated as held"
@@ -430,16 +444,58 @@ def _exit_on_termination_signals():
                 pass
 
 
+def _ensure_parent(lock: Path) -> None:
+    """Create the folder that holds the lock. A parent that cannot be created (a file in the way, no permission,
+    a drive that is not there) stops the run: with the lock opted in, running without it is never the fallback."""
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise LockSetupError(f"cannot create the GPU lock folder {lock.parent}: {e}") from None
+
+
+def _mkdir_lock(lock: Path) -> None:
+    """os.mkdir(lock). FileExistsError means somebody holds it (the caller looks at it); any other error is
+    retried briefly (Windows reports a folder that is being deleted as "access denied") and then stops the run
+    with LockSetupError (exit 3): never a hang, never an unlocked run."""
+    for i in range(20):
+        try:
+            os.mkdir(lock)
+            return
+        except FileExistsError:
+            raise
+        except PermissionError as e:
+            if i == 19:
+                raise LockSetupError(f"cannot create the GPU lock {lock}: {e}") from None
+            time.sleep(0.05)
+        except OSError as e:
+            raise LockSetupError(f"cannot create the GPU lock {lock}: {e}") from None
+
+
+GHOST_LIMIT = 200   # consecutive "mkdir says it exists, but nothing is there" rounds before the run is stopped
+
+
 @contextmanager
 def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: bool = True,
-             lock: Path | None = None):
-    """Acquire the lock (waiting `wait_s` between attempts, at most `max_s`); yields a GpuLock, or None if
-    disabled. Always released on exit, but only if it is still ours."""
+             lock: Path | None = None, required: bool = False):
+    """Acquire the lock (waiting `wait_s` between attempts, at most `max_s`); yields a GpuLock, or None when no
+    lock is used. Always released on exit, but only if it is still ours.
+    The lock is opt-in. It is used when `lock` is given (a tool flag) or a folder is set (RENDER_QA_GPU_LOCK /
+    paths.gpu_lock). With neither, yields None at once: the job runs unlocked and nothing waits, fails or warns.
+    `required=True` is for a caller that was explicitly asked for the lock (`--gpu-lock`): with no folder to use
+    it raises LockSetupError (exit 3) instead of silently running unlocked.
+    A folder that cannot be created raises LockSetupError (exit 3): never an unlocked run, never a hang."""
     if not enabled:
         yield None
         return
-    lock = Path(lock or gpu_lock_dir())
+    lock = _resolve(lock)
+    if lock is None:
+        if required:
+            raise LockSetupError("the GPU lock was requested but no lock folder is set: set RENDER_QA_GPU_LOCK or "
+                                 "paths.gpu_lock in render-qa.toml (the lock has no default folder)")
+        yield None
+        return
     start = time.time()
+    ghosts = 0
     last_why = None
     token = uuid.uuid4().hex
     created = False
@@ -449,8 +505,10 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
             while True:
                 while True:
                     try:
-                        lock.parent.mkdir(parents=True, exist_ok=True)
-                        os.mkdir(lock)
+                        _ensure_parent(lock)
+                        _mkdir_lock(lock)
+                        if not lock.is_dir():     # unmeasurable never passes: a lock that cannot be verified is not held
+                            raise LockSetupError(f"the GPU lock folder {lock} does not exist after it was created")
                         created = True
                         try:
                             created_id = _dir_identity(lock)
@@ -461,7 +519,17 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                         seen = read_lock_owner(lock)
                         stale, why = lock_is_stale(lock)
                         if seen is None:
-                            continue  # released in the meantime: try again at once
+                            # released in the meantime: try again at once. But mkdir said "exists" and nothing is
+                            # there round after round (a quirk of the filesystem, a mock): stop, do not spin.
+                            ghosts += 1
+                            if ghosts > GHOST_LIMIT:
+                                raise LockSetupError(f"cannot take the GPU lock {lock}: creating it reports that it "
+                                                     f"exists, but it cannot be seen") from None
+                            time.sleep(0.01)
+                            continue
+                        if lock.is_file():
+                            raise LockSetupError(f"the GPU lock path {lock} is a file, not a folder") from None
+                        ghosts = 0
                         if why == "free":
                             # transient filesystem error while looking at the lock: do not spin, honour max_s
                             if time.time() - start > max_s:

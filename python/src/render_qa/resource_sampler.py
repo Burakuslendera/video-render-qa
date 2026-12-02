@@ -7,7 +7,9 @@ Phases:
 Frame event: a --frame-regex match in the output lines (first and last match), or a file appearing in
 --frame-dir. This tool does not hash or capture frames; the measured command should not either.
 
-GPU lock (--gpu-lock): the measured process tree is recorded in the lock's owner file, so the lock is never
+GPU lock (--gpu-lock, opt-in; without the flag the command runs unlocked even if RENDER_QA_GPU_LOCK is set):
+the flag needs a lock folder (RENDER_QA_GPU_LOCK or paths.gpu_lock); without one, or when the folder cannot be
+created, the exit code is 3 and the command is not run. The measured process tree is recorded in the lock's owner file, so the lock is never
 handed to another job while that tree still runs. Release paths:
   - normal exit, measured process killed, exception, Ctrl+C: released in `finally`;
   - POSIX SIGTERM/SIGHUP and Windows Ctrl+Break (SIGBREAK): turned into a normal exit, then released;
@@ -35,6 +37,7 @@ from pathlib import Path
 import psutil
 
 from .common import RESULT_FAIL, RESULT_PASS, envelope, font, gpu_lock, utf8_stdout, write_json
+from .gpu_lock import RC_LOCK_SETUP, LockSetupError
 from .proctree import identity
 from .winjob import popen_in_job
 
@@ -308,7 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Windows: do not run the command in a kill-on-close job object (leftover processes then "
                          "survive the sampler, also when it is killed)")
     ap.add_argument("--gpu-lock", action="store_true",
-                    help="measure under the GPU lock (lock first, then the machine check, then the command)")
+                    help="measure under the GPU lock (lock first, then the machine check, then the command); needs a lock "
+                         "folder (RENDER_QA_GPU_LOCK or paths.gpu_lock), exit 3 without one. Without this flag the "
+                         "command runs unlocked, even when several jobs share the GPU")
     ap.add_argument("--group", action="append")
     ap.add_argument("command", nargs=argparse.REMAINDER, help="command to measure, after --")
     return ap
@@ -323,8 +328,12 @@ def main(argv=None):
         ap.error("no command to measure (put it after --)")
     first = shutil.which(cmd[0]) or shutil.which(cmd[0] + ".cmd") or cmd[0]
     cmd = [first] + cmd[1:]
-    with gpu_lock(f"resource-sampler {a.label}".strip(), enabled=a.gpu_lock) as lock:
-        return _measure(a, cmd, lock)
+    try:
+        with gpu_lock(f"resource-sampler {a.label}".strip(), enabled=a.gpu_lock, required=True) as lock:
+            return _measure(a, cmd, lock)
+    except LockSetupError as e:
+        print(f"resource-sampler: {e.message}", file=sys.stderr, flush=True)
+        return RC_LOCK_SETUP      # nothing was measured: never a result
 
 
 def _frame_total_group(regex: str | None, profile: dict, custom: bool) -> int | None:

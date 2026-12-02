@@ -31,7 +31,7 @@ machine-specific environment); use `uv run <command>` inside `python/`.
 
 | Old hard-coded value | Replacement |
 | --- | --- |
-| GPU lock directory on a fixed data drive | `paths.gpu_lock` / `RENDER_QA_GPU_LOCK`, default per-user state dir |
+| GPU lock directory on a fixed data drive | `paths.gpu_lock` / `RENDER_QA_GPU_LOCK`; the lock is opt-in, there is no default folder |
 | Font directory on a fixed data drive | `paths.font_dir` / `RENDER_QA_FONT_DIR`, default Pillow font |
 | Remotion project directory on a fixed data drive | `seek_parity.project` / `RENDER_QA_REMOTION_PROJECT`, default `.` |
 | Work directory inside the old package | `paths.work_dir` / `RENDER_QA_WORK_DIR`, default `out/render-qa` |
@@ -110,14 +110,14 @@ with them, never directories or other arguments, so a checkout called `video-ren
 nor fakes a render. An unreadable lock is reported as held.
 
 **Configuration.** `render-qa.toml` is searched from the current directory upwards to the repository
-root; relative paths in it are resolved against the file's directory (so a relative `paths.gpu_lock` is
+root; relative paths in it are resolved against the file's directory (so a relative `paths.gpu_lock`, if you opt in, is
 the same lock from every subdirectory); `RENDER_QA_CONFIG` pointing to a missing file is an error.
 
 **seek-parity.**
 
 - `--frames` defaults to `29,1,15` (`seek_parity.frames`): seek forward, back, then into the middle.
   Frame 0 alone needs no seek and is reported as a warning; invalid lists are an error.
-- Every Remotion call runs as a tracked process tree under the GPU lock (see "Process tree").
+- Every Remotion call runs as a tracked process tree, under the GPU lock when one is opted in (see "Process tree").
 - With `--sequence-dir` the existing render's flags are unknown; the report says so
   (`sequence_source`, `warnings`).
 - On Windows `npx` is a `.cmd` run through cmd.exe, which expands `%VAR%` and treats `& | < > ^` as

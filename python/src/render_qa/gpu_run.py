@@ -1,14 +1,19 @@
-"""gpu-run: run one or more commands while holding the GPU lock.
+"""gpu-run: run one or more commands, holding the GPU lock when the lock is opted in.
 
-The lock is the same one the measurement tools use (see gpu_lock): taken once, held for every command,
-released at the end, also on Ctrl+C / SIGTERM. Each command runs as a tracked process tree (proctree), so the
-lock is not reclaimed while any of its processes still runs, even if gpu-run itself is killed hard. The
-commands inherit stdout and stderr.
+The GPU lock is OFF by default. gpu-run takes it only when a folder is set: `--lock DIR`, the environment
+variable RENDER_QA_GPU_LOCK or the config key paths.gpu_lock (see gpu_lock). With none of them the commands run
+unlocked, right away, and gpu-run only says so on stderr (not an error, not a warning); any number of jobs may
+share the GPU. Opted in, the lock is taken once, held for every command, released at the end, also on Ctrl+C /
+SIGTERM. Either way each command runs as a tracked process tree (proctree), so exit codes are passed on, a
+tree is ended with its job, and with the lock the lock is not reclaimed while any of its processes still
+runs, even if gpu-run itself is killed hard. The commands inherit stdout and stderr.
 
-Usage: gpu-run [--owner TEXT] [--wait S] [--max-wait S] [--stop-on-error] [--no-job] -- CMD ... [--next-- CMD ...]
+Usage: gpu-run [--lock DIR] [--owner TEXT] [--wait S] [--max-wait S] [--stop-on-error] [--no-job]
+               -- CMD ... [--next-- CMD ...]
 
 Exit codes: the first non-zero exit code of the commands (0 if all succeeded); 127 for a command that could
-not be started; 2 for a usage error; 75 if the lock was not acquired within --max-wait.
+not be started; 2 for a usage error; 3 if the opted-in lock cannot be set up (its folder cannot be created);
+75 if the lock was not acquired within --max-wait. Nothing runs on 3 or 75.
 """
 from __future__ import annotations
 
@@ -19,14 +24,17 @@ import re
 import secrets
 import sys
 import time
+from pathlib import Path
 
-from .gpu_lock import HELD_ENV, gpu_lock, held_by_ancestor
+from .gpu_lock import HELD_ENV, LockSetupError, gpu_lock, gpu_lock_dir, held_by_ancestor
 from .proctree import run_tracked
 
 SEPARATOR = "--next--"
 RC_USAGE = 2
 RC_NOT_STARTED = 127
 RC_LOCK_TIMEOUT = 75     # EX_TEMPFAIL: try again later
+RC_LOCK_SETUP = 3        # the opted-in lock cannot be set up (its folder cannot be created)
+LOCK_ENV = "RENDER_QA_GPU_LOCK"
 
 
 def split_commands(rest: list[str]) -> list[list[str]]:
@@ -45,9 +53,14 @@ def split_commands(rest: list[str]) -> list[list[str]]:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="gpu-run", usage="gpu-run [options] -- CMD ... [--next-- CMD ...]",
-                                 description="Run commands while holding the GPU lock.",
+                                 description="Run commands; hold the GPU lock only if it is opted in "
+                                             "(--lock DIR, RENDER_QA_GPU_LOCK or paths.gpu_lock). Without a lock "
+                                             "setting the commands run unlocked.",
                                  epilog="Exit codes: first non-zero exit code of the commands; 127 = a command "
-                                        "could not be started; 2 = usage error; 75 = lock not acquired in time.")
+                                        "could not be started; 2 = usage error; 3 = the lock folder cannot be "
+                                        "created (nothing ran); 75 = lock not acquired in time.")
+    ap.add_argument("--lock", metavar="DIR", help="opt in to the GPU lock in this folder (overrides the environment "
+                                                  "variable and the config key)")
     ap.add_argument("--owner", default="gpu-run", help="text recorded in the lock's owner file")
     ap.add_argument("--wait", type=float, default=30.0, help="seconds between attempts while the lock is busy")
     ap.add_argument("--max-wait", type=float, default=6 * 3600.0, help="give up after this many seconds")
@@ -72,6 +85,9 @@ def main(argv=None) -> int:
         ap.print_usage(sys.stderr)
         print(f"gpu-run: {e}", file=sys.stderr)
         return RC_USAGE
+    if a.lock is not None and not a.lock.strip():
+        print("gpu-run: --lock needs a folder (a blank value is not a lock setting)", file=sys.stderr)
+        return RC_USAGE
     rc = 0
     taken = False
     # Nesting contract (shared with the studio scripts and pipeline-run): the owner text carries [nonce] and the
@@ -80,14 +96,26 @@ def main(argv=None) -> int:
     nonce = m.group(1) if m else secrets.token_hex(6)
     owner_text = a.owner if m else f"{a.owner} [{nonce}]"
     saved = os.environ.get(HELD_ENV)
+    saved_lock = os.environ.get(LOCK_ENV)
     try:
-        held = held_by_ancestor()  # a parent (pipeline-run, gpu_lock_run.py) holds this very lock for us
-        with (contextlib.nullcontext(None) if held else gpu_lock(owner_text, wait_s=a.wait, max_s=a.max_wait)) as lock:
+        try:
+            lock_dir = Path(a.lock).absolute() if a.lock and a.lock.strip() else gpu_lock_dir()
+        except LockSetupError as e:
+            print(f"gpu-run: {e.message}", file=sys.stderr, flush=True)
+            return RC_LOCK_SETUP
+        if lock_dir is None:
+            print("[gpu-run] no GPU lock is set (opt-in: --lock DIR, RENDER_QA_GPU_LOCK or paths.gpu_lock); "
+                  "running unlocked", file=sys.stderr, flush=True)
+        held = lock_dir is not None and held_by_ancestor(lock_dir)  # a parent holds this very lock for us
+        use_lock = lock_dir is not None and not held
+        with (gpu_lock(owner_text, wait_s=a.wait, max_s=a.max_wait, lock=lock_dir) if use_lock
+              else contextlib.nullcontext(None)) as lock:
             if lock is not None:
                 taken = True
                 os.environ[HELD_ENV] = f"{os.path.abspath(lock.path)}|{nonce}"
+                os.environ[LOCK_ENV] = os.path.abspath(lock.path)   # the commands use this very folder
                 print(f"[gpu-run] lock acquired after {lock.waited_s:.1f} s: {lock.path}", file=sys.stderr, flush=True)
-            else:
+            elif held:
                 print("[gpu-run] the lock is held by a parent process; not taking it again", file=sys.stderr, flush=True)
             for c in cmds:
                 t0 = time.time()
@@ -100,6 +128,9 @@ def main(argv=None) -> int:
                 rc = rc or r
                 if r and a.stop_on_error:
                     break
+    except LockSetupError as e:
+        print(f"gpu-run: {e.message}", file=sys.stderr, flush=True)
+        return RC_LOCK_SETUP
     except SystemExit as e:
         # gpu_lock reports a timeout as SystemExit(message); signals arrive as SystemExit(int) and pass on
         if not isinstance(e.code, str):
@@ -107,12 +138,17 @@ def main(argv=None) -> int:
         print(f"gpu-run: {e.code}", file=sys.stderr, flush=True)
         return RC_LOCK_TIMEOUT
     finally:
-        if saved is None:
-            os.environ.pop(HELD_ENV, None)
-        else:
-            os.environ[HELD_ENV] = saved
-    print("[gpu-run] lock released" if taken else "[gpu-run] done (the lock stays with the parent process)",
-          file=sys.stderr, flush=True)
+        for name, old in ((HELD_ENV, saved), (LOCK_ENV, saved_lock)):
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+    if taken:
+        print("[gpu-run] lock released", file=sys.stderr, flush=True)
+    elif lock_dir is None:
+        print("[gpu-run] done (no lock was used)", file=sys.stderr, flush=True)
+    else:
+        print("[gpu-run] done (the lock stays with the parent process)", file=sys.stderr, flush=True)
     return rc
 
 

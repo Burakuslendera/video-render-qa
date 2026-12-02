@@ -22,10 +22,22 @@ from pathlib import Path
 
 CONFIG_ENV = "RENDER_QA_CONFIG"
 CONFIG_FILE = "render-qa.toml"
+RC_LOCK_SETUP = 3          # exit code: an opted-in GPU lock cannot be set up (folder not creatable, bad setting)
+
+
+class LockSetupError(Exception):
+    """The GPU lock was asked for (opt-in) but cannot be set up. Never answered by running unlocked: the tools
+    exit with code 3 (a stage is NOT MEASURED) and print `message`."""
+
+    code = RC_LOCK_SETUP
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
 
 
 def _state_dir() -> Path:
-    """Per-user state directory shared by all checkouts (so the GPU lock is global per user)."""
+    """Per-user state directory shared by all checkouts (pipeline-run keeps its output-path locks here)."""
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "render-qa"
@@ -97,8 +109,26 @@ def get_path(section: str, key: str, env: str | None, default: str | Path | None
     return None if default is None else Path(default)
 
 
-def gpu_lock_dir() -> Path:
-    return get_path("paths", "gpu_lock", "RENDER_QA_GPU_LOCK", _state_dir() / "gpu.lock")
+def state_dir() -> Path:
+    return _state_dir()
+
+
+def gpu_lock_setting() -> Path | None:
+    """The GPU lock directory the user chose, or None. There is NO default: without the environment variable
+    RENDER_QA_GPU_LOCK (non-blank) or the config key paths.gpu_lock (non-blank), no GPU lock is used and every
+    job runs unlocked. A blank value counts as not set. Relative paths: see get_path."""
+    v = os.environ.get("RENDER_QA_GPU_LOCK")
+    if v is not None and v.strip():
+        p = Path(v.strip())
+        return p if p.is_absolute() else Path(os.getcwd()) / p
+    data, base = _loaded()
+    v = data.get("paths", {}).get("gpu_lock")
+    if v is None or v is False or (isinstance(v, str) and not v.strip()):
+        return None
+    if not isinstance(v, str):
+        raise LockSetupError(f"paths.gpu_lock in the config file must be a path string, not {type(v).__name__}")
+    p = Path(v.strip())
+    return p if p.is_absolute() or base is None else base / p
 
 
 def work_dir() -> Path:

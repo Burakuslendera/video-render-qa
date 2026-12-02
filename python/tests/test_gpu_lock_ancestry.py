@@ -459,3 +459,19 @@ def test_without_gpu_lock_flag_the_inherited_env_is_ignored(monkeypatch, fake, t
     rc = blender_run.main(["--blender", str(fake), "--quiet", "-o", str(tmp_path / "o.json"), "--", "-P", "a.py"])
     assert rc == 0 and len(fake.calls()) == 1
     assert "held by a parent" not in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ gpu-run has the same ancestry check
+
+def test_gpu_run_sibling_with_a_copied_held_variable_waits_and_exits_75(holder, tmp_path):
+    """Audit mutant A8: gpu-run must not trust a bare STUDIO_GPU_LOCK_HELD copied into a non-descendant."""
+    marker = tmp_path / "ran.txt"
+    env = dict(os.environ, PYTHONUTF8="1",
+               STUDIO_GPU_LOCK_HELD=f"{os.path.abspath(str(gl.gpu_lock_dir()))}|{NONCE}")
+    t0 = time.monotonic()
+    r = subprocess.run([PY, "-m", "render_qa.gpu_run", "--wait", "0.2", "--max-wait", "2", "--", PY, "-c",
+                        f"open({str(marker)!r}, 'w').write('x')"],
+                       env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    assert r.returncode == 75, r.stdout + r.stderr
+    assert not marker.exists() and "held by a parent process" not in r.stderr
+    assert time.monotonic() - t0 >= 2.0

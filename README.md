@@ -22,9 +22,10 @@ Available now:
 - **Measurement tools** (`python/`, package `render-qa`): `frame-hash` (per-frame pixel md5, two-run
   compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `head-angle-error`,
   `summary`, `machine-idle`. See [python/README.md](python/README.md).
-- **GPU lock**: one GPU job at a time across agents and checkouts, with process-tree tracking; `gpu-run`
-  runs any command (for example a Blender or Remotion render) while holding it.
-- **Pipeline runner**: `pipeline-run` runs a TOML list of stages with a provenance-keyed cache, `--resume`, the GPU
+- **GPU lock (opt-in, off by default)**: when a lock folder is set, one GPU job at a time across agents and
+  checkouts, with process-tree tracking; `gpu-run` runs any command (for example a Blender or Remotion render)
+  while holding it. With no setting `gpu-run` runs the command unlocked.
+- **Pipeline runner**: `pipeline-run` runs a TOML list of stages with a provenance-keyed cache, `--resume`, the opt-in GPU
   lock for GPU stages, atomic outputs and one result table. See [docs/PIPELINE.md](docs/PIPELINE.md).
 - **Physics-based animation** ([modules/physanim](modules/physanim/README.md)): a clip format for MuJoCo
   joint coordinates, Blender scripts that build a rig from a MuJoCo model and move clips in and out of
