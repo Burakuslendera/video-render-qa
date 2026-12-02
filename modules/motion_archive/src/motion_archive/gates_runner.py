@@ -14,7 +14,6 @@ about (``[import.applies]`` lists row ids per candidate kind). The engine knows 
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 import sys
 import tempfile

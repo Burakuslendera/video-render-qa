@@ -141,7 +141,7 @@ class Adp(PhysanimClipAdapter):
 
     def scan(self, root):
         out = super().scan(root)
-        if os.environ.get("A3_MODE") in ("take", "take_badchild"):
+        if os.environ.get("A3_MODE") in ("take", "take_badchild", "take_nofile", "take_nomotion", "multi_take"):
             return [Candidate(c.rel_path, "take") for c in out]
         return out
 
@@ -149,10 +149,31 @@ class Adp(PhysanimClipAdapter):
         rec = super().load(c)
         mode = os.environ.get("A3_MODE", "")
         (km,) = rec.key_map.values()
-        if mode in ("take", "take_badchild"):
+        if mode in ("take", "take_badchild", "multi_take"):
             rec.take_file = self._root / c.rel_path
             if mode == "take_badchild":
                 rec.motions[0].arrays["qpos"][:, 0] += 9.0
+        if mode == "multi_take":
+            import copy
+            second = copy.deepcopy(rec.motions[0])
+            second.arrays["qpos"][:, 8] += 0.1
+            rec.motions[0].label, second.label = "left", "right"
+            rec.motions.append(second)
+        if mode == "take_nomotion":
+            rec.take_file = self._root / c.rel_path
+            rec.motions = []
+        if mode == "two_parts":
+            import copy
+            rec.motions.append(copy.deepcopy(rec.motions[0]))
+        if mode == "nomodel":
+            rec.model_xml = None
+        if mode == "badl0":
+            rec.l0 = {"seed": 1}
+        if mode == "outside":
+            from pathlib import Path
+            rec.originals = rec.originals + [Path(__file__)]
+        if os.environ.get("A3_DRIFT"):
+            rec.motions[0].arrays["qpos"][:, 8] += 0.001
         if mode == "dropkey":
             km.targets.pop("/note")
         elif mode == "badvalue":
