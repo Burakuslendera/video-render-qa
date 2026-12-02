@@ -9,8 +9,8 @@ from typing import Any, Mapping
 
 from . import __version__, catalog, human
 from .config import Config
-from .errors import ArchiveError, CatalogError, GateFailure, UsageError
-from .ids import canonical_line, event_id, new_nonce
+from .errors import ArchiveError, CatalogError, GateFailure, LintFailure, UsageError
+from .ids import canonical_line, event_id, iter_strings, new_nonce
 from .lint import Rules, require_clean
 from .lock import DEFAULT_WAIT_S, WriterLock
 from .schema import LINE_MAX, validate_event
@@ -120,11 +120,30 @@ class Archive:
         return ev
 
     def commit(self, ev: dict) -> dict:
-        """Append a prepared event. The caller must hold the writer lock (checked). Nothing is written on any failure."""
+        """Append a prepared event, validating schema, event_id, lint and ASCII as a last guard.
+
+        The caller must hold the writer lock (checked). Nothing is written on any failure.
+        """
         if not WriterLock.is_held(self.cfg.archive_dir / ".lock"):
             raise ArchiveError("the archive writer lock is not held; wrap writes in `with archive.lock():`")
-        kind = ev["event"]
+        schema_errs = validate_event(ev)
+        if schema_errs:
+            raise UsageError("event does not match the schema: " + "; ".join(schema_errs[:4]))
+        if event_id(ev) != ev["event_id"]:
+            raise UsageError("event_id does not match the canonical event")
         line = canonical_line(ev)
+        if len(line) > LINE_MAX:
+            raise UsageError("event line is longer than 64 KiB")
+        conf = ev.get("confirmation")
+        if isinstance(conf, Mapping):
+            conf_errs = human.validate_confirmation(conf)
+            if conf_errs:
+                raise human.ConfirmationRefused("confirmation refused: " + "; ".join(conf_errs[:3]))
+        violations = self.rules.check_json(ev, "catalog line", virtual_path=f"{self.rules.archive_root}/catalog/x.jsonl")
+        require_clean(violations)
+        if any(not s.isascii() for _p, s, _k in iter_strings(ev)):
+            raise LintFailure([("non-ASCII text", "catalog line")])
+        kind = ev["event"]
         part = self.part_path(ev["created_utc"])
         old = part.read_bytes() if part.exists() else b""
         for n, raw in enumerate(catalog.split_lines(old), 1):
