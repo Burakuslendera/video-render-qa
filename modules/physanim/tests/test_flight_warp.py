@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.interpolate import CubicSpline
 
 from flight_toy import A, B, N, jump, reference
 from helpers import grounded, pose_table
@@ -393,11 +394,13 @@ def test_takeoff_shift_with_arm_phase_and_crouch_follow_the_time_warp(model):
     q_warped = W.resample_q(model, base.q, tau)
 
     ww_a = W.window_envelope(base.n, wins, 80, edge=3, inset=2)
-    tau_arm = np.clip(tau - 15.0 * ww_a, 0.0, N - 1.0)
+    # the delay shifts the input time of the warp: tau_arm(t) = tau(t - a * ww(t))
+    tau_arm = np.clip(CubicSpline(np.arange(N, dtype=float), tau)(np.clip(np.arange(N) - 15.0 * ww_a, 0.0, N - 1.0)),
+                      0.0, N - 1.0)
     sh = _joint_qpos_col(model, "shoulder")
     assert float(np.max(np.abs(q[:, sh] - 0.5 * np.sin(2.0 * np.pi * tau_arm / 80.0)))) < 3e-3
 
-    w = W.stance_envelope(base.n, fl, 60) * W.window_envelope(base.n, wins, 60, edge=3, inset=2)
+    w = _crouch_w(base.n, fl, wins)
     for nm in ("knee_r", "knee_l"):
         c = _joint_qpos_col(model, nm)
         assert np.allclose(q[:, c], q_warped[:, c] * (1.0 + 0.12 * w), atol=1e-12, rtol=0.0)
@@ -410,6 +413,11 @@ def test_takeoff_shift_with_arm_phase_and_crouch_follow_the_time_warp(model):
     assert rep["warp"]["kind"] == "c2_bspline" and rep["warp"]["min_dtau"] > 0.0
     assert rep["crouch"]["blend"] == 60 and 0.0 < rep["crouch"]["mean_stance_weight"] <= 1.0
     assert rep["arm"]["max_delay_samples"] == pytest.approx(15.0)
+
+
+def _crouch_w(n, flags, wins):
+    """The crouch weight ``perturb`` applies: stance ramps x window ramps (60 samples each)."""
+    return W.stance_envelope(n, flags, 60) * W.window_envelope(n, wins, 60, edge=3, inset=2)
 
 
 def test_default_crouch_envelope_strength_is_pinned():
@@ -566,6 +574,13 @@ def test_arm_delay_that_runs_time_backwards_raises(model):
     with pytest.raises(PhaseError, match="backwards"):
         W.delay_arm_dofs(model, base.q, base.q.copy(), tau, ww, ("shoulder",), 60)
     W.delay_arm_dofs(model, base.q, base.q.copy(), tau, ww, ("shoulder",), 2)     # a gentle delay is fine
+    t = np.arange(n, dtype=float)
+    edge_ww = np.clip(1.0 - t / 60.0, 0.0, 1.0)                    # a window that starts at the clip start: x < 0
+    with pytest.raises(PhaseError, match="backwards"):
+        W.delay_arm_dofs(model, base.q, base.q.copy(), t, edge_ww, ("shoulder",), 10)
+    flat = np.full(n, 100.0)                                       # a stalled time map (zero steps) is refused too
+    with pytest.raises(PhaseError, match="backwards"):
+        W.delay_arm_dofs(model, base.q, base.q.copy(), flat, W.window_envelope(n, wins, 80, edge=3, inset=2), ("shoulder",), 5)
 
 
 def test_flag_sync_rounds_to_nearest_and_leaves_frozen_band_alone(model):
@@ -597,3 +612,157 @@ def test_flag_sync_rounds_to_nearest_and_leaves_frozen_band_alone(model):
     sentinel[lo + 2:a_in] = ~fl_base[lo + 2:a_in]
     out2 = W.warp_stance_flags(fl_base, sentinel, fl0, fl1, [(lo, hi)], tau, edge=3, inset=2)
     assert np.array_equal(out2[:a_in], sentinel[:a_in])
+
+
+# ------------------------------------------------------------------ arm delay as a composition of the time map
+def test_arm_delay_is_tau_of_shifted_time_and_accepts_what_the_offset_form_refused(model):
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    wins = windows(flights(flags), n, 90, 3)
+    ww = W.window_envelope(n, wins, 80, edge=3, inset=2)
+    t = np.arange(n, dtype=float)
+    sh = _joint_qpos_col(model, "shoulder")
+    # a smooth non-trivial warp: composition and offset differ by a * (tau' - 1) * ww samples (about 3.7 here)
+    tau = t + 6.0 * np.sin(2.0 * np.pi * t / 150.0)
+    out = W.delay_arm_dofs(model, base.q, base.q.copy(), tau, ww, ("shoulder",), 15)
+    x = np.clip(t - 15.0 * ww, 0.0, n - 1.0)
+    spec = CubicSpline(t, base.q[:, sh])(np.clip(CubicSpline(t, tau)(x), 0.0, n - 1.0))      # tau(t - a*ww), cubic
+    sel = ww > 0
+    assert float(np.max(np.abs(out[sel, sh] - spec[sel]))) < 1e-12
+    want = 0.5 * np.sin(2.0 * np.pi * np.clip(np.interp(x, t, tau), 0.0, n - 1.0) / 80.0)
+    assert float(np.max(np.abs(out[sel, sh] - want[sel]))) < 3e-3
+    offset = 0.5 * np.sin(2.0 * np.pi * np.clip(tau - 15.0 * ww, 0.0, n - 1.0) / 80.0)
+    assert float(np.max(np.abs(out[sel, sh] - offset[sel]))) > 5e-2        # not the offset form
+    # a slow warp (tau' = 0.5) with a 30-sample delay: tau - a*ww runs backwards, tau(t - a*ww) does not
+    slow = 0.5 * t + 50.0
+    assert float(np.min(np.diff(slow - 30.0 * ww))) < 0.0
+    out2 = W.delay_arm_dofs(model, base.q, base.q.copy(), slow, ww, ("shoulder",), 30)
+    want2 = 0.5 * np.sin(2.0 * np.pi * (0.5 * np.clip(t - 30.0 * ww, 0.0, n - 1.0) + 50.0) / 80.0)
+    assert float(np.max(np.abs(out2[sel, sh] - want2[sel]))) < 3e-3
+    assert np.array_equal(out2[~sel], base.q[~sel])
+
+
+# ------------------------------------------------------------------ recorded values are pinned
+def test_time_warp_report_records_the_worst_case_over_all_windows_and_joins():
+    n, edge, inset = 1100, 3, 2
+    f0 = [Flight(200, 259), Flight(700, 759)]
+    f1 = [Flight(230, 274), Flight(692, 751)]            # window 1: large shift (worst joins, tau' range), window 2 mild
+    wins = windows(f1, n, pad=90, edge=edge)
+    assert len(wins) == 2
+    rep: dict = {}
+    tau = W.build_time_warp(n, f0, f1, wins, edge=edge, inset=inset, report=rep)
+    d1, d2, dmin, dmax = [], [], [], []
+    for lo, hi in wins:
+        a, b = lo + edge + inset, hi - edge - inset
+        d1 += [abs(tau[a + 1] - tau[a] - 1.0), abs(tau[b] - tau[b - 1] - 1.0)]
+        d2 += [abs(tau[a + 1] - 2.0 * tau[a] + tau[a - 1]), abs(tau[b + 1] - 2.0 * tau[b] + tau[b - 1])]
+        dd = np.diff(tau[a:b + 1])
+        dmin.append(dd.min())
+        dmax.append(dd.max())
+    assert rep["kind"] == "c2_bspline" and rep["windows"] == 2
+    assert rep["d1_join_err"] == pytest.approx(max(d1), abs=1e-15)
+    assert min(d1) < max(d1) * 0.9                                   # the four joins really differ
+    assert rep["d2_join_max"] == pytest.approx(max(d2), abs=1e-15)
+    assert rep["min_dtau"] == pytest.approx(min(dmin), abs=1e-15) and rep["max_dtau"] == pytest.approx(max(dmax), abs=1e-15)
+    assert min(dmin) < 0.9 and max(dmax) > 1.1
+    assert int(np.argmax(d1)) < 2 and int(np.argmin(dmin)) == 0 and int(np.argmax(dmax)) == 0   # worst case is in window 1
+
+
+def test_time_warp_refuses_an_outer_pad_of_one_sample_at_either_end():
+    n, edge, inset = 600, 3, 2
+    f0 = Flight(205, 264)
+    for f1, wins in ((Flight(201, 260), [(195, 330)]), (Flight(208, 267), [(195, 273)])):
+        # lo + 5 = 200 -> pad 1 in front; hi - 5 = 268 -> pad 1 behind (first / second case)
+        with pytest.raises(PhaseError, match="shorter than 2"):
+            W.build_time_warp(n, [f0], [f1], wins, edge=edge, inset=inset)
+
+
+def test_flag_sync_first_segment_ends_before_the_base_take_off():
+    """A shifted take-off with a squeezed pad maps the last pre-flight sample to a base time that rounds onto the base
+    take-off itself; its flag must stay the stance flag, not the flight flag."""
+    n = 600
+    fb = np.ones((n, 2), dtype=bool)
+    fb[150:200] = False
+    fb[320:370] = False
+    fl0 = flights(fb, 6)
+    fs = shift_flags(fb, [(32, 40), (32, 40)], 6)
+    fl1 = flights(fs, 6)
+    wins = windows(fl1, n, pad=90, edge=3)
+    tau = W.build_time_warp(n, fl0, fl1, wins, edge=3, inset=2)
+    k = fl1[0].a - 1
+    assert int(np.rint(tau[k])) == fl0[0].a                       # this case maps onto the base take-off sample
+    out = W.warp_stance_flags(fb, fs, fl0, fl1, wins, tau, edge=3, inset=2)
+    assert out[k].all() and not out[fl1[0].a].any()
+
+
+# ------------------------------------------------------------------ limits are clamped only where perturb acted
+def test_clamp_uses_a_zero_tolerance_and_counts_each_cell(model):
+    n = 6
+    q = np.zeros((n, model.nq))
+    kn = _joint_qpos_col(model, "knee_r")                         # range [0, 2.5]
+    q[:, kn] = 1.0
+    q[1, kn] = 2.5 + 5e-4
+    q[3, kn] = -2e-4
+    stats: dict = {}
+    W.clamp_joint_limits(model, q, cols=[kn], stats=stats)
+    assert q[1, kn] == 2.5 and q[3, kn] == 0.0
+    assert stats["knee_r"]["cells"] == 2 and stats["knee_r"]["max_excess"] == pytest.approx(5e-4)
+
+
+def test_limits_are_clamped_only_in_the_rows_and_joints_perturb_acted_on(model):
+    """A base that already leaves a joint's range outside what ``perturb`` modifies stays bit-for-bit as it was
+    (kills clamping all rows after the resample / crouch, and all joints after the arm delay)."""
+    Q, flags, base0 = _rich_base(model)
+    kr, kl = _joint_qpos_col(model, "knee_r"), _joint_qpos_col(model, "knee_l")
+    Q[:, kr] = -0.4                                            # below the range [0, 2.5] everywhere
+    Q[:, kl] = -0.3
+    base = reference(model, Q, flags)
+    # arm delay only: shoulder is clamped, the knees (not an arm dof) are not
+    q, _, _ = G.perturb(model, base, G.Perturbation(0, 1.0, 1.0, 12), crouch_dofs=("knee_l",), arm_dofs=("shoulder",))
+    assert np.array_equal(q[:, kr], base.q[:, kr]) and np.array_equal(q[:, kl], base.q[:, kl])
+    # warp only: rows the warp did not move stay as they were (outside the windows)
+    q, fl, _ = G.perturb(model, base, G.Perturbation(14, 1.0, 1.0, 0), crouch_dofs=("knee_l",), arm_dofs=("shoulder",))
+    wins = windows(flights(fl), base.n, 90, 3)
+    outside = np.ones(base.n, bool)
+    for lo, hi in wins:
+        outside[lo:hi + 1] = False
+    assert outside.any() and np.array_equal(q[outside][:, kr], base.q[outside][:, kr])
+    assert np.array_equal(q[outside][:, kl], base.q[outside][:, kl])
+    # crouch: the crouch dof is clamped where the envelope acts (rows with weight), untouched elsewhere; others never
+    rep: dict = {}
+    q, fl, _ = G.perturb(model, base, G.Perturbation(0, 1.0, 1.3, 0), crouch_dofs=("knee_l",), arm_dofs=("shoulder",),
+                         report=rep)
+    wins = windows(flights(fl), base.n, 90, 3)
+    w = _crouch_w(base.n, fl, wins)
+    assert (w > 0).any() and (w == 0).any()
+    assert np.all(q[w > 0, kl] == 0.0)                           # clamped to the lower limit where it acted
+    assert np.array_equal(q[w == 0][:, kl], base.q[w == 0][:, kl])
+    assert np.array_equal(q[:, kr], base.q[:, kr])
+
+
+def test_report_pins_crouch_and_arm_records_and_the_identity_warp_label(model):
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    rep: dict = {}
+    q, fl, _ = G.perturb(model, base, G.Perturbation(0, 1.0, 1.15, 12), crouch_dofs=("knee_r", "knee_l"),
+                         arm_dofs=("shoulder",), report=rep)
+    assert rep["warp"]["kind"] == "identity" and rep["warp"]["windows"] == 0           # crouch + arm only
+    wins = windows(flights(fl), n, 90, 3)
+    w = _crouch_w(n, fl, wins)
+    inner = np.zeros(n, bool)
+    for lo, hi in wins:
+        inner[lo + 5: hi - 5 + 1] = True
+    st = fl.any(1) & inner
+    assert rep["crouch"]["mean_stance_weight"] == pytest.approx(float(w[st].mean()), abs=1e-15)
+    assert float(w[st].mean()) < float(w[w > 0].mean()) - 1e-3           # the zero-weight ends are part of the mean
+    assert rep["crouch"]["samples_ge_0.99"] == int((w >= 0.99).sum()) and int((w > 0).sum()) > 0
+    ww = W.window_envelope(n, wins, 80, edge=3, inset=2)
+    assert rep["arm"]["samples_full_delay"] == int((ww >= 0.99).sum()) and int((ww >= 0.99).sum()) < int((ww > 0).sum())
+    assert rep["arm"]["max_delay_samples"] == pytest.approx(12.0 * float(ww.max()))
+    # a base without any flight has no window: nothing is delayed and the record says so
+    q2, fl2, _ = G.perturb(model, reference(model, Q, np.ones_like(flags)), G.Perturbation(0, 1.0, 1.0, 12),
+                           crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=(rep2 := {}))
+    assert rep2["arm"]["max_delay_samples"] == 0.0 and rep2["arm"]["samples_full_delay"] == 0
+    rep3: dict = {}
+    G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, 0), crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep3)
+    assert rep3["warp"]["kind"] == "c2_bspline" and rep3["warp"]["windows"] == 1

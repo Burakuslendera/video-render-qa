@@ -122,7 +122,7 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 - Its axes perturb the base reference (`physanim.flight.generate.perturb` + `physanim.flight.warp`):
   - `takeoff_shift`: flight take-off timing shift in samples (re-times motion and flags together via `tau(t)`);
   - `flight_scale`: flight duration scale (re-times motion and flags together via `tau(t)`);
-  - `crouch`: the caller's crouch dofs over stance, with a quintic `C^2` smootherstep blend (30 samples, the length of the old raised-cosine ramp, so the effective strength is unchanged);
+  - `crouch`: the caller's crouch dofs over stance, scaled by a quintic `C^2` weight with `crouch_blend = 60` samples (mean stance weight 0.43 inside the solve windows; the first version used a raised-cosine ramp of 30 samples with mean 0.71, so the crouch is weaker than it was, see "Crouch strength against solver acceptance");
   - `arm_phase`: smooth cubic time-delay of the caller's arm dofs, with a quintic `C^2` window envelope;
   - `seed`.
 - The engine knows no model or sport names; the dof groups are arguments.
@@ -165,16 +165,20 @@ Algorithm:
   warped kinematics, and `q_feet` is taken from the warped motion.
 - **Quintic `C^2` smootherstep envelopes**: both `crouch` and `arm_phase` use the quintic `C^2` smootherstep
   `10u^3 - 15u^4 + 6u^5` (Perlin 2002) with `inset = 2`, so value, velocity and curvature all vanish smoothly before
-  the frozen solve-window boundary. `crouch` is stance-scoped with `crouch_blend = 30` samples (the old ramp length;
-  a 60-sample pair of ramps lowered the mean stance weight from 0.71 to 0.43 and moved the CoP out of support on a
-  held-out seed); only the crouch dofs are clamped to their hinge limits, only where the envelope is non-zero.
+  the frozen solve-window boundary. `crouch` is stance-scoped: the weight is the product of a stance ramp and a window
+  ramp, both `crouch_blend = 60` samples (the default). That is weaker than the first raised-cosine version: the
+  mean stance weight inside the solve windows is 0.43 (0.71 before) and 42 samples reach 0.99 (244 before); a
+  stronger crouch was measured to lose solver acceptance (tables below). Only the crouch dofs are clamped to
+  their hinge limits, only where the envelope is non-zero.
   `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples (full delay
-  is reached after 80 samples, not 30); it raises `PhaseError` if the delayed arm time would run backwards.
+  is reached after 80 samples, not 30). The delay is a composition of the time map, `tau_arm(t) = tau(t - a * ww(t))`
+  (not `tau(t) - a * ww(t)`): `tau_arm' = tau'(.) * (1 - a * ww')` stays positive for every accepted delay where the
+  offset form could run backwards; `PhaseError` is still raised if the arm time would run backwards.
 - **Accepted range**: `takeoff_shift` and `arm_phase` within +-40 samples (`MAX_TAKEOFF_SHIFT`, `MAX_ARM_PHASE`),
   `flight_scale` in [0.5, 2], `crouch` in [0.5, 1.5]. Inside it the C2 warp still needs room in the pads, which
   depends on the base and on `flight_scale`; where it does not exist `perturb` raises `PhaseError` (for example the
   arm delay of 30 samples with `flight_scale <= 0.75` on the keys46 base). The fast lane (shift +-20, scale 0.85-1.15,
-  arm +-30) is feasible for every draw of seeds 0-3.
+  arm +-30) is feasible for every draw of seeds 0-3 and of 1000 draws (seeds 0-49: 0 refusals; the offset form refused 4).
 - **Recorded effect** (`run.json`, key `perturbation`): the warp kind and its join errors (`d1_join_err`,
   `d2_join_max`, `min_dtau`, `max_dtau`), the joint-limit clamp cells and the largest excess per joint and stage
   (resample, crouch, arm), the effective crouch weight (mean stance weight, samples at full weight) and the
@@ -316,6 +320,7 @@ the tuning sets of the method, set 3 was run once at the end and not tuned on):
 - The benefit is at solver level: `ok`, F04 and F06 rise on every set. The all-gates gain is smaller on the other
   sets than on set 0 because F03 (a sole 5-10 mm below the floor) still fails on 13-14 of 20 candidates on sets 1-3.
   Every remaining F03 failure sits on the left foot one sample before its contact flag turns on (item 1a of #53).
+- F06 limits are relative to the input, and the perturbed input is part of what this change alters: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 581.8 against 530.5 with the limit taken from the main input and 510.9 from the base clip). The robust all-gates count on sets 0-3 is therefore 25 (F06 limit from the main input), not 26; the 26 counts the PR's own input.
 - Gate-level regressions against main, all of them (a gate that passed on main and does not pass now):
   F02 on set 0 seeds 1 and 12, set 1 seeds 3 and 7, set 2 seeds 3 and 15, set 3 seeds 3, 14 and 19 (CoP outside
   the support 2-4 % on main, 5.1-10 % now, limit 5 %); F04 on set 2 seed 10 (ok -> not_converged). Only set 2
@@ -329,22 +334,58 @@ the tuning sets of the method, set 3 was run once at the end and not tuned on):
   (worst -0.858), 17 on set 2 (worst -0.838), 15 on set 3 (worst -1.616). The three roots reduce the pull, they
   do not remove it; the solver removes most of the rest (worst output stance Fz -0.040 BW on set 0).
 - Effective perturbation: the C2 crouch envelopes (60-sample ramps in an 86-sample pad) give a mean stance weight of
-  0.43 inside the windows (0.71 with the old 30-sample raised cosine) and 42 samples at full weight (244 before);
+  0.43 inside the windows (0.71 with the old 30-sample raised cosine; 0.30 inside one 86-sample pad on its own) and
+  42 samples at full weight (244 before);
   `arm_phase` reaches its full delay after 80 samples (30 before). A crouch of the old strength was measured and
   costs the solver more than it gains (table below).
 
-Crouch strength against solver acceptance (sets 0-2 are the tuning sets, all attempts shown):
+Crouch strength against solver acceptance (sets 0-2 are the tuning sets; the sets each attempt was measured on are named):
 
 | attempt | result |
 | --- | --- |
 | stance and window ramps 60 / 60 (shipped) | set 0: 20 / 0 / 0, all gates 11; sets 1 and 2: 5 and 4 |
-| ramps 30 / 30 (the old ramp length, strength 0.71) | set 0: ok 9 (was 20), all gates 6; set 2: ok 12, all gates 2; set 1 not finished |
-| stance ramp 30, window ramp 60 (strength 0.65) | set 0: ok 14, F04 14, all gates 8 |
-| ramps 60 / 60 with the crouch amplitude x1.65 (old mean strength) | set 0: ok 15, F03 4 (was 11), all gates 3 |
-| seed 15 of set 2 alone, ramps 30/60, 60/30, 45/45 | F02 8.9-9.3 % FAIL in every variant (not_converged in all three); only the x1.65 amplitude passes it (4.1 %), and then the lane loses |
+| ramps 30 / 30 (the old ramp length, strength 0.71; sets 0 and 2, set 1 not finished) | set 0: ok 9 (was 20), all gates 6; set 2: ok 12, all gates 2; set 1 not finished |
+| stance ramp 30, window ramp 60 (strength 0.65; set 0 only) | set 0: ok 14, F04 14, all gates 8 |
+| ramps 60 / 60 with the crouch amplitude x1.65 (old mean strength; set 0 only) | set 0: ok 15, F03 4 (was 11), all gates 3 |
+| seed 15 of set 2 alone (one candidate), ramps 30/60, 60/30, 45/45 | F02 8.9-9.3 % FAIL in every variant (not_converged in all three); only the x1.65 amplitude passes it (4.1 %), and then the lane loses |
 
 So the held-out gain is limited by two things that this generator cannot change: the solver does not accept a
 crouch of the old strength (it needs gentle 60-sample ramps, which cap the strength), and F03 on the left foot.
+
+Round 2: one jerk-limited profile per pad instead of the product of two ramps, and the arm delay as a composition.
+In an 86-sample pad the product of two 60-sample smootherstep ramps reaches a mean weight of only 0.30 (peak
+0.74, max |w''| 3.4e-3, max |w'''| 3.2e-4). A linear program over the sampled weight under the same two
+bounds (value, slope and curvature zero at both ends) reaches 0.43, so the product leaves a third of the
+smoothness budget unused. Two profiles with the same bounds were built and measured on the same fast lane (the
+stance gaps between two flights kept the two-ramp product in both; the reference is the shipped envelope,
+`crouch_blend = 60`):
+
+| variant | mean weight in a pad / over the windows of the 80 fast-lane inputs | solver result |
+| --- | --- | --- |
+| shipped product of two ramps | 0.30 / 0.435 | sets 0-2 all gates 11 / 5 / 4 |
+| 1: symmetric double-S bump (`w''` piecewise linear, jerk `J`, acceleration `A` taken from the product; Biagiotti and Melchiorri 2008, sec. 3.4), scaled to peak 1 | 0.44 / 0.491 | set 0 only (stopped there, the acceptance rule was already broken): ok 16, implausible 1, not_converged 3 (20 / 0 / 0), all gates 6 (11; five passes lost: seeds 0, 3, 13, 17, 19), F02 15 (18), F03 8 (11), F04 16 (20) |
+| 2: rest-to-rest double-S (rise to the largest height the pad allows, hold, fall; same `A` and `J`) | 0.39 (peak 0.78) / 0.460 | set 0: ok 19, all gates 11 (same set), F02 20 (18), F03 11 (11), F04 19 (20); set 1: ok 17 (15), all gates 5 (same set), F02 18 (17), F03 6 (6); set 2: ok 17 (18), all gates 4 but not the same four: seed 6 is lost (F03 -5.16 mm against the -5.0 mm limit, -4.90 mm with the product) and seed 8 is gained (F02 4.96 % instead of 6.07 %), F03 6 (7) |
+
+Variant 2 lost an all-gates pass that the product has, so by the acceptance rule (no all-gates pass lost on sets 0-2)
+neither profile was adopted, and set 3 was not run for them. The mean weight over the windows rises by 5.7 %
+(variant 2) and 13 % (variant 1), and the F03 and all-gates results move in the direction of the earlier amplitude
+and ramp-length attempts: a stronger crouch costs left-foot F03 and solver acceptance. A parallel read-only analysis
+of the F03 failures (C6a pre-analysis, not independently verified here) names the same mechanism: the failures with
+`crouch > 1` come from a left ankle that already sits at its -50 deg limit in the base clip, which sinks the left
+foot when the solved root drops. F03 failures per set (of 20), main / shipped / variant 2: set 0 12 / 9 / 9, set 1
+16 / 14 / 14, set 2 15 / 13 / 14 (variant 1, set 0: 12).
+
+Arm delay composition (`tau_arm(t) = tau(t - a * ww(t))` instead of `tau(t) - a * ww(t)`), measured on the shipped
+crouch envelope against the previous head: sets 0-2 give the same all-gates sets (11 / 5 / 4) and the same F03
+counts (11 / 6 / 7 passes); one F02 candidate moves each way near the 5 % line on sets 1 and 2, the
+batch-composition effect of the solver. Held-out set 3 (run once): all gates 6 (same set), F04 20 (19). The
+refusals of the offset form disappear: 0 of 1000 fast-lane draws (4 before), and the smallest step of `tau_arm` on
+the six refused corners of the default axes grid is 0.26-0.28 (the offset form went down to -0.12).
+F06 caveat: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 581.8 against 530.5 with
+the limit taken from the main input and 510.9 from the base clip), so the robust all-gates total over sets 0-3 is
+25 (F06 limit from the main input), not 26. With the limit taken from the base clip the arm composition has 20
+against 21 for the previous head: set 0 seed 19 (elbow_left peak acceleration 588 against 491 rad/s^2; base limit
+511, main limit 767).
 
 ## Follow-ups
 

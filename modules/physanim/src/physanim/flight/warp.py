@@ -430,7 +430,7 @@ def delay_arm_dofs(
     clamp_limits: bool = True,
     stats: dict | None = None,
 ) -> np.ndarray:
-    """Apply smooth cubic-spline phase delay ``tau_arm = tau - arm_phase * ww_a`` to arm hinges.
+    """Apply smooth cubic-spline phase delay ``tau_arm(t) = tau(t - arm_phase * ww_a(t))`` to arm hinges.
 
     Raises :class:`PhaseError` if ``tau_arm`` is not strictly increasing (the arm would move backwards in
     time); ``stats`` (optional dict) accumulates the joint-limit clamp counts as in :func:`clamp_joint_limits`.
@@ -457,10 +457,14 @@ def delay_arm_dofs(
         return q_out
 
     t_grid = np.arange(n, dtype=np.float64)
-    tau_raw = tau_arr - float(arm_phase) * ww_arr
-    if float(np.min(np.diff(tau_raw))) <= 0.0:
+    # composition tau_arm(t) = tau(t - a * ww(t)): the delay shifts the input time of the warp, so tau' is scaled
+    # by (1 - a * ww') instead of being offset by a * ww' (which can run backwards).
+    shifted = np.clip(t_grid - float(arm_phase) * ww_arr, 0.0, float(n - 1))
+    tau_raw = CubicSpline(t_grid, tau_arr)(shifted)
+    steps = np.diff(tau_raw)
+    if float(np.min(steps)) <= 0.0:
         raise PhaseError(
-            f"arm_phase {arm_phase} makes the arm time run backwards (min step {float(np.min(np.diff(tau_raw))):.3f}); "
+            f"arm_phase {arm_phase} makes the arm time run backwards (min step {float(np.min(steps)):.3f}); "
             "the arm window ramp is too short for this delay")
     tau_arm = np.clip(tau_raw, 0.0, float(n - 1))
     cols = [qa_i for qa_i, *_ in arm_cols]

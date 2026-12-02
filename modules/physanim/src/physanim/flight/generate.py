@@ -45,8 +45,9 @@ from .warp import (
 #: Accepted range of the integer axes (``Perturbation.validate``). Inside it the C2 time warp / arm delay still
 #: need room in the pads around the flights, which depends on the base (flight lengths, spacing) and on
 #: ``flight_scale``: when the room is missing ``perturb`` raises :class:`PhaseError` (``run_batch`` records the
-#: candidate as an error, not measured) instead of returning a weaker (C1, non-monotone) warp. On the keys46 base
-#: every candidate of the fast lane (shift +-20, scale 0.85-1.15, arm +-30) is feasible.
+#: candidate as an error, not measured) instead of returning a weaker (C1, non-monotone) warp. Measured on the keys46
+#: base: none of the 1000 fast-lane draws (seeds 0-49: shift +-20, scale 0.85-1.15, arm +-30) is refused, but this is a
+#: measurement, not a guarantee: other bases and the corners of the accepted range can still be refused.
 MAX_TAKEOFF_SHIFT = 40
 MAX_ARM_PHASE = 40
 
@@ -207,7 +208,10 @@ def perturb(
             for qa in cols:
                 q[nz, qa] = q[nz, qa] * scale
             clamp_joint_limits(m, q, cols=cols, rows=nz, stats=rep["clamp"]["crouch"])
-            st_rows = np.any(flags, axis=1) & nz
+            inner = np.zeros(base.n, dtype=bool)          # stance samples inside the window interiors
+            for lo, hi in wins1:
+                inner[max(0, lo + edge + inset): max(0, hi - edge - inset + 1)] = True
+            st_rows = np.any(flags, axis=1) & inner
             rep["crouch"] = {"blend": int(crouch_blend), "max_weight": float(w.max()),
                              "mean_stance_weight": float(w[st_rows].mean()) if np.any(st_rows) else None,
                              "samples_ge_0.99": int((w >= 0.99).sum())}
