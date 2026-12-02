@@ -75,7 +75,7 @@ def _is_finite_number(value: Any) -> bool:
         f = float(value)
     except ValueError:
         return False
-    return math.isfinite(f) and value == repr(f)
+    return math.isfinite(f) and value == repr(f) and value != "-0.0"
 
 
 def _dec(value: Any) -> str:
@@ -492,7 +492,8 @@ def _validate_fps_arg(default_fps: Mapping[str, int] | None) -> dict[str, int]:
     den = _require_int(default_fps["den"], "default_fps.den")
     if num <= 0 or den <= 0:
         raise UsageError("default_fps: num and den must be positive integers")
-    return {"num": num, "den": den}
+    g = math.gcd(num, den)
+    return {"num": num // g, "den": den // g}
 
 
 def compute_reuse(
@@ -744,6 +745,9 @@ def validate_reuse(doc: Any) -> list[str]:
                     val = fps[k]
                     if not _is_py_int(val) or val <= 0:
                         errs.append(f"default_fps.{k}: must be a positive integer")
+            if (all(k in fps and _is_py_int(fps[k]) and fps[k] > 0 for k in ("num", "den"))
+                    and math.gcd(fps["num"], fps["den"]) != 1):
+                errs.append("default_fps: must be in lowest terms")
 
     if "descriptors" in doc:
         desc = doc["descriptors"]

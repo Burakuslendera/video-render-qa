@@ -171,7 +171,7 @@ def test_a2_12_blender_252_pairs_match_golden_and_errors_raise() -> None:
     for p in doc["pairs"]:
         f, approx = Fps.from_blender(p["fps"], p["fps_base"])
         assert (f.num, f.den, approx) == (p["num"], p["den"], p["approx"])
-    assert len(doc["error_cases"]) == 6
+    assert len(doc["error_cases"]) == 7
     for c in doc["error_cases"]:
         with pytest.raises(UsageError):
             Fps.from_blender(c["fps"], c["fps_base"])

@@ -8,7 +8,9 @@ never user values.
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ import numpy as np
 
 from .errors import UsageError
 from .ids import HEX64_RE, canonical_json, motion_digest
+from .store import replace_with_retry
 
 FORMAT = "motion-l1"
 REV = 1
@@ -373,8 +376,16 @@ def write_l1(
 
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "wb") as f:
-        np.savez(f, **{k: out_arrays[k] for k in sorted(out_arrays)})
+    tmp = p.parent / f".{p.name}.{secrets.token_hex(4)}.partial"
+    try:
+        with open(tmp, "wb") as f:
+            np.savez(f, **{k: out_arrays[k] for k in sorted(out_arrays)})
+            f.flush()
+            os.fsync(f.fileno())
+        replace_with_retry(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return info
 
 

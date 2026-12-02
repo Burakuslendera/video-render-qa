@@ -77,6 +77,8 @@ class Fps:
         num = _require_positive_int(self.num, "fps.num")
         den = _require_positive_int(self.den, "fps.den")
         g = math.gcd(num, den)
+        if num // g > _U32_MAX or den // g > _U32_MAX:
+            raise UsageError("fps num and den must fit in u32 (mirrors mjbx-core)")
         object.__setattr__(self, "num", num // g)
         object.__setattr__(self, "den", den // g)
 
@@ -137,7 +139,10 @@ class Fps:
         n = k_int * self.den * RATE_HZ
         floor_rel, rem = divmod(n, self.num)
         g = math.gcd(rem, self.num)
-        return (start_int + floor_rel, rem // g, self.num // g)
+        floor_tick = start_int + floor_rel
+        if not (-(1 << 63) <= floor_tick < (1 << 63)):
+            raise UsageError("frame position does not fit in i64 ticks (mirrors mjbx-core TimeRange)")
+        return (floor_tick, rem // g, self.num // g)
 
     def frame_count(self, tick_count: int) -> int:
         tc = _require_positive_int(tick_count, "tick_count")

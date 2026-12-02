@@ -7,8 +7,9 @@ Produces two deterministic ASCII JSON files under
 `modules/mjbx/crates/mjbx-core/tests/golden/`:
   - `timebase_golden.json`: explicit `Fps.frame_to_tick_pos` vectors across all 10
     standard rates plus the SHA-256 digest of the full 1,110,010-case sweep.
-  - `blender_fps_252_golden.json`: 252 valid Blender `(fps, fps_base)` float32
-    readback pairs plus rejection error cases for `Fps.from_blender`.
+  - `blender_fps_252_golden.json`: expected `Fps.from_blender` results for the 252
+    Blender-stored pairs in `blender_fps_252_source.json` (a Blender 5.3.0 readback
+    capture), plus rejection error cases.
 """
 from __future__ import annotations
 
@@ -17,8 +18,6 @@ import json
 import struct
 import sys
 from pathlib import Path
-
-import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "modules" / "motion_archive" / "src"))
@@ -53,43 +52,7 @@ RATES: list[tuple[int, int]] = [
     (120000, 1001),
 ]
 
-BLENDER_FPS_VALUES: list[int] = [
-    1,
-    10,
-    12,
-    15,
-    24,
-    25,
-    30,
-    48,
-    50,
-    60,
-    90,
-    120,
-    240,
-    600,
-]
-
-BLENDER_BASE_RAW: list[float] = [
-    1.0,
-    1.001,
-    0.5,
-    1.5,
-    2.0,
-    2.5,
-    3.0,
-    4.0,
-    0.25,
-    0.75,
-    1.25,
-    1.2,
-    0.1,
-    1.002,
-    1.005,
-    1.01,
-    0.999,
-    1.0001,
-]
+BLENDER_SOURCE = GOLDEN_DIR / "blender_fps_252_source.json"
 
 BLENDER_ERROR_CASES: list[tuple[int, float]] = [
     (0, 1.0),
@@ -98,6 +61,7 @@ BLENDER_ERROR_CASES: list[tuple[int, float]] = [
     (30, 1.0 + 2.0**-23),
     (30, 1.0e7),
     (4000000000, 0.001),
+    (30, 9.999999747378752e-06),  # the value Blender stores after clamping 0.0, -1.0 or 1e-9 (issue 49)
 ]
 
 
@@ -180,23 +144,26 @@ def build_timebase_doc() -> dict[str, object]:
 
 
 def build_blender_fps_doc() -> dict[str, object]:
-    assert len(BLENDER_FPS_VALUES) == 14
-    assert len(BLENDER_BASE_RAW) == 18
+    """Expected values for the 252 Blender-stored (fps, fps_base) pairs of the contract (m3, A2.12).
 
-    base_f32_values = [float(np.float32(b)) for b in BLENDER_BASE_RAW]
+    The pair list is the committed source file (a Blender 5.3.0 readback capture); expected values come
+    from the Python mirror. Rust and Python tests then compare against this file with zero difference.
+    """
+    source = json.loads(BLENDER_SOURCE.read_text(encoding="ascii"))
+    assert len(source["pairs"]) == 252
     pairs: list[dict[str, object]] = []
-    for fps_val in BLENDER_FPS_VALUES:
-        for base_f32 in base_f32_values:
-            f, approx = Fps.from_blender(fps_val, base_f32)
-            pairs.append(
-                {
-                    "fps": fps_val,
-                    "fps_base": base_f32,
-                    "num": f.num,
-                    "den": f.den,
-                    "approx": approx,
-                }
-            )
+    for p in source["pairs"]:
+        fps_val, base_stored = int(p["fps"]), float(p["stored"])
+        f, approx = Fps.from_blender(fps_val, base_stored)
+        pairs.append(
+            {
+                "fps": fps_val,
+                "fps_base": base_stored,
+                "num": f.num,
+                "den": f.den,
+                "approx": approx,
+            }
+        )
     assert len(pairs) == 252
 
     error_cases: list[dict[str, object]] = []
