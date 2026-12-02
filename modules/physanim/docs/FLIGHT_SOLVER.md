@@ -404,6 +404,118 @@ the limit taken from the main input and 510.9 from the base clip), so the robust
 against 21 for the previous head and 5 for main: set 0 seed 19 (elbow_left peak acceleration 588 against 491
 rad/s^2; base limit 511, main limit 767).
 
+## Stance contact (C6a)
+
+Measured on 07c75d0 (fast-lane seeds 0-3): 36 of 60 candidates of sets 0-2 failed F03. Two regimes, one common root.
+
+- **Common root: the base clip sinks into the floor.** The flagged sole of the keys46 base is below the floor
+  (left foot: -24.7 mm before its landing flag, -14.9 mm at the flag, -5 mm still 14 samples later). The solver
+  tracks the stance-foot pose of the candidate, so every output, the passing reference included, keeps the flagged
+  stance foot about 15.8-17.4 mm under the floor; F03 only sees the unflagged samples next to it. The number was
+  not measured before: `run.json` now carries `stance_penetration` (deepest flagged sole below the floor over the
+  judged span, input and output: `{max_m, sample, foot}`; `null` when no flagged sample was measured, never 0).
+  It is a measurement, not a gate: F03 still judges the unflagged samples only, so a flagged sole that sinks more
+  than F03's own 5 mm tolerance is recorded in `run.json` but does not change any gate verdict or the overall result
+  (a WARN-only gate for it is a separate follow-up). No gate, threshold or tolerance changed.
+- **Regime A (crouch > 1).** Deeper knees and hips need more ankle dorsiflexion to keep the foot flat. The base left
+  ankle is within 0.03-0.06 rad of its -50 deg limit for ~110 samples; the scaled ankle is clamped while knee and hip
+  keep deepening, the input holds a foot that is not flat, and the solved foot tips onto its toes and sinks.
+  Measured: `crouch = 1` fixes 7 of 7 failing seeds, a root-height compensation of the input fixes 0 of 7 (the
+  pelvis height of the output follows from the stance feet and the joint angles, not from the input root height),
+  loosening the ankle limit fixes 2 of 7, tightening it at `crouch = 1` creates 5 of 5 failures.
+- **Regime B (window end).** The samples after a solve window are frozen at the base. The last window ends 90 samples
+  after the last flight; the left foot of the base is still 5 mm below the floor 14 samples after its landing flag
+  (flag sample 1089), so a window that ends right behind it leaves no room to lift the foot: the unflagged samples
+  before the landing sink to -5 .. -7 mm. `takeoff_shift = 0` fixes 5 of 5 (the window ends later).
+
+What was done (all in the generator; the solver, its rows, the gates and the reference solve are untouched):
+
+1. **Contact-aware stance targets** (`contact.floor_lift`, `perturb(feet=...)`): the stance-foot target of every
+   flagged, solver-free sample is raised by the depth of its sole below the floor (a root height offset of `q_feet`;
+   the foot orientation is unchanged), so the target rests on the floor. The unflagged samples are not constrained
+   by the target. Contact-aware retargeting in the sense of the footskate clean-up literature (Kovar, Schreiner and
+   Gleicher 2002: keep the planted foot at a consistent place; here the clip's own plant height is the error).
+2. **Limit-aware crouch** (`warp.limit_aware_gain`): the crouch envelope is multiplied by a gain in [0, 1] that keeps
+   every crouch dof `crouch_margin = 0.03` rad inside its range (the margin the base keeps at `crouch = 1`: 0.029-0.036
+   rad; the solver's soft limit band is 0.005 rad), eroded over `crouch_radius = 40` samples and Gaussian-smoothed
+   (sigma 10, support 40), so it is smooth and never above the raw gain. A first version with a plain
+   `smoothmin` cap made the input implausible (input stance Fz down to -9.8 BW, 2 of 3 seeds `implausible`).
+3. **Window pad of the generator** (`generate.CANDIDATE_PAD_S = 0.23`): candidates are solved with `pad_s >= 0.23`
+   (`FlightGenerator` replaces the config's `pad_s` by the larger one). `solve_batch` with the config as given, the
+   reference solve, is not changed. The value comes from a rule fixed before any gate sweep (next paragraph), not
+   from the gate counts. A first version used 0.2; the round-1 audit found that 0.2 -> 0.22 alone moves set 0
+   from 15 of 20 to 20 of 20 all-gates passes (five seeds change sides), i.e. 0.2 sat on a fragile edge.
+
+   **Pad rule** (pre-registered, `S_end` and the corners are measured on the base clip and the axis ranges, no gate
+   is involved): `S_end` is the last sample of the first contiguous run of samples after the last base flight whose
+   lowest sole point is below -1 mm (keys46: samples 1045..1114, the left flag is at 1089). A candidate window is
+   `[lo, hi]`; the solver moves the samples up to `hi - edge`, and the C2 envelopes start `inset` samples earlier. The
+   rule asks that for every corner of the fast-lane envelope (`takeoff_shift` +-20 x `flight_scale` 0.85 / 1.15; the
+   landing edge is monotone in both) `hi - edge - inset - S_end >= 20` samples (one 30 fps frame). That needs
+   133 samples (0.2217 s); rounded up to the 0.01 s grid: 0.23 s (slack 25 samples; 0.22 has 19, 0.20 has 7). The
+   number 20 is an assumption of the rule, stated before the sweep and not varied afterwards. Stability of the
+   verdicts around the chosen value is reported in the table below; if it is not stable the text says so.
+
+Measured results (fast lane, `fast_lane_params(20, seed)`, 07c75d0 against this head with `CANDIDATE_PAD_S = 0.23`; every
+gate counted over 20, all gates = F01-F06, C33, C35, F06 limit from the candidate's own input). The pad was fixed by the
+rule above before the sweep; sets 0-2 were used for the pad sweep (stability report only), sets 4 and 5 are held out
+(new rng seeds, run once on the frozen code), set 3 was the held-out set of the first version and is only secondary now.
+
+| set | ok / impl. / not conv. | F02 | F03 | F04 | F06 | all gates | lost vs main | gained |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 20/0/0 -> 20/0/0 | 18 -> 20 | 11 -> 20 | 20 -> 20 | 20 -> 20 | 11 -> 20 | none | 9 |
+| 1 | 15/1/4 -> 20/0/0 | 18 -> 20 | 6 -> 20 | 15 -> 20 | 19 -> 20 | 5 -> 20 | none | 15 |
+| 2 | 18/0/2 -> 19/0/1 | 15 -> 19 | 7 -> 20 | 18 -> 19 | 20 -> 20 | 4 -> 19 | none | 15 |
+| 3 (secondary) | 20/0/0 -> 20/0/0 | 17 -> 20 | 7 -> 20 | 20 -> 20 | 20 -> 20 | 6 -> 20 | none | 14 |
+| 4 (held out) | 18/0/2 -> 20/0/0 | 19 -> 19 | 7 -> 20 | 18 -> 20 | 18 -> 20 | 6 -> 19 | none | 13 |
+| 5 (held out) | 15/0/5 -> 19/0/1 | 16 -> 20 | 10 -> 20 | 15 -> 19 | 19 -> 20 | 8 -> 19 | none | 11 |
+
+F01, F05, C33, C35: 20/20 on every set. F03 fails main -> this head: sets 0-3 9, 14, 13, 13 -> 0; held-out sets 4 and 5
+13 and 10 -> 0 (23 of 40 -> 0).
+
+Held-out sets 4 and 5 (one run each of the frozen code, 07c75d0 run beside it, same worker split): 40 candidates, all
+gates 14 -> 38, lost 0, gained 24. Failures of the head: set 4 seed 1 (F02 9.9 %, status ok), set 5 seed 1 (F04, status
+`not_converged`; main also fails F04 there). No other gate fails; no `implausible`.
+
+Pad sweep (sets 0-2, 60 candidates per pad, all-gates passes; the 0.01 s grid 0.20-0.26 plus 0.18 and 0.30; 0.19, 0.27-0.29
+were not run):
+
+| pad (s) | set 0 | set 1 | set 2 | total |
+| --- | --- | --- | --- | --- |
+| 0.18 | 13 | 18 | 15 | 46 |
+| 0.20 (first version) | 15 | 19 | 17 | 51 |
+| 0.21 | 18 | 19 | 18 | 55 |
+| 0.22 | 20 | 19 | 18 | 57 |
+| **0.23 (rule)** | 20 | 20 | 19 | 59 |
+| 0.24 | 20 | 20 | 19 | 59 |
+| 0.25 | 20 | 20 | 19 | 59 |
+| 0.26 | 20 | 20 | 19 | 59 |
+| 0.30 | 20 | 20 | 20 | 60 |
+
+Stability, stated before the sweep: strict-stable means identical per-seed verdicts at pad -0.01, pad, pad +0.01. The
+verdicts are identical on all 60 candidates at 0.23, 0.24, 0.25 and 0.26 (0.30 differs on one seed, set 2 seed 2, which passes there): 0.24 and 0.25 are strict-stable, and the rule value 0.23 is
+the lower edge of that band 0.23-0.26: 0.22 differs from it on two seeds (set 1 seed 4 and set 2 seed 10 fail at 0.20-0.22 and pass at
+0.23-0.25), so 0.23 itself is NOT strict-stable (its lower neighbour flips), it is count-stable (per-set counts differ by
+<= 1 and none is below main). Below the band the verdicts keep moving with the pad: 0.20 vs 0.23 differs on 8 candidates
+(set 0 seeds 1, 3, 5, 16, 17; set 1 seed 4; set 2 seeds 10, 19), 0.21 vs 0.23 on 4. The rule asks for 133 samples
+(0.2217 s); 0.22 has 132 and sits one sample short, which matches where the verdicts stop moving, but that is an
+observation on 60 candidates of one clip, not a proof.
+
+- Lost all-gates passes of the first version (pad 0.20, set 0 seeds 3, 5, 17): they pass at 0.23 (F06 `dof_accel` of seed 3
+  and F02 of seeds 5 and 17 depended on the window end; the lift alone and the pad alone move F02 of these seeds in both
+  directions, issue #74 items 3-5).
+- Stance-foot sinking (`stance_penetration.output`, mm, median main -> this head): 15.6 -> 5.0 (set 0), 15.8 -> 5.2 (set 1),
+  16.1 -> 5.3 (set 2), 15.4 -> 5.0 (set 3); the largest 17.4 -> 6.4 (sets 0-2). **Correction of the first text**
+  ("what is left sits at the frozen window edges" was wrong): over sets 0-2 (60 candidates) the deepest flagged sole of the
+  output is on a sample the solver may move in 60 of 60 cases (median 5.2, largest 6.4 mm, 35 of 60 deeper than F03's own
+  5 mm), where the lifted stance target is at floor level; the round-1 audit measured the foot body 3.3-5.9 mm below its
+  target there (a tracking gap of the solver on free samples; tilt <= 1.8 deg, ankle 0.4-0.8 rad from its limit; the
+  cause is not measured: hypothesis, the CoM / posture terms follow the unlifted input). The frozen samples (base values)
+  add a second, smaller part: the flagged sole there is at most 3.4 mm below the floor (right foot, sample 1394). This
+  sinking is measured in `run.json`, no gate judges it (a WARN-only gate is a separate follow-up).
+- keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
+  (max difference 0.0) and the perturbation identity is exact.
+
 ## Follow-ups
 
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35

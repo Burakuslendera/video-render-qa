@@ -450,7 +450,7 @@ def test_crouch_is_clipped_to_joint_range_and_clip_is_recorded(model):
     base = reference(model, Q, flags)
     rep: dict = {}
     p = G.Perturbation(takeoff_shift=0, flight_scale=1.0, crouch=1.5, arm_phase=0)
-    q, fl, _ = G.perturb(model, base, p, crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep)
+    q, fl, _ = G.perturb(model, base, p, crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep, crouch_margin=None)
     assert float(q[:, kn].max()) <= 2.5 and float(q[:, kn].max()) == pytest.approx(2.5)
     rec = rep["clamp"]["crouch"]["knee_r"]
     assert rec["cells"] > 0

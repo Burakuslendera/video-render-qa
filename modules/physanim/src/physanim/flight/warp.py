@@ -11,6 +11,7 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 from scipy.interpolate import BSpline, CubicSpline
+from scipy.ndimage import gaussian_filter1d, minimum_filter1d
 
 from .phases import PhaseError
 
@@ -18,6 +19,7 @@ __all__ = [
     "build_time_warp",
     "clamp_joint_limits",
     "delay_arm_dofs",
+    "limit_aware_gain",
     "resample_q",
     "smootherstep",
     "stance_envelope",
@@ -290,6 +292,41 @@ def clamp_joint_limits(m, q: np.ndarray, cols=None, rows=None, stats: dict | Non
                 rec["max_excess"] = max(rec["max_excess"], float(ex.max()))
             q[sel, qa] = np.clip(col, lo_j, hi_j)
     return q
+
+
+def limit_aware_gain(m, q_w: np.ndarray, cols, w: np.ndarray, crouch: float, margin: float, radius: int,
+                     stats: dict | None = None) -> np.ndarray:
+    """Gain ``g`` in ``[0, 1]`` on the crouch envelope ``w``: the effective scale of the crouch dofs is
+    ``1 + (crouch - 1) * w * g`` (only ``crouch > 1`` deepens a joint; ``g`` is 1 for ``crouch <= 1``).
+
+    A deeper crouch of a leg needs more ankle dorsiflexion to keep the foot flat. Where the warped motion ``q_w``
+    already is within ``margin`` rad of a joint limit, the scaled joint would be clamped while its neighbours keep
+    deepening: the input then holds a foot that is not flat, and the solver (which cannot pass the limit either)
+    tips the stance foot onto its toes and sinks it below the floor (FLIGHT_SOLVER.md, "Stance contact"). The raw
+    gain is the largest fraction of the crouch that keeps every crouch dof ``margin`` rad inside its range; it is
+    then eroded over ``radius`` samples and smoothed with a Gaussian of sigma ``radius / 4`` truncated at
+    ``radius``, so the result is smooth, never above the raw gain, and zero only where the raw gain is zero.
+    ``stats`` (optional dict) receives ``min_gain``, ``samples_reduced`` and the limiting joint count."""
+    w = np.asarray(w, float)
+    if radius < 1 or not (np.isfinite(margin) and margin >= 0.0):
+        raise ValueError("limit_aware_gain: radius >= 1 and a finite margin >= 0 are required")
+    if crouch <= 1.0:
+        return np.ones_like(w)
+    cap = np.full(len(w), np.inf)
+    for _, qa, lo_j, hi_j in _limited_hinges(m, cols):
+        x = q_w[:, qa]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            c = np.where(x < 0, (-lo_j - margin) / np.abs(x), np.where(x > 0, (hi_j - margin) / np.abs(x), np.inf))
+        cap = np.minimum(cap, c)
+    nz = w > 0.0
+    raw = np.ones_like(w)
+    raw[nz] = np.clip((cap[nz] - 1.0) / ((crouch - 1.0) * w[nz]), 0.0, 1.0)
+    g = gaussian_filter1d(minimum_filter1d(raw, size=2 * int(radius) + 1, mode="nearest"), radius / 4.0,
+                          mode="nearest", truncate=4.0)
+    g = np.minimum(g, raw)                 # round-off only: the construction is already <= raw
+    if stats is not None:
+        stats.update({"min_gain": float(g[nz].min()) if nz.any() else 1.0, "samples_reduced": int((g[nz] < 0.999).sum())})
+    return g
 
 
 def _hemi_align_quats(quats: np.ndarray) -> np.ndarray:
