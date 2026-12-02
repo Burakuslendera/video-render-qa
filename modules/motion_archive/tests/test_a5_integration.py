@@ -790,6 +790,9 @@ def test_a5_9_real_bind_builds_the_blend_and_a_real_render_check_passes(tmp_path
     r = e.run("stage", "render", "--video", "vid", "--output", video, "--run-json", rj,
               "--bind-inputs", out / "bind-inputs.json")
     assert r.code == 0, r
+    code, v = verify_doc(e)                                      # the audited sequence: verify must stay clean
+    assert gate(v, "AR40")["status"] == "PASS" and code == 0, gate(v, "AR40")
+    assert e.run("delivery", "derive", "vid").code == 0
 
 
 # ------------------------------------------------------------------------------------------------ audit round 1

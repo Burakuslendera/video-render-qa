@@ -138,7 +138,7 @@ class Rules:
         return out
 
 
-# Python's re.IGNORECASE folds dotless i, dotted I, long s and the Kelvin sign into ASCII letters, so a class such as
+# Python's re.IGNORECASE folds dotless i, dotted I, long s and the Kelvin letter into ASCII letters, so a class such as
 # [<Turkish letters>] would match every ASCII "i" or "I". JavaScript (the leak-guard) does not fold them. The four
 # characters are therefore moved to private-use code points in the pattern and in the text before matching.
 _FOLD_TRAPS = {"\u0131": "\ue001", "\u0130": "\ue002", "\u017f": "\ue003", "\u212a": "\ue004"}
