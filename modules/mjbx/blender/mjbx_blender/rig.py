@@ -92,7 +92,19 @@ def bone_rest(head, axis):
     return M
 
 
-def build_rig(desc, name="mujoco_rig", collection=None):
+MATERIALS = ("rgba", "none")
+
+
+def build(desc, *, materials="rgba", name="mujoco_rig", collection=None):
+    """Build the rig. ``materials="rgba"`` (default) gives every mannequin mesh a material coloured by the geom's
+    rgba; ``materials="none"`` builds the texture-free rig of the motion archive: no material, image or node
+    data block at all."""
+    return build_rig(desc, name=name, collection=collection, materials=materials)
+
+
+def build_rig(desc, name="mujoco_rig", collection=None, materials="rgba"):
+    if materials not in MATERIALS:
+        raise ValueError(f"build_rig: materials must be one of {MATERIALS}, not {materials!r}")
     col = collection or bpy.context.scene.collection
     arm_data = bpy.data.armatures.new(name)
     arm = bpy.data.objects.new(name, arm_data)
@@ -169,10 +181,11 @@ def build_rig(desc, name="mujoco_rig", collection=None):
         if me is None:
             skipped.append(g["name"])
             continue
-        rgba = tuple(round(float(x), 3) for x in g.get("rgba", (0.62, 0.62, 0.62, 1.0)))
-        if rgba not in mats:
-            mats[rgba] = material("mujoco_rgba_%d" % len(mats), rgba)
-        me.materials.append(mats[rgba])
+        if materials == "rgba":
+            rgba = tuple(round(float(x), 3) for x in g.get("rgba", (0.62, 0.62, 0.62, 1.0)))
+            if rgba not in mats:
+                mats[rgba] = material("mujoco_rgba_%d" % len(mats), rgba)
+            me.materials.append(mats[rgba])
         ob = bpy.data.objects.new(g["name"], me)
         col.objects.link(ob)
         parent_to(ob, attach[g["body"]], frame_matrix(g["pos"], g["quat"]))
@@ -194,7 +207,8 @@ def build_rig(desc, name="mujoco_rig", collection=None):
     arm["mujoco_source"] = desc.get("source", "")
     arm["rig_axis_check_m"] = worst
     arm.data.display_type = "STICK"
-    return arm, dict(bones=len(order) + 1, geoms=len(geoms), skipped_geoms=skipped, axis_anchor_check=worst)
+    return arm, dict(bones=len(order) + 1, geoms=len(geoms), skipped_geoms=skipped, axis_anchor_check=worst,
+                     materials=materials)
 
 
 def main():
