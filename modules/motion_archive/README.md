@@ -168,10 +168,74 @@ catalog or an object: provenance keeps `path_sha256` only.
 Shared helpers added for this package live inside `motion_archive` (`normalise.py`, `delivery.py`, `gates_runner.py`);
 `addcmd.AddRequest` gained `kind`, `take` and `redact_sources`.
 
+## Generators and the combination sweep (A7)
+
+`generate --choice EVENT_ID` runs one sweep for one recorded human request. The request is a `choice` event with
+`answer = generate` and a valid confirmation (written by the workflow package, never by this one). Without an
+effective request, or when the request has already been used, nothing is called and nothing is written.
+
+```sh
+motion-archive generate --choice <event id> [--sweep-size K] [--generator NAME] [--seed S] [--diversity farthest|kmedoids] [--slot-file F] [--json ar.json]
+motion-archive generate --replay <sweep sha256> --index I --slot-file F
+```
+
+```toml
+[generate]
+plugins = ["motion_archive.generate.toy:ToyGenerator"]   # or "relative/path.py:ClassName" (relative to this file)
+default = "toy"
+sweep_size = 64
+diversity = "farthest"                                    # or "kmedoids"
+gate_workers = 0                                          # 0 = CPU count - 1
+```
+
+* A generator (`generate/api.py`) declares `axes(slot)`, `max_batch`, `budget_s`, `niche` (two descriptor names and bin
+  counts) and answers `run_batch(params, out_dir)`. There is no per-item call. The engine knows no sport, scene or
+  model name; `SlotSpec.hints` is opaque to it. A result carries the clip, its model file and its `l0` source.
+  A GPU generator must also declare `backend` (`warp` or `mjx`).
+* The engine builds the grid from the axes (a deterministic SHA-256 shuffle picks `K` combinations when the grid is
+  larger; the seed is recorded), takes the GPU lock once for the whole sweep, calls `run_batch` in `ceil(K / max_batch)`
+  batches, runs the configured gates (`[import.gates]`, kind `motion`) on the CPU, and keeps a candidate only when
+  `classify` says stable. A candidate with nothing measured is `SKIP` and does not stay; a missing tool or clip is `NOTM`.
+  A configuration where no gate applies to motions is an error before anything runs.
+* Shortlist: descriptors are normalised by median and IQR over the candidates that passed (a zero-IQR dimension, or one
+  that is not measured for every candidate, is dropped and listed). Each filled niche cell keeps its best candidate
+  (one pass, no mutation loop: the "elite per cell" part of MAP-Elites, Mouret and Clune 2015). The shortlist is the
+  farthest-point selection among the elites (Gonzalez 1985), or PAM medoids (Kaufman and Rousseeuw 1990) with
+  `diversity = "kmedoids"`. Ties go to the smaller combination index. **This only orders and shortens a list. Archive
+  motions are never selected by code: the person chooses, locally, with a confirmation.**
+* Too few passing candidates: all of them are listed, the missing count is reported ("ask the person first"), and the
+  list is never filled with failed, unmeasured or repeated candidates. Nothing passing: exit 1.
+* One request, one sweep. The run holds a per-request claim (an OS file lock under `archive/.pending/`), so a second
+  process for the same request is refused ("already being generated"). The acceptance is ordered so that a stop in the
+  middle is finished, never repeated: under one writer lock the request is checked again, the `sweep/1` recipe goes into
+  the object store and one `generate` event is written (`shown` and `kept` name the entries, whose ids are the clip
+  digests and are known before the `add` events exist); only then the shortlisted passing candidates are added as
+  `variant` (parent relation `sweep` to each `SlotSpec.base` id; without a base the title carries
+  `<generator> sweep <sweep12> params <params12>`). If the process stops after the `generate` event, running the same
+  request again finishes the missing `add` events from `archive/.pending/<sweep>/accept.json` and starts no sweep
+  ("no new sweep was run"); if the staged candidates are gone it refuses and the person must ask again. `verify` reports
+  a `generate.kept` id that is not in the archive as a WARN on `AR06`. All candidates of the sweep stay in the
+  git-ignored `archive/.pending/<sweep>/` until `clear_pending` is called after the decision. The recipe holds axes,
+  seed, `k`, batch size, generator name, version and file hash, engine commit and one summary row per combination (no
+  arrays). `verify` follows the recipe reference, so it is not an orphan.
+* Gates written for each sweep (`--json`): `AR35` (the recipe covers its batch: PASS when every combination was
+  returned; NOTM when none was returned or the budget skipped batches; FAIL for a missing, repeated or unknown index,
+  which is an internal error, exit 4, and the FAIL document is still written), `AR36` (no per-item calls: SKIP for a
+  CPU generator, NOTM when a GPU generator made no call), `AR37` (every shortlisted candidate passed: NOTM when nothing
+  was shortlisted). Unmeasured work is never PASS, so `overall` of a sweep that shows nothing is not PASS.
+* `--replay` runs one recorded combination again and compares the motion digest with the recipe: "reproduced", or a
+  warning "not bit-reproducible" (a GPU may sum in another order), or, when the generator version or file hash differs
+  from the recipe, a warning that names the changed generator. It writes nothing.
+* The engine ships a toy generator only (`generate/toy.py`, a synthetic hinge chain, CPU, axes `amp x freq x seed`).
+* Honest limit: a terminal confirmation cannot prove that a person typed it; a hand-written `choice` line with the
+  right number looks the same to the fold. The guard here is the one `A1` gives: a decision counts only when the fold
+  finds a valid confirmation.
+
 ## Commands and exit codes
 
 `init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
-`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`, `export`, `gc` (always exits 2).
+`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`, `export`,
+`generate`, `gc` (always exits 2).
 
 | Code | Meaning |
 |---|---|
