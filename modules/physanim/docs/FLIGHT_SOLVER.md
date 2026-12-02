@@ -119,17 +119,74 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
 `physanim.flight.generate.FlightGenerator` has the `Generator` shape: `name`, `version`, `needs_gpu = False`,
 `max_batch`, `budget_s`, `niche`, `axes()`, `run_batch()`, `descriptors()`, `quality()`.
 
-- Its axes perturb the base reference:
-  - `takeoff_shift`: flag edges in samples;
-  - `flight_scale`: flight duration;
-  - `crouch`: the caller's crouch dofs over stance, with a raised-cosine blend;
-  - `arm_phase`: delay of the caller's arm dofs;
+- Its axes perturb the base reference (`physanim.flight.generate.perturb` + `physanim.flight.warp`):
+  - `takeoff_shift`: flight take-off timing shift in samples (re-times motion and flags together via `tau(t)`);
+  - `flight_scale`: flight duration scale (re-times motion and flags together via `tau(t)`);
+  - `crouch`: the caller's crouch dofs over stance, scaled by a quintic `C^2` weight with `crouch_blend = 60` samples (mean stance weight 0.43 inside the solve windows; the first version used a raised-cosine ramp of 30 samples with mean 0.71, so the crouch is weaker than it was, see "Crouch strength against solver acceptance");
+  - `arm_phase`: smooth cubic time-delay of the caller's arm dofs, with a quintic `C^2` window envelope;
   - `seed`.
 - The engine knows no model or sport names; the dof groups are arguments.
 - A base reference without a flight is rejected (`ValueError`): every variant would be a solver `skip`.
 - `run_batch` solves all of its params in one `solve_batch` call. It returns each index exactly once; a
   candidate that cannot be built or solved has `l1 = None`.
 - It writes per candidate `ref600.npz` (the L1), `gates.json` (gate-result/1) and `run.json`.
+
+#### Perturbation design (`warp.py` + `generate.py`)
+
+The perturbation pipeline addresses three measured input-pull root causes in `perturb` (issue #53 item 1b) without
+changing any solver or gate thresholds; vertical CoM stance-pad planning (issue #53 item 1a) remains a separate
+follow-up. It reduces the input pull, it does not remove it: see "Fast lane after the C6b generator change" below.
+
+Measured input-pull root causes addressed in `perturb`:
+
+1. **Shifting contact flags without re-timing the motion**: moving flags while leaving `q` unwarped exposed airborne
+   samples inside newly flagged stance and misaligned mid-stance foot switches.
+2. **`C^1` raised-cosine `crouch` ramp curvature jump**: the raised-cosine envelope had a discontinuous second
+   derivative at ramp endpoints, injecting acceleration steps into stance.
+3. **`C^1` raised-cosine window envelope (`arm_phase` / `ww`) curvature jump on the frozen boundary**: the window
+   envelope placed a second-derivative discontinuity directly on `hi - edge` (the frozen solve-window boundary),
+   where the solver cannot edit samples.
+
+Algorithm:
+
+- **Identity short-circuit**: when `takeoff_shift = 0`, `flight_scale = 1.0`, `crouch = 1.0` and `arm_phase = 0`,
+  `perturb` returns a bit-for-bit no-op of the base reference without resampling or modifying flags.
+- **Globally-`C^2` monotone time-warp `tau(t)`** (`physanim.flight.warp`): over each solve-window interior
+  `[lo + edge + inset, hi - edge - inset]` with `inset = 2` (staying strictly inside the free region, away from the
+  frozen `edge` stencils), a zero-boundary-curvature monotone cubic B-spline maps output sample time `t` to base
+  time. Two outer-pad interior knots enforce `tau' = 1` and `tau'' = 0` at both ends of the warped span; if the
+  cubic B-spline does not exist or is not strictly increasing (the shift is too large for the pad in front of the
+  flight, the flight is rescaled too far, a pad is shorter than two samples) `perturb` raises `PhaseError`; there is
+  no weaker fallback (a C1 PCHIP curve has `tau' != 1` at the joins, and for large shifts it runs backwards in
+  time). `run_batch` records such a candidate as an error and does not measure it (Witkin & Popovic 1995).
+- **Resampling, contact sync and `q_feet`**: `pos` and `hinges` are resampled along `tau(t)` with cubic splines,
+  and root quaternions are hemisphere-aligned, cubic-spline resampled and renormalized, followed by joint-limit
+  clamping. Mid-stance per-foot contact flags are synchronized along `tau(t)` so foot switches stay aligned with the
+  warped kinematics, and `q_feet` is taken from the warped motion.
+- **Quintic `C^2` smootherstep envelopes**: both `crouch` and `arm_phase` use the quintic `C^2` smootherstep
+  `10u^3 - 15u^4 + 6u^5` (Perlin 2002) with `inset = 2`, so value, velocity and curvature all vanish smoothly before
+  the frozen solve-window boundary. `crouch` is stance-scoped: the weight is the product of a stance ramp and a window
+  ramp, both `crouch_blend = 60` samples (the default). That is weaker than the first raised-cosine version: the
+  mean stance weight inside the solve windows is 0.43 (0.71 before) and 42 samples reach 0.99 (244 before); a
+  stronger crouch was measured to lose solver acceptance (tables below). Only the crouch dofs are clamped to
+  their hinge limits, only where the envelope is non-zero.
+  `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples (full delay
+  is reached after 80 samples, not 30). The delay is a composition of the time map, `tau_arm(t) = tau(t - a * ww(t))`
+  (not `tau(t) - a * ww(t)`): `tau_arm' = tau'(.) * (1 - a * ww')` is positive for `|a| < 42.7` when the arm ramp has its full
+  80 samples (solve windows of 160 samples or more), which covers the accepted range where the offset form could run
+  backwards. Shorter windows near a clip end can still raise `PhaseError` (span 140 with `a = +-40`: smallest step
+  -0.071; span 100 with `a = 30`). `PhaseError` is raised whenever the arm time would run backwards.
+- **Accepted range**: `takeoff_shift` and `arm_phase` within +-40 samples (`MAX_TAKEOFF_SHIFT`, `MAX_ARM_PHASE`),
+  `flight_scale` in [0.5, 2], `crouch` in [0.5, 1.5]. Inside it the C2 warp still needs room in the pads, which
+  depends on the base and on `flight_scale`; where it does not exist `perturb` raises `PhaseError` (for example the
+  arm delay of 30 samples with `flight_scale <= 0.75` on the keys46 base). The fast lane (shift +-20, scale 0.85-1.15,
+  arm +-30) is feasible for every draw of seeds 0-3 and of 1000 draws (seeds 0-49: 0 refusals; the offset form refused 4).
+- **Recorded effect** (`run.json`, key `perturbation`): the warp kind and its join errors (`d1_join_err`,
+  `d2_join_max`, `min_dtau`, `max_dtau`), the joint-limit clamp cells and the largest excess per joint and stage
+  (resample, crouch, arm), the effective crouch weight (mean stance weight, samples at full weight) and the
+  effective arm delay.
+
+#### Sweep
 
 `physanim.flight.sweep.run_sweep` implements the selection side for a test or a caller without the archive:
 
@@ -248,11 +305,111 @@ so nothing asks for an early, gentle return. A planned `c_z` for the pads (with 
 conditions, as the horizontal planner) is the next step. Until then the plausibility check reports these
 results as `implausible` and they never pass.
 
+Fast lane after the C6b generator change (`fast_lane_params(20, seed)`, the same solver and gates; sets 0-2 are
+the tuning sets of the method, set 3 was run once at the end and not tuned on):
+
+| set | solver status ok / implausible / not_converged | F02 | F03 | F04 | F06 | all 8 gates |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0, main | 7 / 9 / 4 | 13 | 8 | 7 | 8 | 3 |
+| 0, C6b | 20 / 0 / 0 | 18 | 11 | 20 | 20 | 11 (gains 8, regressions 0) |
+| 1, main | 8 / 8 / 4 | 17 | 4 | 8 | 9 | 1 |
+| 1, C6b | 15 / 1 / 4 | 18 | 6 | 15 | 19 | 5 (gains 4, regressions 0) |
+| 2, main | 11 / 8 / 1 | 15 | 5 | 11 | 11 | 3 |
+| 2, C6b | 18 / 0 / 2 | 15 | 7 | 18 | 20 | 4 (gains 2, regressions 1: seed 15) |
+| 3 (held out), main | 11 / 6 / 3 | 14 | 4 | 11 | 13 | 1 |
+| 3 (held out), C6b | 20 / 0 / 0 | 17 | 7 | 20 | 20 | 6 (gains 5, regressions 0) |
+
+- The benefit is at solver level: `ok`, F04 and F06 rise on every set. The all-gates gain is smaller on the other
+  sets than on set 0 because F03 (a sole 5-10 mm below the floor) still fails on 13-14 of 20 candidates on sets 1-3.
+  Every remaining F03 failure sits on the left foot one sample before its contact flag turns on (item 1a of #53).
+- F06 limits are relative to the input, and the perturbed input is part of what this change alters. Counts of
+  all-gates passes over sets 0-3 by the origin of the F06 limit: the PR's own input 26, the main input 25 (robust
+  count). Set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 682.7 at this head against 530.5
+  with the limit taken from the main input and 510.9 from the base clip). With the limit taken from the base clip
+  (strictest, all gates) main has 5 (3 + 0 + 2 + 0), the first version of this change (0a69325) 21 (10 + 2 + 4 + 5) and
+  this head 20 (9 + 2 + 4 + 5); the main-input limit gives 8 / 25 / 25 and the own-input limit 8 / 26 / 26. This head
+  loses these under the base-clip limit: set 0 seeds 3 (634.8) and 19 (588.4), set 1 seeds 1 (783.1), 8 (815.5) and
+  19 (641.2), set 3 seed 15 (682.7); peak elbow accelerations in rad/s^2.
+- Gate-level regressions against main, all of them at this head (a gate that passed on main and does not pass now):
+  F02 on set 0 seeds 1 and 12, set 1 seed 3, set 2 seeds 3, 15 and 19, set 3 seeds 14 and 19 (CoP outside the
+  support 2-4 % on main, 5.2-11.3 % now, limit 5 %); F04 on set 2 seed 10 (ok -> not_converged). Only set 2
+  seed 15 also loses the all-gates verdict. New regression against main from the arm composition: F02 on set 2
+  seed 19 rose from 4.36 % (first version) to 11.29 % (main 2.87 %); it is deterministic, the candidate solved
+  alone gives the same value, so it is not a batch effect. The arm composition moves F02 per candidate in both
+  directions (set 2 seed 19 4.36 -> 11.29 %, set 3 seed 13 4.79 -> 2.36 %, set 3 seed 0 1.95 -> 3.16 %); F02
+  passes are 68 -> 68 over sets 0-3 (18 / 18 / 15 / 17 against 18 / 17 / 16 / 17).
+- Ablation of six F02 regressions of the first version, measured on 0a69325 (not repeated on this head; one
+  candidate each, F02 as shipped / with `crouch = 1.0` / with `arm_phase = 0`): set 0 seed 1 5.19 / 7.31 / 5.45 %,
+  seed 12 5.21 / 2.81 / 5.20 %; set 1 seed 3 6.52 / 6.67 / 5.35 %, seed 7 5.08 / 4.38 / 4.04 %; set 2 seed 3
+  8.86 / 2.45 / 2.22 %, seed 15 9.97 / 2.35 / 9.01 %. Four of the six pass without the crouch (seed 3 of set 2 also
+  without the arm delay); set 0 seed 1 and set 1 seed 3 do not depend on it and were not traced further. Set 1
+  seed 7 (and set 3 seed 3) no longer regress at this head.
+- The inputs still pull in stance, at this head: 17 of 20 on set 0 (worst -0.980 BW, main 19 of 20, -1.882 BW), 17 on
+  set 1 (worst -0.859), 18 on set 2 (worst -0.765), 12 on set 3 (worst -1.353). The three roots reduce the pull, they
+  do not remove it; the solver removes most of the rest (worst output stance Fz -0.040 BW on set 0).
+- Effective perturbation: the C2 crouch envelopes (60-sample ramps in an 86-sample pad) give a mean stance weight of
+  0.43 inside the windows (0.71 with the old 30-sample raised cosine; 0.30 inside one 86-sample pad on its own) and
+  42 samples at full weight (244 before);
+  `arm_phase` reaches its full delay after 80 samples (30 before). A crouch of the old strength was measured and
+  costs the solver more than it gains (table below).
+
+Crouch strength against solver acceptance (sets 0-2 are the tuning sets; the sets each attempt was measured on are named):
+
+| attempt | result |
+| --- | --- |
+| stance and window ramps 60 / 60 (shipped) | set 0: 20 / 0 / 0, all gates 11; sets 1 and 2: 5 and 4 |
+| ramps 30 / 30 (the old ramp length, strength 0.71; sets 0 and 2, set 1 not finished) | set 0: ok 9 (was 20), all gates 6; set 2: ok 12, all gates 2; set 1 not finished |
+| stance ramp 30, window ramp 60 (strength 0.65; set 0 only) | set 0: ok 14, F04 14, all gates 8 |
+| ramps 60 / 60 with the crouch amplitude x1.65 (old mean strength; set 0 only) | set 0: ok 15, F03 4 (was 11), all gates 3 |
+| seed 15 of set 2 alone (one candidate), ramps 30/60, 60/30, 45/45 | F02 8.9-9.3 % FAIL in every variant (not_converged in all three); only the x1.65 amplitude passes it (4.1 %), and then the lane loses |
+
+So the held-out gain is limited by two things that this generator cannot change: the solver does not accept a
+crouch of the old strength (it needs gentle 60-sample ramps, which cap the strength), and F03 on the left foot.
+
+Round 2: one jerk-limited profile per pad instead of the product of two ramps, and the arm delay as a composition.
+In an 86-sample pad the product of two 60-sample smootherstep ramps reaches a mean weight of only 0.30 (peak
+0.74, max |w''| 3.4e-3, max |w'''| 3.2e-4). A linear program over the sampled weight under the same two
+bounds (value, slope and curvature zero at both ends) reaches 0.43, so the product leaves a third of the
+smoothness budget unused. Two profiles with the same bounds were built and measured on the same fast lane (the
+stance gaps between two flights kept the two-ramp product in both; the reference is the shipped envelope,
+`crouch_blend = 60`):
+
+| variant | mean weight in a pad / over the windows of the 80 fast-lane inputs | solver result |
+| --- | --- | --- |
+| shipped product of two ramps | 0.30 / 0.435 | sets 0-2 all gates 11 / 5 / 4 |
+| 1: symmetric double-S bump (`w''` piecewise linear, jerk `J`, acceleration `A` taken from the product; Biagiotti and Melchiorri 2008, sec. 3.4), scaled to peak 1 | 0.44 / 0.491 | set 0 only (stopped there, the acceptance rule was already broken): ok 16, implausible 1, not_converged 3 (20 / 0 / 0), all gates 6 (11; five passes lost: seeds 0, 3, 13, 17, 19), F02 15 (18), F03 8 (11), F04 16 (20) |
+| 2: rest-to-rest double-S (rise to the largest height the pad allows, hold, fall; same `A` and `J`) | 0.39 (peak 0.78) / 0.460 | set 0: ok 19, all gates 11 (same set), F02 20 (18), F03 11 (11), F04 19 (20); set 1: ok 17 (15), all gates 5 (same set), F02 18 (17), F03 6 (6); set 2: ok 17 (18), all gates 4 but not the same four: seed 6 is lost (F03 -5.16 mm against the -5.0 mm limit, -4.90 mm with the product) and seed 8 is gained (F02 4.96 % instead of 6.07 %), F03 6 (7) |
+
+Variant 2 lost an all-gates pass that the product has, so by the acceptance rule (no all-gates pass lost on sets 0-2)
+neither profile was adopted, and set 3 was not run for them. The mean weight over the windows rises by 5.7 %
+(variant 2) and 13 % (variant 1), and the F03 and all-gates results move in the direction of the earlier amplitude
+and ramp-length attempts: a stronger crouch costs left-foot F03 and solver acceptance. A parallel read-only analysis
+of the F03 failures (C6a pre-analysis, not independently verified here) names the same mechanism: the failures with
+`crouch > 1` come from a left ankle that already sits at its -50 deg limit in the base clip, which sinks the left
+foot when the solved root drops. F03 failures per set (of 20), main / shipped / variant 2: set 0 12 / 9 / 9, set 1
+16 / 14 / 14, set 2 15 / 13 / 14 (variant 1, set 0: 12).
+
+Arm delay composition (`tau_arm(t) = tau(t - a * ww(t))` instead of `tau(t) - a * ww(t)`), measured on the shipped
+crouch envelope against the previous head (0a69325): sets 0-2 give the same all-gates sets (11 / 5 / 4) and the same
+F03 counts (11 / 6 / 7 passes). F02 moves per candidate in both directions: set 2 seed 19 4.36 -> 11.29 % (a new gate
+regression against main, 2.87 %; deterministic, the candidate solved alone gives the same value), set 3 seed 13
+4.79 -> 2.36 %, set 3 seed 0 1.95 -> 3.16 %; F02 passes over sets 0-3 are 68 -> 68 (18 / 18 / 15 / 17 against
+18 / 17 / 16 / 17). Held-out set 3 (run once): all gates 6 (same set), F04 20 (19). The q arrays differ from the
+first version only in the arm columns (flags and q_feet bit-identical; 80 of 80 candidates, max 0.160 rad). The
+refusals of the offset form disappear: 0 of 1000 fast-lane draws (4 before), and the smallest step of `tau_arm` on
+the six refused corners of the default axes grid is 0.26-0.28 (the offset form went down to -0.12).
+F06 caveat: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 682.7 against 530.5 with
+the limit taken from the main input and 510.9 from the base clip), so the robust all-gates total over sets 0-3 is
+25 (F06 limit from the main input), not 26. With the limit taken from the base clip the arm composition has 20
+against 21 for the previous head and 5 for main: set 0 seed 19 (elbow_left peak acceleration 588 against 491
+rad/s^2; base limit 511, main limit 767).
+
 ## Follow-ups
 
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35
   NOTM (`KeyError: 't'`). The C35 verdicts above are the engine's `physanim.kinks`. An adapter belongs to the
   studio integration (C7).
-- Vertical CoM planning in the stance pads (see the fast-lane table above).
-- The fast-lane generator moves flags without moving the motion, so its inputs already pull in stance; a
-  generator-side plausibility screen of the inputs would separate input defects from solver defects.
+- Vertical CoM stance-pad planning (issue #53 item 1a; see the fast-lane table above) remains a separate follow-up.
+- Generator-side input pull (issue #53 item 1b) is reduced in `warp.py` + `generate.py` with no changes to solver or
+  gate thresholds, not removed: see the fast-lane table below for what is left. An optional generator-side input
+  plausibility screen remains a separate diagnostic enhancement.
