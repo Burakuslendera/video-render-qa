@@ -90,3 +90,34 @@ def test_ar17_warns_when_two_observations_disagree_about_the_layers(env):
     _, doc = verify_doc(env)
     g = gate(doc, "AR17")
     assert g["status"] == "WARN" and g["value"] == 1
+
+
+def test_ar14_fails_when_a_stored_clip_is_not_a_valid_motion_l1(env):
+    assert env.add(1).code == 0
+    _, doc = verify_doc(env)
+    assert gate(doc, "AR14")["status"] == "PASS"
+    obj = next((env.base / "archive" / "objects").rglob("*.npz"))
+    obj.write_bytes(b"this is not an npz archive")
+    code, doc = verify_doc(env)
+    assert code == 1 and gate(doc, "AR14")["status"] == "FAIL" and gate(doc, "AR14")["value"] == 1
+
+
+def test_a_gate_whose_status_is_not_acceptable_is_not_a_measurement_even_with_a_good_verdict():
+    from motion_archive import quality
+    base = {"repos": {"engine": {"dirty": False}, "producer": {"dirty": False}},
+            "tools": {"mujoco": "3", "numpy": "2", "python": "3.12"}, "backend": {"kind": "cpu"}}
+    doc = "sha256:" + "a" * 64
+    assert quality.compute_quality(base, {"G01": {"verdict": "PASS", "status": "PASS", "doc": doc}}, ["G01"]) == "final"
+    for status in ("FAIL", "NOTM", "SKIP"):
+        assert quality.compute_quality(base, {"G01": {"verdict": "PASS", "status": status, "doc": doc}}, ["G01"]) \
+            == "preliminary"
+
+
+def test_confirmation_keys_are_closed_per_mode():
+    from motion_archive import human
+    t = {"schema": "human-confirmation/1", "mode": "terminal", "typed": "2"}
+    lg = {"schema": "human-confirmation/1", "mode": "log", "quote": "a decent quote", "quote_at": "2026-12-01 10:00"}
+    assert human.validate_confirmation(t) == [] and human.validate_confirmation(lg) == []
+    assert human.validate_confirmation({**t, "extra": 1})
+    assert human.validate_confirmation({**t, "quote_at": "2026-12-01 10:00"})
+    assert human.validate_confirmation({**lg, "typed": "2"})
