@@ -277,7 +277,8 @@ def test_a4_12_receipt_is_reproducible(world, tmp_path):
     sc = exportcmd.blender_scripts_dir()
     for k, f in exportcmd.SCRIPT_FILES.items():
         assert ra["scripts"][k] == hashlib.sha256((sc / f).read_bytes()).hexdigest()
-    assert ra["scripts"]["render_preview"] is None
+    # A6 ships render_preview.py, so its hash is now recorded (it was the A4 placeholder None)
+    assert ra["scripts"]["render_preview"] == hashlib.sha256((sc / "render_preview.py").read_bytes()).hexdigest()
     assert ra["blend_sha256"] == hashlib.sha256((tmp_path / "a.blend").read_bytes()).hexdigest()
     head = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True,
                           text=True).stdout.strip()
