@@ -63,7 +63,9 @@ is not acquired within the wait. New: a lock folder that cannot be created (a fi
 full) or a lock path that is a file is **exit 3** with nothing run, never a hang and never an unlocked run.
 
 For agents and checkouts that should exclude each other, set the same `RENDER_QA_GPU_LOCK` (or the same
-`paths.gpu_lock`) everywhere.
+`paths.gpu_lock`) everywhere. Note: with only the environment variable or the config key set, `blender-run` and
+`resource-sampler` still run unlocked; they take the lock only when given their own `--gpu-lock` flag (which then
+uses that folder). Pass `--gpu-lock` to them for Blender and sampler runs that must exclude other GPU jobs.
 
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under

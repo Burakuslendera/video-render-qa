@@ -70,6 +70,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if x.no_cache and (x.cache or x.resume):
         print("pipeline-run: --no-cache cannot be combined with --cache or --resume", file=sys.stderr)
         return gates.EXIT_USAGE
+    if x.gpu_lock is not None and not x.gpu_lock.strip():
+        print("pipeline-run: --gpu-lock needs a folder (a blank value is not a lock setting)", file=sys.stderr)
+        return gates.EXIT_USAGE
     if x.lock_wait < 0 or x.lock_max_wait < 0:
         print("pipeline-run: --lock-wait and --lock-max-wait must not be negative", file=sys.stderr)
         return gates.EXIT_USAGE
@@ -77,7 +80,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         m = mf.load(x.manifest)
         opts = Options(work=Path(x.work) if x.work else None, resume=x.resume, from_stage=x.from_stage, only=x.only,
                        no_cache=x.no_cache, cache=x.cache, strict_cache=x.strict_cache, dry_run=x.dry_run, lock_wait_s=x.lock_wait, lock_max_wait_s=x.lock_max_wait,
-                       gpu_lock_path=Path(x.gpu_lock) if x.gpu_lock else None)
+                       gpu_lock_path=Path(x.gpu_lock.strip()) if x.gpu_lock else None)
         res = Runner(m, opts).run()
         if x.dry_run:
             sys.stdout.write(_dry_run_text(res))

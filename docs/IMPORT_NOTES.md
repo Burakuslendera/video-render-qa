@@ -117,7 +117,7 @@ the same lock from every subdirectory); `RENDER_QA_CONFIG` pointing to a missing
 
 - `--frames` defaults to `29,1,15` (`seek_parity.frames`): seek forward, back, then into the middle.
   Frame 0 alone needs no seek and is reported as a warning; invalid lists are an error.
-- Every Remotion call runs as a tracked process tree under the GPU lock (see "Process tree").
+- Every Remotion call runs as a tracked process tree, under the GPU lock when one is opted in (see "Process tree").
 - With `--sequence-dir` the existing render's flags are unknown; the report says so
   (`sequence_source`, `warnings`).
 - On Windows `npx` is a `.cmd` run through cmd.exe, which expands `%VAR%` and treats `& | < > ^` as

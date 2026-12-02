@@ -5,6 +5,7 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import psutil
 
 from .common import (RESULT_FAIL, RESULT_PASS, envelope, gpu_lock_dir, lock_is_stale, read_lock_owner,
                      utf8_stdout, write_json)
-from .gpu_lock import UNREADABLE
+from .gpu_lock import RC_LOCK_SETUP, UNREADABLE, LockSetupError
 
 # Process names counted as render/measurement jobs (lower case)
 RENDER_NAMES = {"ffmpeg.exe", "chrome-headless-shell.exe", "remotion.exe", "manim.exe", "ffprobe.exe",
@@ -196,10 +197,16 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None) -
 
     busy.sort(key=lambda k: -k["cpu_pct"])
     gpu_util = max(gpu1.get("utilization_pct", 0) or 0, gpu2.get("utilization_pct", 0) or 0)
-    lock = gpu_lock_dir()
-    owner = read_lock_owner(lock)
+    lock_config_error = None
+    try:
+        lock = gpu_lock_dir()
+    except LockSetupError as e:       # a malformed paths.gpu_lock: record it, never a traceback in every tool
+        lock, lock_config_error = None, e.message
+    owner = read_lock_owner(lock) if lock is not None else None
     lock_state = None
     blockers = []
+    if lock_config_error is not None:
+        blockers.append(f"GPU lock setting is invalid: {lock_config_error}")
     if owner is not None:
         stale, why = lock_is_stale(lock)
         shown = {"unreadable": True} if owner is UNREADABLE else owner
@@ -233,6 +240,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None) -
         "gpu_processes": _gpu_processes(),
         "gpu_lock": lock_state,
         "gpu_lock_folder": str(lock) if lock is not None else None,   # None: no lock opted in (the default)
+        "gpu_lock_config_error": lock_config_error,
         "render_processes": render,
         "blender_gui": blender_gui,
         "game_processes": games,
@@ -246,11 +254,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="machine-idle",
         description="Is the machine idle before a measurement? CPU/GPU load, render processes, Blender GUI, "
-                    "games, GPU lock. Never touches any process. Exit code: 0 idle, 1 busy.")
+                    "games, GPU lock. Never touches any process. Exit code: 0 idle, 1 busy, 3 the GPU lock setting is invalid.")
     ap.add_argument("--interval", type=float, default=1.0, help="CPU sampling time (s)")
     ap.add_argument("--output", "-o", help="JSON output file")
     a = ap.parse_args(argv)
     d = machine_state(a.interval)
+    if d.get("gpu_lock_config_error"):     # a broken lock setting is a setup problem (3), not "the machine is busy" (1)
+        print(f"machine-idle: {d['gpu_lock_config_error']}", file=sys.stderr)
+        return RC_LOCK_SETUP
     z = envelope("machine-idle", result=RESULT_PASS if d["idle"] else RESULT_FAIL,
                  summary="machine idle" if d["idle"] else "; ".join(d["blockers"]),
                  criterion="CPU<=20%, GPU<=20%, no render process, no busy game, GPU lock free (only when a lock folder is set: the lock is opt-in)", machine=d)

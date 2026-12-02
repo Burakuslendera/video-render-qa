@@ -274,7 +274,7 @@ excluded from the source-tree hash): `state.json`, `stages/NAME/run.json`, `stag
 stages), `logs/NAME.log`, `table.md`, `table.json` (`pipeline-table/1`), `gate-result.json` (`gate-result/1`, ids
 `PL01...`), `pipeline.lock` (one run per work directory), `stale/NAME/` (outputs moved aside; leftovers of an earlier run are moved to `_eski/`, never deleted).
 A second OS lock on the manifest and on every output path (under the engine's state directory) refuses two runs
-with different `--work` directories on the same files (exit 3). Those lock files live in `pipeline-locks/` next to the GPU lock folder (when one is set; else in the per-user state directory); ones untouched for 30 days and not held are
+with different `--work` directories on the same files (exit 3). Those lock files always live in `pipeline-locks/` in the per-user state directory, whatever the GPU lock setting is (they are not the GPU lock); ones untouched for 30 days and not held are
 moved to `pipeline-locks/_eski/`.
 
 ## Privacy of the table files

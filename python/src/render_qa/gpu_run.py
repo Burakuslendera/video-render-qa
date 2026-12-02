@@ -85,6 +85,9 @@ def main(argv=None) -> int:
         ap.print_usage(sys.stderr)
         print(f"gpu-run: {e}", file=sys.stderr)
         return RC_USAGE
+    if a.lock is not None and not a.lock.strip():
+        print("gpu-run: --lock needs a folder (a blank value is not a lock setting)", file=sys.stderr)
+        return RC_USAGE
     rc = 0
     taken = False
     # Nesting contract (shared with the studio scripts and pipeline-run): the owner text carries [nonce] and the

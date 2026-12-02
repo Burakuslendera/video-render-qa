@@ -26,6 +26,9 @@ def isolated_config(tmp_path, monkeypatch, request):
     (tmp_path / ".git").mkdir()  # the upward config search stops here
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(tmp_path / "state" / "gpu.lock"))
+    # the per-user state dir (pipeline output-path locks) stays inside the test too
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localstate"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "localstate"))
     if request.module.__name__.startswith("test_pipeline"):
         # a PYTHONPATH outside the repositories makes a stage uncacheable by design (its code is not keyed)
         monkeypatch.delenv("PYTHONPATH", raising=False)

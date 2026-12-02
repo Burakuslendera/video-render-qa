@@ -7,7 +7,9 @@ Phases:
 Frame event: a --frame-regex match in the output lines (first and last match), or a file appearing in
 --frame-dir. This tool does not hash or capture frames; the measured command should not either.
 
-GPU lock (--gpu-lock): the measured process tree is recorded in the lock's owner file, so the lock is never
+GPU lock (--gpu-lock, opt-in; without the flag the command runs unlocked even if RENDER_QA_GPU_LOCK is set):
+the flag needs a lock folder (RENDER_QA_GPU_LOCK or paths.gpu_lock); without one, or when the folder cannot be
+created, the exit code is 3 and the command is not run. The measured process tree is recorded in the lock's owner file, so the lock is never
 handed to another job while that tree still runs. Release paths:
   - normal exit, measured process killed, exception, Ctrl+C: released in `finally`;
   - POSIX SIGTERM/SIGHUP and Windows Ctrl+Break (SIGBREAK): turned into a normal exit, then released;

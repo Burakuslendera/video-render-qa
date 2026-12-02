@@ -244,45 +244,70 @@ def test_a_busy_opt_in_lock_still_waits_and_times_out_with_75(unlocked, tmp_path
 
 # ---------------------------------------------------------------- E21: the folder cannot be created
 
-@pytest.mark.parametrize("exc", [OSError(28, "No space left on device"), PermissionError(13, "Access is denied")],
+def _guarded(body, tmp_path, timeout=60):
+    """Run `body` (python source that asserts) in a child with a short timeout: a regression that removes a guard of
+    gpu_lock() would otherwise spin or hang the whole suite for 15 minutes instead of failing fast."""
+    script = tmp_path / "guarded.py"
+    header = ("import os, sys, time" + chr(10) + "from pathlib import Path" + chr(10) +
+              "from render_qa import gpu_lock as gl" + chr(10) + "from render_qa.config import LockSetupError" + chr(10))
+    script.write_text(header + body, encoding="utf-8")
+    try:
+        r = subprocess.run([PY, str(script)], capture_output=True, encoding="utf-8", errors="replace",
+                           env=_child_env(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the lock code did not stop within {timeout} s (a guard against spinning or hanging is gone)")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("exc", ["OSError(28, 'No space left on device')", "PermissionError(13, 'Access is denied')"],
                          ids=["other-oserror", "permission-denied-after-retries"])
-def test_mkdir_of_the_lock_failing_is_exit_3_not_an_unlocked_run(unlocked, tmp_path, monkeypatch, exc):
-    target = tmp_path / "lk"
-    real = os.mkdir
-
-    def failing(path, *a, **k):
-        if os.fspath(path) == str(target):
-            raise exc
-        return real(path, *a, **k)
-
-    monkeypatch.setattr(gl.os, "mkdir", failing)
-    monkeypatch.setattr(gl.time, "sleep", lambda s: None)
-    with pytest.raises(LockSetupError) as e:
-        with gl.gpu_lock("tester", wait_s=0.05, max_s=5, lock=target):
-            raise AssertionError("ran without a lock")
-    assert e.value.code == 3 and "cannot create the GPU lock" in e.value.message
-
-
-def test_a_lock_that_mkdir_reports_but_that_does_not_exist_is_stopped_not_spun_on(unlocked, tmp_path, monkeypatch):
-    target = tmp_path / "ghost"
-
-    def ghost(path, *a, **k):
-        raise FileExistsError(17, "exists", str(path))
-
-    monkeypatch.setattr(gl.os, "mkdir", ghost)
-    monkeypatch.setattr(gl.time, "sleep", lambda s: None)
-    with pytest.raises(LockSetupError) as e:
-        with gl.gpu_lock("tester", wait_s=0.05, max_s=3600, lock=target):
-            raise AssertionError("ran without a lock")
-    assert "cannot be seen" in e.value.message
+def test_mkdir_of_the_lock_failing_is_exit_3_not_an_unlocked_run(unlocked, tmp_path, exc):
+    _guarded(f"""
+target = Path({str(tmp_path / "lk")!r})
+real = os.mkdir
+def failing(path, *a, **k):
+    if os.fspath(path) == str(target):
+        raise {exc}
+    return real(path, *a, **k)
+gl.os.mkdir = failing
+gl.time.sleep = lambda s: None
+try:
+    with gl.gpu_lock("tester", wait_s=0.05, max_s=5, lock=target):
+        raise AssertionError("ran without a lock")
+except LockSetupError as e:
+    assert e.code == 3 and "cannot create the GPU lock" in e.message, e.message
+else:
+    raise AssertionError("no LockSetupError")
+""", tmp_path)
 
 
-def test_a_lock_folder_that_is_not_there_after_mkdir_is_not_held(unlocked, tmp_path, monkeypatch):
-    monkeypatch.setattr(gl.os, "mkdir", lambda path, *a, **k: None)          # claims success, creates nothing
-    with pytest.raises(LockSetupError) as e:
-        with gl.gpu_lock("tester", wait_s=0.05, max_s=5, lock=tmp_path / "phantom"):
-            raise AssertionError("ran without a lock")
-    assert "does not exist after it was created" in e.value.message
+def test_a_lock_that_mkdir_reports_but_that_does_not_exist_is_stopped_not_spun_on(unlocked, tmp_path):
+    _guarded(f"""
+def ghost(path, *a, **k):
+    raise FileExistsError(17, "exists", str(path))
+gl.os.mkdir = ghost
+gl.time.sleep = lambda s: None
+try:
+    with gl.gpu_lock("tester", wait_s=0.05, max_s=3600, lock=Path({str(tmp_path / "ghost")!r})):
+        raise AssertionError("ran without a lock")
+except LockSetupError as e:
+    assert "cannot be seen" in e.message, e.message
+else:
+    raise AssertionError("no LockSetupError")
+""", tmp_path, timeout=30)
+
+
+def test_a_lock_folder_that_is_not_there_after_mkdir_is_not_held(unlocked, tmp_path):
+    _guarded(f"""
+gl.os.mkdir = lambda path, *a, **k: None          # claims success, creates nothing
+try:
+    with gl.gpu_lock("tester", wait_s=0.05, max_s=5, lock=Path({str(tmp_path / "phantom")!r})):
+        raise AssertionError("ran without a lock")
+except LockSetupError as e:
+    assert "does not exist after it was created" in e.message, e.message
+else:
+    raise AssertionError("no LockSetupError")
+""", tmp_path)
 
 
 def test_a_file_at_the_lock_path_is_exit_3_quickly_not_a_6_hour_wait(unlocked, tmp_path):
@@ -496,3 +521,88 @@ def test_pipeline_gpu_stage_with_an_uncreatable_lock_folder_is_notm_and_never_ru
     code, out, err = proj.run(capsys, "--gpu-lock", str(blocker / "sub" / "gpu"))
     assert code == 1 and proj.statuses() == {"s1": "NOTM", "s2": "BLOCKED"}
     assert "GPU lock could not be set up" in out and proj.runs("s1") == 0 and "Traceback" not in err
+
+
+def test_output_locks_do_not_depend_on_the_gpu_lock_setting(unlocked, tmp_path, monkeypatch, capsys):
+    """M1: one run with RENDER_QA_GPU_LOCK and one without must still exclude each other on the same outputs."""
+    from pipeline_helpers import Proj, start
+    from test_pipeline_audit import wait_for
+    proj = Proj(tmp_path)
+    proj.write('[pipeline]\nrepo = "."\n' + proj.stage("s1", ["--out", "{out:o}"], outputs={"o": "out/s1.txt"}, hold=True,
+                                                       extra="timeout_s = 90"))
+    proj.hold.write_text("x")
+    team = tmp_path / "team" / "gpu.lock"
+    p = start(proj, "--work", str(proj.side / "w1"), env={"RENDER_QA_GPU_LOCK": str(team)})
+    try:
+        wait_for(lambda: proj.runs("s1") == 1, "the first run to start its stage")
+        code, out, err = proj.run(capsys, "--work", str(proj.side / "w2"))        # no GPU lock setting at all
+        assert code == 3 and "another pipeline-run" in err
+        assert proj.runs("s1") == 1
+    finally:
+        proj.hold.unlink(missing_ok=True)
+        p.communicate(timeout=60)
+    assert p.returncode == 0
+    # both runs used the one per-user folder; nothing was created next to the GPU lock folder
+    assert (unlocked / "render-qa" / "pipeline-locks").is_dir() or (unlocked / "pipeline-locks").is_dir()
+    assert not (tmp_path / "team" / "pipeline-locks").exists()
+
+
+def test_pipeline_without_a_gpu_stage_ignores_an_uncreatable_gpu_lock_folder(unlocked, tmp_path, monkeypatch, capsys):
+    """M1: the output locks never touch the GPU lock folder, so a broken one cannot fail a run with no GPU stage."""
+    from pipeline_helpers import Proj
+    blocker = tmp_path / "f"
+    blocker.write_text("x", encoding="utf-8")
+    proj = Proj(tmp_path)
+    proj.write(proj.chain(2))
+    monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(blocker / "sub" / "gpu.lock"))
+    code, out, err = proj.run(capsys)
+    assert code == 0, out + err
+    assert "WinError" not in err and "Traceback" not in err
+    assert proj.statuses() == {"s1": "PASS", "s2": "PASS"}
+
+
+# ---------------------------------------------------------------- a leaked STUDIO_GPU_LOCK_HELD is not a setting
+
+def test_a_leaked_held_variable_without_a_setting_does_not_opt_in(unlocked, tmp_path, monkeypatch):
+    """Audit mutant A4: HELD only says "a parent holds this folder"; with no folder set nothing is locked and the
+    named folder is never created."""
+    ghost = tmp_path / "leaked" / "gpu.lock"
+    monkeypatch.setenv(gl.HELD_ENV, f"{ghost}|0123456789ab")
+    assert config.gpu_lock_setting() is None and gl.gpu_lock_dir() is None
+    assert gl.held_by_ancestor() is False
+    cmd, out = _probe(tmp_path)
+    r = _run(["--", *cmd])
+    assert r.returncode == 0, r.stderr
+    assert "no GPU lock is set" in r.stderr and not ghost.parent.exists()
+    seen = json.loads(out.read_text(encoding="utf-8"))
+    assert seen["lock"] is None                      # the child was not told about any lock folder
+    # and the machine record does not name it either
+    assert machine.machine_state(0.1)["gpu_lock_folder"] is None
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_gpu_run_blank_lock_flag_is_a_usage_error_not_a_silent_unlocked_run(unlocked, tmp_path, blank):
+    ran = tmp_path / "ran.txt"
+    r = _run(["--lock", blank, "--", PY, "-c", f"open({str(ran)!r}, 'w').write('x')"])
+    assert r.returncode == 2 and not ran.exists() and "--lock needs a folder" in r.stderr
+
+
+def test_pipeline_run_blank_gpu_lock_flag_is_a_usage_error(unlocked, tmp_path, capsys):
+    proj = _gpu_proj(tmp_path)
+    code, out, err = proj.run(capsys, "--gpu-lock", "  ")
+    assert code == 2 and "--gpu-lock needs a folder" in err and proj.runs("s1") == 0
+
+
+def test_machine_idle_with_a_malformed_lock_setting_is_exit_3_not_a_traceback(unlocked, tmp_path):
+    (tmp_path / "render-qa.toml").write_text("[paths]\ngpu_lock = 5\n", encoding="utf-8")
+    r = subprocess.run([PY, "-m", "render_qa.machine", "--interval", "0.1"], capture_output=True, encoding="utf-8",
+                       errors="replace", env=_child_env(), timeout=120, cwd=str(tmp_path))
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert "must be a path string" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_machine_record_survives_a_malformed_lock_setting(unlocked, tmp_path):
+    (tmp_path / "render-qa.toml").write_text("[paths]\ngpu_lock = 5\n", encoding="utf-8")
+    config.load_file.cache_clear()
+    m = machine.machine_state(0.1)
+    assert "must be a path string" in m["gpu_lock_config_error"] and m["gpu_lock_folder"] is None

@@ -16,7 +16,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
 | `machine-idle` | is the machine idle enough to measure? |
-| `gpu-run` | not a check: runs commands while holding the GPU lock (see below) |
+| `gpu-run` | not a check: runs commands, holding the GPU lock only when it is opted in (see below) |
 | `blender-run` | not a check: starts Blender headless with `-b --factory-startup -noaudio --python-exit-code 1`, records the Blender version, enforces a timeout (see below) |
 
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).

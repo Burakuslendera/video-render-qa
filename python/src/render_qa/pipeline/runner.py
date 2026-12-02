@@ -675,10 +675,10 @@ class Runner:
         interrupted = False
         with contextlib.ExitStack() as locks, _exit_on_termination_signals():
             if not self.o.dry_run:
-                # output-path locks are not the GPU lock: they stay (next to the GPU lock folder if one is set,
-                # else in the per-user state dir) so two pipeline-runs never write the same files
-                _gl = config.gpu_lock_setting()
-                ldir = (_gl.parent if _gl is not None else config.state_dir()) / "pipeline-locks"
+                # output-path locks are not the GPU lock: they always live in the per-user state dir, whatever the
+                # GPU lock setting is, so two pipeline-runs never write the same files (one with the GPU lock
+                # opted in and one without must still exclude each other)
+                ldir = config.state_dir() / "pipeline-locks"
                 _prune_lock_files(ldir)
                 keys = {hashlib.sha256(norm_path(p).encode("utf-8", "surrogateescape")).hexdigest()[:32]
                         for p in (self.m.path, *[q for s in self.m.stages for q in s.outputs.values()])}
