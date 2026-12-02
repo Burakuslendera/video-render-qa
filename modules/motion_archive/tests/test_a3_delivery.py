@@ -359,3 +359,11 @@ def test_derived_delivery_with_other_input_is_weak(tmp_path):
     assert env.run("delivery", "derive", "vid").code == 0
     code, v = verify_doc(env)
     assert code == 1 and gate(v, "AR32")["status"] == "FAIL"
+
+
+def test_evidence_documents_named_only_by_a_delivery_are_not_orphans(tmp_path, monkeypatch):
+    a, d, _ = _content_setup(tmp_path, monkeypatch)
+    sha, r = a.full("--delivery", d)
+    assert r.code == 0, r
+    code, v = verify_doc(a.env)
+    assert code == 0 and gate(v, "AR09")["status"] == "PASS", gate(v, "AR09")

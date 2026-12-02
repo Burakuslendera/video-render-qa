@@ -66,7 +66,7 @@ MUTANTS = [
     ("M25", "addcmd.py", "        if redact or arc.rules.check_text(rel_posix", "        if arc.rules.check_text(rel_posix",
      [I], "source file names enter the catalog"),
     ("M26", "verify.py", "    used |= _nested_refs(by_hex, pointers, used)", "    pass",
-     [D, M], "objects named by delivery documents are orphans"),
+     [D], "objects named by delivery documents are orphans"),
     ("M27", "adapters/_common.py", "    out[:, 0:3] = d[:, 0:3]", "    out[:, 0:3] = 0.0", [A], "root velocity is zero"),
     ("M28", "adapters/_common.py", "    if not np.all(np.abs(x - r) <= 1e-6):", "    if False:",
      [A], "off-grid time axis is accepted (resampling)"),
