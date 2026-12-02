@@ -414,7 +414,9 @@ Measured on 07c75d0 (fast-lane seeds 0-3): 36 of 60 candidates of sets 0-2 faile
   stance foot about 15.8-17.4 mm under the floor; F03 only sees the unflagged samples next to it. The number was
   not measured before: `run.json` now carries `stance_penetration` (deepest flagged sole below the floor over the
   judged span, input and output: `{max_m, sample, foot}`; `null` when no flagged sample was measured, never 0).
-  It is a measurement, not a gate; no gate, threshold or tolerance changed.
+  It is a measurement, not a gate: F03 still judges the unflagged samples only, so a flagged sole that sinks more
+  than F03's own 5 mm tolerance is recorded in `run.json` but does not change any gate verdict or the overall result
+  (a WARN-only gate for it is a separate follow-up). No gate, threshold or tolerance changed.
 - **Regime A (crouch > 1).** Deeper knees and hips need more ankle dorsiflexion to keep the foot flat. The base left
   ankle is within 0.03-0.06 rad of its -50 deg limit for ~110 samples; the scaled ankle is clamped while knee and hip
   keep deepening, the input holds a foot that is not flat, and the solved foot tips onto its toes and sinks.
@@ -438,9 +440,21 @@ What was done (all in the generator; the solver, its rows, the gates and the ref
    rad; the solver's soft limit band is 0.005 rad), eroded over `crouch_radius = 40` samples and Gaussian-smoothed
    (sigma 10, support 40), so it is smooth and never above the raw gain. A first version with a plain
    `smoothmin` cap made the input implausible (input stance Fz down to -9.8 BW, 2 of 3 seeds `implausible`).
-3. **Window pad of the generator** (`generate.CANDIDATE_PAD_S = 0.2`): candidates are solved with `pad_s >= 0.2`
+3. **Window pad of the generator** (`generate.CANDIDATE_PAD_S = 0.23`): candidates are solved with `pad_s >= 0.23`
    (`FlightGenerator` replaces the config's `pad_s` by the larger one). `solve_batch` with the config as given, the
-   reference solve, is not changed.
+   reference solve, is not changed. The value comes from a rule fixed before any gate sweep (next paragraph), not
+   from the gate counts. A first version used 0.2; the round-1 audit found that 0.2 -> 0.22 alone moves set 0
+   from 15 of 20 to 20 of 20 all-gates passes (five seeds change sides), i.e. 0.2 sat on a fragile edge.
+
+   **Pad rule** (pre-registered, `S_end` and the corners are measured on the base clip and the axis ranges, no gate
+   is involved): `S_end` is the last sample of the first contiguous run of samples after the last base flight whose
+   lowest sole point is below -1 mm (keys46: samples 1045..1114, the left flag is at 1089). A candidate window is
+   `[lo, hi]`; the solver moves the samples up to `hi - edge`, and the C2 envelopes start `inset` samples earlier. The
+   rule asks that for every corner of the fast-lane envelope (`takeoff_shift` +-20 x `flight_scale` 0.85 / 1.15; the
+   landing edge is monotone in both) `hi - edge - inset - S_end >= 20` samples (one 30 fps frame). That needs
+   133 samples (0.2217 s); rounded up to the 0.01 s grid: 0.23 s (slack 25 samples; 0.22 has 19, 0.20 has 7). The
+   number 20 is an assumption of the rule, stated before the sweep and not varied afterwards. Stability of the
+   verdicts around the chosen value is reported in the table below; if it is not stable the text says so.
 
 Measured results (fast lane, `fast_lane_params(20, seed)`, the same 2-way worker split for both, 07c75d0 against this head; sets 0-2
 tuned on, set 3 run once at the end; every gate counted over 20, all gates = F01-F06, C33, C35; F06 limit from the

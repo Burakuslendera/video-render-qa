@@ -55,12 +55,16 @@ MAX_TAKEOFF_SHIFT = 40
 MAX_ARM_PHASE = 40
 
 #: Solve-window pad (s) of the generator's candidates when the config asks for less. A perturbed candidate moves
-#: the contact flags and the stance poses; the base clip's sole is still sunk by up to 15 mm for ~30 samples after
-#: the last landing (the left foot of the keys46 base reaches the floor only ~0.034 s after its flag) and the samples
-#: beyond the window are frozen at those base values, so a window ending right behind the landing leaves no room to
-#: bring the foot to the floor (F03 regime B, FLIGHT_SOLVER.md "Stance contact"). The reference solve itself
+#: the contact flags and the stance poses; the base clip's sole is still sunk by up to 15 mm for ~70 samples around
+#: the last landing (keys46: the left sole is below -1 mm on samples 1045..1114, flag at 1089) and the samples beyond
+#: the window are frozen at those base values, so a window ending right behind the sunk part leaves no room to bring
+#: the foot to the floor (F03 regime B, FLIGHT_SOLVER.md "Stance contact").
+#: The value follows a rule fixed from the mechanics BEFORE any gate sweep (FLIGHT_SOLVER.md, "Pad rule"): for every
+#: corner of the fast-lane envelope (take-off shift +-20, flight scale 0.85 / 1.15) the last free sample of the last
+#: window, ``hi - edge - inset``, lies at least 20 samples (one 30 fps frame) behind the last sunk base sample
+#: (S_end = 1114): that needs 133 samples (0.2217 s), rounded up to the 0.01 s grid: 0.23 s. The reference solve
 #: (``solve_batch`` with the config as given) is not affected.
-CANDIDATE_PAD_S = 0.2
+CANDIDATE_PAD_S = 0.23
 
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")
 
@@ -359,11 +363,15 @@ class FlightGenerator:
                 ref.save(l1)
                 doc = measure(self.m, ref, self.feet, result=r, span=self.span, input_q=c.q,
                               inputs={"l1": l1.name, "params_sha256": params_sha256(ps)})
+                # the penetration is measured BEFORE gates.json exists: when it cannot be measured the candidate is
+                # not measured at all and no PASS verdict is left on disk
+                rec["stance_penetration"] = self._penetration(c, ref)
                 (d / "gates.json").write_text(json.dumps(doc, indent=1, default=str))
                 rec["gates"] = {g["id"]: g["status"] for g in doc["gates"]}
-                rec["stance_penetration"] = self._penetration(c, ref)
             except Exception as ex:              # noqa: BLE001 - recorded, the candidate is then not measured
+                rec.pop("stance_penetration", None)
                 rec["error"] = f"{type(ex).__name__}: {ex}"
+                (d / "gates.json").unlink(missing_ok=True)       # a stale verdict of an earlier run must not survive
                 l1 = None
         rj = d / "run.json"
         rj.write_text(canon(rec))

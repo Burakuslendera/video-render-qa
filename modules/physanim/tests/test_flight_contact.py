@@ -109,7 +109,7 @@ def test_run_batch_records_stance_penetration_before_and_after(model, tmp_path):
     pen = rec["stance_penetration"]
     assert pen["input"]["max_m"] == pytest.approx(0.008, abs=5e-4)           # the solver input keeps the base depth
     assert pen["output"] is not None and pen["output"]["max_m"] >= 0.0
-    assert rec["window_pad_s"] == pytest.approx(0.2)
+    assert rec["window_pad_s"] == pytest.approx(G.CANDIDATE_PAD_S)
     assert rec["perturbation"]["floor_lift"]["max_m"][0] == pytest.approx(0.008, abs=5e-4)
 
 
@@ -210,7 +210,7 @@ def test_generator_pads_the_window_but_never_shortens_it(model):
     kw = dict(crouch_dofs=("knee_r",), arm_dofs=("shoulder",))
     short = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), pad_s=0.1), **kw)
     long_ = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), pad_s=0.3), **kw)
-    assert short.cfg.pad_s == G.CANDIDATE_PAD_S == 0.2 and long_.cfg.pad_s == 0.3
+    assert short.cfg.pad_s == G.CANDIDATE_PAD_S and long_.cfg.pad_s == 0.3
     assert SolverConfig(feet=feet(), pad_s=0.1).pad_s == 0.1                  # the caller's config is not changed
 
 
@@ -238,3 +238,95 @@ def test_crouch_margin_none_switches_the_gain_off_and_leaves_the_clamp(model):
     p = G.Perturbation(crouch=1.3)
     q, _, _ = G.perturb(model, base, p, crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep, crouch_margin=None)
     assert rep["crouch"]["limit_gain"] is None and q[:, qa].max() == pytest.approx(hi)      # the clamp, not the margin
+
+
+# ------------------------------------------------------------------ round-1 audit: survivors and the gates.json order
+
+def test_sole_heights_equal_the_lowest_capsule_point_for_either_tilt_sign(model):
+    """The capsule axis may point up or down in the world: the lowest point is centre - |axis_z| * half - radius.
+    Checked against the capsule end points of MuJoCo itself for both signs of the ankle angle (audit mutant A01)."""
+    import mujoco
+    Q, _ = jump(model)
+    ja = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "ankle_r")
+    qa = int(model.jnt_qposadr[ja])
+    gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "sole_r")
+    seen = []
+    for ang in (-0.6, -0.2, 0.2, 0.6):
+        q = Q[:1].copy()
+        q[0, qa] = ang
+        d = mujoco.MjData(model)
+        d.qpos[:] = q[0]
+        mujoco.mj_kinematics(model, d)
+        axis = d.geom_xmat[gid].reshape(3, 3)[:, 2]
+        ends = [d.geom_xpos[gid] + s * axis * model.geom_size[gid, 1] for s in (-1.0, 1.0)]
+        want = min(e[2] for e in ends) - model.geom_size[gid, 0]
+        seen.append(np.sign(axis[2]))
+        got = C.sole_heights(model, q, feet())[0, 0]
+        assert got == pytest.approx(want, abs=1e-12)
+    assert -1.0 in seen and 1.0 in seen                                   # both orientations of the axis were exercised
+
+
+def test_stance_penetration_sample_is_an_index_of_the_whole_record_not_of_the_span():
+    low = np.zeros((10, 2))
+    low[6, 1] = -0.009
+    low[2, 0] = -0.02                                                      # deeper, but outside the span
+    flags = np.ones((10, 2), bool)
+    r = C.stance_penetration(low, flags, (4, 8))
+    assert r == {"max_m": pytest.approx(0.009), "sample": 6, "foot": 1}
+    assert C.stance_penetration(low, flags)["sample"] == 2
+
+
+def test_limit_gain_sample_count_covers_only_the_weighted_samples(model):
+    from physanim.flight import warp as W
+    q, qa = _qw_near_limit(model, n=400, lo=250, hi=290)
+    w = np.zeros(len(q))
+    w[100:300] = 1.0
+    st = {}
+    g = W.limit_aware_gain(model, q, [qa], w, 1.1, 0.03, 40, stats=st)
+    inside = int(((g < 0.999) & (w > 0)).sum())
+    assert (g < 0.999).sum() > inside > 0                                  # the erosion also reduces samples outside w
+    assert st["samples_reduced"] == inside                                 # only the weighted ones are counted
+    assert st["min_gain"] == pytest.approx(g[w > 0].min())
+
+
+def _toy_generator(model, base):
+    return G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), max_iter=2, final_iter=2, cxy_rounds=1),
+                             crouch_dofs=("knee_r",), arm_dofs=("shoulder",), max_batch=1)
+
+
+def test_unmeasurable_penetration_is_an_error_not_a_none(model):
+    """No flagged sample in the judged span cannot be recovered from: a ``ContactError`` of the measurement is an
+    ``AssertionError`` of the generator, never a silent ``None`` (audit mutant A08)."""
+    from types import SimpleNamespace
+    base = _sunk_base(model)
+    gen = _toy_generator(model, base)
+    gen.span = (0, 10 ** 6)                                                # outside the record: ContactError
+    c = SimpleNamespace(q=base.q, flags=base.contact_flags)
+    with pytest.raises(AssertionError, match="stance penetration of the input"):
+        gen._penetration(c, SimpleNamespace(q=base.q))
+
+
+def test_failed_penetration_leaves_neither_gates_json_nor_a_measured_candidate(model, tmp_path, monkeypatch):
+    base = _sunk_base(model)
+    gen = _toy_generator(model, base)
+
+    def boom(*a, **k):
+        raise C.ContactError("forced")
+    monkeypatch.setattr(G, "stance_penetration", boom)
+    out_dir = tmp_path / "run"
+    stale = out_dir / "0000" / "gates.json"                                # a verdict of an earlier run in the same dir
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({"gates": [{"id": "F01", "status": "PASS"}]}))
+    out = gen.run_batch([G.ParamSet(0, {"takeoff_shift": 4}, 0)], out_dir)
+    rec = json.loads(out[0].run_json.read_text())
+    assert out[0].l1 is None and "AssertionError" in rec["error"] and "stance penetration" in rec["error"]
+    assert "gates" not in rec and "stance_penetration" not in rec
+    assert not stale.exists() and not (out_dir / "0000" / "gates.json").exists()      # no PASS left on disk
+
+
+def test_gates_json_and_penetration_are_written_together_on_success(model, tmp_path):
+    base = _sunk_base(model)
+    out = _toy_generator(model, base).run_batch([G.ParamSet(0, {"takeoff_shift": 4}, 0)], tmp_path)
+    rec = json.loads(out[0].run_json.read_text())
+    assert "error" not in rec and (tmp_path / "0000" / "gates.json").is_file()
+    assert set(rec["gates"]) and rec["stance_penetration"]["input"] is not None
