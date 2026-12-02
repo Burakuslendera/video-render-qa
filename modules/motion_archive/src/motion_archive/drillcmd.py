@@ -105,10 +105,18 @@ def run_drill(arc: Archive, remote: str, entry_ref: str, *, work: Path | None = 
 
     t0 = time.monotonic()
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    r = subprocess.run(["git", "clone", "--quiet", remote, str(clone)], capture_output=True, text=True, env=env)
+    branch = repo.git(top, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    cl = ["git", "clone", "--quiet", "--no-checkout"] + (["--branch", branch] if branch and branch != "HEAD" else [])
+    r = subprocess.run(cl + [remote, str(clone)], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         _step(steps, "clone", "FAIL", message="git clone failed")
         return _finish(arc, remote, steps, clone_s, lfs_bytes, verify_verdict, receipt_sha, lock_wait)
+    # the filter is set in the clone itself, so the drill does not depend on a global LFS install
+    for cmd in (["lfs", "install", "--local", "--skip-repo"], ["checkout", "--quiet"] + ([branch] if branch != "HEAD" else [])):
+        c = subprocess.run(["git", "-C", str(clone), *cmd], capture_output=True, text=True, env=env)
+        if c.returncode != 0:
+            _step(steps, "clone", "FAIL", message="git " + cmd[0] + " failed in the clone")
+            return _finish(arc, remote, steps, clone_s, lfs_bytes, verify_verdict, receipt_sha, lock_wait)
     p = subprocess.run(["git", "-C", str(clone), "lfs", "pull"], capture_output=True, text=True, env=env)
     clone_s = time.monotonic() - t0
     if p.returncode != 0:

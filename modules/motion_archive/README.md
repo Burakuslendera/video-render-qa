@@ -9,12 +9,14 @@ on the event schemas frozen here.
 ## Set up your own archive
 
 ```sh
-git lfs install --local --skip-repo
-motion-archive init --name my-archive           # motion-archive.toml, archive/, .gitattributes lines
-motion-archive doctor                           # git, LFS filter, routing, hooks, confirmation mode
+git init                                        # or use any existing repository
+git lfs install --local --skip-repo             # writes the LFS filter only; existing hooks are left alone
+motion-archive init --name my-archive           # motion-archive.toml, archive/, .gitattributes, .gitignore exception
+motion-archive doctor                           # git, LFS filter, routing, ignore rules, merge driver, hooks
 motion-archive add --l1 clip.npz --model model.xml --l0 l0.json --provenance prov.json
 motion-archive verify                           # AR gates; exit 0 only when nothing failed or is unmeasured
-motion-archive sync --push                      # stage, check that every object is an LFS pointer, commit, push
+motion-archive export m_<24 hex> --blender --out clip.blend    # one headless Blender run; needs Blender
+motion-archive sync --push                      # stage, check every object is an LFS pointer, commit, push
 ```
 
 `add` takes either `--run-json` (a `run-provenance/1` record; its digest is recomputed and the clip must be
@@ -168,10 +170,58 @@ catalog or an object: provenance keeps `path_sha256` only.
 Shared helpers added for this package live inside `motion_archive` (`normalise.py`, `delivery.py`, `gates_runner.py`);
 `addcmd.AddRequest` gained `kind`, `take` and `redact_sources`.
 
+## Target repository, sync and restore drill (A5)
+
+* **Setup.** `init` inside a git work tree appends `!/<root>/objects/**` to the work tree's `.gitignore` when a rule
+  such as `*.npz` or `*.png` would hide the objects, and then measures it with `git check-ignore` for every object
+  extension the archive writes. If something else still wins, `init` exits 1: objects that git ignores are left out of
+  a commit without a word. `doctor` repeats the measurement (`AD09`) and checks that catalog parts use `merge=union`
+  (`AD10`). `examples/pre-push.sample` is a pre-push hook that reads the ref list once and ends with
+  `git lfs pre-push`.
+* **sync.** Refuses (exit 1, nothing committed) when the LFS filter or routing is missing, when git ignores objects,
+  when any blob of the objects folder in the index is not an LFS pointer (the whole index, not only new files), and
+  when AR13 is at FAIL. The remote object check after a push is **not measured** by `sync` and says so; the drill is
+  the measurement.
+* **AR13** is the share of `[budget] lfs_quota_gib` used by the objects: WARN from 0.5, FAIL from 0.9. AR41 is an
+  INFO line (bandwidth cannot be measured locally) and is never a pass. At WARN a new run enters with
+  `objects: "deferred"`: `verify` says AR04 WARN, `ls` marks the line `deferred`, `export` is not measured. Uploading
+  deferred objects is a decision for a person.
+* **drill** `motion-archive drill --remote URL --id ENTRY [--work EMPTY_DIR]` clones the remote into an empty folder
+  outside the repository, runs `git lfs pull`, checks that every local catalog event is in the clone, that every LFS
+  pointer has its object with the declared size, runs a full `verify` (there is no `--quick` drill) and exports
+  `ENTRY` at 30000/1001. Without a usable Blender the export step is not measured, so AR30 is NOTM (exit 1), never a
+  pass. The result is a `drill/1` object and a `drill` event. Run it right after the first import, after big imports
+  and about every three months.
+* **merge=union** is measured with a real `git merge` of two clones in the tests. Whether the hosting service honours
+  it for its own merge button is **not measured**; archive commits go straight to the branch with `sync`.
+
+## Pipeline stages: archive, bind, render (A5)
+
+```sh
+motion-archive stage archive --l1 ... --model ... --l0 ... --run-json run.json --gates gates.json --json archive.json
+motion-archive stage bind    --video V --out build/bind [--no-blend] --json bind.json
+motion-archive stage render  --video V --output out.mp4 --run-json render/run.json [--bind-inputs build/bind/bind-inputs.json]
+```
+
+* `stage archive`: a run that did not pass its own gates does not enter; AR13 FAIL adds nothing, WARN defers the
+  objects (stage WARN); `add` is idempotent. The receipt is `gate-result/1` and `AS01` carries `detail.entry_id`.
+* `stage bind` (before the render): for every slot that has a valid, effective, confirmed `select` it writes the L1
+  or take file, a `.blend` (unless `--no-blend`, which the receipt records as SKIP) and `bind-inputs.json` with
+  their hashes. No recorded choice, or a requested slot without one: exit 1 and the render must not run. It never
+  chooses; the GPU lock is taken only when one is configured.
+* `stage render` (after the render): compares the `inputs` list the render wrote into its `run.json` with the bound
+  choices (AR40) and writes a `render` event only on PASS. No `inputs`: NOTM. `verify` runs AR40 over every `render`
+  event against the choices that stood when it was made. AR40 compares what a render DECLARES; it cannot prove the
+  renderer opened those bytes.
+* **Enabling `bind` in a project.** Make the `bind` and `render` stages mandatory in a pipeline manifest only
+  together with, or after, a render that records `inputs` in its `run.json`; before that every render ends NOTM at
+  AR40. That is deliberate. `examples/pipeline.toml` shows the order.
+
 ## Commands and exit codes
 
 `init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
-`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`, `export`, `gc` (always exits 2).
+`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`, `export`,
+`drill`, `stage archive|bind|render`, `gc` (always exits 2).
 
 | Code | Meaning |
 |---|---|
@@ -217,7 +267,7 @@ recorded in the receipt. Tools can be pointed to with `RENDER_QA_BLENDER`, `MJBX
 ## Gates
 
 `verify` writes `gate-result/1` with `--json PATH`. A1 implements AR01-AR15, AR17, AR33 and the INFO line
-AR41; A3 adds AR16, AR32 and AR38; `doctor` uses `AD01-AD08`. See `docs/GATE_RESULT.md` for the whole `AR` namespace.
+AR41; A5 adds AR30 (`drill`), AR40 and the stage gates `AS00-AS05`; A3 adds AR16, AR32 and AR38; `doctor` uses `AD01-AD08`. See `docs/GATE_RESULT.md` for the whole `AR` namespace.
 
 ## Development
 

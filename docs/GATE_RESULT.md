@@ -113,7 +113,7 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR10` | stored digests and identifiers recompute (`NOTM` with `--quick`) | A1 |
 | `AR11` | `quality_at_add` and `group` labels agree with the recomputed quality and `classify()` | A1 |
 | `AR12` | objects are routed to git-LFS (`SKIP` outside a git work tree) | A1 |
-| `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 % | A1 |
+| `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 %. `sync` refuses at `FAIL`; the `archive` stage defers objects at `WARN` and adds nothing at `FAIL` | A1, A5 |
 | `AR14` | the stored clip is a valid `motion-l1/1` (`NOTM` with `--quick`) | A1 |
 | `AR15` | `run.json` digest and outputs match the entry | A1 |
 | `AR16` | normalisation covers every leaf of an imported record: each leaf of an original JSON is mapped, dropped for a reason from a closed list (`absolute_path`, `machine_local`, `duplicate_of_field`, `derived_recomputable` with a re-run `recompute`), or kept only as a hash; floats compare by `repr` (`import-legacy apply`, before the first write) | A3 |
@@ -124,7 +124,10 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR34`-`AR37` | preview grid, sweep coverage, GPU batching, representatives | A6, A7 |
 | `AR38` | originals untouched and zipped: the source-tree fingerprint (relative path, size, mtime) is equal before and after, and the deterministic originals zip, read back, matches every member hash (`import-legacy plan` and `apply`) | A3 |
 | `AR39` | binding has a recorded choice (a valid, effective, confirmed `select`; no signature is used, by owner decision of 2026-11-30) | A4, A5 |
-| `AR40` | render inputs equal bound entries | A5 |
+| `AR30` | restore drill: clone, `git lfs pull`, local events present, LFS objects with their declared size, full `verify`, export at 30000/1001. Any step not measured (for example no Blender) is `NOTM`, never a pass (`drill`) | A5 |
+| `AR40` | render inputs equal bound entries: `FAIL` for an extra, missing or wrong input, or no recorded choice; `NOTM` when the render recorded no `inputs`; `SKIP` in `verify` without a `render` event (`stage render`, `verify`) | A5 |
+| `AS00`-`AS05` | pipeline stage receipts (`stage archive`, `stage bind`, `stage render`): run gates passed, entry added (`detail.entry_id`), bound files, blend, bind inputs, render event | A5 |
+| `AD09`, `AD10` | `doctor`: archive objects are not ignored by git (`git check-ignore`); catalog parts use `merge=union` | A5 |
 | `AR41` | `INFO`: LFS bandwidth is not measurable locally (never a pass) | A1 |
 
 `AD01`-`AD08` (`motion-archive doctor`): git work tree, git-lfs installed, LFS filter configured, objects routed to

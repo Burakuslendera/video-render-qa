@@ -19,7 +19,7 @@ PROBE_EXTS = ("npz", "json", "xml", "toml", "png", "bin", "npy")
 
 
 def _rel_objects(cfg: Config, top: Path) -> str:
-    return cfg.objects_dir.resolve().relative_to(top).as_posix()
+    return (cfg.archive_dir.resolve() / "objects").relative_to(top).as_posix()
 
 
 def ignored_probe_paths(cfg: Config, top: Path) -> list[str]:
