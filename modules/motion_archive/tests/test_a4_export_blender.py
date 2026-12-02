@@ -391,3 +391,20 @@ def test_a4_cli_and_existing_target(world, tmp_path):
     first = out.read_bytes()
     r = run(world, name="cli.blend", faults={"post": {"fps_base": 1.0}})
     assert r.exit_code == EXIT_FAIL and not out.exists() and Path(str(out) + ".stale").read_bytes() == first
+
+
+def test_a4_not_measured_gate_blocks_the_output(world, monkeypatch):
+    """A gate that stays NOT MEASURED after a good Blender run must not let the file be placed (never a silent pass)."""
+    real = exportcmd.evaluate
+
+    def downgraded(*a, **k):
+        gates, rb = real(*a, **k)
+        for g in gates:
+            if g["id"] == "AR29":
+                g["status"], g["detail"] = "NOTM", {"message": "forced for the test"}
+        return gates, rb
+
+    monkeypatch.setattr(exportcmd, "evaluate", downgraded)
+    r = run(world, name="blocked.blend")
+    assert r.exit_code == EXIT_FAIL and not (world[3] / "blocked.blend").exists()
+    assert gate(r.doc, "AR27")["status"] == "NOTM" and gate(r.doc, "AR29")["status"] == "NOTM"
