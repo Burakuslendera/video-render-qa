@@ -121,3 +121,26 @@ def test_confirmation_keys_are_closed_per_mode():
     assert human.validate_confirmation({**t, "extra": 1})
     assert human.validate_confirmation({**t, "quote_at": "2026-12-01 10:00"})
     assert human.validate_confirmation({**lg, "typed": "2"})
+
+
+def test_ops_retract_asks_for_confirmation_up_front_for_a_retraction_of_a_confirmed_retraction(env):
+    import pytest
+    from conftest import TERMINAL, select_fields, setup_preview
+    from motion_archive import human, ops
+    arc, mids, pv = setup_preview(env)
+    with arc.lock():
+        sel = arc.append("select", select_fields(pv, mids[0], [mids[1]], TERMINAL("1")))
+        r1 = arc.append("retract", {"target_event": sel["event_id"], "reason": "no",
+                                    "confirmation": TERMINAL(sel["event_id"][:8])})
+    assert ops.decision_target(arc, r1["event_id"][:12]) == r1["event_id"]
+    with pytest.raises(human.ConfirmationRefused, match="retracting a decision needs a human confirmation"):
+        ops.retract(arc, r1["event_id"], "oops")
+
+
+def test_a_log_quote_shorter_than_the_minimum_is_a_binding_problem_on_its_own():
+    from motion_archive import human
+    conf = {"quote": "abcd", "quote_at": "2026-12-01 10:00"}
+    problems = human.log_binding_problems({"event": "retract"}, conf, "abcd")       # the answer is in the quote
+    assert any("at least" in p for p in problems)
+    ok = human.log_binding_problems({"event": "retract"}, {**conf, "quote": "retract abcd"}, "abcd")
+    assert ok == []
