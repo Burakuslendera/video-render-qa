@@ -180,8 +180,10 @@ Shared helpers added for this package live inside `motion_archive` (`normalise.p
   `git lfs pre-push`.
 * **sync.** Refuses (exit 1, nothing committed) when the LFS filter or routing is missing, when git ignores objects,
   when any blob of the objects folder in the index is not an LFS pointer (the whole index, not only new files), and
-  when AR13 is at FAIL. The remote object check after a push is **not measured** by `sync` and says so; the drill is
-  the measurement.
+  when AR13 is at FAIL. After `--push` it measures the remote: an empty throwaway clone fetches the pushed commit and
+  `git lfs fetch` must bring every pointed-to object with its declared size (`remote_lfs_measured`,
+  `lfs_missing_remote`). A missing object, or a check that could not run, is exit 1; the line `ar41` is an INFO
+  note that bandwidth is not measurable. The drill is the full restore measurement.
 * **AR13** is the share of `[budget] lfs_quota_gib` used by the objects: WARN from 0.5, FAIL from 0.9. AR41 is an
   INFO line (bandwidth cannot be measured locally) and is never a pass. At WARN a new run enters with
   `objects: "deferred"`: `verify` says AR04 WARN, `ls` marks the line `deferred`, `export` is not measured. Uploading
@@ -203,19 +205,23 @@ motion-archive stage bind    --video V --out build/bind [--no-blend] --json bind
 motion-archive stage render  --video V --output out.mp4 --run-json render/run.json [--bind-inputs build/bind/bind-inputs.json]
 ```
 
-* `stage archive`: a run that did not pass its own gates does not enter; AR13 FAIL adds nothing, WARN defers the
+* `stage archive`: `--gates` is required in practice: without a gate document AS00 is NOTM (exit 1) and nothing
+  enters, because a run that brought no gate result is not a passed run. A run that did not pass its own gates does not enter; AR13 FAIL adds nothing, WARN defers the
   objects (stage WARN); `add` is idempotent. The receipt is `gate-result/1` and `AS01` carries `detail.entry_id`.
 * `stage bind` (before the render): for every slot that has a valid, effective, confirmed `select` it writes the L1
   or take file, a `.blend` (unless `--no-blend`, which the receipt records as SKIP) and `bind-inputs.json` with
   their hashes. No recorded choice, or a requested slot without one: exit 1 and the render must not run. It never
   chooses; the GPU lock is taken only when one is configured.
 * `stage render` (after the render): compares the `inputs` list the render wrote into its `run.json` with the bound
-  choices (AR40) and writes a `render` event only on PASS. No `inputs`: NOTM. `verify` runs AR40 over every `render`
-  event against the choices that stood when it was made. AR40 compares what a render DECLARES; it cannot prove the
-  renderer opened those bytes.
-* **Enabling `bind` in a project.** Make the `bind` and `render` stages mandatory in a pipeline manifest only
-  together with, or after, a render that records `inputs` in its `run.json`; before that every render ends NOTM at
-  AR40. That is deliberate. `examples/pipeline.toml` shows the order.
+  choices (AR40) and writes a `render` event on PASS or WARN (never on FAIL, NOTM or a run.json with an `error`).
+  No `inputs`: NOTM. AR40 compares what a render DECLARES. It is **WARN ("declared only")** unless the render's
+  `run.json` says `"inputs_basis": "opened"`, meaning it hashed the bytes it opened; only then is it PASS. The studio
+  render does not say that yet, so its AR40 is WARN. Only the chosen L1/take hashes enter the catalog; hashes of
+  bound `.blend` files are vouched for by the bind list at record time and are not stored, so a later `verify` and
+  `delivery derive` stay clean. `verify` runs AR40 over every `render` event against the choices of its time.
+* **`bind` is opt-in and stays opt-in.** No stage makes it mandatory. Make `bind` and `render` mandatory in a
+  pipeline manifest only after the renderer reads its motion from the bound files and records
+  `"inputs_basis": "opened"`; until then every render ends at most WARN at AR40. `examples/pipeline.toml` shows the order.
 
 ## Generators and the combination sweep (A7)
 

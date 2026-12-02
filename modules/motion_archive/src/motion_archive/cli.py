@@ -234,6 +234,10 @@ def cmd_sync(args, out: _Out) -> int:
     arc = _open(args)
     res = repo.sync(arc, message=args.message, push=args.push)
     out.say(json.dumps(res, sort_keys=True))
+    if res.get("pushed") and (not res.get("remote_lfs_measured") or res.get("lfs_missing_remote")):
+        out.err("sync: pushed, but the remote LFS objects are " + ("missing" if res.get("remote_lfs_measured")
+                else "not measured") + "; exit 1 (nothing is reported as backed up)")
+        return EXIT_FAIL
     return EXIT_OK
 
 

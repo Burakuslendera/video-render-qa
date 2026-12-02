@@ -74,13 +74,18 @@ def _valid_inputs(inputs: Any) -> list[dict] | None:
     return out
 
 
+BASIS_OPENED = "opened"
+
+
 def check_inputs(f: catalog.Fold, video: str, inputs: Any, *, extra_ok: dict[str, set[str]] | None = None,
-                 as_of: str | None = None) -> tuple[str, dict]:
+                 as_of: str | None = None, basis: str | None = None) -> tuple[str, dict]:
     """AR40 for one render: ``(status, detail)``.
 
     NOTM: the render recorded no ``inputs``. FAIL: malformed inputs, no recorded choice for the video, an input
     that is not a bound entry (extra), a bound entry without an input (missing), or a hash that is not the chosen
-    object (``extra_ok`` lists further hashes a bind receipt vouches for, per entry id)."""
+    object (``extra_ok`` lists further hashes a bind receipt vouches for, per entry id).
+    PASS needs ``basis == "opened"``: the renderer says it hashed the bytes it opened. A render that only lists the
+    bound files ("declared") ends at WARN: the hashes agree but nothing proves the renderer read those bytes."""
     if inputs is None or (isinstance(inputs, list) and not inputs):
         return "NOTM", {"message": "the render recorded no inputs; nothing can be compared with the bound choices"}
     ins = _valid_inputs(inputs)
@@ -113,7 +118,11 @@ def check_inputs(f: catalog.Fold, video: str, inputs: Any, *, extra_ok: dict[str
                 "wrong_hash": [x[:14] for x in wrong], "chosen_object_not_declared": [x[:14] for x in no_motion]}
     if any(problems.values()):
         return "FAIL", {"bound_entries": len(bound), "inputs": len(ins), **problems}
-    return "PASS", {"bound_entries": len(bound), "inputs": len(ins)}
+    if basis != BASIS_OPENED:
+        return "WARN", {"bound_entries": len(bound), "inputs": len(ins), "basis": "declared only",
+                        "message": "the hashes agree with the bound choices, but the renderer did not record that it "
+                                   "hashed the bytes it opened; this proves what was declared, not what was read"}
+    return "PASS", {"bound_entries": len(bound), "inputs": len(ins), "basis": BASIS_OPENED}
 
 
 def ar40_verify_gate(f: catalog.Fold) -> dict:
@@ -121,18 +130,23 @@ def ar40_verify_gate(f: catalog.Fold) -> dict:
     renders = f.effective_events("render")
     if not renders:
         return _g("AR40", "render inputs equal bound entries", "SKIP", detail={"message": "no render event"})
-    fails, notm = [], []
+    fails, notm, declared = [], [], []
     for e in renders:
-        st, det = check_inputs(f, e["video"], e["inputs"], as_of=e["created_utc"])
+        st, det = check_inputs(f, e["video"], e["inputs"], as_of=e["created_utc"], basis=e.get("inputs_basis"))
+        if st == "WARN":
+            declared.append(e["event_id"][:12])
         if st == "FAIL":
             fails.append({"event": e["event_id"][:12], **det})
         elif st == "NOTM":
             notm.append(e["event_id"][:12])
-    detail = {"renders": len(renders), "failed": fails[:10], "not_measured": notm[:10]}
+    detail = {"renders": len(renders), "failed": fails[:10], "not_measured": notm[:10],
+              "declared_only": declared[:10]}
     if fails:
         return _g("AR40", "render inputs equal bound entries", "FAIL", len(fails), "== 0", detail)
     if notm:
         return _g("AR40", "render inputs equal bound entries", "NOTM", len(notm), "== 0", detail)
+    if declared:
+        return _g("AR40", "render inputs equal bound entries", "WARN", len(declared), "== 0", detail)
     return _g("AR40", "render inputs equal bound entries", "PASS", 0, "== 0", detail)
 
 
@@ -254,6 +268,16 @@ def read_bind_extra(path: Path | None) -> dict[str, set[str]]:
     return out
 
 
+def _l1_rows(f: catalog.Fold, inputs: Any) -> list[dict]:
+    """The inputs whose hash is the chosen motion object of that entry (drops vouched ``.blend`` rows)."""
+    out = []
+    for i in _valid_inputs(inputs) or []:
+        st = f.entries.get(i["id"])
+        if st is not None and expected_sha(st) == i["sha256"]:
+            out.append(i)
+    return out
+
+
 def record_render(arc: Archive, video: str, output: Path, run_json: Path, *, bind_inputs: Path | None = None,
                   lock_wait: float = 60.0) -> dict:
     """The ``render`` stage: compare, and write the ``render`` event only when AR40 passes."""
@@ -270,13 +294,21 @@ def record_render(arc: Archive, video: str, output: Path, run_json: Path, *, bin
     inputs = run.get("inputs")
     extra = read_bind_extra(bind_inputs)
     f = arc.fold()
-    status, detail = check_inputs(f, video, inputs, extra_ok=extra)
+    basis = run.get("inputs_basis") if run.get("inputs_basis") == BASIS_OPENED else None
+    status, detail = check_inputs(f, video, inputs, extra_ok=extra, basis=basis)
+    if run.get("error"):
+        status, detail = "FAIL", {"message": "the render run.json carries an error; a failed render is not recorded"}
     gates = [_g("AR40", "render inputs equal bound entries", status, None, None, detail)]
-    if status == "PASS":
+    if status in ("PASS", "WARN"):
         digest = run.get("digest")
+        # only the chosen L1/take hashes enter the catalog; hashes of bound .blend files are vouched for by the bind
+        # list at record time and must not be re-judged by verify, which has no such list
+        l1_only = _l1_rows(f, inputs)
         fields = {"video": video, "output_sha256": ids.sha256_file(Path(output)),
-                  "inputs": _valid_inputs(inputs),
+                  "inputs": l1_only,
                   "run_digest": digest if isinstance(digest, str) and ids.HEX64_RE.fullmatch(digest) else None}
+        if basis:
+            fields["inputs_basis"] = basis
         with arc.lock(lock_wait):
             arc.clean_partials()
             ev = arc.append("render", fields)

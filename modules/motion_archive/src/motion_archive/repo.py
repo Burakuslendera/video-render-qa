@@ -167,6 +167,54 @@ def non_pointer_objects(top: Path, rel_objects: str) -> list[str]:
     return bad
 
 
+def remote_lfs_check(top: Path, remote: str, branch: str, rel_objects: str) -> dict:
+    """Light remote check after a push: fetch the pointed-to objects of ``remote/branch`` into an EMPTY throwaway LFS
+    store and count what arrived with the declared size. ``lfs_missing_remote`` is a number only when this was
+    measured; any failure to measure leaves it ``None`` and ``remote_lfs_measured`` false (the CLI exits 1)."""
+    import shutil
+    import tempfile
+    from . import drillcmd
+    res: dict = {"remote_lfs_measured": False, "lfs_missing_remote": None}
+    tmp = tempfile.mkdtemp(prefix="ma-lfscheck-")
+    try:
+        try:
+            declared = drillcmd._pointer_oids(top, rel_objects)
+        except GateFailure as e:
+            res["remote_lfs_note"] = str(e)[:120]
+            return res
+        if not declared:
+            res.update(remote_lfs_measured=True, lfs_missing_remote=0, remote_lfs_objects=0)
+            return res
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        url = git(top, "remote", "get-url", remote).stdout.strip() or remote
+        probe = Path(tmp, "probe")                       # an empty repository with an empty LFS store of its own
+        def run(*a):
+            return subprocess.run(["git", *a], capture_output=True, text=True, env=env)
+        ok = (run("init", "-q", str(probe)).returncode == 0
+              and run("-C", str(probe), "lfs", "install", "--local", "--skip-repo").returncode == 0
+              and run("-C", str(probe), "remote", "add", "origin", url).returncode == 0
+              and run("-C", str(probe), "fetch", "-q", "origin", branch).returncode == 0)
+        head = run("-C", str(probe), "rev-parse", "FETCH_HEAD").stdout.strip() if ok else ""
+        if not head:
+            res["remote_lfs_note"] = "the remote could not be read; the remote objects were not measured"
+            return res
+        r = run("-C", str(probe), "lfs", "fetch", "origin", head)
+        store = {}
+        root = probe / ".git" / "lfs" / "objects"
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() and len(p.name) == 64:
+                    store[p.name] = p.stat().st_size
+        missing = sorted(o for o, sz in declared.items() if store.get(o) != sz)
+        if r is not None and r.returncode != 0 and not store and "missing object" not in (r.stderr or ""):
+            res["remote_lfs_note"] = "git lfs fetch failed; the remote objects were not measured"
+            return res
+        res.update(remote_lfs_measured=True, lfs_missing_remote=len(missing), remote_lfs_objects=len(declared))
+        return res
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> dict:
     """Stage the archive folder, refuse unless every object of the index is an LFS pointer, commit, optionally
     push and then say honestly what was and was not measured. Hooks always run.
@@ -213,9 +261,6 @@ def sync(arc: Archive, *, message: str, push: bool, remote: str = "origin") -> d
         git(top, "lfs", "push", remote, branch, check=True)     # objects first, so the remote never points at nothing
         git(top, "push", remote, branch, check=True)
         result["pushed"] = True
-        # Not measured: after the ref push a dry run compares equal refs and can never report a missing object, so
-        # the value stays null. The guards are the exit code of `git lfs push` above and the restore drill, which
-        # clones the remote and reads every object back (`motion-archive drill`).
-        result["lfs_missing_remote"] = None
-        result["remote_lfs_check"] = "not measured here; run motion-archive drill for a measured restore"
+        result.update(remote_lfs_check(top, remote, branch, rel_objects))
+        result["ar41"] = {"status": "INFO", "message": "LFS bandwidth is not measurable locally"}
     return result

@@ -228,7 +228,8 @@ def test_a5_4_hookless_clone_pushes_objects_and_the_drill_reads_them_back(gitenv
     r = e.run("sync", "--push")
     assert r.code == 0, r
     res = json.loads(r.out)
-    assert res["pushed"] is True and res["lfs_missing_remote"] is None and "not measured" in res["remote_lfs_check"]
+    assert res["pushed"] is True and res["remote_lfs_measured"] is True and res["lfs_missing_remote"] == 0
+    assert res["remote_lfs_objects"] >= 2 and res["ar41"]["status"] == "INFO"
     arc = open_archive(e)
     doc = drillcmd.run_drill(arc, str(remote), entry_ids(e)[0], work=gitenv / "drillwork", export=False)
     steps = {s["step"]: s["status"] for s in doc["gates"][0]["detail"]["steps"]}
@@ -381,7 +382,11 @@ def test_a5_7_remote_label_never_carries_a_path_or_host():
 
 
 # ------------------------------------------------------------------------------------------------ A5.8 archive stage
-def _stage_args(d: Path, *extra):
+def _stage_args(d: Path, *extra, gates: bool = True):
+    if gates and "--gates" not in extra:
+        import synth
+        synth.write_json(d / "pass_gates.json", synth.gate_doc([("G01", "PASS", 0, {})]))
+        extra = (*extra, "--gates", d / "pass_gates.json")
     return ["stage", "archive", "--l1", d / "clip.npz", "--model", d / "model.xml", "--l0", d / "l0.json",
             "--provenance", d / "prov.json", *extra]
 
@@ -572,8 +577,10 @@ def test_a5_9_a_failed_blend_stops_the_bind(env, monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------ A5.11 AR40
-def _run_json(path, inputs, **extra):
+def _run_json(path, inputs, basis="opened", **extra):
     doc = {"digest": "d" * 64, **extra}
+    if basis:
+        doc["inputs_basis"] = basis
     if inputs is not None:
         doc["inputs"] = inputs
     path.write_text(json.dumps(doc), encoding="utf-8")
@@ -783,3 +790,178 @@ def test_a5_9_real_bind_builds_the_blend_and_a_real_render_check_passes(tmp_path
     r = e.run("stage", "render", "--video", "vid", "--output", video, "--run-json", rj,
               "--bind-inputs", out / "bind-inputs.json")
     assert r.code == 0, r
+
+
+# ------------------------------------------------------------------------------------------------ audit round 1
+STUDIO_TURKISH = "[\u00e7\u011f\u0131\u00f6\u015f\u00fc\u00c7\u011e\u0130\u00d6\u015e\u00dc]"
+
+
+def test_r1_b2_turkish_letter_pattern_does_not_match_ascii_i(tmp_path):
+    from motion_archive.lint import Rules
+    cfg = tmp_path / "lg.json"
+    cfg.write_text(json.dumps({"scopedPatterns": [{"pattern": STUDIO_TURKISH}]}), encoding="utf-8")
+    r = Rules.load(base=tmp_path, leak_guard_config="lg.json", private_patterns="off")
+    for ok in ("archive", "motion", "Index IiIi", "ascii only text", "KELVIN k"):
+        assert r.check_text(ok, "t") == [], ok
+    for bad in ("\u0131", "x\u0130y", "\u00e7a", "\u015fu", "\u00dcber", "\u011f"):
+        assert [v.rule for v in r.check_text(bad, "t") if v.rule.startswith("scoped")] == ["scoped pattern #1"], bad
+
+
+def test_r1_b2_folding_still_works_for_ordinary_letters_and_escapes(tmp_path):
+    from motion_archive.lint import Rules
+    cfg = tmp_path / "lg.json"
+    cfg.write_text(json.dumps({"extraPatterns": ["secretword"],
+                               "scopedPatterns": [{"pattern": "\\u0131x"}]}), encoding="utf-8")
+    r = Rules.load(base=tmp_path, leak_guard_config="lg.json", private_patterns="off")
+    assert len(r.check_text("a SecretWord b", "t")) == 1          # ordinary case folding is kept
+    assert [v for v in r.check_text("\u0131x", "t") if v.rule.startswith("scoped")]   # a \\u escape names the same character
+    assert r.check_text("ix", "t") == [] and r.check_text("Ix", "t") == []
+
+
+def test_r1_b2_an_add_works_with_the_studio_style_lint_config(tmp_path):
+    e = make_env(tmp_path, config_extra="\n[lint]\nleak_guard_config = \"lg.json\"\nprivate_patterns = \"off\"\n")
+    (e.base / "lg.json").write_text(json.dumps({"scopedPatterns": [{"pattern": STUDIO_TURKISH}]}), encoding="utf-8")
+    r = e.add(1)
+    assert r.code == 0, r
+    assert "lint rejected" not in r.err
+
+
+def test_r1_b1_a_bound_render_with_a_blend_hash_keeps_verify_and_derive_clean(env):
+    """The exact audited sequence: bind list with a .blend row -> stage render -> verify -> delivery derive."""
+    arc, mids, pv, sel = choose(env, 2, 0)
+    bi = env.work / "bind-inputs.json"
+    bi.write_text(json.dumps({"schema": "bind-inputs/1", "video": "vid", "inputs": [
+        {"id": mids[0], "sha256": l1_sha(arc, mids[0]), "role": "l1", "file": "a.npz"},
+        {"id": mids[0], "sha256": "b" * 64, "role": "blend", "file": "x.blend"}]}), encoding="utf-8")
+    inputs = [{"id": mids[0], "sha256": l1_sha(arc, mids[0])}, {"id": mids[0], "sha256": "b" * 64}]
+    out = env.work / "o.mp4"
+    out.write_bytes(b"v")
+    rj = _run_json(env.work / "o.run.json", inputs)
+    r = env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj, "--bind-inputs", bi)
+    assert r.code == 0, r
+    ev = [x for x in env.events() if x["event"] == "render"][0]
+    assert ev["inputs"] == [{"id": mids[0], "sha256": l1_sha(arc, mids[0])}]       # no blend row in the catalog
+    code, v = verify_doc(env)
+    assert gate(v, "AR40")["status"] == "PASS" and code == 0
+    r = env.run("delivery", "derive", "vid")
+    assert r.code == 0, r
+    code, v = verify_doc(env)
+    assert gate(v, "AR32")["status"] == "PASS"
+    from motion_archive import delivery
+    d = delivery.derive_delivery(arc, "vid")
+    doc = d.doc
+    assert [u["evidence"]["class"] for u in doc["uses"]] == ["sha256"]
+
+
+def test_r1_b1_derive_survives_a_render_event_that_lists_both_hashes(env):
+    arc, mids, pv, sel = choose(env, 2, 0)
+    with arc.lock():
+        arc.append("render", {"video": "vid", "output_sha256": "c" * 64, "run_digest": None,
+                              "inputs": [{"id": mids[0], "sha256": l1_sha(arc, mids[0])},
+                                         {"id": mids[0], "sha256": "b" * 64}]})
+    from motion_archive import delivery
+    d = delivery.derive_delivery(arc, "vid")
+    assert [u["evidence"]["class"] for u in d.doc["uses"]] == ["sha256"]
+
+
+def test_r1_m3_declared_only_inputs_end_at_warn_never_pass(env):
+    arc, mids, pv, sel = choose(env, 2, 0)
+    good = [{"id": mids[0], "sha256": l1_sha(arc, mids[0])}]
+    out = env.work / "o.mp4"
+    out.write_bytes(b"v")
+    p = env.work / "o.json"
+    rj = _run_json(env.work / "o.run.json", good, basis=None)               # what the studio render writes today
+    r = env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj, "--json", p)
+    assert r.code == 0 and gate(json.loads(p.read_text()), "AR40")["status"] == "WARN"
+    assert "declared only" in json.dumps(gate(json.loads(p.read_text()), "AR40")["detail"])
+    code, v = verify_doc(env)
+    assert gate(v, "AR40")["status"] == "WARN" and code == 0
+    ev = [x for x in env.events() if x["event"] == "render"][0]
+    assert "inputs_basis" not in ev
+    # a renderer that says it opened and hashed the bytes earns the PASS
+    rj = _run_json(env.work / "o2.run.json", good)
+    assert env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj, "--json", p).code == 0
+    assert gate(json.loads(p.read_text()), "AR40")["status"] == "PASS"
+
+
+def test_r1_m3_a_failed_render_is_not_recorded(env):
+    arc, mids, pv, sel = choose(env, 2, 0)
+    good = [{"id": mids[0], "sha256": l1_sha(arc, mids[0])}]
+    out = env.work / "o.mp4"
+    out.write_bytes(b"stale")
+    rj = _run_json(env.work / "o.run.json", good, error="render crashed")
+    r = env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj)
+    assert r.code == 1 and [x for x in env.events() if x["event"] == "render"] == []
+
+
+def test_r1_m1_archive_stage_without_gates_is_notm_and_writes_nothing(env):
+    d = env.clip_files(1)
+    p = env.work / "r.json"
+    r = env.run(*_stage_args(d, "--json", p, gates=False))
+    assert r.code == 1, r
+    assert gate(json.loads(p.read_text()), "AS00")["status"] == "NOTM"
+    assert env.lines() == []
+
+
+@needs_lfs
+def test_r1_m2_sync_push_measures_the_remote_and_exits_1_when_an_object_is_gone(gitenv):
+    e = repo_env(gitenv)
+    remote = add_remote(gitenv, e)
+    assert e.add(1).code == 0
+    r = e.run("sync", "--push")
+    assert r.code == 0, r
+    res = json.loads(r.out)
+    assert res["remote_lfs_measured"] is True and res["lfs_missing_remote"] == 0
+    assert res["ar41"]["status"] == "INFO"
+    # damage the remote: delete one stored LFS object, then push a new commit
+    objs = [p for p in (remote / "lfs").rglob("*") if p.is_file() and len(p.name) == 64]
+    assert objs
+    objs[0].unlink()
+    assert e.add(2).code == 0
+    r = e.run("sync", "--push")
+    assert r.code == 1 and "missing" in r.err
+    assert json.loads(r.out)["lfs_missing_remote"] >= 1
+
+
+@needs_lfs
+def test_r1_m2_sync_push_that_cannot_measure_is_exit_1_not_0(gitenv, monkeypatch):
+    e = repo_env(gitenv)
+    add_remote(gitenv, e)
+    assert e.add(1).code == 0
+    monkeypatch.setattr(repo, "remote_lfs_check", lambda *a, **k: {"remote_lfs_measured": False, "lfs_missing_remote": None})
+    r = e.run("sync", "--push")
+    assert r.code == 1 and "not measured" in r.err
+
+
+# ---- test gaps the audit found (ignored object of an unprobed extension, quota 0, LFS pointer at bind)
+@needs_lfs
+def test_r1_m10_sync_refuses_an_ignored_object_of_an_extension_the_probe_does_not_know(gitenv):
+    e = repo_env(gitenv, ignore="*.jpg\n")
+    assert e.add(1).code == 0
+    h = "ab" * 32
+    p = e.base / "archive" / "objects" / "sha256" / "ab" / "ab" / (h + ".jpg")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"not a real image")
+    r = e.run("sync")
+    assert r.code == 1 and "ignores archive objects" in r.err
+    assert git(e.base, "diff", "--cached", "--name-only").stdout.strip() == ""
+
+
+def test_r1_m10_a_zero_quota_is_a_failure_not_an_empty_share(tmp_path):
+    e = make_env(tmp_path, config_extra="\n[budget]\nlfs_quota_gib = 0\n")
+    assert e.add(1).code == 0
+    s = budget.measure(open_archive(e))
+    assert s.status == "FAIL" and s.share == 1.0
+
+
+def test_r1_m10_bind_over_an_lfs_pointer_is_notm_and_writes_nothing(env):
+    arc, mids, pv, sel = choose(env, 2, 0)
+    src = arc.store.find_ref(arc.fold().entries[mids[0]].latest["entry"]["layers"]["L1"]["object"])
+    oid = ids.sha256_file(src)
+    src.write_bytes(("version https://git-lfs.github.com/spec/v1\noid sha256:" + oid + "\nsize 99999\n").encode("ascii"))
+    out = env.work / "bound"
+    p = env.work / "b.json"
+    r = env.run("stage", "bind", "--video", "vid", "--out", out, "--no-blend", "--json", p)
+    doc = json.loads(p.read_text())
+    assert r.code == 1 and gate(doc, "AS02")["status"] == "NOTM"
+    assert not out.exists() or not any(out.iterdir())

@@ -1,7 +1,7 @@
 """The ``archive`` pipeline stage: add a finished run to the archive and say honestly how it went.
 
 Rules (a stage that cannot say PASS says WARN, FAIL or NOTM, never PASS):
-* the run's own gate documents (``--gates``) must be PASS or WARN; a run that did not pass its gates does not enter;
+* the run's own gate documents (``--gates``) must be given and be PASS or WARN; no document or a failed one: nothing enters;
 * AR13 at FAIL: nothing is added; AR13 at WARN: the run enters with ``objects: "deferred"`` (the catalog line is
   written, the objects are not), the stage is WARN, and ``export``/``preview`` report NOTM for the entry until the
   objects are uploaded on a person's say;
@@ -50,8 +50,12 @@ def archive_stage(arc: Archive, req: AddRequest, *, lock_wait: float = 60.0) -> 
         gates.append(_g("AS00", "the run passed its own gates", worst, None, "PASS or WARN",
                         {"message": "a run that did not pass its gates does not enter the archive"}))
         return rq_gates.make_result(TOOL, __version__, gates)
-    gates.append(_g("AS00", "the run passed its own gates", "PASS" if req.gates else "SKIP", len(req.gates), None,
-                    None if req.gates else {"message": "no --gates document was given"}))
+    if not req.gates:
+        gates.append(_g("AS00", "the run passed its own gates", "NOTM", 0, "PASS or WARN",
+                        {"message": "no --gates document was given; a run that brought no gate result is not a passed "
+                                    "run, so nothing was added"}))
+        return rq_gates.make_result(TOOL, __version__, gates)
+    gates.append(_g("AS00", "the run passed its own gates", "PASS", len(req.gates)))
     share = budget.measure(arc)
     gates.append(_g("AR13", "repo LFS storage share", share.status, round(share.share, 6),
                     "WARN >= 0.5, FAIL >= 0.9", share.detail()))

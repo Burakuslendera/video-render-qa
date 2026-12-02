@@ -68,6 +68,22 @@ MUTANTS = [
      "a5_7_drill_usage", "a quick drill is accepted"),
     ("A28", "binding.py", "        if as_of is not None and e[\"created_utc\"] > as_of:\n            continue\n", "", "a5_11_verify_flags",
      "(control: as_of is not exercised by these tests; may survive)"),
+    # audit round 1
+    ("R01", "lint.py", "        pattern = _mask_pattern(pattern)", "        pass", "r1_b2", "pattern not masked: Turkish class stops matching"),
+    ("R02", "lint.py", "return _Rx(re.compile(pattern, f), ci)", "return _Rx(re.compile(pattern, f), False)", "r1_b2",
+     "text not masked: ASCII i matches the Turkish class again or letters stop matching"),
+    ("R03", "binding.py", "        l1_only = _l1_rows(f, inputs)", "        l1_only = _valid_inputs(inputs)", "r1_b1", "blend row stored in the render event"),
+    ("R04", "binding.py", "    if basis != BASIS_OPENED:", "    if False:", "r1_m3", "declared-only inputs pass"),
+    ("R05", "stagecmd.py", "    if not req.gates:", "    if False:", "r1_m1", "no gate document is accepted"),
+    ("R06", "repo.py", "lfs_missing_remote=len(missing), remote_lfs_objects=len(declared))", "lfs_missing_remote=0, remote_lfs_objects=len(declared))",
+     "r1_m2", "a missing remote object is not counted"),
+    ("R07", "cli.py", 'not res.get("remote_lfs_measured") or res.get("lfs_missing_remote")', "False", "r1_m2", "sync --push exits 0 unmeasured"),
+    ("R08", "binding.py", '    if run.get("error"):', "    if False:", "r1_m3_a_failed", "a failed render is recorded"),
+    ("R09", "delivery.py", "        ok = l1_sha in inputs.get(chosen, set())", "        ok = False", "r1_b1", "derive loses the sha256 class"),
+    ("R10", "binding.py", 'basis=e.get("inputs_basis"))', 'basis="opened")', "r1_m3", "verify ignores the recorded basis"),
+    ("R11", "repo.py", "measured\"\n            return res",
+     "measured\"\n            pass", "r1_m2_sync_push_that", "an unreadable remote counts as measured"),
+    ("R12", "budget.py", "    share = total / quota if quota else 1.0", "    share = total / quota if quota else 0.0", "r1_m10_a_zero", "quota 0 reads as an empty share"),
 ]
 
 
