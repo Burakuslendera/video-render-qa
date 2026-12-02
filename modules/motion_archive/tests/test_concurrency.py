@@ -13,8 +13,9 @@ from pathlib import Path
 import pytest
 
 import conftest
-from conftest import entry_ids, gate, make_env, verify_doc
+from conftest import entry_ids, gate, make_env, open_archive, verify_doc
 from motion_archive import store
+from motion_archive.errors import ArchiveError
 from motion_archive.lock import WriterLock
 
 HERE = Path(__file__).resolve().parent
@@ -170,3 +171,86 @@ def test_a1_17_lock_held_by_another_process_gives_75(env):
     finally:
         holder.kill()
         holder.wait()
+
+
+# ---------------------------------------------------------------- thread-bound writer lock
+
+def test_writer_lock_is_thread_bound_other_thread_refused_without_lock(env):
+    arc = open_archive(env)
+    arc2 = open_archive(env)
+    doc_a = arc.store.put(b'{"plan":"a"}\n', "json")
+    b_started = threading.Event()
+    b_done = threading.Event()
+    attempts = 20
+    errors: list[str] = []
+    unexpected: list[BaseException] = []
+    n_b = 0
+
+    def writer_b():
+        nonlocal n_b
+        b_started.set()
+        try:
+            for k in range(attempts):
+                try:
+                    arc2.append("plan", {"doc": "sha256:" + "b" * 64, "totals": {"k": k}})
+                    n_b += 1
+                except ArchiveError as exc:
+                    errors.append(str(exc))
+        except BaseException as exc:
+            unexpected.append(exc)
+        finally:
+            b_done.set()
+
+    with arc.lock():
+        t = threading.Thread(target=writer_b)
+        t.start()
+        assert b_started.wait(timeout=10.0)
+        for i in range(60):
+            arc.append("plan", {"doc": doc_a, "totals": {"k": i}})
+        assert b_done.wait(timeout=10.0)
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert not unexpected, unexpected
+    assert n_b == 0
+    assert len(errors) == attempts
+    assert all("lock is not held" in msg for msg in errors), errors
+    assert len(env.lines()) == 60
+    assert verify_doc(env)[0] == 0
+
+
+def test_writer_lock_blocks_second_thread_until_first_releases(env):
+    arc = open_archive(env)
+    arc2 = open_archive(env)
+    doc_a = arc.store.put(b'{"plan":"a"}\n', "json")
+    doc_b = arc.store.put(b'{"plan":"b"}\n', "json")
+    b_ready = threading.Event()
+    b_acquired_at: list[float] = []
+    b_errors: list[BaseException] = []
+
+    def writer_b():
+        b_ready.set()
+        try:
+            with arc2.lock(wait_s=10.0):
+                b_acquired_at.append(time.monotonic())
+                for k in range(20):
+                    arc2.append("plan", {"doc": doc_b, "totals": {"k": k}})
+        except BaseException as exc:
+            b_errors.append(exc)
+
+    with arc.lock(wait_s=10.0):
+        t = threading.Thread(target=writer_b)
+        t.start()
+        assert b_ready.wait(timeout=10.0)
+        for i in range(20):
+            arc.append("plan", {"doc": doc_a, "totals": {"k": i}})
+        time.sleep(0.25)
+        a_before_release = time.monotonic()
+
+    t.join(timeout=15.0)
+    assert not t.is_alive()
+    assert not b_errors, b_errors
+    assert len(b_acquired_at) == 1
+    assert b_acquired_at[0] >= a_before_release
+    assert len(env.lines()) == 40
+    assert verify_doc(env)[0] == 0
