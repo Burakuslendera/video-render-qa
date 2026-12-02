@@ -121,7 +121,10 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR20`-`AR31` | Blender export gates | A4 |
 | `AR32` | delivery evidence grade: every link of an effective `delivery/1` is `sha256`, `content` or `frames` (strong) or a weak class listed in a confirmed `plan-approve.weak_ok`; `PASS`, `WARN` (approved weak links), `FAIL` (unapproved weak link, or a document that contradicts its class; such a link cannot be approved and its candidate is never imported), `NOTM` (evidence document missing), `SKIP` (no effective delivery). Written by `import-legacy apply` and `verify` | A3 |
 | `AR33` | human decisions are confirmed: every `plan-approve`, `choice`, `select` and the retract of one carries a valid `human-confirmation/1` (terminal: consistent typed text; log: quote and timestamp found verbatim in the user's file, `NOTM` when the file is not configured). There is no signature | A1 |
-| `AR34`-`AR37` | preview grid, sweep coverage, GPU batching, representatives | A6, A7 |
+| `AR34` | preview grid matches its event | A6 |
+| `AR35` | sweep covers its batch: `run_batch` returned every index exactly once and the recipe has `k` rows (`FAIL` is an internal error, exit 4) | A7 |
+| `AR36` | no per-item GPU calls: the generator was called at most `ceil(k / max_batch)` times | A7 |
+| `AR37` | representatives passed the gates: every shortlisted candidate is `PASS` or `WARN` under `classify` | A7 |
 | `AR38` | originals untouched and zipped: the source-tree fingerprint (relative path, size, mtime) is equal before and after, and the deterministic originals zip, read back, matches every member hash (`import-legacy plan` and `apply`) | A3 |
 | `AR39` | binding has a recorded choice | A4, A5 |
 | `AR40` | render inputs equal bound entries | A5 |

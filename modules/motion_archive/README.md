@@ -168,10 +168,62 @@ catalog or an object: provenance keeps `path_sha256` only.
 Shared helpers added for this package live inside `motion_archive` (`normalise.py`, `delivery.py`, `gates_runner.py`);
 `addcmd.AddRequest` gained `kind`, `take` and `redact_sources`.
 
+## Generators and the combination sweep (A7)
+
+`generate --choice EVENT_ID` runs one sweep for one recorded human request. The request is a `choice` event with
+`answer = generate` and a valid confirmation (written by the workflow package, never by this one). Without an
+effective request, or when the request has already been used, nothing is called and nothing is written.
+
+```sh
+motion-archive generate --choice <event id> [--sweep-size K] [--generator NAME] [--seed S] [--diversity farthest|kmedoids] [--slot-file F] [--json ar.json]
+motion-archive generate --replay <sweep sha256> --index I --slot-file F
+```
+
+```toml
+[generate]
+plugins = ["motion_archive.generate.toy:ToyGenerator"]   # or "relative/path.py:ClassName" (relative to this file)
+default = "toy"
+sweep_size = 64
+diversity = "farthest"                                    # or "kmedoids"
+gate_workers = 0                                          # 0 = CPU count - 1
+```
+
+* A generator (`generate/api.py`) declares `axes(slot)`, `max_batch`, `budget_s`, `niche` (two descriptor names and bin
+  counts) and answers `run_batch(params, out_dir)`. There is no per-item call. The engine knows no sport, scene or
+  model name; `SlotSpec.hints` is opaque to it. A result carries the clip, its model file and its `l0` source.
+  A GPU generator must also declare `backend` (`warp` or `mjx`).
+* The engine builds the grid from the axes (a deterministic SHA-256 shuffle picks `K` combinations when the grid is
+  larger; the seed is recorded), takes the GPU lock once for the whole sweep, calls `run_batch` in `ceil(K / max_batch)`
+  batches, runs the configured gates (`[import.gates]`, kind `motion`) on the CPU, and keeps a candidate only when
+  `classify` says stable. A candidate with nothing measured is `SKIP` and does not stay; a missing tool or clip is `NOTM`.
+  A configuration where no gate applies to motions is an error before anything runs.
+* Shortlist: descriptors are normalised by median and IQR over the candidates that passed (a zero-IQR dimension, or one
+  that is not measured for every candidate, is dropped and listed). Each filled niche cell keeps its best candidate
+  (one pass, no mutation loop: the "elite per cell" part of MAP-Elites, Mouret and Clune 2015). The shortlist is the
+  farthest-point selection among the elites (Gonzalez 1985), or PAM medoids (Kaufman and Rousseeuw 1990) with
+  `diversity = "kmedoids"`. Ties go to the smaller combination index. **This only orders and shortens a list. Archive
+  motions are never selected by code: the person chooses, locally, with a confirmation.**
+* Too few passing candidates: all of them are listed, the missing count is reported ("ask the person first"), and the
+  list is never filled with failed, unmeasured or repeated candidates. Nothing passing: exit 1.
+* The shortlisted passing candidates enter the archive as `variant` (parent relation `sweep` to each `SlotSpec.base` id).
+  All candidates of the sweep stay in the git-ignored `archive/.pending/<sweep>/` until `clear_pending` is called after
+  the decision. The `sweep/1` recipe (axes, seed, `k`, batch size, generator name, version and file hash, engine commit,
+  one summary row per combination, no arrays) goes into the object store, and one `generate` event records
+  `shown` and `kept`. `verify` follows the recipe reference, so it is not an orphan.
+* Gates written for each sweep: `AR35` (the recipe covers its batch; a missing, repeated or unknown index from
+  `run_batch` is an internal error, exit 4), `AR36` (no per-item calls), `AR37` (every shortlisted candidate passed).
+* `--replay` runs one recorded combination again and compares the motion digest with the recipe: "reproduced", or a
+  warning "not bit-reproducible" (a GPU may sum in another order). It writes nothing.
+* The engine ships a toy generator only (`generate/toy.py`, a synthetic hinge chain, CPU, axes `amp x freq x seed`).
+* Honest limit: a terminal confirmation cannot prove that a person typed it; a hand-written `choice` line with the
+  right number looks the same to the fold. The guard here is the one `A1` gives: a decision counts only when the fold
+  finds a valid confirmation.
+
 ## Commands and exit codes
 
 `init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
-`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`, `gc` (always exits 2).
+`doctor`, `config get|set`, `decisions init`, `import-legacy plan|approve|apply`, `delivery add|derive`,
+`generate`, `gc` (always exits 2).
 
 | Code | Meaning |
 |---|---|

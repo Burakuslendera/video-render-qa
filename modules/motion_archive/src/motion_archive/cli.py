@@ -20,6 +20,7 @@ from . import (__version__, catalog, config as cfgmod, decisions, delivery as dl
 from .adapters import resolve as resolve_adapter
 from .addcmd import AddRequest, add_motion
 from .archive import Archive
+from .generate import cli as gen_cli
 from .errors import (EXIT_FAIL, EXIT_INTERNAL, EXIT_INTERRUPT, EXIT_OK, EXIT_USAGE, ArchiveError, ConfigError,
                      GateFailure, UsageError)
 from .lock import DEFAULT_WAIT_S
@@ -446,6 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     dd = dsub2.add_parser("derive")
     lockopt(dd)
     dd.add_argument("video")
+    gen_cli.add_parser(sub)
     sub.add_parser("gc")
     return p
 
@@ -465,6 +467,8 @@ def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=N
             if args.icmd == "approve":
                 return cmd_import_approve(args, out, stdin, stdout)
             return {"plan": cmd_import_plan, "apply": cmd_import_apply}[args.icmd](args, out)
+        if args.cmd == "generate":
+            return gen_cli.cmd_generate(args, out, _open)
         if args.cmd == "config" and args.action == "set" and args.value is None:
             raise UsageError("config set needs KEY VALUE")
         fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,

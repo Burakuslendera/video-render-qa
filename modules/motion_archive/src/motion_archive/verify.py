@@ -39,6 +39,8 @@ def _git(base: Path, *args: str) -> tuple[int, str]:
 
 def collect_refs(ev: dict, into: set, deferred: set) -> None:
     refs = {s for _p, s, k in ids.iter_strings(ev) if not k and ids.SHA_REF_RE.fullmatch(s)}
+    if ev["event"] == "generate":                    # the sweep/1 recipe is named by a bare hash: it is reachable, not an orphan
+        refs.add(ids.sha_ref(ev["sweep_sha256"]))
     if ev["event"] == "add" and ev["entry"].get("objects") == "deferred":
         deferred.update(refs)
     else:
