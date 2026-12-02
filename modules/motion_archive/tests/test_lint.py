@@ -9,7 +9,7 @@ import pytest
 
 import conftest
 import synth
-from conftest import forge, gate, make_env, verify_doc
+from conftest import forge, gate, make_env, open_archive, verify_doc
 
 EXTRA = '\n[lint]\nleak_guard_config = "lg.json"\nforbidden_words_file = "words.txt"\n'
 
@@ -122,3 +122,48 @@ def test_a1_8_gate_document_lesson_is_redacted_numbers_kept(tmp_path):
     assert set(g2["detail"]) == {"redacted_sha256"} and g2["lesson"] == "R7,B12" and g2["value"] == 3
     assert all(b < 128 for b in obj.read_bytes())            # the object is ASCII
     assert verify_doc(e)[0] == 0
+
+
+def test_a1_6_private_pattern_file_rejects_line_and_objects(tmp_path, monkeypatch):
+    pf = tmp_path / "private_patterns.txt"
+    pf.write_text("# comment\nzzprivatezz\n", encoding="utf-8")
+    monkeypatch.setenv("LEAK_GUARD_PATTERNS", str(pf))
+    e = lint_env(tmp_path)
+    assert e.add(0).code == 0                                   # clean baseline entry
+    before = tree(e)
+    files_before = e.tree_files()
+
+    d = e.clip_files(1)
+    r = e.run(*e.add_args(d, "--title", "has zzprivatezz inside"))
+    assert r.code == 1, r
+    msg = r.out + r.err
+    assert "private pattern #1" in msg and "location(s)" in msg
+    assert "zzprivatezz" not in msg.lower()
+    assert e.tree_files() == files_before
+    assert tree(e) == before
+
+    viol = open_archive(e).rules.check_json({"entry": {"title": "has zzprivatezz inside"}}, "catalog line")
+    assert [(v.rule, v.location) for v in viol] == [("private pattern #1", "catalog line#entry.title")]
+
+    for label, mutate in (("model", "xml"), ("l0", "json")):
+        d2 = e.work / f"priv_{label}"
+        d2.mkdir()
+        tag = f"p_{label}"
+        xml = synth.model_xml(tag)
+        if mutate == "xml":
+            xml = xml.replace("<worldbody>", "<!-- zzprivatezz --><worldbody>")
+        (d2 / "model.xml").write_bytes(xml.encode("ascii"))
+        ms = hashlib.sha256(xml.encode("ascii")).hexdigest()
+        synth.make_l1(d2 / "clip.npz", ms, seed=10 if mutate == "xml" else 11)
+        l0 = synth.l0_doc(ms, tag)
+        if mutate == "json":
+            l0["controller"]["name"] = "ZZPrivateZZ"
+        synth.write_json(d2 / "l0.json", l0)
+        synth.write_json(d2 / "prov.json", synth.provenance())
+        r2 = e.run(*e.add_args(d2))
+        assert r2.code == 1, (label, r2)
+        msg2 = r2.out + r2.err
+        assert "private pattern #1" in msg2 and "location(s)" in msg2
+        assert "zzprivatezz" not in msg2.lower()
+        assert e.tree_files() == files_before, f"{label}: a rejected add wrote a new file"
+        assert tree(e) == before
