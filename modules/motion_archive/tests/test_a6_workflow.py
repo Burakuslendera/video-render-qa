@@ -586,14 +586,15 @@ RULE = ("Never auto-select. A human picks from a numbered same-camera grid. Gene
         "sweep. Choices, rejections and suitability notes are append-only. Only used and stable motions are archived.")
 
 
-def test_a6_15_readme_and_workflow_doc_carry_the_rule_paragraph_and_five_limits():
+def test_a6_15_readme_and_workflow_doc_carry_the_rule_paragraph_and_the_honest_limits():
     repo = Path(__file__).resolve().parents[3]
     doc = (repo / "docs" / "MOTION_WORKFLOW.md").read_text(encoding="utf-8")
     readme = (repo / "modules" / "motion_archive" / "README.md").read_text(encoding="utf-8")
     assert RULE in doc and RULE in readme
     limits = doc.split("## Honest limits", 1)[1].split("\n## ", 1)[0]
     bullets = [ln for ln in limits.splitlines() if ln.startswith("- ")]
-    assert len(bullets) == 5 and any("AR36" in b for b in bullets)
+    assert len(bullets) == 8 and any("AR36" in b for b in bullets)             # the five of A6 plus the audit round 1 limits
+    assert any("issuance" in b for b in bullets) and any("One effective" in b for b in bullets)
     assert all(ord(ch) < 128 for ch in doc + readme)
     for word in ("sign", "signature"):                      # no signing anywhere in the workflow text
         for ln in doc.splitlines():
@@ -654,11 +655,12 @@ def _grid_fps(grid, n, cells=None, cell=(480, 270), frames=5):
     from render_qa import common
     cols, _r = pvm.layout_for(n)
     w, h = cell
-    mid = pvm.fp_frame(frames)
+    mids = pvm.fp_frames(frames)
     info = common.video_info(grid)
     gw, gh = int(info["width"]), int(info["height"])
-    fr = common.read_video_frames(grid, [mid], None, pix="gray")[mid].reshape(gh, gw)
-    return [pvm.fingerprint(fr[(i // cols) * h:(i // cols + 1) * h, (i % cols) * w:(i % cols + 1) * w]) for i in range(n)]
+    fr = common.read_video_frames(grid, sorted(set(mids)), None, pix="gray")
+    return [b"".join(pvm.fingerprint(fr[k].reshape(gh, gw)[(i // cols) * h:(i // cols + 1) * h, (i % cols) * w:(i % cols + 1) * w])
+                     for k in mids) for i in range(n)]
 
 
 def test_a6_05_ar34_check_grid_passes_a_good_grid_and_fails_each_kind_of_mismatch(tmp_path):
@@ -699,14 +701,63 @@ def test_a6_05_ar34_measures_the_cell_order(tmp_path):
     assert r["status"] == "WARN" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]
 
 
+def _real_grid(tmp_path, name, n, *, content=None, numbers=None):
+    """A grid built by ``build_grid`` (numbers and captions included) from synthetic frames. ``content[p]`` is the
+    candidate whose frames sit at position p, ``numbers[p]`` the number drawn there. Returns (grid, cells, fingerprints)."""
+    import shutil
+    import numpy as np
+    w, h = 480, 270
+    work = tmp_path / name
+    ff = shutil.which("ffmpeg")
+    fps_ = pvm.Fps.parse("30/1")
+    fps_list = []
+    for k in range(n):
+        d = work / f"c{k + 1}" / "frames"
+        d.mkdir(parents=True)
+        ramp = np.linspace(0, 60, w, dtype=np.float64)[None, :, None] * np.ones((h, 1, 3))
+        img = np.clip(20 + 45 * k + ramp, 0, 255).astype(np.uint8)
+        for fr in range(5):
+            p = subprocess.run([ff, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-i", "-",
+                                "-frames:v", "1", str(d / f"{fr + 1:05d}.png")], input=img.tobytes(), capture_output=True)
+            assert p.returncode == 0, p.stderr
+        fps_list.append(pvm.cell_fingerprint(d, 5, (w, h), ff))
+    content = content or list(range(n))
+    numbers = numbers or list(range(1, n + 1))
+    cells = []
+    for pos in range(n):
+        c = pvm.Cell(f"m_{content[pos]:024x}", numbers[pos], f"c{content[pos] + 1}", 5, "PASS")
+        c.caption = ["dur 0.2s", "gates P0 W0 F0", "used: 0 videos"]
+        cells.append(c)
+    out = work / "grid.mp4"
+    pvm.build_grid(work, cells, fps_, (w, h), out, ff)
+    return out, cells, fps_list
+
+
+def test_a6_05_real_grid_order_and_numbers_are_measured(tmp_path):
+    fps = pvm.Fps.parse("30/1")
+    h = "a" * 64
+    n = 4
+    grid, cells, fp = _real_grid(tmp_path, "good", n)
+    r = pvm.check_grid(grid, cells, fps, (480, 270), h, h, [], fingerprints=fp, digits=True)
+    assert r["status"] == "PASS" and r["order"]["status"] == "PASS" and r["digits"]["status"] == "PASS", r
+    # the candidates in reversed order but the numbers 1..4 in place: the content is not the candidate of that position
+    rev, rcells, _ = _real_grid(tmp_path, "rev", n, content=[3, 2, 1, 0])
+    r = pvm.check_grid(rev, rcells, fps, (480, 270), h, h, [], fingerprints=fp, digits=True)
+    assert r["status"] == "FAIL" and any(b["problem"].startswith("cell content") for b in r["bad"]), r
+    # the contents in place but the numbers drawn in reverse: the person would pick the wrong cell
+    num, ncells, _ = _real_grid(tmp_path, "num", n, numbers=[4, 3, 2, 1])
+    r = pvm.check_grid(num, ncells, fps, (480, 270), h, h, [], fingerprints=fp, digits=True)
+    assert r["status"] == "FAIL" and any("number drawn" in b["problem"] for b in r["bad"]), r
+
+
 def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     env, mids, _pvev = pv
     arc = open_archive(env)
-    grid = _synthetic_grid(tmp_path / "grid.mp4", n_cells=3)
-    fp = _grid_fps(grid, 3)
+    grid, _cells, fp = _real_grid(tmp_path, "rc", 3)
     from render_qa import gates as rq_gates
     from motion_archive import ids
-    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frame(5)] * 3}
+    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0])
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
@@ -716,7 +767,6 @@ def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
                                     "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
     g = pvm.recheck(arc, ev["event_id"], grid)
     assert g["status"] == "PASS" and g["detail"]["order"]["status"] == "PASS"
-    other = _synthetic_grid(tmp_path / "other.mp4", n_cells=3, perm=[2, 1, 0])               # same size, reversed
     import shutil
     shutil.copyfile(rp, str(other) + ".receipt.json")                                         # the receipt travels with a copy
     g = pvm.recheck(arc, ev["event_id"], other)
@@ -863,3 +913,44 @@ def test_a6_writer_refuses_a_terminal_confirmation_nobody_issued(pv):
             arc.append("select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[0],
                                   "rejected": [], "confirmation": hand_made})
     assert not events(env, "select")
+
+
+def test_a6_log_row_naming_another_grid_than_the_preview_is_refused(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 2)
+    bad_row = row.replace("grid " + pvev["grid_sha256"][:8], "grid 00000000")
+    f.write_text(bad_row + chr(10), encoding="utf-8")
+    r = env.run(*row_args(bad_row, at))
+    assert r.code == EXIT_FAIL and "grid" in r.err, r
+    assert not events(env, "select")
+
+
+def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_when_it_is(pv, tmp_path):
+    from render_qa import gates as rq_gates
+    from motion_archive import ids
+    env, mids, _pvev = pv
+    code, doc = verify_doc(env)
+    g = gate(doc, "AR34")                                                  # the fixture's grid never existed on disk
+    assert g["status"] == "WARN" and code == 0 and "NOTM" in json.dumps(g["detail"]["previews"])
+    arc = open_archive(env)
+    grid, _c, fp = _real_grid(tmp_path, "vg", 3)
+    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    out_dir = arc.cfg.archive_dir / ".pending" / "previews"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    import shutil
+    placed = out_dir / ("preview_" + ids.sha256_file(grid)[:16] + ".mp4")
+    shutil.copyfile(grid, placed)
+    rp = Path(str(placed) + ".receipt.json")
+    rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
+    h = "a" * 64
+    with arc.lock():
+        arc.append("preview", {"video": "vid", "slot": "slot9", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
+                               "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                               "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+    code, doc = verify_doc(env)
+    stat = gate(doc, "AR34")["detail"]["previews"]
+    assert sorted(stat.values()) == ["NOTM", "PASS"], stat                  # the old fixture preview is still not here
+    other, _oc, _of = _real_grid(tmp_path, "vg2", 3, content=[2, 1, 0])
+    shutil.copyfile(other, placed)                                          # the grid file is replaced by a reordered one
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR34")["status"] == "FAIL" and code == 1

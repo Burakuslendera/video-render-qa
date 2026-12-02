@@ -171,7 +171,7 @@ def test_a6_04_five_cells_sit_in_a_3x2_grid_with_the_empty_cell_black(five):
 
 def test_a6_05_ar34_cells_order_camera_and_hold(five):
     env, pv, doc = five["env"], five["pv"], five["doc"]
-    assert gate(doc, "AR34")["status"] == "PASS" and gate(doc, "AR34")["detail"]["cells"] == 5
+    assert gate(doc, "AR34")["status"] == "PASS" and gate(doc, "AR34")["detail"]["cells"] == 5, json.dumps(gate(doc, "AR34")["detail"])
     arc = open_archive(env)
     prof = pvm.camera_profile(arc, None)
     assert pv["camera_sha256"] == pvm.camera_sha256(*prof)
@@ -257,9 +257,10 @@ def test_a6_03_one_candidate_is_a_valid_grid_and_no_lock_is_taken_unless_configu
     env = make_env(tmp_path)
     mid = S.add_entry(env, "solo", events=S.EVENTS)
     arc = open_archive(env)
-    wf.list_candidates(arc, "vid", "jump", {})
-    r = env.run("preview", "vid", "jump", "--json", env.work / "p.json", "--timeout", "600")
+    r = env.run("slot", "vid", "jump", "--json", env.work / "p.json", "--timeout", "600")
     assert r.code == EXIT_OK, r
+    assert "few candidates (1 of 3)" in r.out and "owner decides" in r.out.splitlines()[-1]          # told, never generated
+    assert not events(env, "generate")
     pv = events(env, "preview")[0]
     assert pv["candidates"] == [mid]
     assert (counted.blender, counted.lock, counted.ffmpeg_builds) == (1, 0, 1)          # LOCK-OFF: nothing taken
@@ -290,7 +291,9 @@ def test_a6_failed_candidates_are_reported_never_padded_and_marked_red_on_reques
     pv = events(env, "preview")[0]
     assert set(pv["candidates"]) == {good1, good2} and "ask the person first" in r.out
     doc = json.loads((env.work / "a.json").read_text(encoding="utf-8"))
-    assert gate(doc, "AR31")["status"] == "FAIL" and gate(doc, "AR34")["status"] == "PASS"
+    # the two shown candidates are two amplitudes of one toy motion: close pictures may leave the order unmeasured (WARN);
+    # what is never allowed is a FAIL of the grid or a PASS that nobody measured
+    assert gate(doc, "AR31")["status"] == "FAIL" and gate(doc, "AR34")["status"] in ("PASS", "WARN")
     r = env.run("preview", "vid", "jump", "--ids", *ids, "--show-failed", "--out", env.work / "o2", "--timeout", "900")
     pv2 = events(env, "preview")[1]
     assert set(pv2["candidates"]) == {good1, good2, bad} and deferred not in pv2["candidates"] and r.code == EXIT_FAIL

@@ -250,13 +250,16 @@ def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ff
 # tell apart cannot be ordered by picture: those cells are reported as not measured (WARN), never as ordered.
 
 FP_ROWS, FP_COLS = 12, 24
+FP_SAMPLES = 5
 ORDER_OWN_TOL = 14.0         # largest mean absolute difference (0-255) between a cell and its own fingerprint
-ORDER_MIN_SEP = 6.0          # fingerprints closer than this cannot tell two cells apart
+ORDER_MIN_SEP = 0.10         # fingerprints closer than this (grey levels) cannot tell two cells apart
+ORDER_RATIO = 2.0            # the nearest other fingerprint must be at least this many times farther than the own one
 
 
-def fp_frame(n_frames: int) -> int:
-    """0-based frame at which a cell is fingerprinted (inside every candidate, never in a held tail)."""
-    return max(0, n_frames // 2)
+def fp_frames(n_frames: int) -> list:
+    """0-based frames at which a cell is fingerprinted: spread over the candidate's own length, never in a held tail."""
+    last = max(0, n_frames - 1)
+    return [min(last, max(0, n_frames * k // (FP_SAMPLES + 1))) for k in range(1, FP_SAMPLES + 1)]
 
 
 def fingerprint(gray) -> bytes:
@@ -276,6 +279,11 @@ def _fp_dist(a: bytes, b: bytes) -> float:
     return float(np.mean(np.abs(np.frombuffer(a, np.uint8).astype(np.int16) - np.frombuffer(b, np.uint8).astype(np.int16))))
 
 
+def cell_fingerprint(frames_dir: Path, n_frames: int, size: tuple, ffmpeg: str) -> bytes:
+    """The fingerprint of a candidate: its rendered frames at ``fp_frames`` joined."""
+    return b"".join(png_fingerprint(frames_dir / f"{k + 1:05d}.png", size, ffmpeg) for k in fp_frames(n_frames))
+
+
 def png_fingerprint(png: Path, size: tuple, ffmpeg: str) -> bytes:
     """Fingerprint of a rendered frame, converted the way the grid is (RGB to yuv420p to grey)."""
     w, h = size
@@ -287,14 +295,16 @@ def png_fingerprint(png: Path, size: tuple, ffmpeg: str) -> bytes:
 
 
 def measure_order(frames: dict, n: int, cell: tuple, fps_list: list, mids: list) -> dict:
-    """``frames`` maps a 0-based grid frame number to the decoded grey grid frame (2-D). Returns the order verdict."""
+    """``frames`` maps a 0-based grid frame number to the decoded grey grid frame (2-D); ``mids[i]`` lists the frames
+    at which cell i was fingerprinted. Returns the order verdict. A cell is ``PASS`` when its content is clearly the
+    nearest to its own fingerprint, ``FAIL`` when it is not (or far from it), and ``NOTM`` when the candidates look
+    too alike to be told apart."""
     cols, _rows = layout_for(n)
     w, h = cell
     d = [[0.0] * n for _ in range(n)]
     for i in range(n):
         r_, c_ = divmod(i, cols)
-        reg = frames[mids[i]][r_ * h:(r_ + 1) * h, c_ * w:(c_ + 1) * w]
-        g = fingerprint(reg)
+        g = b"".join(fingerprint(frames[k][r_ * h:(r_ + 1) * h, c_ * w:(c_ + 1) * w]) for k in mids[i])
         for j in range(n):
             d[i][j] = _fp_dist(g, fps_list[j])
     cells = []
@@ -304,21 +314,77 @@ def measure_order(frames: dict, n: int, cell: tuple, fps_list: list, mids: list)
         near = min((d[i][j] for j in range(n) if j != i), default=None)
         if own > ORDER_OWN_TOL:
             st = "FAIL"
-        elif near is not None and sep is not None and sep < ORDER_MIN_SEP:
-            st = "NOTM"
-        elif near is not None and near <= own:
-            st = "FAIL"
-        else:
+        elif near is None:
             st = "PASS"
-        cells.append({"cell": i + 1, "status": st, "own": round(own, 2),
-                      "nearest_other": None if near is None else round(near, 2),
-                      "separation": None if sep is None else round(sep, 2)})
+        elif sep < ORDER_MIN_SEP:
+            st = "NOTM"
+        elif near <= own:
+            st = "FAIL"
+        elif near >= ORDER_RATIO * own:
+            st = "PASS"
+        else:
+            st = "NOTM"
+        cells.append({"cell": i + 1, "status": st, "own": round(own, 3),
+                      "nearest_other": None if near is None else round(near, 3),
+                      "separation": None if sep is None else round(sep, 3)})
     sts = [c["status"] for c in cells]
     return {"status": "FAIL" if "FAIL" in sts else ("WARN" if "NOTM" in sts else "PASS"), "cells": cells}
 
 
+DIGIT_LEVEL = 180            # the drawn digit is white on a darkened box; the scene behind it never gets this bright
+DIGIT_OWN_MAX = 0.6          # share of a template's digit pixels that may differ before the digit is not that digit
+
+
+def _digit_box(cell: tuple) -> tuple:
+    w, h = cell
+    fs = max(24, h // 5)
+    return min(w, int(fs * 1.1) + 24), min(h, int(fs * 1.5) + 20)
+
+
+def digit_template(number: int, cell: tuple, ffmpeg: str):
+    """The number box of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
+    w, h = cell
+    fs = max(24, h // 5)
+    flt = (f"drawtext=text={number}:fontcolor=white:fontsize={fs}:x=8:y=6:box=1:boxcolor=black@0.55:boxborderw=6,"
+           "format=gray")
+    try:
+        r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1,format=yuv420p",
+                            "-vf", flt, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or len(r.stdout) != w * h:
+        return None
+    bw, bh = _digit_box(cell)
+    m = np.frombuffer(r.stdout, np.uint8).reshape(h, w)[:bh, :bw] > DIGIT_LEVEL
+    return m if m.sum() > 0 else None
+
+
+def measure_digits(first, n: int, cell: tuple, ffmpeg: str) -> dict:
+    """The number drawn into cell k must be k. The digit of every cell is compared with a template of each number
+    1..n; the nearest template must be the cell's own position. ``WARN`` when the templates cannot be made."""
+    cols, _rows = layout_for(n)
+    w, h = cell
+    bw, bh = _digit_box(cell)
+    temps = [digit_template(k, cell, ffmpeg) for k in range(1, n + 1)]
+    if any(t is None for t in temps):
+        return {"status": "WARN", "cells": [], "message": "the digit templates could not be made: numbers not measured"}
+    first = np.asarray(first)
+    cells = []
+    for i in range(n):
+        r_, c_ = divmod(i, cols)
+        m = first[r_ * h:r_ * h + bh, c_ * w:c_ * w + bw] > DIGIT_LEVEL
+        d = [float(np.logical_xor(m, t).sum()) / float(t.sum()) for t in temps]
+        own = d[i]
+        near = min((d[j] for j in range(n) if j != i), default=None)
+        ok = own <= DIGIT_OWN_MAX and (near is None or own < near)
+        cells.append({"cell": i + 1, "status": "PASS" if ok else "FAIL", "own": round(own, 3),
+                      "nearest_other": None if near is None else round(near, 3)})
+    return {"status": "FAIL" if any(c["status"] == "FAIL" for c in cells) else "PASS", "cells": cells}
+
+
 def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str, profile_hash: str, ffmpeg_checks: list,
-               fingerprints: list | None = None) -> dict:
+               fingerprints: list | None = None, digits: bool = False, ffmpeg: str | None = None) -> dict:
     """AR34: the grid matches what the event will say. Measured on the finished file:
     pixel size = layout x cell size, frame count = the longest candidate, empty cells black and filled cells not,
     cell count and order = the recorded list (the number drawn into every cell is that list's position), camera hash
@@ -351,8 +417,8 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
     last_i = max(0, min(nb if nb is not None else longest, longest) - 1)
     try:
         ffmpeg_checks.append(1)
-        mids = [min(fp_frame(c.n_frames), max(0, (nb or longest) - 1)) for c in cells]
-        fr = common.read_video_frames(grid, [0, last_i] + mids, None, pix="gray")
+        mids = [[min(k, max(0, (nb or longest) - 1)) for k in fp_frames(c.n_frames)] for c in cells]
+        fr = common.read_video_frames(grid, sorted({0, last_i} | {k for m in mids for k in m}), None, pix="gray")
     except Exception as e:
         return {"status": "NOTM", "bad": bad, "message": f"the grid frames cannot be decoded ({type(e).__name__})"}
     first, last = fr[0].reshape(gh, gw).astype(np.float64), fr[last_i].reshape(gh, gw).astype(np.float64)
@@ -375,8 +441,18 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
             if c["status"] == "FAIL":
                 bad.append({"problem": "cell content is not the candidate of that position", "cell": c["cell"],
                             "own": c["own"], "nearest_other": c["nearest_other"]})
-    status = "FAIL" if bad else ("WARN" if order["status"] == "WARN" else "PASS")
-    return {"status": status, "bad": bad, "cells": n, "size": [gw, gh], "frames": nb, "order": order}
+    digit = None
+    if digits:
+        digit = measure_digits(first, n, cell, ffmpeg or common.ffmpeg_path())
+        for c in digit["cells"]:
+            if c["status"] == "FAIL":
+                bad.append({"problem": "the number drawn in the cell is not its position", "cell": c["cell"]})
+    soft = order["status"] == "WARN" or (digit is not None and digit["status"] == "WARN")
+    status = "FAIL" if bad else ("WARN" if soft else "PASS")
+    res = {"status": status, "bad": bad, "cells": n, "size": [gw, gh], "frames": nb, "order": order}
+    if digit is not None:
+        res["digits"] = digit
+    return res
 
 
 def ar36_status(blender_runs: int, lock_acquisitions: int, ffmpeg_builds: int) -> str:
@@ -534,10 +610,9 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
         build_grid(work, shown, fps, cell, tmp_grid, ffmpeg)
         ff_s = round(time.monotonic() - t_ff, 3)
         checks: list = []
-        fps_list = [png_fingerprint(work / c.label / "frames" / f"{fp_frame(c.n_frames) + 1:05d}.png", cell, ffmpeg)
-                    for c in shown]
+        fps_list = [cell_fingerprint(work / c.label / "frames", c.n_frames, cell, ffmpeg) for c in shown]
         ar34 = check_grid(tmp_grid, shown, fps, cell, cam_hash, camera_sha256(*camera_profile(arc, camera)), checks,
-                          fingerprints=fps_list)
+                          fingerprints=fps_list, digits=True, ffmpeg=ffmpeg)
         res.ffmpeg_checks = len(checks)
         gsha = ids.sha256_file(tmp_grid)
         grid_path = out_root / f"preview_{gsha[:16]}.mp4"
@@ -571,7 +646,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
                        "ffmpeg_s": ff_s, "camera_sha256": cam_hash, "camera": cam_name, "grid_sha256": gsha,
                        "candidates": [c.id for c in shown],
                        "order_fingerprints": [b.hex() for b in fps_list],
-                       "order_frames": [fp_frame(c.n_frames) for c in shown],
+                       "order_frames": [fp_frames(c.n_frames) for c in shown],
                        "lock": {"mode": res.lock_mode, "acquisitions": res.lock_acquisitions}}
         doc = rq_gates.make_result(TOOL, __version__, sorted(gates, key=lambda g: g["id"]), {})
         rdoc = rq_gates.make_result(TOOL + " receipt", __version__,
@@ -638,16 +713,22 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
                 raise ValueError("receipt hash")
             det = json.loads(rp.read_text(encoding="utf-8"))["gates"][0]["detail"]
             fps_list = [bytes.fromhex(x) for x in det["order_fingerprints"]]
-            mids = [int(x) for x in det["order_frames"]]
+            mids = [[int(k) for k in m] for m in det["order_frames"]]
             if len(fps_list) != n or len(mids) != n:
                 raise ValueError("fingerprint count")
             from render_qa import common
             info = common.video_info(path, count=True)
             gw, gh = int(info["width"]), int(info["height"])
             cols, rows = layout_for(n)
-            frames = common.read_video_frames(path, sorted(set(mids)), None, pix="gray")
-            order = measure_order({k: v.reshape(gh, gw) for k, v in frames.items()}, n, (gw // cols, gh // rows), fps_list, mids)
+            frames = common.read_video_frames(path, sorted({k for m in mids for k in m} | {0}), None, pix="gray")
+            grid_cell = (gw // cols, gh // rows)
+            order = measure_order({k: v.reshape(gh, gw) for k, v in frames.items()}, n, grid_cell, fps_list, mids)
             bad += [f"cell {c['cell']} does not show the candidate of that position" for c in order["cells"] if c["status"] == "FAIL"]
+            dig = measure_digits(frames[0].reshape(gh, gw), n, grid_cell, common.ffmpeg_path())
+            bad += [f"cell {c['cell']} shows a number that is not its position" for c in dig["cells"] if c["status"] == "FAIL"]
+            if dig["status"] == "WARN" and order["status"] == "PASS":
+                order = {**order, "status": "WARN", "message": dig.get("message", "")}
+            order = {**order, "digits": dig}
         except Exception as e:                                # unreadable receipt or grid: not measured, never a pass
             if not bad:
                 order = {"status": "WARN", "cells": [], "message": f"the cell order could not be measured ({type(e).__name__})"}
