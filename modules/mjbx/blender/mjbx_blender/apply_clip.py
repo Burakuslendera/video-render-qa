@@ -33,23 +33,30 @@ def _load_plan(work):
 
 
 def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
-               name=None, work=None):
+               name=None, work=None, materials="rgba"):
     """Plan with Rust, key the clip, verify the write with Rust, save. Returns a dict of facts.
+
+    ``out_blend=None`` keys the clip into the current (fresh) scene and does not save: the caller goes on in the
+    same Blender process (motion-archive ``export``: one process builds, keys, reads back and measures; it needs
+    ``work``). ``materials`` goes to the rig builder (``"none"`` = texture-free rig).
 
     A run that fails leaves no output that looks current: an ``out_blend`` of an earlier run is renamed to
     ``<out_blend>.stale`` (``bridge.mark_stale``).
     """
     try:
         return _apply_clip(rig_json, clip_npz, out_blend, bin_path=bin_path, scene_fps=scene_fps,
-                           frame_start=frame_start, stride=stride, name=name, work=work)
+                           frame_start=frame_start, stride=stride, name=name, work=work, materials=materials)
     except BaseException:
-        bridge.mark_stale([out_blend])
+        if out_blend:
+            bridge.mark_stale([out_blend])
         raise
 
 
 def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
-                name=None, work=None):
+                name=None, work=None, materials="rgba"):
     exe = bridge.find_bin(bin_path)
+    if work is None and out_blend is None:
+        raise ValueError("apply_clip: give work= when out_blend is None")
     work = work or (out_blend + ".mjbx")
     os.makedirs(work, exist_ok=True)
     args = ["plan", "--rig", rig_json, "--clip", clip_npz, "--out-dir", work, "--frame-start", frame_start,
@@ -65,7 +72,7 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     desc = json.loads(rig_text)
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    arm, info = build_rig(desc)
+    arm, info = build_rig(desc, materials=materials)
     tables = fcurves.enum_tables()
     act, slot, bag = fcurves.new_action_for(arm, head["name"])
     n = len(frames)
@@ -111,9 +118,11 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     t0 = time.perf_counter()
     tdoc = transfer.measure_apply(exe, work, sc, desc, clip_npz, head)
     transfer_s = time.perf_counter() - t0
-    bpy.ops.wm.save_as_mainfile(filepath=out_blend)
+    if out_blend:
+        bpy.ops.wm.save_as_mainfile(filepath=out_blend)
     return {"keys": n, "curves": len(head["curves"]), "write_seconds": write_s, "rig": info, "gates": doc,
-            "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work}
+            "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work,
+            "armature": arm, "head": head}
 
 
 def main(argv=None):

@@ -233,6 +233,25 @@ def cmd_decisions(args, out: _Out) -> int:
     return EXIT_OK
 
 
+def cmd_export(args, out: _Out) -> int:
+    from . import exportcmd
+    if not args.blender:
+        raise UsageError("export needs --blender (the only export target of this version)")
+    arc = _open(args)
+    ref = args.ref
+    st = arc.fold().resolve(ref)
+    out_path = Path(args.out) if args.out else Path.cwd() / f"{(st.id if st else ref)}.blend"
+    res = exportcmd.export_blender(
+        arc, ref, out_path, fps=args.fps, obs=args.obs, for_video=args.for_video, slot=args.slot, lock=args.lock,
+        lock_max_wait=args.lock_max_wait, blender=args.blender_exe, mjbx_bin=args.mjbx_bin, timeout=args.timeout,
+        site=args.site)
+    code = _write_gate_doc(args.json, res.doc, out)
+    if res.out_path is not None and code == EXIT_OK:
+        out.say(f"wrote {res.out_path.name}; receipt {res.receipt_path.name if res.receipt_path else '-'}; "
+                f"lock {res.lock_mode}; blender runs {res.blender_runs}")
+    return code
+
+
 def cmd_gc(args, out: _Out) -> int:
     out.err("gc does not exist: the archive never deletes anything")
     return EXIT_USAGE
@@ -316,6 +335,21 @@ def build_parser() -> argparse.ArgumentParser:
     di = dsub.add_parser("init")
     di.add_argument("path")
     di.add_argument("--create", action="store_true")
+    sp = sub.add_parser("export", help="build a texture-free .blend of an archived motion or take")
+    sp.add_argument("ref")
+    sp.add_argument("--blender", action="store_true", help="export to Blender (a headless Blender is required)")
+    sp.add_argument("--out", help="the .blend to write (default: <entry id>.blend in the current folder)")
+    sp.add_argument("--fps", help="frame rate, an integer or N/D (default: [export] default_fps)")
+    sp.add_argument("--obs", help="observation id (a prefix is enough) when the observations of the entry disagree")
+    sp.add_argument("--for-video", help="bind the export to a video; needs a valid recorded select (AR39)")
+    sp.add_argument("--slot", help="the slot of --for-video")
+    sp.add_argument("--site", help="MuJoCo site that is read back and verified (default: the first site of the rig)")
+    sp.add_argument("--lock", metavar="DIR", help="GPU lock folder (opt-in; else RENDER_QA_GPU_LOCK or paths.gpu_lock)")
+    sp.add_argument("--lock-max-wait", type=float, default=600.0, help="seconds to wait for the GPU lock (exit 75)")
+    sp.add_argument("--blender-exe", help="Blender executable (else $RENDER_QA_BLENDER, render-qa.toml, PATH)")
+    sp.add_argument("--mjbx-bin", help="mjbx-blender executable (else $MJBX_BLENDER_BIN)")
+    sp.add_argument("--timeout", type=float, default=240.0, help="seconds before the Blender process tree is ended")
+    sp.add_argument("--json", help="write the gate-result/1 document here")
     sub.add_parser("gc")
     return p
 
@@ -335,7 +369,7 @@ def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=N
             raise UsageError("config set needs KEY VALUE")
         fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,
               "search": cmd_search, "show": cmd_show, "verify": cmd_verify, "doctor": cmd_doctor, "sync": cmd_sync,
-              "config": cmd_config, "decisions": cmd_decisions, "gc": cmd_gc}[args.cmd]
+              "config": cmd_config, "decisions": cmd_decisions, "export": cmd_export, "gc": cmd_gc}[args.cmd]
         return fn(args, out)
     except ArchiveError as e:
         out.err(f"error: {e}")
