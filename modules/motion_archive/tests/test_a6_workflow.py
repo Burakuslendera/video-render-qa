@@ -602,3 +602,15 @@ def test_a6_candidates_command_writes_only_a_candidates_event(pv):
     assert env.run("candidates", "vid", "slot1").code == 0
     after = {k: len(events(env, k)) for k in before}
     assert after == before and len(events(env, "candidates")) == 1
+
+
+def test_a6_writer_refuses_a_terminal_confirmation_nobody_issued(pv):
+    """Code that builds the confirmation dict by hand (no terminal involved) cannot make the writer accept it."""
+    env, mids, pvev = pv
+    arc = open_archive(env)
+    hand_made = {"schema": human.CONF_SCHEMA, "mode": "terminal", "typed": "1"}
+    with arc.lock():
+        with pytest.raises(human.ConfirmationRefused):
+            arc.append("select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[0],
+                                  "rejected": [], "confirmation": hand_made})
+    assert not events(env, "select")
