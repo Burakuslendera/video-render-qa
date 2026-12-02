@@ -456,28 +456,60 @@ What was done (all in the generator; the solver, its rows, the gates and the ref
    number 20 is an assumption of the rule, stated before the sweep and not varied afterwards. Stability of the
    verdicts around the chosen value is reported in the table below; if it is not stable the text says so.
 
-Measured results (fast lane, `fast_lane_params(20, seed)`, the same 2-way worker split for both, 07c75d0 against this head; sets 0-2
-tuned on, set 3 run once at the end; every gate counted over 20, all gates = F01-F06, C33, C35; F06 limit from the
-candidate's own input / from the main input / from the base clip):
+Measured results (fast lane, `fast_lane_params(20, seed)`, 07c75d0 against this head with `CANDIDATE_PAD_S = 0.23`; every
+gate counted over 20, all gates = F01-F06, C33, C35, F06 limit from the candidate's own input). The pad was fixed by the
+rule above before the sweep; sets 0-2 were used for the pad sweep (stability report only), sets 4 and 5 are held out
+(new rng seeds, run once on the frozen code), set 3 was the held-out set of the first version and is only secondary now.
 
-| set | ok / impl. / not conv. | F02 | F03 | F04 | F06 | all gates (own / main input / base) | lost | gained |
+| set | ok / impl. / not conv. | F02 | F03 | F04 | F06 | all gates | lost vs main | gained |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 20/0/0 -> 19/1/0 | 18 -> 16 | 11 -> 20 | 20 -> 19 | 20 -> 19 | 11 -> 15 / 11 -> 15 / 9 -> 14 | 3, 5, 17 | 4, 6, 7, 8, 9, 12, 15 |
-| 1 | 15/1/4 -> 20/0/0 | 18 -> 19 | 6 -> 20 | 15 -> 20 | 19 -> 20 | 5 -> 19 / 5 -> 19 / 2 -> 16 | none | 14 |
-| 2 | 18/0/2 -> 19/0/1 | 15 -> 17 | 7 -> 20 | 18 -> 19 | 20 -> 20 | 4 -> 17 / 4 -> 17 / 4 -> 17 | none | 13 |
-| 3 (held out) | 20/0/0 -> 20/0/0 | 17 -> 20 | 7 -> 20 | 20 -> 20 | 20 -> 20 | 6 -> 20 / 6 -> 20 / 5 -> 18 | none | 14 |
+| 0 | 20/0/0 -> 20/0/0 | 18 -> 20 | 11 -> 20 | 20 -> 20 | 20 -> 20 | 11 -> 20 | none | 9 |
+| 1 | 15/1/4 -> 20/0/0 | 18 -> 20 | 6 -> 20 | 15 -> 20 | 19 -> 20 | 5 -> 20 | none | 15 |
+| 2 | 18/0/2 -> 19/0/1 | 15 -> 19 | 7 -> 20 | 18 -> 19 | 20 -> 20 | 4 -> 19 | none | 15 |
+| 3 (secondary) | 20/0/0 -> 20/0/0 | 17 -> 20 | 7 -> 20 | 20 -> 20 | 20 -> 20 | 6 -> 20 | none | 14 |
+| 4 (held out) | 18/0/2 -> 20/0/0 | 19 -> 19 | 7 -> 20 | 18 -> 20 | 18 -> 20 | 6 -> 19 | none | 13 |
+| 5 (held out) | 15/0/5 -> 19/0/1 | 16 -> 20 | 10 -> 20 | 15 -> 19 | 19 -> 20 | 8 -> 19 | none | 11 |
 
-- F03 fails per set on main -> this head: 9 -> 0, 14 -> 0, 13 -> 0, 13 -> 0 (49 of 80 -> 0 of 80).
-- Lost all-gates passes: set 0 seeds 3, 5, 17, all with `crouch` about 1 or below (0.90, 1.008, 0.91), so the limit-aware gain
-  does nothing there; F02 5.8-7.6 % on seeds 5 and 17 (main 4.2-4.5 %), F06 `dof_accel` 38.07 against the limit 36.69 on
-  seed 3 (a one-sample acceleration spike at the frozen window end, 4 % over). Single-candidate solves put each of the
-  two levers in turn on these seeds: the lift alone gives F02 9.9 % on seed 5, the longer pad alone 5.75 % on seed 17,
-  both together are implausible on seed 3 (F06 38.07 against 36.69) and pass on seeds 5 and 17 when solved alone. F02 of
-  these seeds moves in both directions with every perturbation of the input (issue #74 items 3-5).
-- The deepest flagged-sole penetration of the output (`stance_penetration.output`, mm; main -> this head): median 15.6 ->
-  5.2 (set 0), 15.8 -> 5.3 (set 1), 16.1 -> 5.4 (set 2), 15.4 -> 5.0 (set 3); the largest 17.4 -> 6.5. What is left sits at
-  the frozen window edges, where the output is the base. The solver input is unchanged (`input`, median 12-16, the base
-  keeps its depth there).
+F01, F05, C33, C35: 20/20 on every set. F03 fails main -> this head: sets 0-3 9, 14, 13, 13 -> 0; held-out sets 4 and 5
+13 and 10 -> 0 (23 of 40 -> 0).
+
+Held-out sets 4 and 5 (one run each of the frozen code, 07c75d0 run beside it, same worker split): 40 candidates, all
+gates 14 -> 38, lost 0, gained 24. Failures of the head: set 4 seed 1 (F02 9.9 %, status ok), set 5 seed 1 (F04, status
+`not_converged`; main also fails F04 there). No other gate fails; no `implausible`.
+
+Pad sweep (sets 0-2, 60 candidates per pad, all-gates passes; the whole 0.01 s grid 0.20-0.25 plus 0.18 / 0.26 / 0.28 / 0.30 are
+in the audit trail, see the PR body; pads outside 0.20-0.25 are listed there):
+
+| pad (s) | set 0 | set 1 | set 2 | total |
+| --- | --- | --- | --- | --- |
+| 0.20 (first version) | 15 | 19 | 17 | 51 |
+| 0.21 | 18 | 19 | 18 | 55 |
+| 0.22 | 20 | 19 | 18 | 57 |
+| **0.23 (rule)** | 20 | 20 | 19 | 59 |
+| 0.24 | 20 | 20 | 19 | 59 |
+| 0.25 | 20 | 20 | 19 | 59 |
+
+Stability, stated before the sweep: strict-stable means identical per-seed verdicts at pad -0.01, pad, pad +0.01. The
+verdicts are identical on all 60 candidates at 0.23, 0.24 and 0.25: 0.24 is strict-stable, and the rule value 0.23 is
+the lower edge of that band: 0.22 differs from it on two seeds (set 1 seed 4 and set 2 seed 10 fail at 0.20-0.22 and pass at
+0.23-0.25), so 0.23 itself is NOT strict-stable (its lower neighbour flips), it is count-stable (per-set counts differ by
+<= 1 and none is below main). Below the band the verdicts keep moving with the pad: 0.20 vs 0.23 differs on 8 candidates
+(set 0 seeds 1, 3, 5, 16, 17; set 1 seed 4; set 2 seeds 10, 19), 0.21 vs 0.23 on 4. The rule asks for 133 samples
+(0.2217 s); 0.22 has 132 and sits one sample short, which matches where the verdicts stop moving, but that is an
+observation on 60 candidates of one clip, not a proof.
+
+- Lost all-gates passes of the first version (pad 0.20, set 0 seeds 3, 5, 17): they pass at 0.23 (F06 `dof_accel` of seed 3
+  and F02 of seeds 5 and 17 depended on the window end; the lift alone and the pad alone move F02 of these seeds in both
+  directions, issue #74 items 3-5).
+- Stance-foot sinking (`stance_penetration.output`, mm, median main -> this head): 15.6 -> 5.0 (set 0), 15.8 -> 5.2 (set 1),
+  16.1 -> 5.3 (set 2), 15.4 -> 5.0 (set 3); the largest 17.4 -> 6.4 (sets 0-2). **Correction of the first text**
+  ("what is left sits at the frozen window edges" was wrong): over sets 0-2 (60 candidates) the deepest flagged sole of the
+  output is on a sample the solver may move in 60 of 60 cases (median 5.2, largest 6.4 mm, 35 of 60 deeper than F03's own
+  5 mm), where the lifted stance target is at floor level; the round-1 audit measured the foot body 3.3-5.9 mm below its
+  target there (a tracking gap of the solver on free samples; tilt <= 1.8 deg, ankle 0.4-0.8 rad from its limit; the
+  cause is not measured: hypothesis, the CoM / posture terms follow the unlifted input). The frozen samples (base values)
+  add a second, smaller part: the flagged sole there is at most 3.4 mm below the floor (right foot, sample 1394). This
+  sinking is measured in `run.json`, no gate judges it (a WARN-only gate is a separate follow-up).
 - keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
   (max difference 0.0) and the perturbation identity is exact.
 
