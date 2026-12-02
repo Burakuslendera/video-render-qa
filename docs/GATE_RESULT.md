@@ -47,6 +47,8 @@ typo cannot hide a field.
 | `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
 | `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
+| `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |
+| `AD01`-`AD08` | `motion-archive doctor` |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 
@@ -91,3 +93,39 @@ tool's own error handling.
 | `note` | `detail.note` when non-empty |
 
 The audit itself is not changed by this module.
+
+## Motion archive gates (`AR`)
+
+Written by `motion-archive verify` (and `add` for AR14 and AR15). Package A1 implements the gates marked A1; the
+others are reserved for the packages named in the last column. A gate that applies but cannot be measured is `NOTM`.
+
+| Id | Meaning | Package |
+|---|---|---|
+| `AR01` | catalog lines parse, match the schema and are canonical bytes (unknown keys, floats and unknown event types fail) | A1 |
+| `AR02` | event ids are unique and equal the hash of their line | A1 |
+| `AR03` | object hash equals its name (`NOTM` with `--quick`) | A1 |
+| `AR04` | referenced objects exist (`WARN` for deferred objects) | A1 |
+| `AR05` | objects are materialised (an LFS pointer is `NOTM`: run `git lfs pull`) | A1 |
+| `AR06` | lineage is acyclic and every parent exists | A1 |
+| `AR07` | every catalog line and text object passes lint | A1 |
+| `AR08` | looks reference existing bases (`SKIP` without looks) | A1 |
+| `AR09` | no orphan objects (`WARN`, nothing is deleted) | A1 |
+| `AR10` | stored digests and identifiers recompute (`NOTM` with `--quick`) | A1 |
+| `AR11` | `quality_at_add` and `group` labels agree with the recomputed quality and `classify()` | A1 |
+| `AR12` | objects are routed to git-LFS (`SKIP` outside a git work tree) | A1 |
+| `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 % | A1 |
+| `AR14` | the stored clip is a valid `motion-l1/1` (`NOTM` with `--quick`) | A1 |
+| `AR15` | `run.json` digest and outputs match the entry | A1 |
+| `AR16` | normalisation covers every leaf of an imported record | A3 |
+| `AR17` | observations of one entry agree on L0 and L2 (`WARN`) | A1 |
+| `AR20`-`AR31` | Blender export gates | A4 |
+| `AR32` | delivery evidence grade | A3 |
+| `AR33` | human decisions are confirmed: every `plan-approve`, `choice`, `select` and the retract of one carries a valid `human-confirmation/1` (terminal: consistent typed text; log: quote and timestamp found verbatim in the user's file, `NOTM` when the file is not configured). There is no signature | A1 |
+| `AR34`-`AR37` | preview grid, sweep coverage, GPU batching, representatives | A6, A7 |
+| `AR38` | originals untouched and zipped | A3 |
+| `AR39` | binding has a recorded choice | A4, A5 |
+| `AR40` | render inputs equal bound entries | A5 |
+| `AR41` | `INFO`: LFS bandwidth is not measurable locally (never a pass) | A1 |
+
+`AD01`-`AD08` (`motion-archive doctor`): git work tree, git-lfs installed, LFS filter configured, objects routed to
+LFS, pre-push hook, folder writable, named roots defined, human confirmation mode usable.

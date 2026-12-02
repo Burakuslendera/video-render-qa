@@ -582,3 +582,196 @@ test("committer noreply@github.com (web-flow merges) is accepted; look-alikes ar
     }
   } finally { s.done(); }
 });
+
+// ---- per-file rule exceptions (ruleExceptions) ----
+
+const EXC_FILE = "t/vectors.py";
+const excConfig = (over = {}) => ({
+  extraPatterns: [NON_ASCII_LETTER],
+  ruleExceptions: [{ path: EXC_FILE, rules: ["e-mail address", { extraPattern: NON_ASCII_LETTER }] }],
+  ...over,
+});
+
+test("ruleExceptions: the named file may carry exactly the listed rules' text", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL} and ${TR}`);
+    const r = s.run(["pre-commit"]);
+    assert.equal(r.status, 0, out(r));
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: other rules still apply inside the excepted file", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, `token ${SECRET}`);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: private pattern #1/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: a rule that is not in the list still fires in that file", () => {
+  const s = scopedSandbox(excConfig({ ruleExceptions: [{ path: EXC_FILE, rules: ["e-mail address"] }] }));
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL} and ${TR}`);
+    const r = s.run(["pre-commit"]);
+    bad(r, /t\/vectors\.py:1: repo pattern/);
+    assert.ok(!/e-mail address/.test(r.stderr));
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the non-ASCII guard is not covered by an extraPatterns exception", () => {
+  const s = scopedSandbox(excConfig({ forbidNonAscii: true }));
+  try {
+    s.stage(EXC_FILE, TR);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: non-ASCII text/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the same vectors in any other file are still caught", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, BAD_MAIL);
+    for (const other of ["t/other.py", "t/vectors.py.bak", "t/vectors.pyx", "x/t/vectors.py", "tt/vectors.py", "t/vectors_py"]) {
+      s.stage(other, `mail ${BAD_MAIL}`);
+      const r = s.run(["pre-commit"]);
+      bad(r, new RegExp(`${other.replace(/[./]/g, "\$&")}:1: e-mail address`));
+      s.git("rm", "-q", "-f", "--cached", other);
+      rmSync(join(s.repo, other), { force: true });
+      s.git("add", "-A");
+    }
+    s.stage("t/other.py", TR);
+    bad(s.run(["pre-commit"]), /t\/other\.py:1: repo pattern/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: bad configuration fails loudly instead of allowing anything", () => {
+  const cases = {
+    "missing file": [{ path: "t/typo.py", rules: ["e-mail address"] }],
+    "glob path": [{ path: "t/*.py", rules: ["e-mail address"] }],
+    "directory path": [{ path: "t/", rules: ["e-mail address"] }],
+    "directory path without a slash": [{ path: "t", rules: ["e-mail address"] }],
+    "trailing slash on a file": [{ path: EXC_FILE + "/", rules: ["e-mail address"] }],
+    "trailing backslash on a file": [{ path: EXC_FILE + "\\", rules: ["e-mail address"] }],
+    "parent path": [{ path: "../x.py", rules: ["e-mail address"] }],
+    "misspelled rule": [{ path: EXC_FILE, rules: ["e-mail adress"] }],
+    "extraPattern text not configured": [{ path: EXC_FILE, rules: [{ extraPattern: "not-a-configured-pattern" }] }],
+    "index form is gone": [{ path: EXC_FILE, rules: ["extraPatterns[0]"] }],
+    "rule object with extra keys": [{ path: EXC_FILE, rules: [{ extraPattern: NON_ASCII_LETTER, name: "x" }] }],
+    "dot-dot path to an existing file": [{ path: "t/../t/vectors.py", rules: ["e-mail address"] }],
+    "absolute-looking path": [{ path: "/t/vectors.py", rules: ["e-mail address"] }],
+    "non-ASCII rule name": [{ path: EXC_FILE, rules: ["non-ASCII text (repo is English-only)"] }],
+    "private pattern rule name": [{ path: EXC_FILE, rules: ["private pattern #1"] }],
+    "empty rules": [{ path: EXC_FILE, rules: [] }],
+    "missing rules": [{ path: EXC_FILE }],
+    "not an array": { path: EXC_FILE, rules: ["e-mail address"] },
+  };
+  for (const [name, list] of Object.entries(cases)) {
+    const s = scopedSandbox(excConfig({ ruleExceptions: list }));
+    try {
+      s.stage(EXC_FILE, `mail ${BAD_MAIL}`);
+      const r = s.run(["pre-commit"]);
+      assert.equal(r.status, 1, name + ": " + out(r));
+      assert.match(r.stderr, /leak-guard\.config\.json: ruleExceptions/, name);
+      assert.ok(!out(r).includes(BAD_MAIL), name);
+    } finally { s.done(); }
+  }
+});
+
+test("ruleExceptions: no configuration keeps the default behaviour", () => {
+  const s = scopedSandbox({ extraPatterns: [NON_ASCII_LETTER] });
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL}`);
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: e-mail address/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: also honoured by scan and pre-push, never leaks the match", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.put(EXC_FILE, `mail ${BAD_MAIL} ${TR}`);
+    s.put("t/other.py", `mail ${BAD_MAIL}`);
+    assert.equal(s.run(["scan", EXC_FILE]).status, 0);
+    const r = s.run(["scan", "t/other.py"]);
+    bad(r, /e-mail address/);
+    assert.ok(!out(r).includes(BAD_MAIL));
+    const base = s.commit("x");
+    s.put(EXC_FILE, `mail ${BAD_MAIL} ${TR} again`);
+    s.git("add", "-A");
+    execFileSync("git", ["commit", "-q", "-m", "m"], { cwd: s.repo, env: s.env });
+    const head = s.git("rev-parse", "HEAD");
+    const p = s.prePush([update(head, "main", base)]);
+    assert.equal(p.status, 0, out(p));
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the exemption is bound to the pattern text, not its position", () => {
+  const OTHER = "zzextrazz";
+  // another pattern is placed BEFORE the excepted one: the exemption must stay with the Turkish-letter pattern
+  const s = scopedSandbox(excConfig({ extraPatterns: [OTHER, NON_ASCII_LETTER] }));
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL} ${TR}`);
+    assert.equal(s.run(["pre-commit"]).status, 0);
+    s.put(EXC_FILE, `${OTHER}`);
+    s.git("add", "-A");
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: repo pattern zzextrazz/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: removing the named pattern from extraPatterns fails loudly", () => {
+  const s = scopedSandbox(excConfig({ extraPatterns: ["zzextrazz"] }));
+  try {
+    s.stage(EXC_FILE, `mail ${BAD_MAIL}`);
+    const r = s.run(["pre-commit"]);
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, /ruleExceptions\[0\]\.rules: extraPattern does not match/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: scoped patterns still apply inside an excepted file", () => {
+  const s = scopedSandbox(excConfig({
+    scopedPatterns: [{ name: "scoped-word", pattern: "scopedword", exceptPaths: ["other/"] }],
+  }));
+  try {
+    s.stage(EXC_FILE, "has scopedword here");
+    bad(s.run(["pre-commit"]), /t\/vectors\.py:1: scoped pattern scoped-word/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the commit message is never excepted", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.stage(EXC_FILE, "plain");
+    const f = join(s.dir, "msg.txt");
+    writeFileSync(f, `subject ${BAD_MAIL}
+`);
+    bad(s.run(["commit-msg", f]), /commit message:1: e-mail address/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: scan resolves ./ and absolute spellings to the same file, and no other", () => {
+  const s = scopedSandbox(excConfig());
+  try {
+    s.put(EXC_FILE, `mail ${BAD_MAIL}`);
+    s.put("t/other.py", `mail ${BAD_MAIL}`);
+    assert.equal(s.run(["scan", "./" + EXC_FILE]).status, 0);
+    assert.equal(s.run(["scan", join(s.repo, EXC_FILE)]).status, 0);
+    bad(s.run(["scan", "./t/other.py"]), /e-mail address/);
+    bad(s.run(["scan", join(s.repo, "t", "other.py")]), /e-mail address/);
+  } finally { s.done(); }
+});
+
+test("ruleExceptions: the repository's own exception list is pinned (any widening breaks this test)", () => {
+  const cfg = JSON.parse(readFileSync(join(dirname(SCRIPT), "..", "..", "leak-guard.config.json"), "utf8"));
+  assert.deepEqual(cfg.allowPaths, []);
+  assert.deepEqual(cfg.ruleExceptions, [
+    {
+      path: "modules/motion_archive/tests/test_lint.py",
+      rules: ["e-mail address", "absolute user path", "absolute home path", "absolute drive path"],
+    },
+    {
+      path: "modules/motion_archive/tests/test_human.py",
+      rules: ["e-mail address"],
+    },
+  ]);
+  assert.ok(cfg.extraPatterns.includes(NON_ASCII_LETTER));
+});

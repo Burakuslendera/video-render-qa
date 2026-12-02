@@ -1,0 +1,354 @@
+"""Command line: ``motion-archive``. Exit codes are documented in the README.
+
+There is deliberately no ``select``, ``choose`` or ``plan-approve`` command in this package: decision
+events are written by the workflow package (A6) on top of ``human.py``, and only with a valid human
+confirmation. Nothing here ever picks an archived motion on its own.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from render_qa import gates as rq_gates
+
+from . import __version__, catalog, config as cfgmod, decisions, human, ops, repo, verify as verifymod
+from .addcmd import AddRequest, add_motion
+from .archive import Archive
+from .errors import (EXIT_FAIL, EXIT_INTERNAL, EXIT_INTERRUPT, EXIT_OK, EXIT_USAGE, ArchiveError, ConfigError,
+                     GateFailure, UsageError)
+from .lock import DEFAULT_WAIT_S
+
+README_TEXT = """# Motion archive
+
+Append-only, content-addressed archive managed by `motion-archive`.
+
+- `catalog/YYYY-MM.jsonl`: one canonical event per line (plain git, `merge=union`).
+- `objects/sha256/aa/bb/<sha256>.<ext>`: content-addressed objects (git-LFS).
+- `.lock`, `.writer_id`, `.local.toml`: local state, never committed.
+
+Nothing in this folder is ever deleted or edited in place; corrections are new lines (`retract`, `status`,
+`annotate`). An archived motion is never selected automatically: a person confirms every choice.
+"""
+GITIGNORE_TEXT = ".lock\n.writer_id\n.local.toml\n.pending/\n*.partial\n"
+
+
+class _Out:
+    def __init__(self, stdout, stderr):
+        self.o, self.e = stdout, stderr
+
+    def say(self, text=""):
+        self.o.write(text + "\n")
+
+    def err(self, text):
+        self.e.write(text + "\n")
+
+
+def _open(args) -> Archive:
+    path = cfgmod.discover(getattr(args, "archive", None))
+    return Archive(cfgmod.load(path))
+
+
+def _write_gate_doc(path: str | None, doc: dict, out: _Out) -> int:
+    if path:
+        rq_gates.write(path, doc)
+    for g in doc["gates"]:
+        out.say(f"{g['id']} {g['status']:5} {g['name']}" + ("" if g.get("value") is None else f"  [{g['value']}]"))
+    return rq_gates.exit_code(doc)
+
+
+def cmd_init(args, out: _Out) -> int:
+    base = Path(args.archive).resolve() if args.archive else Path.cwd().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    cpath = base / cfgmod.CONFIG_NAME
+    text = cfgmod.render_template(args.name, args.root)
+    if cpath.exists():
+        if cpath.read_text(encoding="utf-8") != text:
+            raise UsageError("motion-archive.toml exists with a different configuration; refusing to overwrite")
+    else:
+        cpath.write_text(text, encoding="utf-8", newline="\n")
+    cfg = cfgmod.load(cpath)
+    cfg.catalog_dir.mkdir(parents=True, exist_ok=True)
+    cfg.objects_dir.mkdir(parents=True, exist_ok=True)
+    readme = cfg.archive_dir / "README.md"
+    if not readme.exists():
+        readme.write_text(README_TEXT, encoding="utf-8", newline="\n")
+    gi = cfg.archive_dir / ".gitignore"
+    if not gi.exists():
+        gi.write_text(GITIGNORE_TEXT, encoding="ascii", newline="\n")
+    ga = base / ".gitattributes"
+    want = [f"{args.root}/objects/** filter=lfs diff=lfs merge=lfs -text",
+            f"{args.root}/catalog/*.jsonl text eol=lf merge=union"]
+    have = ga.read_text(encoding="utf-8").splitlines() if ga.exists() else []
+    add = [ln for ln in want if ln not in have]
+    if add:
+        body = ("\n".join(have) + "\n" if have else "") + "\n".join(add) + "\n"
+        ga.write_text(body, encoding="utf-8", newline="\n")
+    out.say(f"initialised archive '{args.name}' in {args.root}/")
+    return EXIT_OK
+
+
+def cmd_add(args, out: _Out) -> int:
+    arc = _open(args)
+    req = AddRequest(
+        l1=Path(args.l1), model=Path(args.model), l0=Path(args.l0),
+        rig=Path(args.rig) if args.rig else None, events=Path(args.events) if args.events else None,
+        run_json=Path(args.run_json) if args.run_json else None,
+        provenance=Path(args.provenance) if args.provenance else None,
+        extract_parent=args.extract_parent, backend=args.backend, device=args.device, threads=args.threads,
+        sources=args.source or [], gates=[Path(g) for g in args.gates or []], title=args.title,
+        aliases=args.alias or [], tags=args.tag or [], group=args.group, parents=args.parent or [],
+        default_fps=args.default_fps, deferred=args.deferred_objects, deferred_reason=args.deferred_reason)
+    res = add_motion(arc, req, lock_wait=args.lock_wait)
+    out.say(("new" if res.new else "existing") + " " + res.entry_id)
+    return EXIT_OK
+
+
+def cmd_annotate(args, out: _Out) -> int:
+    ev = ops.annotate(_open(args), args.target, aliases=args.alias or [], tags=args.tag or [],
+                      parents=args.parent or [], lock_wait=args.lock_wait)
+    out.say("annotated " + ev["target"])
+    return EXIT_OK
+
+
+def cmd_status(args, out: _Out) -> int:
+    ev = ops.set_status(_open(args), args.target, args.set, args.reason, lock_wait=args.lock_wait)
+    out.say(f"{ev['status']} {ev['target']}")
+    return EXIT_OK
+
+
+def cmd_retract(args, out: _Out, stdin, stdout) -> int:
+    arc = _open(args)
+    conf = None
+    target = ops.decision_target(arc, args.event)
+    if target is not None:
+        want = human.expected_typed({"event": "retract"}, target_event_id=target)
+        if arc.cfg.human_mode == "log":
+            if not args.quote or not args.quote_at:
+                raise human.ConfirmationRefused("log mode needs --quote and --quote-at")
+            conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
+        else:
+            conf = human.prompt_terminal(
+                f"This retracts a recorded human decision. Type the first 8 characters of the event id ({want}) to confirm: ",
+                stdin=stdin, stdout=stdout)
+    ev = ops.retract(arc, args.event, args.reason, confirmation=conf, lock_wait=args.lock_wait)
+    out.say("retracted " + ev["target_event"])
+    return EXIT_OK
+
+
+def _row(arc: Archive, st) -> list[str]:
+    v = ops.entry_view(arc, st)
+    return [v["id"], v["kind"], v["status"], v["quality"], v["group"], ",".join(v["aliases"]) or "-", v["title"]]
+
+
+def cmd_ls(args, out: _Out) -> int:
+    arc = _open(args)
+    f = arc.fold()
+    rows = []
+    for st in sorted(f.entries.values(), key=lambda s: s.id):
+        if args.kind and st.kind != args.kind:
+            continue
+        if args.status and st.status != args.status:
+            continue
+        if args.tag and args.tag not in st.tags:
+            continue
+        rows.append(_row(arc, st))
+    for r in rows:
+        out.say("\t".join(r))
+    return EXIT_OK if rows else EXIT_FAIL
+
+
+def cmd_search(args, out: _Out) -> int:
+    arc = _open(args)
+    f = arc.fold()
+    ctx = {}
+    for kv in args.context or []:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            raise UsageError("--context must be key=value")
+        ctx[k] = v
+    terms = [t.lower() for t in args.terms]
+    rows = []
+    for st in sorted(f.entries.values(), key=lambda s: s.id):
+        hay = " ".join([st.id, st.latest["entry"]["title"], *st.aliases, *st.tags]).lower()
+        if all(t in hay for t in terms) and all(st.context.get(k) == v for k, v in ctx.items()):
+            rows.append(_row(arc, st))
+    for r in rows:
+        out.say("\t".join(r))
+    return EXIT_OK if rows else EXIT_FAIL
+
+
+def cmd_show(args, out: _Out) -> int:
+    arc = _open(args)
+    f = arc.fold()
+    try:
+        st = f.resolve(args.ref)
+    except catalog.AmbiguousRef as e:
+        raise UsageError(f"{len(e.ids)} entries match; use an id: " + ", ".join(e.ids[:5])) from None
+    if st is None:
+        out.err("no such entry")
+        return EXIT_FAIL
+    out.say(json.dumps(ops.entry_view(arc, st), indent=2, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_verify(args, out: _Out) -> int:
+    arc = _open(args)
+    doc = verifymod.run_verify(arc, quick=args.quick)
+    if all(g["status"] == "SKIP" for g in doc["gates"]):
+        out.say("nothing to verify")
+        if args.json:
+            rq_gates.write(args.json, doc)
+        return EXIT_FAIL
+    return _write_gate_doc(args.json, doc, out)
+
+
+def cmd_doctor(args, out: _Out) -> int:
+    return _write_gate_doc(args.json, repo.doctor(_open(args)), out)
+
+
+def cmd_sync(args, out: _Out) -> int:
+    arc = _open(args)
+    res = repo.sync(arc, message=args.message, push=args.push)
+    out.say(json.dumps(res, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_config(args, out: _Out) -> int:
+    arc = _open(args)
+    if args.action == "set":
+        decisions.config_set(arc.cfg, args.key, args.value)
+        out.say("ok")
+    else:
+        out.say(decisions.config_get(arc.cfg, args.key))
+    return EXIT_OK
+
+
+def cmd_decisions(args, out: _Out) -> int:
+    arc = _open(args)
+    p = decisions.set_log_file(arc.cfg, args.path, create=args.create)
+    out.say("decisions file set; human-choice mode is now 'log' (stored in the git-ignored local file)")
+    return EXIT_OK
+
+
+def cmd_gc(args, out: _Out) -> int:
+    out.err("gc does not exist: the archive never deletes anything")
+    return EXIT_USAGE
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="motion-archive", description=__doc__)
+    p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--archive", help="folder that holds motion-archive.toml (default: $MOTION_ARCHIVE or search upward)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def lockopt(sp):
+        sp.add_argument("--lock-wait", type=float, default=DEFAULT_WAIT_S, help="seconds to wait for the writer lock")
+
+    sp = sub.add_parser("init")
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--root", default="archive")
+    sp = sub.add_parser("add")
+    lockopt(sp)
+    sp.add_argument("--l1", required=True)
+    sp.add_argument("--model", required=True)
+    sp.add_argument("--l0", required=True)
+    sp.add_argument("--rig")
+    sp.add_argument("--events")
+    sp.add_argument("--run-json")
+    sp.add_argument("--provenance")
+    sp.add_argument("--extract-parent")
+    sp.add_argument("--backend")
+    sp.add_argument("--device")
+    sp.add_argument("--threads")
+    sp.add_argument("--source", action="append")
+    sp.add_argument("--gates", action="append")
+    sp.add_argument("--title")
+    sp.add_argument("--alias", action="append")
+    sp.add_argument("--tag", action="append")
+    sp.add_argument("--group", default="new")
+    sp.add_argument("--parent", action="append")
+    sp.add_argument("--default-fps")
+    sp.add_argument("--deferred-objects", action="store_true")
+    sp.add_argument("--deferred-reason")
+    sp = sub.add_parser("annotate")
+    lockopt(sp)
+    sp.add_argument("--target", required=True)
+    sp.add_argument("--alias", action="append")
+    sp.add_argument("--tag", action="append")
+    sp.add_argument("--parent", action="append")
+    sp = sub.add_parser("status")
+    lockopt(sp)
+    sp.add_argument("--target", required=True)
+    sp.add_argument("--set", required=True, choices=["active", "deprecated", "quarantined"])
+    sp.add_argument("--reason", required=True)
+    sp = sub.add_parser("retract")
+    lockopt(sp)
+    sp.add_argument("--event", required=True)
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--quote")
+    sp.add_argument("--quote-at")
+    sp = sub.add_parser("ls")
+    sp.add_argument("--kind")
+    sp.add_argument("--status")
+    sp.add_argument("--tag")
+    sp = sub.add_parser("search")
+    sp.add_argument("terms", nargs="*")
+    sp.add_argument("--context", action="append")
+    sp = sub.add_parser("show")
+    sp.add_argument("ref")
+    sp = sub.add_parser("verify")
+    sp.add_argument("--quick", action="store_true")
+    sp.add_argument("--json")
+    sp = sub.add_parser("doctor")
+    sp.add_argument("--json")
+    sp = sub.add_parser("sync")
+    sp.add_argument("--message", default="archive: sync")
+    sp.add_argument("--push", action="store_true")
+    sp = sub.add_parser("config")
+    sp.add_argument("action", choices=["set", "get"])
+    sp.add_argument("key")
+    sp.add_argument("value", nargs="?")
+    sp = sub.add_parser("decisions")
+    dsub = sp.add_subparsers(dest="dcmd", required=True)
+    di = dsub.add_parser("init")
+    di.add_argument("path")
+    di.add_argument("--create", action="store_true")
+    sub.add_parser("gc")
+    return p
+
+
+def main(argv: Sequence[str] | None = None, *, stdin=None, stdout=None, stderr=None) -> int:
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    out = _Out(stdout, sys.stderr if stderr is None else stderr)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else EXIT_USAGE
+    try:
+        if args.cmd == "retract":
+            return cmd_retract(args, out, stdin, stdout)
+        if args.cmd == "config" and args.action == "set" and args.value is None:
+            raise UsageError("config set needs KEY VALUE")
+        fn = {"init": cmd_init, "add": cmd_add, "annotate": cmd_annotate, "status": cmd_status, "ls": cmd_ls,
+              "search": cmd_search, "show": cmd_show, "verify": cmd_verify, "doctor": cmd_doctor, "sync": cmd_sync,
+              "config": cmd_config, "decisions": cmd_decisions, "gc": cmd_gc}[args.cmd]
+        return fn(args, out)
+    except ArchiveError as e:
+        out.err(f"error: {e}")
+        return e.code
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPT
+    except rq_gates.GateError as e:
+        out.err(f"error: {e}")
+        return EXIT_USAGE
+    except Exception as e:                         # an internal error never prints user text
+        out.err(f"internal error: {type(e).__name__}")
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,109 @@
+# motion-archive
+
+Append-only, content-addressed archive of motion clips. The archive lives in a folder of any git
+repository: `catalog/` (JSON Lines, plain git) and `objects/` (sha256-addressed, git-LFS). This package
+(A1) is the core: configuration, object store, event catalog, lint, `verify`, `sync`, `doctor`.
+Clip import, resampling, export, the selection workflow and generators are separate packages that build
+on the event schemas frozen here.
+
+## Set up your own archive
+
+```sh
+git lfs install --local --skip-repo
+motion-archive init --name my-archive           # motion-archive.toml, archive/, .gitattributes lines
+motion-archive doctor                           # git, LFS filter, routing, hooks, confirmation mode
+motion-archive add --l1 clip.npz --model model.xml --l0 l0.json --provenance prov.json
+motion-archive verify                           # AR gates; exit 0 only when nothing failed or is unmeasured
+motion-archive sync --push                      # stage, check that every object is an LFS pointer, commit, push
+```
+
+`add` takes either `--run-json` (a `run-provenance/1` record; its digest is recomputed and the clip must be
+one of its outputs) or `--provenance` (an explicit provenance file). Every add is an observation; adding
+the same clip again is not an error.
+
+## Rules
+
+- **Nothing is deleted or edited.** Corrections are new lines: `annotate`, `status`, `retract`.
+  `retract` is itself retractable; the fold resolves the chain recursively. `gc` does not exist.
+- **Order independent.** The fold depends on the set of lines, never on their order, so `merge=union`
+  merges of two clones are safe. A malformed line makes every folding command exit 2.
+- **Lint everywhere.** Every catalog line and every text object (JSON, XML, TOML) is linted before it is
+  written, because LFS content is invisible to leak-guard: absolute paths, e-mail addresses, non-ASCII
+  text, the repository's own patterns and a forbidden-word list. Matched text is never printed.
+- **No floats in hashed JSON.** Decimal values are written as `repr` strings.
+- **A human decides.** An archived motion is never selected by code. Decision events (`plan-approve`,
+  `choice`, `select`, and a `retract` aimed at one of them) carry a `confirmation` and are inert without a
+  valid one. There is no signing and no key handling.
+
+### Confirmation modes
+
+| Mode | What is recorded | How it is checked |
+|---|---|---|
+| `terminal` (default) | `{"mode": "terminal", "typed": "<text>"}` | typed on a real console (stdin and stdout; on Windows the NUL device does not count); the writer accepts it only if it was produced by the interactive helper in the same process, so a library call without a console is refused too. The text must equal what the decision expects: the 1-based candidate number for `select`, the count (or `0` for stop) for `choice`, the first 8 characters of the plan or target event id for `plan-approve` and `retract` |
+| `log` | `{"mode": "log", "quote": "<verbatim>", "quote_at": "<timestamp as written>"}` | the quote must be found verbatim in a file the user chose, with the timestamp on the quote's line or within 40 lines before it. It must also name the decision (the expected answer, plus video and slot for `choice`/`select`), be at least 8 characters, and a (quote, timestamp) pair confirms one decision only |
+
+Human confirmation quotes are English, printable ASCII. Non-ASCII quotes are rejected (exit 2, in the library
+writer as well as the CLI). This supersedes the earlier "verbatim quote of any language" wording.
+
+Language rule. Everything stored in the repository is English, printable ASCII, whatever language the person
+speaks. In terminal mode the person types only the answer (digits typed in another script are normalised to
+ASCII digits and the original characters are not stored) and the tool records a sentence it generates itself
+(`confirmation.quote`, for example "Confirmed at an interactive terminal: candidate m_... selected for video v,
+slot s; confirming input: 2."). In log mode the caller (usually an orchestrating agent relaying the person's
+words) must pass an English rendering as `--quote`; that rendering is what is stored, so the decisions file
+must contain the same English line next to the original wording, and the original wording stays in the
+caller's private notes outside the repository. The writer rejects any non-ASCII quote (exit 2) as the last
+guard; it protects the repository, never blocks the person.
+
+Log mode needs a file the user names: `motion-archive decisions init <path>` or
+`motion-archive config set human-choice.log-file <path>`. There is no default file name; an unset file is
+an explicit error. The path is stored only in the git-ignored `archive/.local.toml`; a file inside the
+repository work tree (and not ignored) is refused. The mode is recorded in every decision event.
+`verify` (AR33) re-checks every decision: terminal events for consistency, log events against the file
+(NOTM when the file is not configured, never a pass).
+
+Honest limits: terminal mode cannot prove a person typed (a script with a pseudo terminal could), and log
+mode is a self-check against a file the user controls. Neither is anti-tamper.
+
+### The `human-choice/1` mark
+
+Optional, removable, local only. `human.build_mark(select_event, preview_event)` returns
+`{schema, chosen, mode, decision_id, at, candidate {number, shown, total}, motion}`; `decision_id` is the
+`select` event id, which never changes. No name, quote or path is included. Pass `enabled=cfg.mark_enabled` so
+`[human-choice] mark` is honoured. `[human-choice] mark = false`
+(or `motion-archive config set human-choice.mark false`) turns it off, and `human.strip_mark` removes it
+from metadata. The publish/export step is responsible for stripping it from outputs that leave the
+machine.
+
+## Commands and exit codes
+
+`init`, `add`, `annotate`, `status`, `retract`, `ls`, `search`, `show`, `verify [--quick]`, `sync [--push]`,
+`doctor`, `config get|set`, `decisions init`, `gc` (always exits 2).
+
+| Code | Meaning |
+|---|---|
+| 0 | done; gates PASS or WARN |
+| 1 | a gate FAILed or was not measured; nothing found; refused by lint |
+| 2 | usage error; unparsable or schema-violating input; malformed catalog line; refused confirmation |
+| 3 | I/O error, missing file or tool |
+| 4 | internal error |
+| 75 | the writer lock was not acquired in time |
+| 130 | Ctrl+C |
+
+Archive location: `--archive DIR` (the folder that holds `motion-archive.toml`) > `$MOTION_ARCHIVE` >
+the nearest `motion-archive.toml` from the current folder up to the repository root.
+
+## Gates
+
+`verify` writes `gate-result/1` with `--json PATH`. A1 implements AR01-AR15, AR17, AR33 and the INFO line
+AR41; `doctor` uses `AD01-AD08`. See `docs/GATE_RESULT.md` for the whole `AR` namespace.
+
+## Development
+
+```sh
+cd modules/motion_archive && uv sync && uv run python -I -m pytest -q
+```
+
+Tests use synthetic data only. Some tests start git and git-lfs and are skipped without them.
+`MOTION_ARCHIVE_TEST_CRASH_AT=after_object|before_replace|after_replace` and `MOTION_ARCHIVE_TEST_NOW` are
+test hooks.

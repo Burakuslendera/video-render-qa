@@ -1,0 +1,33 @@
+# Example configuration. Copy it to the root of the repository that will hold the archive.
+# Unknown keys are an error. Nothing in this file names a channel, a studio or a person.
+
+[archive]
+schema = "motion-archive-config/1"
+name = "example-archive"            # ASCII label, [a-z0-9-]
+root = "archive"                    # catalog/ and objects/ live here
+
+[roots]                             # named roots; the value comes from the environment
+# ASSETS = { env = "MY_ASSETS" }
+
+[gates]
+required = []                       # empty list: no entry can ever be "final"
+
+[lint]
+# leak_guard_config = "leak-guard.config.json"   # optional; extraPatterns and scopedPatterns are reused
+# forbidden_words_file = "forbidden-words.txt"   # optional; one word per line, kept in the target repository
+
+[budget]
+lfs_quota_gib = 10                  # AR13: WARN at 50 %, FAIL at 90 %
+
+[export]
+default_fps = "30000/1001"
+lock_max_wait_s = 600
+
+[import.applies]                    # gate ids per candidate kind (used by classify())
+take = []
+motion = []
+reference = []
+
+[human-choice]
+mode = "terminal"                   # "terminal" (default) or "log"; the per-user file may override it
+mark = true                         # write the optional human-choice/1 mark (local files only)
