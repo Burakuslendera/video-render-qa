@@ -193,6 +193,10 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
     # AR33 -------------------------------------------------------------------------------------------
     if f is not None:
         gates.append(_ar33(arc, f, events))
+        from . import preview as _preview
+        g34 = _preview.ar34_for_verify(arc, f, quick)
+        if g34 is not None:
+            gates.append(g34)
     gates.sort(key=lambda g: g["id"])
     return rq_gates.make_result(TOOL, __version__, gates, inputs)
 
@@ -368,15 +372,26 @@ def _ar33(arc, f, events):
             if text is None:
                 unverifiable += 1
             else:
-                ok, reason = human.verify_quote(text, conf["quote"], conf["quote_at"])
+                ok, reason = human.verify_log_confirmation(text, e, conf)
                 if not ok:
                     fails.append({"event": eid[:12], "problems": [reason]})
+    # one effective select per video and slot: a second one must be retracted first
+    per_slot: dict[tuple, list[str]] = {}
+    for e in f.effective_events("select"):
+        per_slot.setdefault((e["video"], e["slot"]), []).append(e["event_id"][:12])
+    for (v, sl), evs in sorted(per_slot.items()):
+        if len(evs) > 1:
+            fails.append({"event": evs[0], "problems": [f"{len(evs)} effective select events for one video and slot"]})
     detail = {"decisions": len(decisions), "terminal": terminal, "log": log, "log_file": log_state,
-              "note": "terminal mode cannot prove a person typed; log mode is a self-check against a file the user controls"}
+              "note": "terminal mode cannot prove a person typed (a written line or injected keystrokes look the same on "
+                      "disk); log mode is a self-check against a file the user controls"}
     if fails:
         detail["failed"] = fails[:10]
         return _g("AR33", "human decisions are confirmed", "FAIL", len(fails), "== 0", detail)
     if unverifiable:
         detail["unverifiable_log_events"] = unverifiable
         return _g("AR33", "human decisions are confirmed", "NOTM", unverifiable, "== 0", detail)
+    if terminal:
+        detail["terminal_issuance_not_verifiable"] = terminal
+        return _g("AR33", "human decisions are confirmed", "WARN", terminal, "== 0 terminal decisions", detail)
     return _g("AR33", "human decisions are confirmed", "PASS", 0, "== 0", detail)

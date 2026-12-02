@@ -186,6 +186,15 @@ def select_fields(pv: dict, chosen: str, rejected: list[str], conf) -> dict:
             "rejected": [{"id": r, "reason": "camera", "note": "no"} for r in rejected], "confirmation": conf}
 
 
+def select_row(pv: dict, number: int, *, video: str = "vid", slot: str = "slot1", at: str | None = None,
+               tail: str = "") -> tuple[str, str]:
+    """``(row, at)``: the decisions-file row a person writes after watching the grid of ``pv``."""
+    from motion_archive import human
+    at = at or pv["created_utc"][:10] + " " + pv["created_utc"][11:16]
+    row = f"{at} " + human.select_row_template(number, pv["event_id"], pv["grid_sha256"], video, slot) + tail
+    return row, at
+
+
 def TERMINAL(typed):  # noqa: N802
     """A terminal confirmation the way a person at a console would produce it (test hook streams)."""
     from motion_archive import human

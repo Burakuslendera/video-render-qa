@@ -200,6 +200,9 @@ AR39_AUTHENTICITY = ("valid, effective, confirmed select event (terminal or deci
 
 
 def _check_binding(f: catalog.Fold, st: catalog.EntryState, video: str, slot: str) -> dict | None:
+    # one effective select per video and slot: two of them are a conflict, the binding is refused (AR33 FAILs too)
+    if sum(1 for e in f.effective_events("select") if (e["video"], e["slot"]) == (video, slot)) > 1:
+        return None
     for eid in sorted(st.selected_in):
         e = f.events[eid]
         if e["video"] == video and e["slot"] == slot and eid not in f.problems and eid in f.effective:

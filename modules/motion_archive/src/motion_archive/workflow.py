@@ -235,7 +235,7 @@ def show_list(f: catalog.Fold, pv: dict, out) -> None:
 # ---------------------------------------------------------------- decisions
 
 def _confirmation(arc: Archive, kind_fields: dict, *, prompt_text: str, quote: str | None, quote_at: str | None,
-                  stdin, stdout, preview_candidates: list | None = None) -> tuple[dict, str]:
+                  stdin, stdout, preview_candidates: list | None = None, whole_line: bool = False) -> tuple[dict, str]:
     """Produce the confirmation of one decision in the configured mode. Returns ``(confirmation, typed_or_quote)``.
 
     Terminal mode: the person types the answer on a real terminal (``human.prompt_terminal`` refuses anything else).
@@ -243,16 +243,70 @@ def _confirmation(arc: Archive, kind_fields: dict, *, prompt_text: str, quote: s
     if arc.cfg.human_mode == "log":
         if not quote or not quote_at:
             raise human.ConfirmationRefused("log mode needs --quote and --quote-at (English, found verbatim in the decisions file)")
-        return human.log_confirmation(quote, quote_at, arc.cfg.log_file), quote
+        return human.log_confirmation(quote, quote_at, arc.cfg.log_file, whole_line=whole_line), quote
     conf = human.prompt_terminal(prompt_text, stdin=stdin, stdout=stdout)
     return conf, conf["typed"]
+
+
+def _grid_name(pv: dict) -> str:
+    return f"preview_{pv['grid_sha256'][:16]}.mp4"
+
+
+def _select_conflict(f: catalog.Fold, video: str, slot: str) -> None:
+    cur = effective_for(f, "select", video, slot)
+    if cur:
+        raise UsageError(f"video {video}, slot {slot} already has an effective select ({cur[0]['event_id'][:8]}); "
+                         "a second select is refused: retract the first one with 'motion-archive retract' (needs a "
+                         "human confirmation) and select again")
+
+
+def _pick_preview_terminal(f: catalog.Fold, video: str, slot: str, ref: str | None) -> dict:
+    """The preview a terminal select rests on. With several effective previews the person must name one: the
+    newest is not a safe default (two previews can share a second)."""
+    if ref is None:
+        eff = effective_for(f, "preview", video, slot)
+        if len(eff) > 1:
+            names = ", ".join(e["event_id"][:8] for e in sorted(eff, key=lambda e: (e["created_utc"], e["event_id"])))
+            raise UsageError("several effective previews exist for this video and slot; name the one you watched "
+                             f"with --preview (ids: {names})")
+    return resolve_preview(f, video, slot, ref)
+
+
+def _pick_preview_log(f: catalog.Fold, video: str, slot: str, ref: str | None, row: dict) -> dict:
+    """The preview a decision row was written for: named by the row, or by --preview (which must agree)."""
+    if ref:
+        pv = resolve_preview(f, video, slot, ref)
+        if not pv["event_id"].startswith(row["pv"]):
+            raise human.QuoteRefused("the row was written for another preview than the one named by --preview")
+        return pv
+    hits = [e for e in effective_for(f, "preview", video, slot) if e["event_id"].startswith(row["pv"])]
+    if len(hits) != 1:
+        raise human.QuoteRefused("no effective preview of this video and slot matches the preview named in the row")
+    return hits[0]
+
+
+def _precheck_log_select(arc: Archive, ev: dict) -> None:
+    """Refuse with exit 1 before anything is written when the quote does not confirm this select."""
+    existing = catalog.load_strict(arc.cfg.catalog_dir)
+    probs = catalog.fold(existing + [ev]).problems.get(ev["event_id"], [])
+    if probs:
+        raise human.QuoteRefused("the quote does not confirm this decision: " + "; ".join(probs[:3]))
+    text = human.read_log_file(arc.cfg.log_file)
+    ok, reason = human.verify_log_confirmation(text, ev, ev["confirmation"])
+    if not ok:
+        raise human.QuoteRefused(f"the quote does not confirm this decision: {reason}")
 
 
 def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | None, number: int | None, why: str,
                   reject_reason: str, note: str | None, quote: str | None, quote_at: str | None, stdin, stdout,
                   out, lock_wait: float = 60.0) -> dict:
     """The choice point: the person picks one candidate of a recorded preview. Writes ``select`` and the
-    ``suitability`` notes (one ``unsuitable`` per rejected candidate, one ``suitable`` with the reason for the choice)."""
+    ``suitability`` notes (one ``unsuitable`` per rejected candidate, one ``suitable`` with the reason for the choice)
+    in ONE file replace.
+
+    Terminal mode: the number is typed on a real terminal, after the preview id and the grid file are shown.
+    Log mode: the number, the preview, the grid, the video and the slot are fields of one decisions-file row; the
+    row is the only source of the number (``--number`` may only repeat it)."""
     why = check_text(why, "--why")
     if not why.strip():
         raise UsageError("--why is required: the reason for the choice is recorded")
@@ -260,12 +314,15 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
         raise UsageError("--reject-reason must be one of: " + ", ".join(REASONS))
     note = check_text(note, "--note") if note else None
     f = arc.fold()
-    pv = resolve_preview(f, video, slot, preview_ref)
-    cands = list(pv["candidates"])
-    n = len(cands)
+    _select_conflict(f, video, slot)
     if arc.cfg.human_mode == "terminal":
+        pv = _pick_preview_terminal(f, video, slot, preview_ref)
+        cands = list(pv["candidates"])
+        n = len(cands)
+        out.say(f"preview {pv['event_id'][:8]}  grid {_grid_name(pv)}  (sha256 {pv['grid_sha256'][:8]})")
         show_list(f, pv, out)
-        _c, typed = _confirmation(arc, {}, prompt_text=f"Type the number of the candidate to use (1-{n}): ",
+        _c, typed = _confirmation(arc, {}, prompt_text=(f"Type the number of the candidate to use in preview "
+                                                        f"{pv['event_id'][:8]} (grid {_grid_name(pv)}) (1-{n}): "),
                                   quote=None, quote_at=None, stdin=stdin, stdout=stdout)
         conf = _c
         t = human.normalize_typed(typed)
@@ -275,27 +332,40 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
         if number is not None and number != picked:
             raise UsageError("the typed number differs from --number; nothing was written")
     else:
-        if number is None:
-            raise UsageError("log mode needs --number (the candidate number named in the quote)")
-        if not 1 <= number <= n:
-            raise UsageError(f"--number must be between 1 and {n}")
-        picked = number
-        conf, _q = _confirmation(arc, {}, prompt_text="", quote=quote, quote_at=quote_at, stdin=stdin, stdout=stdout)
+        if not quote or not quote_at:
+            raise human.ConfirmationRefused("log mode needs --quote and --quote-at (the whole decision row of the decisions file)")
+        row = human.parse_select_row(quote)
+        if row is None:
+            raise human.QuoteRefused("the quote is not a decision row: '<date time> select N preview <8 hex> grid <8 hex> "
+                                     "video V slot S' (the number is read from the row, never from free text)")
+        pv = _pick_preview_log(f, video, slot, preview_ref, row)
+        cands = list(pv["candidates"])
+        n = len(cands)
+        picked = row["n"]
+        if number is not None and number != picked:
+            raise human.QuoteRefused("--number differs from the number written in the decision row; nothing was written")
+        if not 1 <= picked <= n:
+            raise human.QuoteRefused(f"the row names candidate {picked} but the preview shows {n}")
+        conf, _q = _confirmation(arc, {}, prompt_text="", quote=quote, quote_at=quote_at, stdin=stdin, stdout=stdout,
+                                 whole_line=True)
     chosen = cands[picked - 1]
     rejected = [{"id": c, "reason": reject_reason, **({"note": note} if note else {})} for c in cands if c != chosen]
     with arc.lock(lock_wait):
         arc.clean_partials()
-        sel = arc.append("select", {"video": video, "slot": slot, "preview": pv["event_id"], "chosen": chosen,
-                                    "rejected": rejected, "confirmation": dict(conf)})
+        sel_ev = arc.prepare("select", {"video": video, "slot": slot, "preview": pv["event_id"], "chosen": chosen,
+                                        "rejected": rejected, "confirmation": dict(conf)})
+        if conf["mode"] == "log":
+            _precheck_log_select(arc, sel_ev)
         ctx = {"video": video, "slot": slot}
-        notes = [arc.append("suitability", {"target": chosen, "context": ctx, "verdict": "suitable", "reason": "other",
-                                            "note": why})]
+        note_evs = [arc.prepare("suitability", {"target": chosen, "context": ctx, "verdict": "suitable", "reason": "other",
+                                                "note": why})]
         for r in rejected:
             fields = {"target": r["id"], "context": ctx, "verdict": "unsuitable", "reason": r["reason"]}
             if "note" in r:
                 fields["note"] = r["note"]
-            notes.append(arc.append("suitability", fields))
-    return {"select": sel, "number": picked, "total": n, "suitability": [e["event_id"] for e in notes]}
+            note_evs.append(arc.prepare("suitability", fields))
+        arc.commit_many([sel_ev] + note_evs)
+    return {"select": sel_ev, "number": picked, "total": n, "suitability": [e["event_id"] for e in note_evs]}
 
 
 def record_choice(arc: Archive, video: str, slot: str, answer: str, n: int | None, *, basis_ref: str | None,

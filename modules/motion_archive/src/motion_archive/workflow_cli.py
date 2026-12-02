@@ -9,13 +9,15 @@ from pathlib import Path
 
 from render_qa import gates as rq_gates
 
-from . import exportcmd, preview as pv, workflow as wf
+from . import exportcmd, human, preview as pv, workflow as wf
 from .errors import EXIT_FAIL, EXIT_OK
 
 
 def _decision_opts(sp):
-    sp.add_argument("--quote", help="log mode: the person's words in English, found verbatim in the decisions file")
-    sp.add_argument("--quote-at", help="log mode: the timestamp written next to the quote in the decisions file")
+    sp.add_argument("--quote", help="log mode: the person's words in English, found verbatim in the decisions file "
+                                    "(a select needs the WHOLE decision row, see 'preview' output)")
+    sp.add_argument("--quote-at", help="log mode: the timestamp written next to the quote in the decisions file "
+                                       "(for a select: the start of the row)")
 
 
 def _preview_opts(sp):
@@ -59,8 +61,9 @@ def add_parsers(sub, lockopt) -> None:
     lockopt(sp)
     sp.add_argument("video")
     sp.add_argument("slot")
-    sp.add_argument("--preview", help="preview event id (default: the newest effective one)")
-    sp.add_argument("--number", type=int, help="candidate number (required in log mode; in terminal mode it must equal what is typed)")
+    sp.add_argument("--preview", help="preview event id (terminal mode: required when several previews are effective; "
+                                         "log mode: the row names it)")
+    sp.add_argument("--number", type=int, help="optional check: must equal the number typed (terminal mode) or written in the decision row (log mode)")
     sp.add_argument("--why", required=True, help="the reason for the choice (English, up to 200 characters)")
     sp.add_argument("--reject-reason", default="other", help="reason recorded for every other candidate")
     sp.add_argument("--note", help="note recorded for every other candidate")
@@ -129,6 +132,11 @@ def _run_preview(args, arc, out, refs, from_generate) -> int:
         out.say(f"grid {res.grid.name}  lock {res.lock_mode}  blender runs {res.blender_runs}  ffmpeg builds {res.ffmpeg_builds}")
     if res.event is not None:
         out.say(f"preview event {res.event['event_id'][:12]}")
+        out.say("decisions-file mode: after watching the grid, the person writes ONE line like this (date and time first), "
+                "then runs 'motion-archive select' with that whole line as --quote:")
+        for k, c in enumerate(res.cells, 1):
+            out.say("  <YYYY-MM-DD HH:MM> " + human.select_row_template(k, res.event["event_id"], res.event["grid_sha256"],
+                                                                      res.event["video"], res.event["slot"]))
     return res.exit_code
 
 

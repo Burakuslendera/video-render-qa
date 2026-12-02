@@ -251,11 +251,12 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
                     out.append("a rejected id is not in the preview list")
                 if e["chosen"] in rej:
                     out.append("chosen id is also rejected")
-            out += _conf_problems(e, human.expected_typed(e, preview_candidates=cands))
+            out += _conf_problems(e, human.expected_typed(e, preview_candidates=cands),
+                                  preview=pv if pv is not None and pv.get("event") == "preview" else None)
             return out
         return []
 
-    def _conf_problems(e: dict, expected: str | None) -> list[str]:
+    def _conf_problems(e: dict, expected: str | None, preview: dict | None = None) -> list[str]:
         conf = e.get("confirmation")
         out = human.validate_confirmation(conf)
         if out:
@@ -265,7 +266,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         if conf["mode"] == "terminal" and "quote" in conf and conf["quote"] != human.english_statement(e, conf["typed"]):
             out.append("the recorded statement is not the one the tool generates for this decision")
         if conf["mode"] == "log":
-            out.extend(human.log_binding_problems(e, conf, expected))
+            out.extend(human.log_binding_problems(e, conf, expected, preview))
             if e["event_id"] in reused:
                 out.append("this quote and timestamp already confirm another decision")
         return out

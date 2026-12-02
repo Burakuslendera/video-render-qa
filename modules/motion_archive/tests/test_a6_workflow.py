@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 import conftest
-from conftest import FakeTTY, TERMINAL, entry_ids, forge, gate, make_env, open_archive, setup_preview, verify_doc
+from conftest import FakeTTY, TERMINAL, entry_ids, forge, gate, make_env, open_archive, select_row, setup_preview, verify_doc
 from motion_archive import catalog, human, preview as pvm, workflow as wf
 from motion_archive.errors import EXIT_FAIL, EXIT_IO, EXIT_OK, EXIT_USAGE
 
@@ -81,7 +81,8 @@ def test_a6_09_terminal_select_with_a_console_writes_the_event(pv):
     assert sel[0]["confirmation"]["typed"] == "2"
     assert [x["id"] for x in sel[0]["rejected"]] == [mids[0], mids[2]]
     code, doc = verify_doc(env)
-    assert gate(doc, "AR33")["status"] == "PASS" and code == 0                 # a confirmed decision passes (no signature involved)
+    # issuance of a terminal decision cannot be checked on disk: WARN (visible, exit 0), never PASS
+    assert gate(doc, "AR33")["status"] == "WARN" and code == 0
 
 
 def test_a6_09_non_tty_is_refused_in_process_and_writes_nothing(pv):
@@ -138,53 +139,144 @@ def log_env(tmp_path, text):
     return env, f
 
 
-def test_a6_log_mode_quote_found_in_the_file_is_accepted_and_the_mode_is_recorded(tmp_path):
-    q = "use candidate 2 for video vid slot slot1, it fits"
-    env, f = log_env(tmp_path, f"2026-12-02 10:00 owner: {q}\n")
-    for i in range(3):
+def log_setup(tmp_path, n=3, text="notes\n"):
+    """A decisions-file repo with ``n`` entries and one effective preview of all of them."""
+    env, f = log_env(tmp_path, text)
+    for i in range(n):
         assert env.add(i).code == 0
-    open_archive(env)
     arc = open_archive(env)
-    h = "a" * 64
     mids = entry_ids(env)
+    h = "a" * 64
     with arc.lock():
-        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
-                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
-    r = env.run(*select_args("--number", "2", "--quote", q, "--quote-at", "2026-12-02 10:00"))
+        pvev = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+                                      "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                      "render_receipt_sha256": h})
+    return env, f, arc, mids, pvev
+
+
+def add_preview(arc, mids, grid_char="b"):
+    h = grid_char * 64
+    with arc.lock():
+        return arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+                                      "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                      "render_receipt_sha256": h})
+
+
+def row_args(row, at, *extra):
+    return select_args(*extra, "--quote", row, "--quote-at", at)
+
+
+def test_a6_log_mode_a_whole_decision_row_is_accepted_and_the_mode_is_recorded(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 2, tail=" ; it fits the scene")
+    f.write_text("notes\n" + row + "\n", encoding="utf-8")
+    r = env.run(*row_args(row, at))
     assert r.code == EXIT_OK, r
     sel = events(env, "select")[0]
-    assert sel["confirmation"]["mode"] == "log" and sel["chosen"] == mids[1]
+    assert sel["confirmation"]["mode"] == "log" and sel["chosen"] == mids[1]          # the number came from the row
+    assert sel["confirmation"]["quote"] == row and sel["preview"] == pvev["event_id"]
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "PASS" and code == 0
+    assert len(events(env, "suitability")) == 3                                          # the note and two rejections
+
+
+def test_a6_log_mode_number_flag_may_only_repeat_the_row(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 3)
+    f.write_text(row + "\n", encoding="utf-8")
+    assert env.run(*row_args(row, at, "--number", "1")).code == EXIT_FAIL
+    assert not events(env, "select")
+    assert env.run(*row_args(row, at, "--number", "3")).code == EXIT_OK
+    assert events(env, "select")[0]["chosen"] == mids[2]
+
+
+# the four ways an agent could bend a quote (audit round 1): each one must fail with exit 1 and write nothing
+
+def test_a6_log_attack_1_a_fragment_of_the_owners_sentence_confirms_nothing(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 3, tail=" ; do not use 2, use 3")
+    f.write_text(row + "\n", encoding="utf-8")
+    fragments = [row[len(at) + 1:],                                       # no timestamp
+                 "select 2 preview " + row.split(" preview ")[1],         # the start cut off and a number swapped in
+                 row.split(" ; ")[1],                                     # only the free text
+                 row[: row.index(" ; ")]]                                 # the row without its tail: not a whole line
+    for q in fragments:
+        r = env.run(*row_args(q, at, "--number", "2"))
+        assert r.code == EXIT_FAIL, (q, r)
+    assert not events(env, "select")
+
+
+def test_a6_log_attack_2_a_row_that_names_another_number_cannot_select_this_one(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 3, tail=" ; do not use 2, use 3")
+    f.write_text(row + "\n", encoding="utf-8")
+    assert env.run(*row_args(row, at, "--number", "2")).code == EXIT_FAIL                  # --number against the row
+    edited = row.replace("select 3", "select 2", 1)                                          # the row edited, not in the file
+    assert env.run(*row_args(edited, at)).code == EXIT_FAIL
+    assert env.run(*row_args(row + " ", at, "--number", "2")).code == EXIT_FAIL
+    assert not events(env, "select")
+    # the same attack made through the library (as if a foreign line arrived in a merge): inert, AR33 FAILs
+    forged = {"schema": "human-confirmation/1", "mode": "log", "quote": row, "quote_at": at}
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[1],
+                          "rejected": [], "confirmation": forged})
+    code, doc = verify_doc(env)
+    assert code == 1 and gate(doc, "AR33")["status"] == "FAIL"
+
+
+def test_a6_log_attack_3_a_row_older_than_the_preview_is_refused(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = select_row(pvev, 2, at="2020-01-01 09:00")
+    f.write_text(row + "\n", encoding="utf-8")
+    r = env.run(*row_args(row, at))
+    assert r.code == EXIT_FAIL and "older" in r.err, r
+    assert not events(env, "select")
+    forged = {"schema": "human-confirmation/1", "mode": "log", "quote": row, "quote_at": at}
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[1],
+                          "rejected": [], "confirmation": forged})
+    assert gate(verify_doc(env)[1], "AR33")["status"] == "FAIL"
+
+
+def test_a6_log_attack_4_a_row_for_the_watched_preview_cannot_pick_from_a_reordered_one(tmp_path):
+    env, f, arc, mids, p1 = log_setup(tmp_path)
+    row, at = select_row(p1, 2)                                        # the person watched P1 and chose its cell 2
+    f.write_text(row + "\n", encoding="utf-8")
+    p2 = add_preview(arc, [mids[2], mids[0], mids[1]], "c")           # written later, the cells are reordered
+    r = env.run(*row_args(row, at, "--preview", p2["event_id"]))
+    assert r.code == EXIT_FAIL and "another preview" in r.err, r
+    assert not events(env, "select")
+    # without --preview the row decides which preview is meant: P1, never "the newest"
+    assert env.run(*row_args(row, at)).code == EXIT_OK
+    sel = events(env, "select")[0]
+    assert sel["preview"] == p1["event_id"] and sel["chosen"] == mids[1]
+    # the same attack made through the library: a select on P2 under P1's row is inert and AR33 FAILs
+    (tmp_path / "second").mkdir()
+    env2, f2, arc2, mids2, q1 = log_setup(tmp_path / "second")
+    row2, at2 = select_row(q1, 2)
+    f2.write_text(row2 + "\n", encoding="utf-8")
+    q2 = add_preview(arc2, [mids2[2], mids2[0], mids2[1]], "d")
+    conf = {"schema": "human-confirmation/1", "mode": "log", "quote": row2, "quote_at": at2}
+    forge(env2, "select", {"video": "vid", "slot": "slot1", "preview": q2["event_id"], "chosen": q2["candidates"][1],
+                           "rejected": [], "confirmation": conf})
+    assert gate(verify_doc(env2)[1], "AR33")["status"] == "FAIL"
 
 
 def test_a6_log_mode_quote_not_in_the_file_is_refused(tmp_path):
-    env, f = log_env(tmp_path, "2026-12-02 10:00 owner: something else entirely\n")
-    for i in range(2):
-        assert env.add(i).code == 0
-    arc, mids = open_archive(env), entry_ids(env)
-    h = "a" * 64
-    with arc.lock():
-        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
-                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
-    q = "use candidate 1 for video vid slot slot1, it fits"
-    for extra in (["--quote", q, "--quote-at", "2026-12-02 10:00"], ["--quote", q], []):
+    env, f, arc, mids, pvev = log_setup(tmp_path, n=2)
+    row, at = select_row(pvev, 1)                                      # a valid row, but the file does not hold it
+    for extra in (["--quote", row, "--quote-at", at], ["--quote", row], []):
         r = env.run(*select_args("--number", "1", *extra))
-        assert r.code == EXIT_USAGE, (extra, r)
+        assert r.code in (EXIT_FAIL, EXIT_USAGE), (extra, r)
+    assert env.run(*row_args(row, at)).code == EXIT_FAIL
     assert not events(env, "select")
 
 
 def test_a6_log_mode_missing_file_is_an_explicit_error(tmp_path):
-    env, f = log_env(tmp_path, "2026-12-02 10:00 owner: use candidate 1 for video vid slot slot1 ok\n")
-    for i in range(2):
-        assert env.add(i).code == 0
-    arc, mids = open_archive(env), entry_ids(env)
-    h = "a" * 64
-    with arc.lock():
-        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
-                               "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
+    env, f, arc, mids, pvev = log_setup(tmp_path, n=2)
+    row, at = select_row(pvev, 1)
+    f.write_text(row + "\n", encoding="utf-8")
     f.unlink()
-    r = env.run(*select_args("--number", "1", "--quote", "use candidate 1 for video vid slot slot1 ok",
-                             "--quote-at", "2026-12-02 10:00"))
-    assert r.code == EXIT_USAGE and "cannot be read" in r.err
+    r = env.run(*row_args(row, at))
+    assert r.code in (EXIT_FAIL, EXIT_USAGE) and "cannot be read" in r.err
     assert not events(env, "select")
 
 
@@ -322,7 +414,7 @@ def test_a6_16_empty_archive_none_found_then_choose_generate_on_the_empty_listin
     assert ch["answer"] == "generate" and ch["n"] == 2 and ch["basis"] == {"kind": "candidates", "event_id": cand[0]["event_id"]}
     assert ch["confirmation"]["mode"] == "terminal"
     code, doc = verify_doc(env)
-    assert gate(doc, "AR33")["status"] == "PASS"
+    assert gate(doc, "AR33")["status"] == "WARN"
 
 
 def test_a6_16_a_full_candidates_listing_cannot_be_a_basis(env):
@@ -523,18 +615,21 @@ def test_a6_04_ar36_status_table(runs, locks, builds, want):
     assert pvm.ar36_status(runs, locks, builds) == want
 
 
-def _synthetic_grid(path: Path, *, n_cells=5, frames=5, cell=(480, 270), flat_cell=None, lit_empty=False, size=None):
+def _synthetic_grid(path: Path, *, n_cells=5, frames=5, cell=(480, 270), flat_cell=None, lit_empty=False, size=None,
+                    perm=None):
+    """A grid whose cell k shows its own grey level plus a ramp (``perm[k]`` names the content shown instead)."""
     import numpy as np
     cols, rows = pvm.layout_for(n_cells)
     w, h = cell
-    rng = np.random.default_rng(1)
     W, H = size or (cols * w, rows * h)
     data = bytearray()
     for _ in range(frames):
         img = np.zeros((H, W, 3), np.uint8)
         for pos in range(n_cells):
             r, c = divmod(pos, cols)
-            blk = rng.integers(40, 220, (h, w, 3), dtype=np.uint8)
+            k = pos if perm is None else perm[pos]
+            ramp = np.linspace(0, 60, w, dtype=np.float64)[None, :, None] * np.ones((h, 1, 3))
+            blk = np.clip(20 + 40 * k + ramp, 0, 255).astype(np.uint8)
             if flat_cell == pos:
                 blk[:] = 120
             img[r * h:(r + 1) * h, c * w:(c + 1) * w] = blk
@@ -554,12 +649,27 @@ def _cells(n, frames=5):
     return [pvm.Cell(f"m_{i:024x}", i + 1, f"c{i + 1}", frames, "PASS") for i in range(n)]
 
 
+def _grid_fps(grid, n, cells=None, cell=(480, 270), frames=5):
+    """Fingerprints taken from a good grid (what the preview writes into its receipt)."""
+    from render_qa import common
+    cols, _r = pvm.layout_for(n)
+    w, h = cell
+    mid = pvm.fp_frame(frames)
+    info = common.video_info(grid)
+    gw, gh = int(info["width"]), int(info["height"])
+    fr = common.read_video_frames(grid, [mid], None, pix="gray")[mid].reshape(gh, gw)
+    return [pvm.fingerprint(fr[(i // cols) * h:(i // cols + 1) * h, (i % cols) * w:(i % cols + 1) * w]) for i in range(n)]
+
+
 def test_a6_05_ar34_check_grid_passes_a_good_grid_and_fails_each_kind_of_mismatch(tmp_path):
     fps = pvm.Fps.parse("30/1")
     good = _synthetic_grid(tmp_path / "g.mp4")
     h = "a" * 64
-    r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [])
-    assert r["status"] == "PASS" and r["cells"] == 5
+    good_fp = _grid_fps(good, 5)
+    r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [], fingerprints=good_fp)
+    assert r["status"] == "PASS" and r["cells"] == 5 and r["order"]["status"] == "PASS"
+    r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [])                                           # no fingerprints
+    assert r["status"] == "WARN" and r["order"]["status"] == "WARN"                                        # order not measured: never PASS
     assert pvm.check_grid(good, _cells(5), fps, (480, 270), h, "b" * 64, [])["status"] == "FAIL"            # camera hash
     assert pvm.check_grid(good, _cells(5, frames=7), fps, (480, 270), h, h, [])["status"] == "FAIL"        # frame count
     assert pvm.check_grid(good, _cells(4), fps, (480, 270), h, h, [])["status"] == "FAIL"                  # 4 cells: cell 5 should be black
@@ -570,6 +680,145 @@ def test_a6_05_ar34_check_grid_passes_a_good_grid_and_fails_each_kind_of_mismatc
     assert pvm.check_grid(lit, _cells(5), fps, (480, 270), h, h, [])["status"] == "FAIL"                   # the empty cell is lit
     r = pvm.check_grid(tmp_path / "missing.mp4", _cells(5), fps, (480, 270), h, h, [])
     assert r["status"] == "NOTM"                                                                             # unmeasured is never a pass
+
+
+def test_a6_05_ar34_measures_the_cell_order(tmp_path):
+    fps = pvm.Fps.parse("30/1")
+    h = "a" * 64
+    good = _synthetic_grid(tmp_path / "g.mp4")
+    good_fp = _grid_fps(good, 5)
+    swapped = _synthetic_grid(tmp_path / "s.mp4", perm=[1, 0, 2, 3, 4])                  # cells 1 and 2 exchanged
+    r = pvm.check_grid(swapped, _cells(5), fps, (480, 270), h, h, [], fingerprints=good_fp)
+    assert r["status"] == "FAIL" and any(b["problem"].startswith("cell content") for b in r["bad"])
+    reverse = _synthetic_grid(tmp_path / "r.mp4", perm=[4, 3, 2, 1, 0])                  # the whole grid reversed
+    r = pvm.check_grid(reverse, _cells(5), fps, (480, 270), h, h, [], fingerprints=good_fp)
+    assert r["status"] == "FAIL" and len([b for b in r["bad"] if b["problem"].startswith("cell content")]) >= 4
+    # candidates that look the same cannot be ordered by picture: reported as not measured (WARN), never PASS
+    twin = _synthetic_grid(tmp_path / "t.mp4", perm=[0, 0, 2, 3, 4])
+    r = pvm.check_grid(twin, _cells(5), fps, (480, 270), h, h, [], fingerprints=_grid_fps(twin, 5))
+    assert r["status"] == "WARN" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]
+
+
+def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
+    env, mids, _pvev = pv
+    arc = open_archive(env)
+    grid = _synthetic_grid(tmp_path / "grid.mp4", n_cells=3)
+    fp = _grid_fps(grid, 3)
+    from render_qa import gates as rq_gates
+    from motion_archive import ids
+    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frame(5)] * 3}
+    rp = Path(str(grid) + ".receipt.json")
+    rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
+    h = "a" * 64
+    with arc.lock():
+        ev = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
+                                    "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                    "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+    g = pvm.recheck(arc, ev["event_id"], grid)
+    assert g["status"] == "PASS" and g["detail"]["order"]["status"] == "PASS"
+    other = _synthetic_grid(tmp_path / "other.mp4", n_cells=3, perm=[2, 1, 0])               # same size, reversed
+    import shutil
+    shutil.copyfile(rp, str(other) + ".receipt.json")                                         # the receipt travels with a copy
+    g = pvm.recheck(arc, ev["event_id"], other)
+    assert g["status"] == "FAIL" and any("sha256" in b for b in g["detail"]["bad"]), g         # a changed file: the hash
+    assert any("does not show" in b for b in g["detail"]["bad"]), g                            # and the order, measured too
+    rp.unlink()
+    g = pvm.recheck(arc, ev["event_id"], grid)
+    assert g["status"] == "WARN"                                                              # no receipt: order not measured
+
+
+# ---------------------------------------------------------------- the choice point names what is chosen (audit round 1)
+
+def test_a6_09_terminal_prompt_names_the_preview_and_the_grid_file(pv):
+    env, mids, pvev = pv
+    r = tty(env, *select_args(), typed="1")
+    assert r.code == EXIT_OK, r
+    assert pvev["event_id"][:8] in r.out and "preview_" + "a" * 16 + ".mp4" in r.out
+    prompt = [ln for ln in r.out.splitlines() if "Type the number" in ln][0]
+    assert pvev["event_id"][:8] in prompt and "preview_" + "a" * 16 + ".mp4" in prompt
+
+
+def test_a6_09_several_effective_previews_need_an_explicit_choice_in_terminal_mode(pv):
+    env, mids, p1 = pv
+    arc = open_archive(env)
+    p2 = add_preview(arc, [mids[2], mids[0], mids[1]], "b")
+    r = tty(env, *select_args(), typed="1")
+    assert r.code == EXIT_USAGE and "--preview" in r.err and p1["event_id"][:8] in r.err and p2["event_id"][:8] in r.err
+    assert not events(env, "select")
+    r = tty(env, *select_args("--preview", p2["event_id"]), typed="1")
+    assert r.code == EXIT_OK and events(env, "select")[0]["preview"] == p2["event_id"]
+    assert events(env, "select")[0]["chosen"] == mids[2]
+
+
+def test_a6_09_a_second_select_for_the_same_slot_is_refused_and_a_forged_one_fails_ar33(pv):
+    env, mids, pvev = pv
+    assert tty(env, *select_args(), typed="1").code == EXIT_OK
+    r = tty(env, *select_args(), typed="2")
+    assert r.code == EXIT_USAGE and "already has an effective select" in r.err
+    assert len(events(env, "select")) == 1
+    # a second select that arrives some other way (a merge): the binding is refused and AR33 FAILs
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[1], "rejected": [],
+                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "2"}})
+    from motion_archive import exportcmd
+    f = open_archive(env).fold()
+    assert exportcmd._check_binding(f, f.entries[mids[0]], "vid", "slot1") is None
+    code, doc = verify_doc(env)
+    assert code == 1 and gate(doc, "AR33")["status"] == "FAIL"
+
+
+def test_a6_ar33_a_hand_written_terminal_decision_is_a_warning_never_a_pass(pv):
+    env, mids, pvev = pv
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": pvev["event_id"], "chosen": mids[2], "rejected": [],
+                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "3"}})
+    code, doc = verify_doc(env)
+    g = gate(doc, "AR33")
+    assert g["status"] == "WARN" and g["detail"]["terminal_issuance_not_verifiable"] == 1 and code == 0
+
+
+class _Say:
+    def say(self, *_a, **_k):
+        pass
+
+
+def test_a6_select_and_its_notes_are_one_file_replace(pv, monkeypatch):
+    env, mids, pvev = pv
+    from motion_archive import archive as am
+    seen = []
+    real = am.crash_point
+    monkeypatch.setattr(am, "crash_point", lambda name: (seen.append(name), real(name))[1])
+    arc = open_archive(env)
+    wf.record_select(arc, "vid", "slot1", preview_ref=None, number=None, why="best", reject_reason="other", note=None,
+                     quote=None, quote_at=None, stdin=FakeTTY("2\n"), stdout=FakeTTY(), out=_Say())
+    assert seen.count("before_replace") == 1 and seen.count("after_replace") == 1          # one replace for 4 events
+    assert len(events(env, "select")) == 1 and len(events(env, "suitability")) == 3
+
+
+def test_a6_select_crash_before_the_replace_leaves_neither_the_select_nor_its_notes(pv, monkeypatch):
+    env, mids, pvev = pv
+    from motion_archive import archive as am
+    real = am.crash_point
+
+    def boom(name):
+        if name == "before_replace":
+            raise RuntimeError("simulated crash")
+        real(name)
+    monkeypatch.setattr(am, "crash_point", boom)
+    arc = open_archive(env)
+    with pytest.raises(RuntimeError):
+        wf.record_select(arc, "vid", "slot1", preview_ref=None, number=None, why="best", reject_reason="other", note=None,
+                         quote=None, quote_at=None, stdin=FakeTTY("2\n"), stdout=FakeTTY(), out=_Say())
+    assert not events(env, "select") and not events(env, "suitability")
+
+
+def test_a6_log_row_naming_a_candidate_outside_the_list_is_refused(tmp_path):
+    env, f, arc, mids, pvev = log_setup(tmp_path, n=3)
+    row, at = select_row(pvev, 9)
+    f.write_text(row + "\n", encoding="utf-8")
+    assert env.run(*row_args(row, at)).code == EXIT_FAIL
+    row0, at0 = select_row(pvev, 0)
+    f.write_text(row0 + "\n", encoding="utf-8")
+    assert env.run(*row_args(row0, at0)).code == EXIT_FAIL
+    assert not events(env, "select")
 
 
 # ---------------------------------------------------------------- the cloud and other markers cannot confirm

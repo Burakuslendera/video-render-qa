@@ -45,6 +45,13 @@ class ConfirmationRefused(UsageError):
     """No valid human confirmation could be produced (non-interactive call, unset log file, quote not found)."""
 
 
+class QuoteRefused(ConfirmationRefused):
+    """A decisions-file quote does not confirm this decision (a fragment, another number, an older line, another
+    preview). It is a failed check, not a usage error: exit 1, nothing written."""
+
+    code = 1
+
+
 # ---------------------------------------------------------------- expected typed text
 
 def expected_typed(event: Mapping[str, Any], *, preview_candidates: list | None = None,
@@ -168,11 +175,14 @@ def _has_token(text: str, token: str) -> bool:
     return re.search(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", text) is not None
 
 
-def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expected: str | None) -> list[str]:
+def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expected: str | None,
+                         preview: Mapping[str, Any] | None = None) -> list[str]:
     """A log quote must say which decision it confirms: a timestamp-shaped ``quote_at``, a minimum length, the
     expected answer (candidate number, count, plan or event prefix) and, for choice/select, the video and slot."""
     out: list[str] = []
     q, at = conf.get("quote", ""), conf.get("quote_at", "")
+    if event.get("event") == "select":                    # a select is confirmed by a decision row, field by field
+        return select_row_problems(event, conf, expected, preview)
     if not _TS_RE.search(at):
         out.append("confirmation.quote_at must look like a timestamp (for example 2026-12-01 10:00 or 01.12.2026 10.00)")
     if len(q.strip()) < QUOTE_MIN:
@@ -192,6 +202,97 @@ def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expe
         for k in ("video", "slot"):
             if not _has_token(q, str(event.get(k))):
                 out.append(f"the quote does not mention the {k} of this decision")
+    return out
+
+
+# ---------------------------------------------------------------- select rows (decisions-file mode)
+#
+# In log mode a ``select`` is confirmed by ONE whole line of the person's decisions file, written after the person
+# watched the grid. The decision itself is a field of that line, never free text:
+#
+#     <YYYY-MM-DD HH:MM> select <N> preview <8 hex> grid <8 hex> video <V> slot <S> [; free text]
+#
+# ``<8 hex>`` after ``preview`` is the prefix of the preview event id and after ``grid`` the prefix of the grid
+# file hash that the person watched. The number, the preview, the grid, the video and the slot are parsed from the
+# fields; a fragment of a line, a line that names another number, an older line or a line that was written for
+# another (for example reordered) preview confirms nothing. The ``preview`` command prints the row to copy.
+
+SELECT_ROW_RE = re.compile(
+    r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) select (?P<n>\d{1,3}) preview (?P<pv>[0-9a-f]{8}) grid (?P<grid>[0-9a-f]{8}) "
+    r"video (?P<video>\S+) slot (?P<slot>\S+)(?: ?; ?.*)?")
+CR, LF = chr(13), chr(10)
+CRLF = CR + LF
+_AT_SLACK_HOURS = 14          # a written local time may be this far from UTC
+
+
+def select_row_template(number: int, preview_id: str, grid_sha256: str, video: str, slot: str) -> str:
+    return f"select {number} preview {preview_id[:8]} grid {grid_sha256[:8]} video {video} slot {slot}"
+
+
+def parse_select_row(quote: str) -> dict | None:
+    """The fields of a select row, or ``None`` when the text is not exactly one such row."""
+    m = SELECT_ROW_RE.fullmatch(quote.strip())
+    if m is None:
+        return None
+    d = m.groupdict()
+    d["n"] = int(d["n"])
+    return d
+
+
+def verify_decision_line(log_text: str, quote: str, quote_at: str) -> tuple[bool, str]:
+    """Is ``quote`` exactly one whole line of the decisions file (not a part of a line) that starts with ``quote_at``?"""
+    if not quote or not quote_at:
+        return False, "empty quote or timestamp"
+    text = log_text.replace(CRLF, LF).replace(CR, LF)
+    q = quote.strip()
+    if not q.startswith(quote_at):
+        return False, "the timestamp is not the start of the quoted line"
+    if q in (ln.strip() for ln in text.split(LF)):
+        return True, "found"
+    return False, "the quote is not a whole line of the decisions file"
+
+
+def verify_log_confirmation(log_text: str, event: Mapping[str, Any], conf: Mapping[str, Any]) -> tuple[bool, str]:
+    """Check a log confirmation against the file. A ``select`` needs a whole decision row; other decisions keep the
+    older rule (the quote is verbatim in the file and the timestamp is near it)."""
+    if event.get("event") == "select":
+        return verify_decision_line(log_text, conf["quote"], conf["quote_at"])
+    return verify_quote(log_text, conf["quote"], conf["quote_at"])
+
+
+def _row_at_utc(at: str):
+    import datetime as _dt
+    return _dt.datetime.strptime(at, "%Y-%m-%d %H:%M")
+
+
+def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expected: str | None,
+                        preview: Mapping[str, Any] | None) -> list[str]:
+    """What a select row must say to confirm exactly this event."""
+    import datetime as _dt
+    out: list[str] = []
+    row = parse_select_row(conf.get("quote", ""))
+    if row is None:
+        return ["the quote is not a decision row: '<date time> select N preview <8 hex> grid <8 hex> video V slot S'"]
+    if row["at"] != conf.get("quote_at"):
+        out.append("the timestamp of the row is not quote_at")
+    if expected is None:
+        out.append("the expected answer of this decision cannot be derived")
+    elif str(row["n"]) != expected:
+        out.append("the row names another candidate number than the one selected")
+    if (row["video"], row["slot"]) != (event.get("video"), event.get("slot")):
+        out.append("the row names another video or slot")
+    if not str(event.get("preview", "")).startswith(row["pv"]):
+        out.append("the row was written for another preview")
+    if preview is not None:
+        if not str(preview.get("grid_sha256", "")).startswith(row["grid"]):
+            out.append("the row names another grid than the one of the preview")
+        try:
+            at = _row_at_utc(row["at"])
+            pt = _dt.datetime.strptime(preview["created_utc"], "%Y-%m-%dT%H:%M:%SZ")
+            if at < pt - _dt.timedelta(hours=_AT_SLACK_HOURS):
+                out.append("the row is older than the preview it confirms")
+        except (ValueError, KeyError, TypeError):
+            out.append("the row time or the preview time cannot be read")
     return out
 
 
@@ -237,13 +338,19 @@ def read_log_file(path: Path | None) -> str:
         raise ConfirmationRefused("the configured decisions file cannot be read") from None
 
 
-def log_confirmation(quote: str, quote_at: str, log_file: Path | None) -> dict:
-    """Build a log-mode confirmation after verifying it against the user's decisions file."""
+def log_confirmation(quote: str, quote_at: str, log_file: Path | None, *, whole_line: bool = False) -> dict:
+    """Build a log-mode confirmation after verifying it against the user's decisions file. ``whole_line`` is the
+    rule of a select: the quote must be one whole line of the file (a failed check is a ``QuoteRefused``)."""
     conf = {"schema": CONF_SCHEMA, "mode": "log", "quote": quote, "quote_at": quote_at}
     errs = validate_confirmation(conf)
     if errs:
         raise ConfirmationRefused("; ".join(errs))
     text = read_log_file(log_file)
+    if whole_line:
+        ok, reason = verify_decision_line(text, quote, quote_at)
+        if not ok:
+            raise QuoteRefused(f"log confirmation refused: {reason}")
+        return conf
     ok, reason = verify_quote(text, quote, quote_at)
     if not ok:
         raise ConfirmationRefused(f"log confirmation refused: {reason}")
@@ -290,7 +397,9 @@ def _real_console(f) -> bool:
 
 
 def _interactive(stdin, stdout) -> bool:
-    # the test hook only works inside a pytest process: setting the variable in an agent's shell changes nothing
+    # Test hook. It is honoured only in a process that has imported pytest, so an environment variable set in an
+    # agent's shell changes nothing. Honest limit: code that runs inside this process can still import pytest and
+    # set the variable; a process that can do that can also monkeypatch the console check. See docs/MOTION_WORKFLOW.md.
     if os.environ.get(HOOK_ENV) == "1" and "pytest" in sys.modules and _isatty(stdin) and _isatty(stdout):
         return True
     return _real_console(stdin) and _real_console(stdout)

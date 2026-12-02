@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import conftest
-from conftest import (TERMINAL, FakeTTY, entry_ids, forge, gate, make_env, open_archive, select_fields,
+from conftest import (TERMINAL, FakeTTY, entry_ids, forge, gate, make_env, open_archive, select_fields, select_row,
                       setup_preview, verify_doc)
 from motion_archive import catalog, human, ids
 
@@ -35,7 +35,7 @@ def test_a1_23_terminal_select_consistent_typed_number_is_accepted(env):
     assert sel["event_id"] in f.effective and f.entries[mids[1]].selected_in == [sel["event_id"]]
     code, doc = verify_doc(env)
     g = gate(doc, "AR33")
-    assert code == 0 and g["status"] == "PASS" and g["detail"]["terminal"] == 1
+    assert code == 0 and g["status"] == "WARN" and g["detail"]["terminal"] == 1       # issuance is not verifiable on disk
     assert sel["confirmation"]["mode"] == "terminal"                          # the mode is recorded in the event
 
 
@@ -83,7 +83,8 @@ def test_a1_23_terminal_helper_refuses_non_interactive_calls():
 
 def test_a1_23_mode_must_match_configured_mode(env):
     arc, mids, pv = setup_preview(env)
-    conf = {"schema": "human-confirmation/1", "mode": "log", "quote": QUOTE, "quote_at": AT}
+    row, at = select_row(pv, 1)
+    conf = {"schema": "human-confirmation/1", "mode": "log", "quote": row, "quote_at": at}
     with arc.lock():
         with pytest.raises(human.ConfirmationRefused, match="mode differs"):
             arc.append("select", select_fields(pv, mids[0], [], conf))
@@ -187,16 +188,19 @@ def test_verify_quote_rules():
 def test_a1_25_log_mode_end_to_end_and_edited_file_is_ar33_fail(tmp_path):
     e, logf = log_env(tmp_path, LOG_TEXT)
     arc, mids, pv = setup_preview(e)
-    conf = human.log_confirmation(QUOTE3, AT, arc.cfg.log_file)
+    row, at = select_row(pv, 3)
+    text = LOG_TEXT + row + "\n"
+    logf.write_text(text, encoding="utf-8")
+    conf = human.log_confirmation(row, at, arc.cfg.log_file)
     with arc.lock():
         sel = arc.append("select", select_fields(pv, mids[2], [mids[0]], conf))
-    assert sel["confirmation"]["mode"] == "log" and sel["confirmation"]["quote"] == QUOTE3
-    assert sel["confirmation"]["quote_at"] == AT                               # verbatim quote and its timestamp
+    assert sel["confirmation"]["mode"] == "log" and sel["confirmation"]["quote"] == row
+    assert sel["confirmation"]["quote_at"] == at                               # the whole row and its timestamp
     assert verify_doc(e)[0] == 0 and gate(verify_doc(e)[1], "AR33")["detail"]["log"] == 1
-    logf.write_text(LOG_TEXT.replace("pick", "drop"), encoding="utf-8")            # the file no longer holds the quote
+    logf.write_text(text.replace("select 3", "select 2"), encoding="utf-8")        # the file no longer holds the row
     code, doc = verify_doc(e)
     assert code == 1 and gate(doc, "AR33")["status"] == "FAIL"
-    logf.write_text(LOG_TEXT, encoding="utf-8")
+    logf.write_text(text, encoding="utf-8")
     assert verify_doc(e)[0] == 0
     (e.base / "archive" / ".local.toml").unlink()                              # the file is no longer configured
     code, doc = verify_doc(e)
@@ -231,10 +235,10 @@ def test_a1_25_non_ascii_quote_is_refused_everywhere_and_never_escaped_into_the_
         with pytest.raises(human.ConfirmationRefused, match="English, printable ASCII"):
             arc.append("select", select_fields(pv, mids[0], [], forged))
     # 3) the CLI refuses it for a retract of a decision
-    logf.write_text(text + LOG_TEXT, encoding="utf-8")
+    row, row_at = select_row(pv, 1)
+    logf.write_text(text + LOG_TEXT + row + "\n", encoding="utf-8")
     with arc.lock():
-        sel = arc.append("select", select_fields(pv, mids[0], [], human.log_confirmation(QUOTE, AT, arc.cfg.log_file)))
-    logf.write_text(text + LOG_TEXT, encoding="utf-8")
+        sel = arc.append("select", select_fields(pv, mids[0], [], human.log_confirmation(row, row_at, arc.cfg.log_file)))
     r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", tr, "--quote-at", AT)
     assert r.code == 2 and "English, printable ASCII" in r.err
     # nothing was escaped into the catalog: the only new line is the first, valid select
@@ -248,11 +252,12 @@ def test_a1_25_non_ascii_quote_is_refused_everywhere_and_never_escaped_into_the_
 
 
 def test_a1_25_an_email_inside_an_ascii_quote_is_still_linted(tmp_path):
-    addr = "pick number 2 for vid slot1 write to a@b.co please"
-    e, logf = log_env(tmp_path, f"- {AT}: head\n  {addr}\n")
+    e, logf = log_env(tmp_path, "x\n")
     arc, mids, pv = setup_preview(e)
+    addr, at = select_row(pv, 2, tail=" ; write to a@b.co please")
+    logf.write_text(addr + "\n", encoding="utf-8")
     with arc.lock():
-        conf = human.log_confirmation(addr, AT, arc.cfg.log_file)
+        conf = human.log_confirmation(addr, at, arc.cfg.log_file)
         with pytest.raises(Exception) as ei:
             arc.append("select", select_fields(pv, mids[1], [], conf))
     assert ei.value.__class__.__name__ == "LintFailure"
@@ -313,13 +318,15 @@ def test_a1_26_a_plain_retract_needs_no_confirmation(env):
 def test_a1_26_log_mode_retract_of_a_decision(tmp_path):
     e, logf = log_env(tmp_path, LOG_TEXT)
     arc, mids, pv = setup_preview(e)
-    conf = human.log_confirmation(QUOTE, AT, arc.cfg.log_file)
+    row, row_at = select_row(pv, 1)
+    logf.write_text(LOG_TEXT + row + "\n", encoding="utf-8")
+    conf = human.log_confirmation(row, row_at, arc.cfg.log_file)
     with arc.lock():
         sel = arc.append("select", select_fields(pv, mids[0], [], conf))
     r = e.run("retract", "--event", sel["event_id"], "--reason", "r")
     assert r.code == 2 and "--quote" in r.err
     rq = f"retract {sel['event_id'][:8]} as discussed"
-    logf.write_text(LOG_TEXT + f"- {AT}: {rq}\n", encoding="utf-8")
+    logf.write_text(LOG_TEXT + row + "\n" + f"- {AT}: {rq}\n", encoding="utf-8")
     r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", rq, "--quote-at", AT)
     assert r.code == 0, r
     assert sel["event_id"] not in arc.fold().effective
@@ -370,7 +377,7 @@ def test_a1_28_no_command_or_code_path_selects_for_you(env):
     writers = []
     for p in sorted(SRC.glob("*.py")):
         text = p.read_text(encoding="utf-8")
-        for m in re.finditer(r"""append\(\s*["'](select|choice|plan-approve)["']""", text):
+        for m in re.finditer(r"""(?:append|prepare)\(\s*["'](select|choice|plan-approve)["']""", text):
             writers.append((p.name, m.group(1)))
     # A3 owns exactly one decision writer: `import-legacy approve` (importer.approve_plan), which goes through the same
     # confirmation-checked Archive.append. No other module may write a decision (A6 adds select and choose).
