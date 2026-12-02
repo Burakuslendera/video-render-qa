@@ -229,8 +229,9 @@ def test_m5_an_annotation_cannot_turn_a_failed_entry_final(tmp_path):
     mid = entry_ids(e)[0]
     forge(e, "annotate", {"target": mid, "set": {"gates": {"G01": {
         "status": "PASS", "verdict": "PASS", "value": "0", "threshold": None, "tool": "x", "tool_version": "1",
-        "doc": None}}}})
-    assert json.loads(e.run("show", mid).out)["quality"] == "preliminary"
+        "doc": "sha256:" + "a" * 64}}}})                       # a complete-looking summary: only the fold keeps it out
+    shown = json.loads(e.run("show", mid).out)
+    assert shown["quality"] == "preliminary" and shown["gates"]["G01"]["status"] == "FAIL"
     from motion_archive import quality
     prov = {"repos": {"engine": {"dirty": False}, "producer": {"dirty": False}},
             "tools": {"mujoco": "3", "numpy": "2", "python": "3"}, "backend": {"kind": "cpu"}}
@@ -244,6 +245,8 @@ def test_m3b_unknown_verdicts_are_not_neutral():
     assert quality.measured_verdict("PASS", "fail") == "FAIL"                              # case-insensitive detail verdict
     assert quality.classify({"G01": {"verdict": "OK"}}, ["G01"])[0] == "excluded"
     assert quality.classify({"G01": {}}, ["G01"])[0] == "excluded"
+    both = {"G01": {"verdict": "PASS"}, "G02": {"verdict": "OK"}}                      # an unknown verdict next to a PASS
+    assert quality.classify(both, ["G01", "G02"])[0] == "excluded"
 
 
 # ---------------------------------------------------------------- M6

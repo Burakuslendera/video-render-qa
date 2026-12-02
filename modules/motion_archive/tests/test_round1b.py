@@ -144,3 +144,13 @@ def test_a_log_quote_shorter_than_the_minimum_is_a_binding_problem_on_its_own():
     assert any("at least" in p for p in problems)
     ok = human.log_binding_problems({"event": "retract"}, {**conf, "quote": "retract abcd"}, "abcd")
     assert ok == []
+
+
+def test_add_group_stable_is_refused_unless_classify_calls_the_clip_stable(tmp_path):
+    e = make_env(tmp_path, config_extra=APPLIES)
+    d = e.clip_files(1)
+    bad = synth.write_json(e.work / "bad.json", synth.gate_doc([("G01", "FAIL", 1, {})]))
+    r = e.run(*e.add_args(d, "--gates", bad, "--group", "stable"))
+    assert r.code == 2 and "classify" in r.err and e.lines() == []
+    good = synth.write_json(e.work / "good.json", synth.gate_doc([("G01", "PASS", 0.1, {})]))
+    assert e.run(*e.add_args(d, "--gates", good, "--group", "stable")).code == 0
