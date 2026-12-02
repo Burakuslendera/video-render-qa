@@ -332,6 +332,9 @@ def test_m9_x11_choice_n_must_agree_with_the_answer(env):
         with arc.lock():
             with pytest.raises(human.ConfirmationRefused, match="stop needs n == 0"):
                 arc.append("choice", {**base, "answer": answer, "n": n, "confirmation": TERMINAL(typed)})
+    with arc.lock():
+        with pytest.raises(human.ConfirmationRefused, match="generate needs n >= 1"):
+            arc.append("choice", {**base, "answer": "generate", "n": 0, "confirmation": TERMINAL("0")})
     forged = forge(env, "choice", {**base, "answer": "stop", "n": 3,
                                    "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "0"}})
     assert forged["event_id"] not in arc.fold().effective
