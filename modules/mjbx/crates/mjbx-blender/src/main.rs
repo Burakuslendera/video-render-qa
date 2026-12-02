@@ -11,6 +11,8 @@
 //! mjbx-blender check-adaptive --plan-dir D --blender W.npz --truth T.npz (--stride K | --no-frame-slices)
 //!                             [--motion-blur MB.json [--blender-shutter B.npz --truth-shutter T.npz]] [--out P]
 //! mjbx-blender shutter-plan   --motion-blur MB.json --frame-start N --frame-end M --out samples.json
+//! mjbx-blender export-gltf    --rig R --plan-dir D --out preview.glb [--overwrite]
+//! mjbx-blender check-gltf     --rig R --plan-dir D --glb preview.glb [--out P] [--overwrite]
 //! ```
 //!
 //! Every command prints a `gate-result/1` document. Exit codes: 0 PASS or WARN, 1 rejected input or FAIL,
@@ -54,7 +56,10 @@ const USAGE: &str = "usage:
   mjbx-blender check-adaptive --plan-dir <dir> --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
                       [--motion-blur <mb.json> [--blender-shutter <b.npz> --truth-shutter <t.npz>]]
                       [--allow-unknown-contacts] [--out <report.json>] [--overwrite]
-  mjbx-blender shutter-plan --motion-blur <mb.json> --frame-start <n> --frame-end <n> --out <samples.json> [--overwrite]";
+  mjbx-blender shutter-plan --motion-blur <mb.json> --frame-start <n> --frame-end <n> --out <samples.json> [--overwrite]
+  mjbx-blender export-gltf --rig <rig.json> --plan-dir <dir> --out <preview.glb> [--expected-out <fk.npz>] [--overwrite]
+  mjbx-blender check-gltf-import --blender <import.npz> --truth <fk.npz> [--out <report.json>] [--overwrite]
+  mjbx-blender check-gltf --rig <rig.json> --plan-dir <dir> --glb <preview.glb> [--out <report.json>] [--overwrite]";
 
 enum Fail {
     Usage(String),
@@ -682,6 +687,114 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
     Ok(print_doc(&doc)?)
 }
 
+/// Poses of the plan in `dir` at its render frames, the scene rate and the clip name.
+fn plan_poses(dir: &Path, fk: &mjbx_blender::fk::Fk) -> Result<(Vec<mjbx_blender::gltf::PoseSample>, f64, String, String), Fail> {
+    let ptext = read_text(&dir.join("plan.json"))?;
+    let arrays = read_dir_npz(dir, "plan.npz")?;
+    let schema = serde_json::from_str::<serde_json::Value>(&ptext)
+        .ok()
+        .and_then(|v| v.get("schema").and_then(|s| s.as_str().map(str::to_string)));
+    if schema.as_deref() == Some(mjbx_blender::adaptive::ADAPTIVE_SCHEMA) {
+        let plan = AdaptivePlan::from_parts(&ptext, &arrays)?;
+        let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
+        Ok((mjbx_blender::gltf::samples_from_adaptive(&plan, fk)?, fps, plan.name.clone(), sha256_hex(ptext.as_bytes())))
+    } else {
+        let plan = Plan::from_parts(&ptext, &arrays)?;
+        let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
+        Ok((mjbx_blender::gltf::samples_from_dense(&plan, fk)?, fps, plan.name.clone(), sha256_hex(ptext.as_bytes())))
+    }
+}
+
+fn cmd_export_gltf(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["rig", "plan-dir", "out", "expected-out"], &["overwrite"])?;
+    let (rig_p, pd, out) = (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("out")?));
+    let expected_p = a.opt.get("expected-out").map(PathBuf::from);
+    let ins = [rig_p.clone(), pd.join("plan.json"), pd.join("plan.npz")];
+    let refs: Vec<&Path> = ins.iter().map(PathBuf::as_path).collect();
+    let mut outs: Vec<&Path> = vec![out.as_path()];
+    if let Some(e) = &expected_p {
+        outs.push(e.as_path());
+    }
+    refuse_inputs(&outs, &refs)?;
+    let rig_text = read_text(&rig_p)?;
+    let rig = RigDesc::from_json(&rig_text)?;
+    let fk = mjbx_blender::fk::Fk::new(&rig)?;
+    let (samples, fps, name, plan_hash) = plan_poses(&pd, &fk)?;
+    let glb = mjbx_blender::gltf::write_glb(&fk, &name, &samples, fps)?;
+    // the check reads the bytes again; nothing from the writer is reused
+    let read = mjbx_blender::gltf::read_glb(&glb)?;
+    let mut inputs = BTreeMap::new();
+    inputs.insert("rig".into(), sha256_hex(rig_text.as_bytes()));
+    inputs.insert("plan.json".into(), plan_hash);
+    inputs.insert("glb".into(), sha256_hex(&glb));
+    let mut doc = mjbx_blender::gltf::check_gltf(&read, &fk, &samples, fps, inputs)?;
+    doc.gates.push(
+        Gate::new("GT03", "glTF written", Status::Info)
+            .with("bytes", json!(glb.len()))
+            .with("samples", json!(samples.len()))
+            .with("objects", json!(fk.objects.len())),
+    );
+    doc.validate()?;
+    // a preview that fails its round trip is not written
+    if doc.exit_code() == 0 {
+        let mut files = vec![(out, glb)];
+        if let Some(e) = &expected_p {
+            // the poses' forward kinematics, for a second reader (Blender's own glTF importer) to compare with
+            let pos: Vec<f64> = mjbx_blender::gltf::expected_positions(&fk, &samples).into_iter().flatten().flatten().collect();
+            let mut arr = BTreeMap::new();
+            arr.insert("names".to_string(), mjbx_io::npy::NpyArray::from_strings(&fk.keys())?);
+            arr.insert("pos".to_string(), mjbx_io::npy::NpyArray::from_f64(&[samples.len(), fk.objects.len(), 3], &pos)?);
+            let fr: Vec<f64> = samples.iter().map(|s| s.frame).collect();
+            arr.insert("frames".to_string(), mjbx_io::npy::NpyArray::from_f64(&[fr.len()], &fr)?);
+            files.push((e.clone(), write_npz(&arr)?));
+        }
+        write_all(&files, a.flag("overwrite"))?;
+    }
+    Ok(print_doc(&doc)?)
+}
+
+fn cmd_check_gltf(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["rig", "plan-dir", "glb", "out"], &["overwrite"])?;
+    let (rig_p, pd, glb_p) = (PathBuf::from(a.need("rig")?), PathBuf::from(a.need("plan-dir")?), PathBuf::from(a.need("glb")?));
+    let out = a.opt.get("out").map(PathBuf::from);
+    if let Some(o) = &out {
+        refuse_inputs(&[o.as_path()], &[rig_p.as_path(), glb_p.as_path()])?;
+    }
+    let rig_text = read_text(&rig_p)?;
+    let fk = mjbx_blender::fk::Fk::new(&RigDesc::from_json(&rig_text)?)?;
+    let (samples, fps, _, plan_hash) = plan_poses(&pd, &fk)?;
+    let glb = read_file(&glb_p, Limits::default().max_file_bytes)?;
+    let read = mjbx_blender::gltf::read_glb(&glb)?;
+    let mut inputs = BTreeMap::new();
+    inputs.insert("rig".into(), sha256_hex(rig_text.as_bytes()));
+    inputs.insert("plan.json".into(), plan_hash);
+    inputs.insert("glb".into(), sha256_hex(&glb));
+    let doc = mjbx_blender::gltf::check_gltf(&read, &fk, &samples, fps, inputs)?;
+    if let Some(o) = &out {
+        write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
+    }
+    Ok(print_doc(&doc)?)
+}
+
+fn cmd_check_gltf_import(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["blender", "truth", "out"], &["overwrite"])?;
+    let (bp, tp) = (PathBuf::from(a.need("blender")?), PathBuf::from(a.need("truth")?));
+    let out = a.opt.get("out").map(PathBuf::from);
+    if let Some(o) = &out {
+        refuse_inputs(&[o.as_path()], &[bp.as_path(), tp.as_path()])?;
+    }
+    let limits = Limits::default();
+    let (bb, tb) = (read_file(&bp, limits.max_file_bytes)?, read_file(&tp, limits.max_file_bytes)?);
+    let mut inputs = BTreeMap::new();
+    inputs.insert("blender.npz".into(), sha256_hex(&bb));
+    inputs.insert("truth.npz".into(), sha256_hex(&tb));
+    let doc = mjbx_blender::gltf::gate_import(&read_npz(&bb, &limits)?, &read_npz(&tb, &limits)?, inputs)?;
+    if let Some(o) = &out {
+        write_all(&[(o.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
+    }
+    Ok(print_doc(&doc)?)
+}
+
 fn real_main() -> Result<i32, Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -695,6 +808,9 @@ fn real_main() -> Result<i32, Fail> {
         "check-transfer" => cmd_check_transfer(rest),
         "check-adaptive" => cmd_check_adaptive(rest),
         "shutter-plan" => cmd_shutter_plan(rest),
+        "export-gltf" => cmd_export_gltf(rest),
+        "check-gltf" => cmd_check_gltf(rest),
+        "check-gltf-import" => cmd_check_gltf_import(rest),
         // proves the panic mapping: a panic is exit 4, not 101 (see `main`)
         "selftest-panic" => panic!("selftest-panic"),
         "--help" | "-h" | "help" => {
