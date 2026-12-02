@@ -669,3 +669,117 @@ def test_a5_11_render_check_selects_nothing(env):
     rj = _run_json(env.work / "o.run.json", [{"id": entry_ids(env)[0], "sha256": "c" * 64}])
     r = env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj)
     assert r.code == 1 and [x for x in env.events() if x["event"] == "render"] == []
+
+
+def test_a5_10_ar13_band_edges_are_measured_not_assumed(tmp_path):
+    e = make_env(tmp_path)
+    assert e.add(1).code == 0
+    total = budget.measure(open_archive(e)).total_bytes
+    p = e.base / "motion-archive.toml"
+    base_text = p.read_text()
+    for share, want in ((0.49, "PASS"), (0.51, "WARN"), (0.89, "WARN"), (0.91, "FAIL")):
+        quota_gib = total / share / (1 << 30)
+        p.write_text(base_text + f"\n[budget]\nlfs_quota_gib = {quota_gib!r}\n", encoding="utf-8")
+        code, doc = verify_doc(e)
+        assert gate(doc, "AR13")["status"] == want, share
+        assert budget.measure(open_archive(e)).status == want
+
+
+def test_a5_11_the_chosen_object_itself_must_be_declared(env):
+    """A render that declares only a hash the bind receipt vouches for (a blend) but not the chosen motion fails."""
+    arc, mids, pv, sel = choose(env, 2, 0)
+    bi = env.work / "bind-inputs.json"
+    bi.write_text(json.dumps({"schema": "bind-inputs/1", "video": "vid", "inputs": [
+        {"id": mids[0], "sha256": "b" * 64, "role": "blend", "file": "x.blend"}]}), encoding="utf-8")
+    out = env.work / "o.mp4"
+    out.write_bytes(b"v")
+    rj = _run_json(env.work / "o.run.json", [{"id": mids[0], "sha256": "b" * 64}])
+    r = env.run("stage", "render", "--video", "vid", "--output", out, "--run-json", rj, "--bind-inputs", bi,
+                "--json", env.work / "o.json")
+    assert r.code == 1
+    assert gate(json.loads((env.work / "o.json").read_text()), "AR40")["detail"]["chosen_object_not_declared"]
+
+
+def test_a5_11_an_old_render_is_judged_by_the_choice_that_stood_at_its_time(env, monkeypatch):
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NOW", "2026-12-01T10:00:00Z")
+    arc, mids, pv, sel = choose(env, 3, 1)
+    r, doc = _render(env, mids, None, [{"id": mids[1], "sha256": l1_sha(arc, mids[1])}], "old")
+    assert r.code == 0, (r, doc)
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NOW", "2026-12-02T10:00:00Z")
+    with arc.lock():                                            # a later choice for the same slot
+        arc.append("select", select_fields(pv, mids[0], [mids[1], mids[2]], TERMINAL("1")))
+    code, v = verify_doc(env)
+    assert gate(v, "AR40")["status"] == "PASS"                  # the old render is not blamed for a later decision
+    r, doc = _render(env, mids, None, [{"id": mids[1], "sha256": l1_sha(arc, mids[1])}], "new")
+    assert r.code == 1 and gate(doc, "AR40")["status"] == "FAIL"   # a render made now must follow the newest choice
+
+
+@needs_lfs
+def test_a5_1_init_notices_a_single_ignored_extension(gitenv):
+    e = repo_env(gitenv, ignore="*.png\n")
+    assert git(e.base, "check-ignore", "-q", f"archive/objects/sha256/aa/bb/{'a' * 64}.png", check=False).returncode == 1
+    assert "!/archive/objects/**" in (e.base / ".gitignore").read_text()
+
+
+@needs_lfs
+def test_a5_7_drill_fails_when_a_restored_object_is_missing_or_has_the_wrong_size(gitenv, monkeypatch):
+    e = repo_env(gitenv)
+    remote = add_remote(gitenv, e)
+    assert e.add(1).code == 0
+    assert e.run("sync", "--push").code == 0
+    monkeypatch.setattr(drillcmd, "_lfs_store", lambda top: {})
+    doc = drillcmd.run_drill(open_archive(e), str(remote), entry_ids(e)[0], work=gitenv / "w", export=False)
+    steps = {s["step"]: s for s in doc["gates"][0]["detail"]["steps"]}
+    assert steps["lfs_bytes"]["status"] == "FAIL" and steps["lfs_bytes"]["wrong"] >= 1
+    assert gate(doc, "AR30")["status"] == "FAIL"
+
+
+# ------------------------------------------------------------------------------------------------ with a real Blender
+needs_blender = pytest.mark.skipif(not HAVE_BLENDER, reason="no Blender configured (RENDER_QA_BLENDER and MJBX_BLENDER_BIN)")
+
+
+@needs_lfs
+@needs_blender
+def test_a5_7_real_drill_passes_with_a_real_blender(gitenv):
+    pytest.importorskip("mujoco")
+    import a4_synth as S
+    e = repo_env(gitenv)
+    remote = add_remote(gitenv, e)
+    mid = S.add_entry(e, "ev", events=S.EVENTS)
+    assert e.run("sync", "--push").code == 0
+    doc = drillcmd.run_drill(open_archive(e), str(remote), mid, work=gitenv / "w", timeout=300)
+    steps = {s["step"]: s["status"] for s in doc["gates"][0]["detail"]["steps"]}
+    assert steps == {"clone": "PASS", "lfs_pull": "PASS", "events_present": "PASS", "lfs_bytes": "PASS",
+                     "verify_full": "PASS", "export": "PASS"}, steps
+    assert gate(doc, "AR30")["status"] == "PASS"
+    ev = [x for x in e.events() if x["event"] == "drill"]
+    assert ev[-1]["verdict"] == "PASS"
+
+
+@needs_blender
+def test_a5_9_real_bind_builds_the_blend_and_a_real_render_check_passes(tmp_path):
+    pytest.importorskip("mujoco")
+    import a4_synth as S
+    e = make_env(tmp_path)
+    mid = S.add_entry(e, "ev", events=S.EVENTS)
+    arc = open_archive(e)
+    h = "a" * 64
+    with arc.lock():
+        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": [mid], "grid_sha256": h,
+                                    "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                    "render_receipt_sha256": h})
+        arc.append("select", select_fields(pv, mid, [], TERMINAL("1")))
+    out = e.work / "bound"
+    p = e.work / "b.json"
+    r = e.run("stage", "bind", "--video", "vid", "--out", out, "--timeout", "300", "--json", p)
+    assert r.code == 0, (r, p.read_text() if p.exists() else "")
+    doc = json.loads(p.read_text())
+    assert gate(doc, "AS03")["status"] == "PASS" and (out / f"{mid}.blend").is_file()
+    inputs = json.loads((out / "bind-inputs.json").read_text())["inputs"]
+    assert sorted(i["role"] for i in inputs) == ["blend", "l1"]
+    video = e.work / "v.mp4"
+    video.write_bytes(b"v")
+    rj = _run_json(e.work / "v.run.json", [{"id": i["id"], "sha256": i["sha256"]} for i in inputs])
+    r = e.run("stage", "render", "--video", "vid", "--output", video, "--run-json", rj,
+              "--bind-inputs", out / "bind-inputs.json")
+    assert r.code == 0, r
