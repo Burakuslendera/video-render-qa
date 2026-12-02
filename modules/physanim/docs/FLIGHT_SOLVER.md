@@ -172,8 +172,10 @@ Algorithm:
   their hinge limits, only where the envelope is non-zero.
   `arm_phase` applies a smooth cubic time-delay to the caller's arm dofs with `arm_blend = 80` samples (full delay
   is reached after 80 samples, not 30). The delay is a composition of the time map, `tau_arm(t) = tau(t - a * ww(t))`
-  (not `tau(t) - a * ww(t)`): `tau_arm' = tau'(.) * (1 - a * ww')` stays positive for every accepted delay where the
-  offset form could run backwards; `PhaseError` is still raised if the arm time would run backwards.
+  (not `tau(t) - a * ww(t)`): `tau_arm' = tau'(.) * (1 - a * ww')` is positive for `|a| < 42.7` when the arm ramp has its full
+  80 samples (solve windows of 160 samples or more), which covers the accepted range where the offset form could run
+  backwards. Shorter windows near a clip end can still raise `PhaseError` (span 140 with `a = +-40`: smallest step
+  -0.071; span 100 with `a = 30`). `PhaseError` is raised whenever the arm time would run backwards.
 - **Accepted range**: `takeoff_shift` and `arm_phase` within +-40 samples (`MAX_TAKEOFF_SHIFT`, `MAX_ARM_PHASE`),
   `flight_scale` in [0.5, 2], `crouch` in [0.5, 1.5]. Inside it the C2 warp still needs room in the pads, which
   depends on the base and on `flight_scale`; where it does not exist `perturb` raises `PhaseError` (for example the
@@ -311,27 +313,39 @@ the tuning sets of the method, set 3 was run once at the end and not tuned on):
 | 0, main | 7 / 9 / 4 | 13 | 8 | 7 | 8 | 3 |
 | 0, C6b | 20 / 0 / 0 | 18 | 11 | 20 | 20 | 11 (gains 8, regressions 0) |
 | 1, main | 8 / 8 / 4 | 17 | 4 | 8 | 9 | 1 |
-| 1, C6b | 15 / 1 / 4 | 17 | 6 | 15 | 19 | 5 (gains 4, regressions 0) |
+| 1, C6b | 15 / 1 / 4 | 18 | 6 | 15 | 19 | 5 (gains 4, regressions 0) |
 | 2, main | 11 / 8 / 1 | 15 | 5 | 11 | 11 | 3 |
-| 2, C6b | 18 / 0 / 2 | 16 | 7 | 18 | 20 | 4 (gains 2, regressions 1: seed 15) |
+| 2, C6b | 18 / 0 / 2 | 15 | 7 | 18 | 20 | 4 (gains 2, regressions 1: seed 15) |
 | 3 (held out), main | 11 / 6 / 3 | 14 | 4 | 11 | 13 | 1 |
-| 3 (held out), C6b | 19 / 0 / 1 | 17 | 7 | 19 | 20 | 6 (gains 5, regressions 0) |
+| 3 (held out), C6b | 20 / 0 / 0 | 17 | 7 | 20 | 20 | 6 (gains 5, regressions 0) |
 
 - The benefit is at solver level: `ok`, F04 and F06 rise on every set. The all-gates gain is smaller on the other
   sets than on set 0 because F03 (a sole 5-10 mm below the floor) still fails on 13-14 of 20 candidates on sets 1-3.
   Every remaining F03 failure sits on the left foot one sample before its contact flag turns on (item 1a of #53).
-- F06 limits are relative to the input, and the perturbed input is part of what this change alters: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 581.8 against 530.5 with the limit taken from the main input and 510.9 from the base clip). The robust all-gates count on sets 0-3 is therefore 25 (F06 limit from the main input), not 26; the 26 counts the PR's own input.
-- Gate-level regressions against main, all of them (a gate that passed on main and does not pass now):
-  F02 on set 0 seeds 1 and 12, set 1 seeds 3 and 7, set 2 seeds 3 and 15, set 3 seeds 3, 14 and 19 (CoP outside
-  the support 2-4 % on main, 5.1-10 % now, limit 5 %); F04 on set 2 seed 10 (ok -> not_converged). Only set 2
-  seed 15 also loses the all-gates verdict.
-- Ablation of six of those F02 regressions (one candidate each, F02 as shipped / with `crouch = 1.0` / with
-  `arm_phase = 0`): set 0 seed 1 5.19 / 7.31 / 5.45 %, seed 12 5.21 / 2.81 / 5.20 %; set 1 seed 3 6.52 / 6.67 /
-  5.35 %, seed 7 5.08 / 4.38 / 4.04 %; set 2 seed 3 8.86 / 2.45 / 2.22 %, seed 15 9.97 / 2.35 / 9.01 %. Four of the
-  six pass without the crouch (seed 3 of set 2 also without the arm delay); set 0 seed 1 and set 1 seed 3 do not
-  depend on it and were not traced further.
-- The inputs still pull in stance: 17 of 20 on set 0 (worst -1.159 BW, main 19 of 20, -1.882 BW), 16 on set 1
-  (worst -0.858), 17 on set 2 (worst -0.838), 15 on set 3 (worst -1.616). The three roots reduce the pull, they
+- F06 limits are relative to the input, and the perturbed input is part of what this change alters. Counts of
+  all-gates passes over sets 0-3 by the origin of the F06 limit: the PR's own input 26, the main input 25 (robust
+  count). Set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 682.7 at this head against 530.5
+  with the limit taken from the main input and 510.9 from the base clip). With the limit taken from the base clip
+  (strictest, all gates) main has 5 (3 + 0 + 2 + 0), the first version of this change (0a69325) 21 (10 + 2 + 4 + 5) and
+  this head 20 (9 + 2 + 4 + 5); the main-input limit gives 8 / 25 / 25 and the own-input limit 8 / 26 / 26. This head
+  loses these under the base-clip limit: set 0 seeds 3 (634.8) and 19 (588.4), set 1 seeds 1 (783.1), 8 (815.5) and
+  19 (641.2), set 3 seed 15 (682.7); peak elbow accelerations in rad/s^2.
+- Gate-level regressions against main, all of them at this head (a gate that passed on main and does not pass now):
+  F02 on set 0 seeds 1 and 12, set 1 seed 3, set 2 seeds 3, 15 and 19, set 3 seeds 14 and 19 (CoP outside the
+  support 2-4 % on main, 5.2-11.3 % now, limit 5 %); F04 on set 2 seed 10 (ok -> not_converged). Only set 2
+  seed 15 also loses the all-gates verdict. New regression against main from the arm composition: F02 on set 2
+  seed 19 rose from 4.36 % (first version) to 11.29 % (main 2.87 %); it is deterministic, the candidate solved
+  alone gives the same value, so it is not a batch effect. The arm composition moves F02 per candidate in both
+  directions (set 2 seed 19 4.36 -> 11.29 %, set 3 seed 13 4.79 -> 2.36 %, set 3 seed 0 1.95 -> 3.16 %); F02
+  passes are 68 -> 68 over sets 0-3 (18 / 18 / 15 / 17 against 18 / 17 / 16 / 17).
+- Ablation of six F02 regressions of the first version, measured on 0a69325 (not repeated on this head; one
+  candidate each, F02 as shipped / with `crouch = 1.0` / with `arm_phase = 0`): set 0 seed 1 5.19 / 7.31 / 5.45 %,
+  seed 12 5.21 / 2.81 / 5.20 %; set 1 seed 3 6.52 / 6.67 / 5.35 %, seed 7 5.08 / 4.38 / 4.04 %; set 2 seed 3
+  8.86 / 2.45 / 2.22 %, seed 15 9.97 / 2.35 / 9.01 %. Four of the six pass without the crouch (seed 3 of set 2 also
+  without the arm delay); set 0 seed 1 and set 1 seed 3 do not depend on it and were not traced further. Set 1
+  seed 7 (and set 3 seed 3) no longer regress at this head.
+- The inputs still pull in stance, at this head: 17 of 20 on set 0 (worst -0.980 BW, main 19 of 20, -1.882 BW), 17 on
+  set 1 (worst -0.859), 18 on set 2 (worst -0.765), 12 on set 3 (worst -1.353). The three roots reduce the pull, they
   do not remove it; the solver removes most of the rest (worst output stance Fz -0.040 BW on set 0).
 - Effective perturbation: the C2 crouch envelopes (60-sample ramps in an 86-sample pad) give a mean stance weight of
   0.43 inside the windows (0.71 with the old 30-sample raised cosine; 0.30 inside one 86-sample pad on its own) and
@@ -376,16 +390,19 @@ foot when the solved root drops. F03 failures per set (of 20), main / shipped / 
 16 / 14 / 14, set 2 15 / 13 / 14 (variant 1, set 0: 12).
 
 Arm delay composition (`tau_arm(t) = tau(t - a * ww(t))` instead of `tau(t) - a * ww(t)`), measured on the shipped
-crouch envelope against the previous head: sets 0-2 give the same all-gates sets (11 / 5 / 4) and the same F03
-counts (11 / 6 / 7 passes); one F02 candidate moves each way near the 5 % line on sets 1 and 2, the
-batch-composition effect of the solver. Held-out set 3 (run once): all gates 6 (same set), F04 20 (19). The
+crouch envelope against the previous head (0a69325): sets 0-2 give the same all-gates sets (11 / 5 / 4) and the same
+F03 counts (11 / 6 / 7 passes). F02 moves per candidate in both directions: set 2 seed 19 4.36 -> 11.29 % (a new gate
+regression against main, 2.87 %; deterministic, the candidate solved alone gives the same value), set 3 seed 13
+4.79 -> 2.36 %, set 3 seed 0 1.95 -> 3.16 %; F02 passes over sets 0-3 are 68 -> 68 (18 / 18 / 15 / 17 against
+18 / 17 / 16 / 17). Held-out set 3 (run once): all gates 6 (same set), F04 20 (19). The q arrays differ from the
+first version only in the arm columns (flags and q_feet bit-identical; 80 of 80 candidates, max 0.160 rad). The
 refusals of the offset form disappear: 0 of 1000 fast-lane draws (4 before), and the smallest step of `tau_arm` on
 the six refused corners of the default axes grid is 0.26-0.28 (the offset form went down to -0.12).
-F06 caveat: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 581.8 against 530.5 with
+F06 caveat: set 3 seed 15 passes F06 only through the input-relative limit (elbow_left 682.7 against 530.5 with
 the limit taken from the main input and 510.9 from the base clip), so the robust all-gates total over sets 0-3 is
 25 (F06 limit from the main input), not 26. With the limit taken from the base clip the arm composition has 20
-against 21 for the previous head: set 0 seed 19 (elbow_left peak acceleration 588 against 491 rad/s^2; base limit
-511, main limit 767).
+against 21 for the previous head and 5 for main: set 0 seed 19 (elbow_left peak acceleration 588 against 491
+rad/s^2; base limit 511, main limit 767).
 
 ## Follow-ups
 

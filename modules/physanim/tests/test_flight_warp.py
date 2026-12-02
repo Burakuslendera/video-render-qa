@@ -766,3 +766,53 @@ def test_report_pins_crouch_and_arm_records_and_the_identity_warp_label(model):
     rep3: dict = {}
     G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, 0), crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep3)
     assert rep3["warp"]["kind"] == "c2_bspline" and rep3["warp"]["windows"] == 1
+
+
+def test_arm_delay_with_a_negative_phase_is_the_mirror_composition_and_is_not_skipped(model):
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    wins = windows(flights(flags), n, 90, 3)
+    ww = W.window_envelope(n, wins, 80, edge=3, inset=2)
+    t = np.arange(n, dtype=float)
+    sh = _joint_qpos_col(model, "shoulder")
+    tau = t + 6.0 * np.sin(2.0 * np.pi * t / 150.0)
+    sel = ww > 0
+    out = W.delay_arm_dofs(model, base.q, base.q.copy(), tau, ww, ("shoulder",), -15)
+    x = np.clip(t + 15.0 * ww, 0.0, n - 1.0)                      # arm_phase < 0 advances the arm
+    spec = CubicSpline(t, base.q[:, sh])(np.clip(CubicSpline(t, tau)(x), 0.0, n - 1.0))
+    assert float(np.max(np.abs(out[sel, sh] - spec[sel]))) < 1e-12
+    assert float(np.max(np.abs(out[sel, sh] - base.q[sel, sh]))) > 1e-2      # the delay is really applied
+    pos = W.delay_arm_dofs(model, base.q, base.q.copy(), tau, ww, ("shoulder",), 15)
+    assert float(np.max(np.abs(out[sel, sh] - pos[sel, sh]))) > 1e-2         # and it is not the positive one
+    assert np.array_equal(out[~sel], base.q[~sel])
+
+
+def test_mean_stance_weight_uses_the_warped_flags_under_a_non_identity_warp(model):
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    rep: dict = {}
+    q, fl, _ = G.perturb(model, base, G.Perturbation(10, 0.9, 1.15, 0), crouch_dofs=("knee_r", "knee_l"),
+                         arm_dofs=("shoulder",), report=rep)
+    assert rep["warp"]["kind"] == "c2_bspline"
+    assert not np.array_equal(fl, flags)                                 # the warp moved the flags
+    wins = windows(flights(fl), n, 90, 3)
+    w = _crouch_w(n, fl, wins)
+    inner = np.zeros(n, bool)
+    for lo, hi in wins:
+        inner[lo + 5: hi - 5 + 1] = True
+    want = float(w[fl.any(1) & inner].mean())
+    from_base = float(w[flags.any(1) & inner].mean())
+    assert abs(want - from_base) > 1e-4                                        # the two readings differ here
+    assert rep["crouch"]["mean_stance_weight"] == pytest.approx(want, abs=1e-15)
+
+
+def test_max_delay_samples_is_unsigned_for_either_sign_of_arm_phase(model):
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    out = {}
+    for a in (12, -12):
+        rep: dict = {}
+        G.perturb(model, base, G.Perturbation(0, 1.0, 1.15, a), crouch_dofs=("knee_r",), arm_dofs=("shoulder",),
+                  report=rep)
+        out[a] = rep["arm"]["max_delay_samples"]
+    assert out[12] > 0.0 and out[-12] == out[12]
