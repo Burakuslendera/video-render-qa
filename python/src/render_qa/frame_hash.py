@@ -19,6 +19,7 @@ import numpy as np
 from .common import (IMAGE_EXTENSIONS, RESULT_FAIL, RESULT_INFO, RESULT_PASS, VIDEO_EXTENSIONS,
                      add_common_args, envelope, ffmpeg_path, image_sequence, machine_record, png_bit_depth,
                      read_image_rgb, read_json, utf8_stdout, video_info, write_json)
+from .config import guard as _config_guard
 
 PIL_MODES = {"rgb24": "RGB", "rgba": "RGBA", "gray": "L"}
 
@@ -190,6 +191,7 @@ def compare(A: dict, B: dict, pixel: bool = False) -> dict:
     return out
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .common import RESULT_FAIL, RESULT_INFO, RESULT_NOTM, RESULT_PASS, RESULT_WARN, font, utf8_stdout
+from .config import guard as _config_guard
 
 NOT_MEASURED = "not measured"
 
@@ -163,6 +164,7 @@ def draw_png(records: list[dict], title: str, path: str, include_info: bool, exp
     im.save(path)
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(prog="summary",

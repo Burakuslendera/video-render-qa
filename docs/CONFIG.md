@@ -47,6 +47,8 @@ removed).
 2. the environment variable `RENDER_QA_GPU_LOCK`, else
 3. `paths.gpu_lock` in `render-qa.toml`.
 
+A `render-qa.toml` that is not valid TOML (or cannot be read) is **exit 3** with one line on stderr and nothing run, for every tool; the file is never skipped and defaults are never used instead.
+
 A blank value (empty or only spaces) counts as not set. A `paths.gpu_lock` that is not a string is an error
 (exit 3), never silently "no lock". The first hit wins. Relative paths: see above.
 

@@ -14,6 +14,7 @@ import psutil
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, envelope, gpu_lock_dir, lock_is_stale, read_lock_owner,
                      utf8_stdout, write_json)
 from .gpu_lock import RC_LOCK_SETUP, UNREADABLE, LockSetupError
+from .config import guard as _config_guard
 
 
 # ---------------------------------------------------------------- load thresholds (pre-registered)
@@ -584,6 +585,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
     }
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

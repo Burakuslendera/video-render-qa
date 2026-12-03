@@ -26,14 +26,17 @@ disagree, `Reference600.validate()` is the tie-breaker and the text is a bug.
   record: for the tracker adapter the pre-roll length (0.5 s with the usual hold), the value a tracker record
   stores as `t_clip0_s`. `t_clip0_s` is **not** used in a `Reference600` meta (validate rejects it).
 - **General mapping (a tracker record's reference clock can hold).** The tracker may stop its reference clock
-  (gate waits, rate changes; `metrics.clock_hold_s`: 49 of the 54 records in the 032 tracking folder hold, up to
+  (gate waits, rate changes; `metrics.clock_hold_s`: in one measured set of 54 tracker records, 49 hold, up to
   0.58 s). Then record time and contract time are not a constant offset apart. The exact mapping is the record's
   per-step array `ref_clock_<label>` (clip time of the reference at each record step, float32, so about 1e-4 s
   resolution at 10 s): the record step `s` plays contract time `ref_clock_<label>[s]`. To find a
   `Reference600` event `t_sim` in a record, search `ref_clock_<label>` for it; do not add an offset.
 - The simple formula `t_sim_record = t_contract + sim_time_of_clip_zero_s` holds **only for a record without
-  reference-clock hold** (up to the first hold). Consumers that cannot check `clock_hold_s == 0` must use
-  `ref_clock_<label>`.
+  reference-clock hold** (up to the first hold), and even then it is **one sample (1/600 s) late**: without a hold,
+  record step `s` plays reference sample `s + 1`, so `ref_clock_<label>[s]` is `s / 600 - sim_time_of_clip_zero_s
+  + 1/600`. Measured on two hold-free records: `(s / 600 - sim_time_of_clip_zero_s) - ref_clock_<label>[s]` is
+  exactly -1 sample (-1/600 s). The offset-only formula is therefore good to one sample at best; a consumer that
+  needs sample accuracy, or cannot check `clock_hold_s == 0`, must use `ref_clock_<label>` (the exact mapping).
 
 ## Arrays
 

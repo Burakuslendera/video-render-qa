@@ -9,8 +9,10 @@ Three Python projects live in this repository and each has its own pytest suite:
 | motion-archive | `modules/motion_archive/` | >= 3.13 | numpy >= 2.5.5, `render_qa` (path dependency; needs psutil) | pytest >= 9.2.0, psutil >= 7.2.2 |
 
 Both suites can run in one interpreter: Python 3.13 satisfies both ranges, and
-the union of the dependencies above is small. A single shared environment is
-the documented default.
+the union of the dependencies above is small. One environment is the default
+for every reported result: the shared dev venv below, built from the lock
+files. The per-project `uv sync` venvs in the READMEs are a convenience for
+working on one project; do not mix their results with the shared venv's.
 
 ## Which environment runs what
 
@@ -46,25 +48,62 @@ Expect the render-qa suite to take several minutes on a loaded machine (the
 process-kill and lock tests wait on real child processes); the physanim suite
 takes well under a minute.
 
+**Report the skip count.** Add `-rs` and quote the final line of every run
+(`N passed, M skipped, K deselected`) together with the reason of each skip. A
+physanim run in a venv without mujoco skips most of its tests and still ends
+green; a green run with unexpected skips is not a result. In the shared dev venv
+the only expected skips are the Blender round trip when no Blender is
+configured. If a run was meant to include mujoco, state the skip count and
+treat any "MuJoCo is not installed" skip as a failed setup.
+
+**The `slow` marker.** Tests that read the real machine (the whole Windows
+process table, 8-30 s) carry `@pytest.mark.slow` and are deselected by default
+(`addopts = "-m 'not slow'"` in `python/pyproject.toml`; the summary line shows
+them as deselected). Run them with `pytest -m slow`. Unit tests of `machine-idle`
+use the `fake_process_table` fixture (`python/tests/conftest.py`) instead.
+
 ## Shared dev venv
 
-Create it once per machine (the interpreter and the venv location are
-examples; use a path without spaces or non-ASCII characters):
+Build it from the lock files, so it cannot drift from what the projects were
+tested with. The interpreter and the venv location are examples; use a path
+without spaces or non-ASCII characters. `$VENV` is the venv folder, `$TMP` any scratch folder.
+
+Windows (Git Bash or PowerShell with the same commands; the interpreter lives in
+`Scripts/`):
 
 ```sh
 uv venv "$VENV" --python 3.13
+for d in python modules/physanim; do
+  ( cd "$d" && uv export --frozen --no-emit-project --no-hashes --group dev \
+      --format requirements-txt -o "$TMP/req-$(basename "$d").txt" )
+done
+uv pip sync -p "$VENV/Scripts/python" "$TMP/req-python.txt" "$TMP/req-physanim.txt"
 ```
 
-Then install the runtime and dev packages (no project install):
+Linux and macOS (cloud runs, test VMs): the same commands with the interpreter in
+`bin/`:
 
 ```sh
-uv pip install -p "$VENV/Scripts/python" \
-  "numpy>=2.5.5" "pillow>=13.0.0" "psutil>=7.2.2" "scipy>=1.18.1" \
-  "mujoco>=4.0" "pytest>=9.2.0" "hypothesis>=6.152.0"
+uv venv "$VENV" --python 3.13
+for d in python modules/physanim; do
+  ( cd "$d" && uv export --frozen --no-emit-project --no-hashes --group dev \
+      --format requirements-txt -o "$TMP/req-$(basename "$d").txt" )
+done
+uv pip sync -p "$VENV/bin/python" "$TMP/req-python.txt" "$TMP/req-physanim.txt"
+( cd python && "$VENV/bin/python" -I -m pytest -q -rs ) && ( cd modules/physanim && "$VENV/bin/python" -I -m pytest -q -rs )
 ```
 
+`uv pip sync` installs exactly the pinned versions and removes anything else, so
+the result is the lock files' union (render-qa, physanim and their dev groups;
+motion-archive needs nothing beyond that). Check it: `uv pip freeze -p
+"$VENV/Scripts/python"` must list exactly the `==` pins of the two exports
+(numpy, scipy, pillow, psutil, mujoco, pytest, hypothesis and their
+dependencies). The Windows recipe was checked against the dev venv in use here: the lists are
+identical. The Linux recipe has not been run in a test VM yet.
+
 Do not install `render-qa` or `physanim` into the shared venv; the `src`
-path handles imports.
+path handles imports. Do not add packages by hand with `uv pip install
+"pkg>=x"`: change the project's `pyproject.toml`, run `uv lock`, and rebuild.
 
 ## Lock files
 

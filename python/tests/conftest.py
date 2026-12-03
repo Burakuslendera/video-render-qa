@@ -111,3 +111,38 @@ def quiet_machine(monkeypatch):
     monkeypatch.setattr(psutil, "cpu_percent", lambda *a, **k: box.cpu())
     monkeypatch.setattr(psutil, "virtual_memory", lambda: box.vm)
     return box
+
+
+class FakeProc:
+    """A stand-in for a psutil.Process as machine_state reads it: pid, info, cpu_percent(), cmdline()."""
+
+    def __init__(self, pid, name, cmdline=(), cpu=0.0, exe=""):
+        self.pid, self._cmd, self._cpu = pid, list(cmdline), cpu
+        self.info = {"pid": pid, "name": name, "exe": exe}
+
+    def cpu_percent(self, interval=None):
+        return self._cpu
+
+    def cmdline(self):
+        return list(self._cmd)
+
+
+@pytest.fixture
+def fake_process_table(monkeypatch):
+    """machine_state reads the process table through psutil.process_iter. On Windows the real table costs 8-30 s per
+    call (protected processes fall back to slow lookups), so unit tests use this fixed one. It also holds the test
+    process itself as a python render script, which machine_state must leave out. The one test of the real table is
+    marked `slow` (see docs/TESTING.md)."""
+    import psutil
+    table = [FakeProc(0, "System Idle Process"), FakeProc(4, "System"),
+             FakeProc(os.getpid(), "python.exe", ["python", "render_scene.py"], cpu=50.0),
+             FakeProc(41001, "blender.exe", ["blender", "-b", "x.blend"], cpu=30.0),
+             FakeProc(41002, "explorer.exe", cpu=0.1)]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None, ad_value=None: iter(list(table)))
+    # the GPU reads start nvidia-smi three times (about 0.3 s): a machine without a readable GPU, measured absent
+    from render_qa import machine
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "fake: no GPU reader in unit tests"})
+    monkeypatch.setattr(machine, "_open_pdh", lambda: None)
+    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None, percpu=False: 2.0)   # no real sampling wait
+    monkeypatch.setattr(machine, "gpu_presence", lambda: ABSENT)
+    return table

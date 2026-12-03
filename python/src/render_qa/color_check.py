@@ -22,6 +22,7 @@ from .common import (IMAGE_EXTENSIONS, RESULT_FAIL, RESULT_PASS, VIDEO_EXTENSION
                      ciede2000, de2000_rgb, decode_filter, envelope, ffmpeg_path, hex_rgb, image_sequence, machine_record,
                      read_image_rgb, read_video_frames, read_video_yuv420, rgb_hex, srgb_to_lab, utf8_stdout,
                      video_frame_count, video_info, write_json)
+from .config import guard as _config_guard
 
 EXPECTED_TAGS = {"color_range": "tv", "color_space": "bt709", "color_transfer": "bt709",
                  "color_primaries": "bt709", "pix_fmt": "yuv420p"}
@@ -219,6 +220,7 @@ def yuv_values(yuv, ys, xs) -> dict:
             "Cr": round(float(np.median(V[ys // 2, xs // 2])), 1)}
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

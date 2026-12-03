@@ -103,18 +103,28 @@ def read_lock_owner(lock: Path | None = None):
 def _record_alive(rec: dict) -> bool:
     import psutil
     try:
+        if isinstance(rec["pid"], bool):
+            return False
         pid = int(rec["pid"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
+    if pid <= 0:
+        return False              # no process has this pid: a malformed record is never "alive", never an exception
     try:
         p = psutil.Process(pid)
     except psutil.NoSuchProcess:
         return False
     except psutil.AccessDenied:
         return True
+    except (ValueError, OverflowError, OSError):
+        return False
     try:
         ct = p.create_time()
-        if rec.get("create_time") is not None and abs(ct - float(rec["create_time"])) > 1.0:
+        try:
+            rec_ct = None if rec.get("create_time") is None else float(rec["create_time"])
+        except (TypeError, ValueError, OverflowError):
+            rec_ct = None         # a start time that is not a number cannot be compared: the pid decides (held)
+        if rec_ct is not None and abs(ct - rec_ct) > 1.0:
             return False  # the pid now belongs to another process
     except psutil.NoSuchProcess:
         return False
@@ -128,12 +138,18 @@ def _record_alive(rec: dict) -> bool:
             return False
         except psutil.AccessDenied:
             pass
+        except OSError:
+            return False
+    except OSError:
+        return False
     try:
         return p.status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
     except psutil.AccessDenied:
         return True
+    except OSError:
+        return False
 
 
 def descends_from(owner: dict) -> bool:
@@ -145,14 +161,14 @@ def descends_from(owner: dict) -> bool:
     targets = [r for r in [owner, *(owner.get("tree") or [])] if isinstance(r, dict) and "pid" in r]
     try:
         parents = psutil.Process().parents()
-    except psutil.Error:
+    except (psutil.Error, OSError, ValueError):
         return False
     for par in parents:
         for rec in targets:
             try:
-                if int(rec["pid"]) != par.pid:
+                if isinstance(rec["pid"], bool) or int(rec["pid"]) != par.pid:
                     continue
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             ct = rec.get("create_time")
             if ct is None:
@@ -160,7 +176,7 @@ def descends_from(owner: dict) -> bool:
             try:
                 if abs(par.create_time() - float(ct)) <= 1.0:
                     return True
-            except (psutil.Error, TypeError, ValueError):
+            except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
                 continue
     return False
 
@@ -444,6 +460,17 @@ def _exit_on_termination_signals():
                 pass
 
 
+def _created_identity(lock: Path):
+    """Identity of the directory we just created, or None if it cannot be read. A few quick retries: a stat that
+    fails right after mkdir is usually transient (a scanner holds the folder). None means the lock is not written."""
+    for i in range(5):
+        try:
+            return _dir_identity(lock)
+        except OSError:
+            time.sleep(0.02 * (i + 1))
+    return None
+
+
 def _ensure_parent(lock: Path) -> None:
     """Create the folder that holds the lock. A parent that cannot be created (a file in the way, no permission,
     a drive that is not there) stops the run: with the lock opted in, running without it is never the fallback."""
@@ -510,10 +537,7 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                         if not lock.is_dir():     # unmeasurable never passes: a lock that cannot be verified is not held
                             raise LockSetupError(f"the GPU lock folder {lock} does not exist after it was created")
                         created = True
-                        try:
-                            created_id = _dir_identity(lock)
-                        except OSError:
-                            created_id = None
+                        created_id = _created_identity(lock)
                         break
                     except FileExistsError:
                         seen = read_lock_owner(lock)
@@ -550,12 +574,17 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                             last_why = why
                         # a lock that was just created gets its owner file within moments: look again soon.
                         # A holder-note-only lock is a settled foreign lock: normal poll interval.
-                        time.sleep(min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s)
+                        nap = min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s
+                        time.sleep(max(0.0, min(nap, start + max_s - time.time())))   # never sleep past max_s
                 record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
                 with _mutex(lock):
                     # the directory may have been taken for abandoned and replaced while we were stalled
+                    # Without a known identity of the directory we created, nothing proves it is still ours (a foreign
+                    # holder-note-only lock may have replaced it): never write into it. A holder note means a
+                    # foreign writer. release_gpu_lock applies the same rule when it removes an ownerless directory.
                     try:
-                        mine = (created_id is None or _dir_identity(lock) == created_id) and read_lock_owner(lock) == {}
+                        mine = (created_id is not None and _dir_identity(lock) == created_id
+                                and read_lock_owner(lock) == {} and not _has_holder_note(lock))
                     except OSError:
                         mine = False
                     if mine:
