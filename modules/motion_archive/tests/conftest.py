@@ -191,7 +191,9 @@ def select_row(pv: dict, number: int, *, video: str = "vid", slot: str = "slot1"
     """``(row, at)``: the decisions-file row a person writes after watching the grid of ``pv``."""
     from motion_archive import human
     at = at or pv["created_utc"][:10] + " " + pv["created_utc"][11:16]
-    row = f"{at} " + human.select_row_template(number, pv["event_id"], pv["grid_sha256"], video, slot) + tail
+    cands = pv["candidates"]
+    cand = cands[number - 1] if 1 <= number <= len(cands) else "m_" + "f" * 24       # a number outside the list names nothing
+    row = f"{at} " + human.select_row_template(number, pv["event_id"], pv["grid_sha256"], video, slot, cand) + tail
     return row, at
 
 

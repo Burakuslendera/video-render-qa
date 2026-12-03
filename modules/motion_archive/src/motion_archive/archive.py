@@ -81,8 +81,10 @@ class Archive:
             return
         f = catalog.fold(existing + [ev])
         probs = f.problems.get(ev["event_id"], [])
-        if probs:
-            raise human.ConfirmationRefused("decision refused: " + "; ".join(probs[:4]))
+        if probs:                                           # a quote that does not confirm this decision is a failed check: exit 1
+            conf_ = ev.get("confirmation")
+            cls = human.QuoteRefused if isinstance(conf_, dict) and conf_.get("mode") == "log" else human.ConfirmationRefused
+            raise cls("decision refused: " + "; ".join(probs[:4]))
         conf = ev["confirmation"]
         if conf["mode"] != self.cfg.human_mode:
             raise human.ConfirmationRefused("decision refused: confirmation mode differs from the configured mode")
@@ -92,12 +94,14 @@ class Archive:
         if conf["mode"] == "log":
             for other in existing:                  # write order, not hash order: the first use of a quote wins
                 oc = other.get("confirmation")
-                if isinstance(oc, dict) and oc.get("mode") == "log" and                         (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
-                    raise human.ConfirmationRefused("decision refused: this quote and timestamp already confirm another decision")
+                if other["event_id"] in f.problems:     # an event that is itself invalid takes no row away from a person
+                    continue
+                if isinstance(oc, dict) and oc.get("mode") == "log" and (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
+                    raise human.QuoteRefused("decision refused: this quote and timestamp already confirm another decision")
             text = human.read_log_file(self.cfg.log_file)
             ok, reason = human.verify_log_confirmation(text, ev, conf)
             if not ok:
-                raise human.ConfirmationRefused(f"decision refused: {reason}")
+                raise human.QuoteRefused(f"decision refused: {reason}")
 
     def prepare(self, kind: str, fields: Mapping[str, Any]) -> dict:
         """Build, schema-check and lint an event without writing anything."""

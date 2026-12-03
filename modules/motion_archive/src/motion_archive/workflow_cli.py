@@ -137,7 +137,8 @@ def _run_preview(args, arc, out, refs, from_generate) -> int:
                 "then runs 'motion-archive select' with that whole line as --quote:")
         for k, c in enumerate(res.cells, 1):
             out.say("  <YYYY-MM-DD HH:MM> " + human.select_row_template(k, res.event["event_id"], res.event["grid_sha256"],
-                                                                      res.event["video"], res.event["slot"]))
+                                                                      res.event["video"], res.event["slot"], c.id))
+        out.say("the 12 hex characters after 'motion' are the id drawn in the top right corner of the cell: copy what you see there")
     return res.exit_code
 
 

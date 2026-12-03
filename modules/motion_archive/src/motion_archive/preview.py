@@ -31,7 +31,7 @@ import numpy as np
 
 from render_qa import gates as rq_gates
 
-from . import __version__, catalog, exportcmd, ids, workflow
+from . import __version__, catalog, exportcmd, human, ids, workflow
 from .archive import Archive
 from .errors import EXIT_FAIL, EXIT_OK, GateFailure, IOFailure, LockTimeout, UsageError
 from .store import replace_with_retry
@@ -216,11 +216,14 @@ def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ff
         args += ["-framerate", f"{fps.num}/{fps.den}", "-i", f"{c.label}/frames/%05d.png"]
         (work / f"cap_num_{i}.txt").write_text(str(c.number), encoding="ascii", newline="\n")
         (work / f"cap_txt_{i}.txt").write_text("\n".join(c.caption), encoding="ascii", newline="\n")
+        (work / f"cap_id_{i}.txt").write_text(human.motion_prefix(c.id), encoding="ascii", newline="\n")
         flt = [f"tpad=stop_mode=clone:stop={longest - c.n_frames}"]
         flt.append(f"drawtext=textfile=cap_num_{i}.txt:fontcolor=white:fontsize={max(24, h // 5)}:x=8:y=6:"
                    f"box=1:boxcolor=black@0.55:boxborderw=6")
         flt.append(f"drawtext=textfile=cap_txt_{i}.txt:fontcolor=white:fontsize={max(11, h // 17)}:x=8:y=h-th-8:"
                    f"box=1:boxcolor=black@0.6:boxborderw=4")
+        flt.append(f"drawtext=textfile=cap_id_{i}.txt:fontcolor=white:fontsize={_id_fontsize(cell)}:x=w-tw-8:y=6:"
+                   f"box=1:boxcolor=black@0.75:boxborderw=4")
         if c.status in ("FAIL", "NOTM"):
             flt.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=red:t=6")
         chains.append(f"[{i}:v]" + ",".join(flt) + f"[v{i}]")
@@ -239,6 +242,10 @@ def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ff
     if r.returncode != 0 or not out_tmp.is_file():
         tail = exportcmd._clean("\n".join(x for x in r.stderr.splitlines() if "Fontconfig" not in x and x.strip())[-300:])
         raise IOFailure("ffmpeg failed to build the grid: " + tail)
+
+
+def _id_fontsize(cell: tuple) -> int:
+    return max(14, cell[1] // 15)
 
 
 # ---------------------------------------------------------------- cell order (AR34)
@@ -383,6 +390,71 @@ def measure_digits(first, n: int, cell: tuple, ffmpeg: str) -> dict:
     return {"status": "FAIL" if any(c["status"] == "FAIL" for c in cells) else "PASS", "cells": cells}
 
 
+def _id_box(cell: tuple) -> tuple:
+    """(x0, y1): the strip in the top right corner of a cell that holds the drawn motion id."""
+    w, h = cell
+    fs = _id_fontsize(cell)
+    return max(0, w - int(fs * 0.75 * 12) - 28), min(h, int(fs * 1.6) + 14)
+
+
+def id_template(label: str, cell: tuple, ffmpeg: str):
+    """The motion id of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
+    w, h = cell
+    fs = _id_fontsize(cell)
+    flt = (f"drawtext=text={label}:fontcolor=white:fontsize={fs}:x=w-tw-8:y=6:box=1:boxcolor=black@0.75:boxborderw=4,"
+           "format=gray")
+    try:
+        r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1,format=yuv420p",
+                            "-vf", flt, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or len(r.stdout) != w * h:
+        return None
+    x0, y1 = _id_box(cell)
+    m = np.frombuffer(r.stdout, np.uint8).reshape(h, w)[:y1, x0:] > DIGIT_LEVEL
+    return m if m.sum() > 0 else None
+
+
+def measure_ids(first, labels: list, cell: tuple, ffmpeg: str) -> dict:
+    """The motion id drawn into cell k must be the id of the candidate at position k (``labels[k]``, the 12 hex
+    characters of the recorded candidate). This is measured on the grid itself and compared with the event, not with
+    any receipt: a preview event that lists the candidates in another order than the grid shows them fails here.
+    ``WARN`` when the templates cannot be made or two labels cannot be told apart."""
+    n = len(labels)
+    cols, _rows = layout_for(n)
+    w, h = cell
+    x0, y1 = _id_box(cell)
+    temps = [id_template(t, cell, ffmpeg) for t in labels]
+    if any(t is None for t in temps):
+        return {"status": "WARN", "cells": [], "message": "the id templates could not be made: ids not measured"}
+    first = np.asarray(first)
+    cells = []
+    for i in range(n):
+        r_, c_ = divmod(i, cols)
+        m = first[r_ * h:r_ * h + y1, c_ * w + x0:(c_ + 1) * w] > DIGIT_LEVEL
+        d = [float(np.logical_xor(m, t).sum()) / float(t.sum()) for t in temps]
+        own = d[i]
+        near = min((d[j] for j in range(n) if j != i), default=None)
+        twin = any(j != i and np.array_equal(temps[i], temps[j]) for j in range(n))
+        if twin:
+            st = "WARN"
+        else:
+            st = "PASS" if own <= DIGIT_OWN_MAX and (near is None or own < near) else "FAIL"
+        cells.append({"cell": i + 1, "status": st, "own": round(own, 3), "nearest_other": None if near is None else round(near, 3)})
+    sts = [c["status"] for c in cells]
+    return {"status": "FAIL" if "FAIL" in sts else ("WARN" if "WARN" in sts else "PASS"), "cells": cells}
+
+
+def merge_labels(*statuses) -> str | None:
+    """One status for the drawn labels (numbers and ids): ``None`` when none was asked for, ``PASS`` when every
+    one asked for passed, otherwise ``WARN`` (``FAIL`` is handled by the caller as a failure)."""
+    asked = [s for s in statuses if s is not None]
+    if not asked:
+        return None
+    return "PASS" if all(s == "PASS" for s in asked) else "WARN"
+
+
 def combine_order(failed: bool, order: str, digits: str | None) -> tuple:
     """AR34 status from the two order measurements (``digits`` is ``None`` when it was not asked for).
 
@@ -399,7 +471,8 @@ def combine_order(failed: bool, order: str, digits: str | None) -> tuple:
 
 
 def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str, profile_hash: str, ffmpeg_checks: list,
-               fingerprints: list | None = None, digits: bool = False, ffmpeg: str | None = None) -> dict:
+               fingerprints: list | None = None, digits: bool = False, ffmpeg: str | None = None,
+               labels: list | None = None) -> dict:
     """AR34: the grid matches what the event will say. Measured on the finished file:
     pixel size = layout x cell size, frame count = the longest candidate, empty cells black and filled cells not,
     cell count and order = the recorded list (the number drawn into every cell is that list's position), camera hash
@@ -462,8 +535,17 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
         for c in digit["cells"]:
             if c["status"] == "FAIL":
                 bad.append({"problem": "the number drawn in the cell is not its position", "cell": c["cell"]})
-    status, why = combine_order(bool(bad), order["status"], None if digit is None else digit["status"])
+    idm = None
+    if labels is not None:
+        idm = measure_ids(first, labels, cell, ffmpeg or common.ffmpeg_path())
+        for c in idm["cells"]:
+            if c["status"] == "FAIL":
+                bad.append({"problem": "the motion id drawn in the cell is not the candidate of that position", "cell": c["cell"]})
+    status, why = combine_order(bool(bad), order["status"],
+                                merge_labels(None if digit is None else digit["status"], None if idm is None else idm["status"]))
     res = {"status": status, "bad": bad, "cells": n, "size": [gw, gh], "frames": nb, "order": order}
+    if idm is not None:
+        res["ids"] = idm
     if why:
         res["message"] = why
     if digit is not None:
@@ -629,7 +711,8 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
         checks: list = []
         fps_list = [cell_fingerprint(work / c.label / "frames", c.n_frames, cell, ffmpeg) for c in shown]
         ar34 = check_grid(tmp_grid, shown, fps, cell, cam_hash, camera_sha256(*camera_profile(arc, camera)), checks,
-                          fingerprints=fps_list, digits=True, ffmpeg=ffmpeg)
+                          fingerprints=fps_list, digits=True, ffmpeg=ffmpeg,
+                          labels=[human.motion_prefix(c.id) for c in shown])
         res.ffmpeg_checks = len(checks)
         gsha = ids.sha256_file(tmp_grid)
         grid_path = out_root / f"preview_{gsha[:16]}.mp4"
@@ -724,6 +807,8 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
         bad.append("export receipts do not match the cell count")
     order = {"status": "WARN", "cells": [], "message": "the receipt with the cell fingerprints is not next to the grid"}
     dig = None
+    idm = None
+    missing: list = []
     try:
         from render_qa import common
         info = common.video_info(path, count=True)
@@ -733,8 +818,13 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
         f0 = common.read_video_frames(path, [0], None, pix="gray")[0].reshape(gh, gw)
         dig = measure_digits(f0, n, grid_cell, common.ffmpeg_path())
         bad += [f"cell {c['cell']} shows a number that is not its position" for c in dig["cells"] if c["status"] == "FAIL"]
+        # the id drawn in each cell against the candidates the EVENT lists: no receipt is read for this, so a receipt
+        # that was rewritten to agree with a permuted event cannot make the order pass
+        idm = measure_ids(f0, [human.motion_prefix(c) for c in ev["candidates"]], grid_cell, common.ffmpeg_path())
+        bad += [f"cell {c['cell']} shows the motion id of another candidate than the event lists at that position"
+                for c in idm["cells"] if c["status"] == "FAIL"]
     except Exception:                                          # the grid cannot be decoded: nothing measured
-        dig = None
+        dig = idm = None
     rp = Path(str(path) + ".receipt.json")
     if rp.is_file():
         try:
@@ -747,6 +837,7 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
             for k in range(1, n + 1):                           # and each cell's export receipt must be its candidate's
                 cp = Path(str(path) + f".cell{k}.json")
                 if not cp.is_file():
+                    missing.append(k)                          # reported below: a missing cell receipt is never a PASS
                     continue
                 if k > len(ev["export_receipts"]) or ids.sha256_file(cp) != ev["export_receipts"][k - 1]:
                     bad.append(f"the export receipt of cell {k} is not the one the event hashed")
@@ -766,8 +857,15 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
             bad += [f"cell {c['cell']} does not show the candidate of that position" for c in order["cells"] if c["status"] == "FAIL"]
         except Exception as e:                                # unreadable receipt or grid: not measured, never a pass
             order = {"status": "WARN", "cells": [], "message": f"the cell order could not be measured ({type(e).__name__})"}
-    status, why = combine_order(bool(bad), order["status"], "WARN" if dig is None else dig["status"])
+    status, why = combine_order(bool(bad), order["status"],
+                                merge_labels("WARN" if dig is None else dig["status"], "WARN" if idm is None else idm["status"]))
+    if missing and status == "PASS":
+        status, why = "WARN", "the export receipt of cell(s) " + ", ".join(map(str, missing)) + " is not next to the grid"
     detail = {"bad": bad, "order": order}
+    if idm is not None:
+        detail["ids"] = idm
+    if missing:
+        detail["missing_cell_receipts"] = missing
     if dig is not None:
         detail["digits"] = dig
     if why:

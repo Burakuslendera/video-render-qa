@@ -203,6 +203,8 @@ def test_a6_05_a_reordered_real_grid_fails_the_recheck_and_the_receipt_holds_the
     digits = gate(doc, "AR34")["detail"]["digits"]
     assert order["status"] == "PASS" and digits["status"] == "PASS", (order, digits)
     assert pv["order_verified"] is True
+    ids_ = gate(doc, "AR34")["detail"]["ids"]                                   # the motion id drawn in every cell is read back
+    assert ids_["status"] == "PASS" and [c["status"] for c in ids_["cells"]] == ["PASS"] * 5, ids_
     assert [c["status"] for c in order["cells"]] == ["PASS"] * 5 and [c["status"] for c in digits["cells"]] == ["PASS"] * 5
     gp = grid_path(env, pv)
     rec = json.loads(Path(str(gp) + ".receipt.json").read_text(encoding="utf-8"))["gates"][0]["detail"]
@@ -407,3 +409,98 @@ def test_a6_recheck_of_a_real_permuted_preview_event_fails_ar34(five):
     g = pvm.recheck(arc, fake["event_id"])
     assert g["status"] == "FAIL" and any("another order" in b for b in g["detail"]["bad"]), g
     assert pvm.recheck(arc, pv["event_id"])["status"] == "PASS"                       # the real one is untouched
+
+
+# ------------------------------------------------------------------------------------------------ round 3: the drawn motion id (audit N1)
+def _copy_grid(five, tmp_path, name, *, receipt=True, cells=True):
+    src = grid_path(five["env"], five["pv"])
+    d = tmp_path / name
+    d.mkdir()
+    dst = d / src.name
+    shutil.copyfile(src, dst)
+    if receipt:
+        shutil.copyfile(str(src) + ".receipt.json", str(dst) + ".receipt.json")
+    if cells:
+        for k in range(1, 6):
+            shutil.copyfile(str(src) + f".cell{k}.json", str(dst) + f".cell{k}.json")
+    return dst
+
+
+def _forged_preview(five, candidates, *, render_receipt_sha256=None, export_receipts=None):
+    pv = five["pv"]
+    arc = open_archive(five["env"])
+    with arc.lock():
+        return arc.append("preview", {"order_verified": True, "video": pv["video"], "slot": pv["slot"], "candidates": candidates,
+                                      "grid_sha256": pv["grid_sha256"], "camera_sha256": pv["camera_sha256"],
+                                      "display_offsets": pv["display_offsets"],
+                                      "export_receipts": export_receipts or pv["export_receipts"],
+                                      "render_receipt_sha256": render_receipt_sha256 or pv["render_receipt_sha256"]})
+
+
+def _rewrite_receipt(dst, candidates):
+    from render_qa import gates as rq_gates
+    rp = Path(str(dst) + ".receipt.json")
+    doc = json.loads(rp.read_text(encoding="utf-8"))
+    doc["gates"][0]["detail"]["candidates"] = candidates
+    rq_gates.write(rp, doc)
+    return hashlib.sha256(rp.read_bytes()).hexdigest()
+
+
+def test_a6_n1_every_cell_draws_the_motion_id_and_the_select_row_copies_it(five):
+    """The id in the top right corner of cell k is the 12 hex characters of candidate k, measured on the grid itself."""
+    env, pv = five["env"], five["pv"]
+    f0 = _frames_rgb(grid_path(env, pv), [0])[0]
+    for pos, cid in enumerate(pv["candidates"]):
+        r_, c_ = divmod(pos, 3)
+        cell = f0[r_ * 270:(r_ + 1) * 270, c_ * 480:(c_ + 1) * 480]
+        corner = cell[0:40, 480 - 175:480]
+        assert corner.max() >= 200 and corner.std() > 5, pos               # bright text on a dark box in the top right corner
+    res = pvm.measure_ids(np.asarray(common.read_video_frames(grid_path(env, pv), [0], None, pix="gray")[0]).reshape(540, 1440),
+                          [human.motion_prefix(c) for c in pv["candidates"]], (480, 270), common.ffmpeg_path())
+    assert res["status"] == "PASS", res
+    wrong = pvm.measure_ids(np.asarray(common.read_video_frames(grid_path(env, pv), [0], None, pix="gray")[0]).reshape(540, 1440),
+                            [human.motion_prefix(c) for c in reversed(pv["candidates"])], (480, 270), common.ffmpeg_path())
+    assert wrong["status"] == "FAIL"                                           # the ids are not those of the reversed list
+
+
+def test_a6_n1_v2_rewriting_the_render_receipt_candidates_cannot_make_a_permuted_preview_pass(five, tmp_path):
+    pv = five["pv"]
+    arc = open_archive(five["env"])
+    perm = [pv["candidates"][2], pv["candidates"][0], pv["candidates"][1], pv["candidates"][3], pv["candidates"][4]]
+    dst = _copy_grid(five, tmp_path, "v2", cells=False)
+    new_sha = _rewrite_receipt(dst, perm)
+    fake = _forged_preview(five, perm, render_receipt_sha256=new_sha)
+    g = pvm.recheck(arc, fake["event_id"], dst)
+    assert g["status"] == "FAIL" and any("motion id" in b for b in g["detail"]["bad"]), g
+
+
+def test_a6_n1_v3_rewriting_receipt_and_cell_receipts_together_cannot_make_a_permuted_preview_pass(five, tmp_path):
+    pv = five["pv"]
+    arc = open_archive(five["env"])
+    order = [2, 0, 1, 3, 4]
+    perm = [pv["candidates"][i] for i in order]
+    dst = _copy_grid(five, tmp_path, "v3")
+    originals = {k: Path(str(dst) + f".cell{k}.json").read_bytes() for k in range(1, 6)}
+    for newpos, old in enumerate(order, 1):                                     # cell files follow the permutation
+        Path(str(dst) + f".cell{newpos}.json").write_bytes(originals[old + 1])
+    new_sha = _rewrite_receipt(dst, perm)
+    hashes = [hashlib.sha256(Path(str(dst) + f".cell{k}.json").read_bytes()).hexdigest() for k in range(1, 6)]
+    fake = _forged_preview(five, perm, render_receipt_sha256=new_sha, export_receipts=hashes)
+    g = pvm.recheck(arc, fake["event_id"], dst)
+    assert g["status"] == "FAIL" and any("motion id" in b for b in g["detail"]["bad"]), g
+
+
+def test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one_is_not_a_pass(five, tmp_path):
+    pv = five["pv"]
+    arc = open_archive(five["env"])
+    perm = list(reversed(pv["candidates"]))
+    bare = _copy_grid(five, tmp_path, "v4", receipt=False, cells=False)
+    fake = _forged_preview(five, perm)
+    assert pvm.recheck(arc, fake["event_id"], bare)["status"] == "FAIL"
+    g = pvm.recheck(arc, pv["event_id"], bare)                                  # the honest event, no receipts: labels only
+    assert g["status"] == "WARN" and g["detail"]["ids"]["status"] == "PASS", g
+    no_cells = _copy_grid(five, tmp_path, "nocells", cells=False)               # the render receipt but no cell receipts
+    g = pvm.recheck(arc, pv["event_id"], no_cells)
+    assert g["status"] == "WARN" and g["detail"]["missing_cell_receipts"] == [1, 2, 3, 4, 5], g
+    full = _copy_grid(five, tmp_path, "full")
+    assert pvm.recheck(arc, pv["event_id"], full)["status"] == "PASS"

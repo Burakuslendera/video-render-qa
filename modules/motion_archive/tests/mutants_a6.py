@@ -222,6 +222,17 @@ MUTANTS = [
      r("test_ids_in_rows_are_twelve_hex_characters_and_a_longer_prefix_is_read"), "a row may name only 8 hex characters", False),
     ("D20", "cli.py", '            human.precheck_row({"event": "retract", "target_event": target}', '            (lambda *a, **k: None)({"event": "retract", "target_event": target}',
      r("test_retract_attacks_are_refused_and_the_select_stays"), "retract does not check its row before writing", False),
+    ("N01", "human.py", '        if not rec_hex.startswith(row["motion"]):', '        if False:',
+     r("test_a_select_row_must_name_the_motion_the_person_saw_drawn_in_the_cell"), "the motion field of a select row is not checked", False),
+    ("N02", "human.py", '        rec = str(cands[row["n"] - 1])', '        rec = str(event.get("chosen", ""))',
+     r("test_a_select_row_must_name_the_motion_the_person_saw_drawn_in_the_cell",
+       "test_a_forged_select_naming_another_motion_than_the_cell_is_inert_and_ar33_fails"), "the motion is compared with the chosen id, not the cell's candidate", False),
+    ("N03", "human.py", '(?P<motion>[0-9a-f]{12,64})', '(?P<motion>[0-9a-f]{8,64})',
+     r("test_a_select_row_must_name_the_motion_the_person_saw_drawn_in_the_cell"), "a select row may name a motion prefix shorter than 12", False),
+    ("N04", "preview.py", '                    missing.append(k) ', '                    pass ',
+     b("test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one_is_not_a_pass"), "a missing cell receipt is skipped silently", True),
+    ("N05", "preview.py", '    if missing and status == "PASS":', '    if False:',
+     b("test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one_is_not_a_pass"), "a missing cell receipt may stay PASS", True),
 ]
 
 

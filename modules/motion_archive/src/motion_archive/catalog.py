@@ -210,7 +210,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         c = e.get("confirmation")
         if isinstance(c, dict) and c.get("mode") == "log" and "quote" in c and "quote_at" in c                 and (_is_decision(e) or e["event"] == "retract"):
             by_pair[(c["quote"], c["quote_at"])].append(e)
-    reused = {x["event_id"] for g in by_pair.values() for x in sorted(g, key=sort_key)[1:]}
+    reused: set[str] = set()                # filled after a first pass: only a valid decision can keep a row
 
     def problems_of(e: dict, stack: tuple) -> list[str]:
         kind = e["event"]
@@ -300,6 +300,13 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         memo[i] = ok
         return ok
 
+    for i in sorted(ev_by_id):              # first pass: the reuse rule is ignored, to learn which events are valid
+        eff(i)
+    for g in by_pair.values():              # the earliest event that passes its own checks keeps the quote
+        keeper = next((x["event_id"] for x in sorted(g, key=sort_key) if x["event_id"] not in problems), None)
+        reused.update(x["event_id"] for x in g if x["event_id"] != keeper)
+    memo.clear()
+    problems.clear()
     for i in sorted(ev_by_id):
         eff(i)
     effective = {i for i, v in memo.items() if v}

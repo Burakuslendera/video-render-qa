@@ -704,7 +704,7 @@ def test_a6_05_ar34_measures_the_cell_order(tmp_path):
     assert r["status"] == "NOTM" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]      # numbers not checked here
 
 
-def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None):
+def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None, cids=None):
     """A grid built by ``build_grid`` (numbers and captions included) from synthetic frames. ``content[p]`` is the
     candidate whose frames sit at position p, ``numbers[p]`` the number drawn there. Returns (grid, cells, fingerprints)."""
     import shutil
@@ -728,12 +728,23 @@ def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None):
     numbers = numbers or list(range(1, n + 1))
     cells = []
     for pos in range(n):
-        c = pvm.Cell(f"m_{content[pos]:024x}", numbers[pos], f"c{content[pos] + 1}", 5, "PASS")
+        c = pvm.Cell((cids[content[pos]] if cids else f"m_{content[pos]:024x}"), numbers[pos], f"c{content[pos] + 1}", 5, "PASS")
         c.caption = ["dur 0.2s", "gates P0 W0 F0", "used: 0 videos"]
         cells.append(c)
     out = work / "grid.mp4"
     pvm.build_grid(work, cells, fps_, (w, h), out, ff)
     return out, cells, fps_list
+
+
+def _cell_receipts(base, mids):
+    """The export receipt of every cell next to the grid (``<grid>.cell<k>.json``); returns their hashes in cell order."""
+    from motion_archive import ids
+    out = []
+    for k, m in enumerate(mids, 1):
+        cp = Path(str(base) + f".cell{k}.json")
+        cp.write_text(json.dumps({"inputs": {"candidate": m}}), encoding="utf-8")
+        out.append(ids.sha256_file(cp))
+    return out
 
 
 def test_a6_05_real_grid_order_and_numbers_are_measured(tmp_path):
@@ -823,18 +834,19 @@ def test_a6_05_a_preview_without_a_verified_order_cannot_be_selected(pv, tmp_pat
 def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     env, mids, _pvev = pv
     arc = open_archive(env)
-    grid, _cells, fp = _real_grid(tmp_path, "rc", 3)
+    grid, _cells, fp = _real_grid(tmp_path, "rc", 3, cids=mids)
     from render_qa import gates as rq_gates
     from motion_archive import ids
     detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
-    other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0])
+    other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0], cids=mids)
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
+    cr = _cell_receipts(grid, mids)
     with arc.lock():
         ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
                                     "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
-                                    "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+                                    "export_receipts": cr, "render_receipt_sha256": ids.sha256_file(rp)})
     g = pvm.recheck(arc, ev["event_id"], grid)
     assert g["status"] == "PASS" and g["detail"]["order"]["status"] == "PASS"
     shutil.copyfile(rp, str(other) + ".receipt.json")                                         # the receipt travels with a copy
@@ -854,6 +866,8 @@ def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     home.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(grid, home / f"preview_{ids.sha256_file(grid)[:16]}.mp4")
     shutil.copyfile(rp, str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + ".receipt.json")
+    for k in (1, 2, 3):                                                                        # the cell receipts travel too
+        shutil.copyfile(str(grid) + f".cell{k}.json", str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + f".cell{k}.json")
     code, doc = verify_doc(env)
     ar34 = gate(doc, "AR34")
     assert ar34["status"] == "FAIL" and ar34["detail"]["previews"][perm["event_id"][:12]] == "FAIL"
@@ -1053,7 +1067,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     g = gate(doc, "AR34")                                                  # the fixture's grid never existed on disk
     assert g["status"] == "WARN" and code == 0 and "ABSENT" in json.dumps(g["detail"]["previews"])
     arc = open_archive(env)
-    grid, _c, fp = _real_grid(tmp_path, "vg", 3)
+    grid, _c, fp = _real_grid(tmp_path, "vg", 3, cids=mids)
     detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     out_dir = arc.cfg.archive_dir / ".pending" / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1066,11 +1080,11 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     with arc.lock():
         arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot9", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
                                "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
-                               "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+                               "export_receipts": _cell_receipts(placed, mids), "render_receipt_sha256": ids.sha256_file(rp)})
     code, doc = verify_doc(env)
     stat = gate(doc, "AR34")["detail"]["previews"]
     assert sorted(stat.values()) == ["ABSENT", "PASS"], stat                # the old fixture preview is still not here
-    other, _oc, _of = _real_grid(tmp_path, "vg2", 3, content=[2, 1, 0])
+    other, _oc, _of = _real_grid(tmp_path, "vg2", 3, content=[2, 1, 0], cids=mids)
     shutil.copyfile(other, placed)                                          # the grid file is replaced by a reordered one
     code, doc = verify_doc(env)
     assert gate(doc, "AR34")["status"] == "FAIL" and code == 1
@@ -1083,13 +1097,13 @@ def _installed_preview(env, mids, tmp_path, name, slot, *, verified):
     from render_qa import gates as rq_gates
     from motion_archive import ids
     arc = open_archive(env)
-    grid, _cells, fp = _real_grid(tmp_path, name, 3)
+    grid, _cells, fp = _real_grid(tmp_path, name, 3, cids=mids)
     detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
     fields = {"video": "vid", "slot": slot, "candidates": mids, "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
-              "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids}, "export_receipts": [h, h, h],
+              "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids}, "export_receipts": _cell_receipts(grid, mids),
               "render_receipt_sha256": ids.sha256_file(rp)}
     if verified is not None:
         fields["order_verified"] = verified
@@ -1099,6 +1113,8 @@ def _installed_preview(env, mids, tmp_path, name, slot, *, verified):
     home.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(grid, home / f"preview_{ids.sha256_file(grid)[:16]}.mp4")
     shutil.copyfile(rp, str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + ".receipt.json")
+    for k in (1, 2, 3):                                                              # the cell receipts sit next to the grid
+        shutil.copyfile(str(grid) + f".cell{k}.json", str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + f".cell{k}.json")
     return ev
 
 

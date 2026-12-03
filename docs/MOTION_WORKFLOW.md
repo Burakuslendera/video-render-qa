@@ -44,10 +44,13 @@ Always on the person's own machine, in one of two modes (`[human-choice] mode`, 
    decision is a field of the line, never free text:
 
    ```text
-   <YYYY-MM-DD HH:MM> select <N> preview <12 hex> grid <12 hex> video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> select <N> motion <12 hex> preview <12 hex> grid <12 hex> video <V> slot <S> [; free text]
    ```
 
-   The `preview` command prints the row to copy. `<12 hex>` after `preview` is the prefix of the preview event id and
+   The `preview` command prints the row to copy. `<12 hex>` after `motion` is the id of the candidate in the cell: the
+   same 12 hex characters are drawn in the top right corner of every cell of the grid, so the person copies what is on
+   the screen. The row is refused (exit 1, nothing written) when `motion` is missing, is not hex, is shorter than 12
+   characters, or is not the candidate recorded at that cell number in the order of the preview event. `<12 hex>` after `preview` is the prefix of the preview event id and
    after `grid` the prefix of the grid file hash the person watched (12 hex characters are 48 bits; a longer prefix up
    to the full hash is read too; an 8 character prefix is refused). The ids are content hashes of events and files that
    are already in the archive, so a collision would need a forged preview whose id or grid hash starts with the same 48
@@ -65,15 +68,18 @@ Always on the person's own machine, in one of two modes (`[human-choice] mode`, 
    nothing written; in the catalog such an event is inert and AR33 FAILs):
 
    ```text
-   <YYYY-MM-DD HH:MM> choose generate <N> video <V> slot <S> [; free text]
-   <YYYY-MM-DD HH:MM> choose stop video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> choose generate <N> basis <12 hex> video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> choose stop basis <12 hex> video <V> slot <S> [; free text]
    <YYYY-MM-DD HH:MM> retract <12 hex of the event id> [video <V> slot <S>] [; free text]
-   <YYYY-MM-DD HH:MM> approve plan <12 hex of the plan id> [code <8 hex>] [; free text]
+   <YYYY-MM-DD HH:MM> approve plan <12 hex of the plan id> [code <12 hex>] [; free text]
    ```
 
    `video` and `slot` follow `retract` exactly when the retracted decision (at the end of a chain of retracts) has them;
    `code` follows `approve` exactly when the approval names `--weak-ok` or `--drop` ids (the code is printed by
-   `import-legacy approve` and is the same code the terminal mode types). A refused call prints the row to write.
+   `import-legacy approve`, the refusal message also lists the `weak_ok` and `drop` ids it stands for; the terminal mode
+   types the first 8 characters of the same digest). `basis` is the event the choice relies on. A refused call prints
+   the row to write. A row that already confirmed another decision is refused with exit 1 like every other failed
+   check (exit 2 is for a wrong call, such as a pipe instead of a terminal).
 
 The mode is written into every record (`confirmation.mode`). There is no signing and no key handling. The cloud only
 produces candidates and the grid video; it has no way to record a choice: the choice record is made locally and synced
@@ -99,7 +105,10 @@ cell numbers verify, AR34 is WARN (order verified by drawn labels only, image fi
 preview can be selected; if the drawn numbers are not verified either, AR34 is NOTM, the preview event is written
 with order_verified false, and `select` on it is refused (exit 1) until a preview with a verified order exists.
 Second, the number drawn in each cell is matched against a template of each number: the digit must be the cell's
-position. `preview --recheck EVENT` repeats the measurement on the stored grid, and `verify` lists AR34 for every
+position. Third, the motion id drawn in the top right corner of each cell is matched against a template of the 12 hex
+characters of the candidate recorded at that position in the event; a cell that shows another id fails AR34 (and
+twin templates that cannot be told apart are WARN, never PASS). The id is what a `select` row copies, so the row is
+bound to the event and not to a receipt file. `preview --recheck EVENT` repeats the measurement on the stored grid, and `verify` lists AR34 for every
 effective preview (WARN when the grid file, which is local only, is not on this machine). AR36 checks that there was one Blender process, at most one lock acquisition and
 one ffmpeg build. The grid video does not enter the archive; it stays in `archive/.pending/previews` (git-ignored).
 The `preview` event records the candidates in cell order, the grid hash, the camera hash, the per-cell display offsets,
@@ -125,7 +134,9 @@ the per-cell export receipts and the render receipt.
   means without the key) counts as unverified: `select` refuses it, the fold ignores a `select` on it and `verify`
   lists it as AR34 NOTM, whatever the stored grid measures today. `preview --recheck` and `verify` also compare the
   candidates listed in the receipt, and the entry id of each stored cell receipt, with the preview event in order; a
-  preview event that lists the same candidates in another order is a FAIL.
+  receipt that disagrees with the event is a FAIL. A cell receipt that is missing next to the grid is WARN (not
+  measured), never PASS. A forger who rewrites the receipt and the preview event still cannot change what the person
+  saw: the id drawn in the grid is measured against the event and the select row must copy it.
 - The engine cannot stop someone who never uses the archive and hands a file straight to a render. The rule is applied
   on the archive path (`export --for-video`, AR39) and in the pipeline `bind` stage.
 - Anyone who can edit the configuration or the catalog files can change the rule. A change is only made visible

@@ -360,7 +360,7 @@ def test_log_quote_must_name_each_id_not_just_the_first(tmp_path, monkeypatch, f
     from motion_archive import human
     both = sorted([m, lf])
     wo, dr = (both, []) if flag == "--weak-ok" else ([], both)
-    q1 = f"2026-12-02 10:00 approve plan {sha[:12]} code {human._lists_digest([m] if flag == '--weak-ok' else [], [m] if flag == '--drop' else [])}"
+    q1 = f"2026-12-02 10:00 approve plan {sha[:12]} code {human._lists_digest([m] if flag == '--weak-ok' else [], [m] if flag == '--drop' else [], human.ROW_HEX)}"
     q2 = f"2026-12-02 10:01 " + human.approve_row_template(sha, wo, dr)
     _log_setup(a, tmp_path, sha, f"{q1}\n{q2}\n")
     args = ("import-legacy", "approve", "--plan", sha, flag, m, flag, lf)

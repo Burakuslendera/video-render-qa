@@ -346,7 +346,7 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
             raise human.ConfirmationRefused("log mode needs --quote and --quote-at (the whole decision row of the decisions file)")
         row = human.parse_select_row(quote)
         if row is None:
-            raise human.QuoteRefused("the quote is not a decision row: '<date time> select N preview <8 hex> grid <8 hex> "
+            raise human.QuoteRefused("the quote is not a decision row: '<date time> select N motion <12 hex> preview <12 hex> grid <12 hex> "
                                      "video V slot S' (the number is read from the row, never from free text)")
         pv = _pick_preview_log(f, video, slot, preview_ref, row)
         _require_verified(pv)
@@ -415,9 +415,10 @@ def record_choice(arc: Archive, video: str, slot: str, answer: str, n: int | Non
     text = (f"Type {expected} to confirm: answer {answer}" + (f" {n} new candidate(s)" if answer == "generate" else "")
             + f" for video {video}, slot {slot}: ")
     conf, _t = _confirmation(arc, {}, prompt_text=text, quote=quote, quote_at=quote_at, stdin=stdin, stdout=stdout,
-                             row_hint=human.choose_row_template(answer, n, video, slot))
+                             row_hint=human.choose_row_template(answer, n, video, slot, base["event_id"]))
     if conf["mode"] == "log":
-        human.precheck_row({"event": "choice", "video": video, "slot": slot, "answer": answer, "n": n}, conf, base)
+        human.precheck_row({"event": "choice", "video": video, "slot": slot, "answer": answer, "n": n,
+                            "basis": {"kind": base["event"], "event_id": base["event_id"]}}, conf, base)
     with arc.lock(lock_wait):
         arc.clean_partials()
         ev = arc.append("choice", {"video": video, "slot": slot,

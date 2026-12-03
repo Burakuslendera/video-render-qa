@@ -320,7 +320,8 @@ def cmd_import_approve(args, out: _Out, stdin, stdout) -> int:
     if arc.cfg.human_mode == "log":
         if not args.quote or not args.quote_at:
             raise human.ConfirmationRefused("log mode needs --quote and --quote-at: one whole row of the decisions file, "
-                                            "'<date time> " + human.approve_row_template(args.plan, wo, dr) + "'")
+                                            "'<date time> " + human.approve_row_template(args.plan, wo, dr) + "' (the code binds "
+                                            f"weak_ok [{', '.join(wo)}] and drop [{', '.join(dr)}])")
         conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
         human.precheck_row({"event": "plan-approve", "plan_sha256": args.plan, "weak_ok": wo, "drop": dr}, conf)
     else:

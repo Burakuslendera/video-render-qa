@@ -91,11 +91,11 @@ def _plan_lists(event: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     return (sorted({str(x) for x in event.get("weak_ok") or []}), sorted({str(x) for x in event.get("drop") or []}))
 
 
-def _lists_digest(weak_ok: list[str], drop: list[str]) -> str:
+def _lists_digest(weak_ok: list[str], drop: list[str], k: int = 8) -> str:
     import hashlib
     import json
     return hashlib.sha256(json.dumps({"weak_ok": weak_ok, "drop": drop}, sort_keys=True,
-                                     separators=(",", ":")).encode("ascii")).hexdigest()[:8]
+                                     separators=(",", ":")).encode("ascii")).hexdigest()[:k]
 
 
 # ---------------------------------------------------------------- structure
@@ -210,7 +210,7 @@ def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expe
 # another (for example reordered) preview confirms nothing. The ``preview`` command prints the row to copy.
 
 SELECT_ROW_RE = re.compile(
-    r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) select (?P<n>\d{1,3}) preview (?P<pv>[0-9a-f]{12,64}) grid (?P<grid>[0-9a-f]{12,64}) "
+    r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) select (?P<n>\d{1,3}) motion (?P<motion>[0-9a-f]{12,64}) preview (?P<pv>[0-9a-f]{12,64}) grid (?P<grid>[0-9a-f]{12,64}) "
     r"video (?P<video>\S+) slot (?P<slot>\S+)(?: ?; ?.*)?")
 CR, LF = chr(13), chr(10)
 CRLF = CR + LF
@@ -218,8 +218,14 @@ ROW_HEX = 12                  # hex characters of an id or hash named in a row (
 _AT_SLACK_HOURS = 14          # a written local time may be this far from UTC
 
 
-def select_row_template(number: int, preview_id: str, grid_sha256: str, video: str, slot: str) -> str:
-    return f"select {number} preview {preview_id[:ROW_HEX]} grid {grid_sha256[:ROW_HEX]} video {video} slot {slot}"
+def motion_prefix(candidate_id: str) -> str:
+    """The 12 hex characters of a motion id that are drawn into its grid cell and written into a select row."""
+    return candidate_id[2:2 + ROW_HEX] if candidate_id.startswith("m_") else candidate_id[:ROW_HEX]
+
+
+def select_row_template(number: int, preview_id: str, grid_sha256: str, video: str, slot: str, candidate_id: str) -> str:
+    return (f"select {number} motion {motion_prefix(candidate_id)} preview {preview_id[:ROW_HEX]} "
+            f"grid {grid_sha256[:ROW_HEX]} video {video} slot {slot}")
 
 
 def parse_select_row(quote: str) -> dict | None:
@@ -263,7 +269,7 @@ def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expec
     out: list[str] = []
     row = parse_select_row(conf.get("quote", ""))
     if row is None:
-        return ["the quote is not a decision row: '<date time> select N preview <12 hex> grid <12 hex> video V slot S'"]
+        return ["the quote is not a decision row: '<date time> select N motion <12 hex> preview <12 hex> grid <12 hex> video V slot S'"]
     if row["at"] != conf.get("quote_at"):
         out.append("the timestamp of the row is not quote_at")
     if expected is None:
@@ -274,6 +280,17 @@ def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expec
         out.append("the row names another video or slot")
     if not str(event.get("preview", "")).startswith(row["pv"]):
         out.append("the row was written for another preview")
+    # the motion id the person SAW drawn in the cell must be the candidate recorded at that cell number
+    cands = preview.get("candidates") if preview is not None else None
+    if not isinstance(cands, list) or not 1 <= row["n"] <= len(cands):
+        out.append("the motion named in the row cannot be checked against the preview")
+    else:
+        rec = str(cands[row["n"] - 1])
+        rec_hex = rec[2:] if rec.startswith("m_") else rec
+        if not rec_hex.startswith(row["motion"]):
+            out.append("the row names another motion than the candidate recorded at that cell number")
+        if str(event.get("chosen", "")) != rec:
+            out.append("the selected candidate is not the one recorded at that cell number")
     if preview is not None:
         if not str(preview.get("grid_sha256", "")).startswith(row["grid"]):
             out.append("the row names another grid than the one of the preview")
@@ -300,13 +317,15 @@ def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expec
 _AT = r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) "
 _TAIL = r"(?: ?; ?.*)?"
 _VS = r"video (?P<video>\S+) slot (?P<slot>\S+)"
-CHOOSE_ROW_RE = re.compile(_AT + r"(?P<verb>choose) (?P<answer>generate|stop)(?: (?P<n>\d{1,3}))? " + _VS + _TAIL)
+CHOOSE_ROW_RE = re.compile(_AT + r"(?P<verb>choose) (?P<answer>generate|stop)(?: (?P<n>\d{1,3}))? basis (?P<basis>[0-9a-f]{12,64}) "
+                           + _VS + _TAIL)
 RETRACT_ROW_RE = re.compile(_AT + r"(?P<verb>retract) (?P<id>[0-9a-f]{12,64})(?: " + _VS + r")?" + _TAIL)
-APPROVE_ROW_RE = re.compile(_AT + r"(?P<verb>approve) plan (?P<plan>[0-9a-f]{12,64})(?: code (?P<code>[0-9a-f]{8}))?" + _TAIL)
+APPROVE_ROW_RE = re.compile(_AT + r"(?P<verb>approve) plan (?P<plan>[0-9a-f]{12,64})(?: code (?P<code>[0-9a-f]{12}))?" + _TAIL)
 
 
-def choose_row_template(answer: str, n: int | None, video: str, slot: str) -> str:
-    return f"choose {answer}" + (f" {n}" if answer == "generate" else "") + f" video {video} slot {slot}"
+def choose_row_template(answer: str, n: int | None, video: str, slot: str, basis_id: str) -> str:
+    return (f"choose {answer}" + (f" {n}" if answer == "generate" else "")
+            + f" basis {basis_id[:ROW_HEX]} video {video} slot {slot}")
 
 
 def retract_row_template(target_id: str, root: Mapping[str, Any] | None) -> str:
@@ -316,7 +335,7 @@ def retract_row_template(target_id: str, root: Mapping[str, Any] | None) -> str:
 
 def approve_row_template(plan_sha256: str, weak_ok: list[str], drop: list[str]) -> str:
     wo, dr = _plan_lists({"weak_ok": weak_ok, "drop": drop})
-    return f"approve plan {plan_sha256[:ROW_HEX]}" + (f" code {_lists_digest(wo, dr)}" if (wo or dr) else "")
+    return f"approve plan {plan_sha256[:ROW_HEX]}" + (f" code {_lists_digest(wo, dr, ROW_HEX)}" if (wo or dr) else "")
 
 
 def parse_decision_row(quote: str) -> dict | None:
@@ -345,9 +364,9 @@ def decision_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], ref
     decision rests on (choice: its basis, retract: its target); the row may not be older than it."""
     kind = event.get("event")
     row = parse_decision_row(conf.get("quote", ""))
-    shape = {"choice": "'<date time> choose generate N video V slot S' or '<date time> choose stop video V slot S'",
+    shape = {"choice": "'<date time> choose generate N basis <12 hex> video V slot S' or '<date time> choose stop basis <12 hex> video V slot S'",
              "retract": "'<date time> retract <12 hex> [video V slot S]'",
-             "plan-approve": "'<date time> approve plan <12 hex> [code <8 hex>]'"}[kind]
+             "plan-approve": "'<date time> approve plan <12 hex> [code <12 hex>]'"}[kind]
     if row is None:
         return [f"the quote is not a decision row: {shape}"]
     out: list[str] = []
@@ -364,6 +383,8 @@ def decision_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], ref
             out.append("the row names another count")
         if (row["video"], row["slot"]) != (event.get("video"), event.get("slot")):
             out.append("the row names another video or slot")
+        if not str((event.get("basis") or {}).get("event_id", "")).startswith(row["basis"]):
+            out.append("the row names another event as its basis")
     elif kind == "retract":
         if not str(event.get("target_event", "")).startswith(row["id"]):
             out.append("the row names another event than the one retracted")
@@ -374,9 +395,11 @@ def decision_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], ref
         if not str(event.get("plan_sha256", "")).startswith(row["plan"]):
             out.append("the row names another plan")
         wo, dr = _plan_lists(event)
-        want_code = _lists_digest(wo, dr) if (wo or dr) else None
+        want_code = _lists_digest(wo, dr, ROW_HEX) if (wo or dr) else None
         if row["code"] != want_code:
-            out.append("the row does not carry the decision code of the weak_ok and drop ids (or carries one that is not needed)")
+            lists = f"weak_ok [{', '.join(wo)}] drop [{', '.join(dr)}]"
+            out.append(f"the row must carry the decision code 'code {want_code}' for {lists}" if want_code else
+                       "the row carries a decision code but the approval names no weak_ok or drop ids")
     if ref is not None and kind != "plan-approve":
         old = _row_older_than(row["at"], ref.get("created_utc"))
         if old is None:
