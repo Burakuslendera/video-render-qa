@@ -391,6 +391,8 @@ gates NOTM for: another head or tree, a dirty or unverified tree, another platfo
 shape (no `--workspace`, another crate under Miri, no `-dict`, `-timeout=0`, `-max_total_time` below 600, no sanitizer
 flag), a log that changed or lies outside its directory, and a wheel that is not the stamped one. A change to any file of
 `modules/mjbx` (this README included) changes the tree id, so the evidence must be collected again at the final commit.
+The Rust tests also include fixtures of `modules/physanim` and `modules/motion_archive`; the dirty flag and the
+`.d8_source.json` file list cover those two directories as well (their tree ids are not part of the recorded tree id).
 
 Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
 leak is not detectable by the PyO3 gate (its selfcheck injects 16 bytes per call); the `InternalError` path of

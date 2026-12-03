@@ -1130,3 +1130,44 @@ def test_miri_of_another_listed_crate_than_the_evidence_names_is_notm(tmp_path, 
             argv[argv.index("-p") + 1] = "mjbx-io"
         edit(d["mi"], fn)
     only_notm(run(tmp_path, m)[0], "QA05")
+
+
+def test_the_commands_the_fuzz_runner_really_builds_satisfy_the_report(tmp_path):
+    """The report's argv rules and run_fuzz.py must agree: the real selfcheck and target commands are bound."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_fuzz_under_test", Path(R.__file__).resolve().parent.parent / "fuzz" / "run_fuzz.py")
+    rf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rf)
+    sc = rf.selfcheck_argv(["+nightly"], tmp_path / "c", 300, tmp_path / "a")
+    assert R._fuzz_argv_problem("fuzz_selfcheck", sc, R.FUZZ_SELFCHECK_SECONDS) is None
+    tg = rf.target_argv(["+nightly"], "fuzz_mjcf_xml", tmp_path / "c", 600, tmp_path / "a", "x.dict")
+    assert R._fuzz_argv_problem("fuzz_mjcf_xml", tg, R.FUZZ_REQUESTED_SECONDS) is None
+    assert any(a.startswith("-dict=") for a in tg)
+
+
+def test_d8_prov_covers_the_sibling_fixtures_the_rust_tests_include(tmp_path):
+    import shutil
+    import subprocess
+    import d8_prov
+    mods = tmp_path / "src" / "modules"
+    (mods / "mjbx").mkdir(parents=True)
+    (mods / "physanim").mkdir()
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path / "src"), "-c", "user.name=t", "-c", "user.email=t", *a], check=True, capture_output=True)
+    git("init", "-q")
+    (mods / "mjbx" / "a.txt").write_bytes(b"one\n")
+    (mods / "physanim" / "golden.json").write_bytes(b"{}\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "x")
+    root = mods / "mjbx"
+    (mods / "physanim" / "golden.json").write_bytes(b"{1}\n")
+    assert d8_prov.collect(root)["dirty"] is True  # a modified fixture outside modules/mjbx counts
+    git("checkout", "modules/physanim/golden.json")
+    d8_prov.write_source(root, root / ".d8_source.json")
+    dst = tmp_path / "dst" / "modules"
+    shutil.copytree(mods, dst, ignore=shutil.ignore_patterns(".git"))
+    p = d8_prov.collect(dst / "mjbx")
+    assert p["source"] == "source-file" and p["verified"] is True
+    (dst / "physanim" / "golden.json").write_bytes(b"{2}\n")
+    p = d8_prov.collect(dst / "mjbx")
+    assert p["verified"] is False and any("golden.json" in x for x in p["problems"])

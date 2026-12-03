@@ -39,6 +39,21 @@ def _cap(argv: list[str], timeout: float = 120.0) -> tuple[int, str]:
         return 127, str(exc)
 
 
+def selfcheck_argv(tc: list[str], corpus: Path, seconds: int, art: Path) -> list[str]:
+    return ["cargo", *tc, "fuzz", "run", "fuzz_selfcheck", str(corpus), "--", f"-max_total_time={seconds}", "-rss_limit_mb=2048",
+            "-timeout=10", f"-artifact_prefix={art}/"]
+
+
+def target_argv(tc: list[str], name: str, corpus: Path, seconds: int, art: Path, dict_file: str = "", max_len: int = 0) -> list[str]:
+    argv = ["cargo", *tc, "fuzz", "run", name, str(corpus), "--", f"-max_total_time={seconds}", "-rss_limit_mb=2048",
+            "-timeout=10", "-print_final_stats=1", f"-artifact_prefix={art}/"]
+    if dict_file:
+        argv.append(f"-dict={dict_file}")
+    if max_len:
+        argv.append(f"-max_len={max_len}")
+    return argv
+
+
 def run_selfcheck(work: Path, out: Path, tc: list[str], seconds: int) -> dict:
     """Run the planted-bug target: libFuzzer must find the crash and write a crash artifact."""
     art = work / "artifacts" / "fuzz_selfcheck"
@@ -46,8 +61,7 @@ def run_selfcheck(work: Path, out: Path, tc: list[str], seconds: int) -> dict:
     corpus = work / "corpus" / "fuzz_selfcheck"
     corpus.mkdir(parents=True, exist_ok=True)
     log = out / "fuzz_selfcheck.log"
-    argv = ["cargo", *tc, "fuzz", "run", "fuzz_selfcheck", str(corpus), "--", f"-max_total_time={seconds}", "-timeout=10",
-            f"-artifact_prefix={art}/"]
+    argv = selfcheck_argv(tc, corpus, seconds, art)
     t0 = time.monotonic()
     with open(log, "wb") as fh:
         p = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=str(HERE), preexec_fn=lambda: os.nice(10))
@@ -93,12 +107,7 @@ def main() -> int:
             for s in seeds:
                 shutil.copy2(s, corpus / s.name)
             log = out / f"{t}.log"
-            argv = ["cargo", *tc, "fuzz", "run", t, str(corpus), "--", f"-max_total_time={a.seconds}", "-rss_limit_mb=2048",
-                    "-timeout=10", "-print_final_stats=1", f"-artifact_prefix={art}/"]
-            if a.dict:
-                argv.append(f"-dict={a.dict}")
-            if a.max_len:
-                argv.append(f"-max_len={a.max_len}")
+            argv = target_argv(tc, t, corpus, a.seconds, art, a.dict, a.max_len)
             t0 = time.monotonic()
             with open(log, "wb") as fh:
                 p = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=str(HERE),

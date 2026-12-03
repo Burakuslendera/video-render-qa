@@ -30,6 +30,8 @@ from pathlib import Path
 SOURCE_FILE = ".d8_source.json"
 SCHEMA = "d8-source/1"
 # never part of the committed content, whatever the machine: build output, caches, fuzz working directories
+# fixtures of the sibling packages that the Rust tests include (golden vectors, reference code); copied and checked with the tree
+SIBLINGS = ("../physanim", "../motion_archive")
 SKIP_DIRS = {"target", "__pycache__", ".git", ".pytest_cache", "artifacts", "corpus", "coverage"}
 
 
@@ -66,7 +68,8 @@ def from_git(root: Path) -> dict | None:
     if code != 0 or not head:
         return None
     _, tree = _git(root, "rev-parse", "HEAD:./")
-    _, status = _git(root, "status", "--porcelain", "--untracked-files=normal", "--", ".")
+    paths = [".", *[sib for sib in SIBLINGS if (root / sib).is_dir()]]
+    _, status = _git(root, "status", "--porcelain", "--untracked-files=normal", "--", *paths)
     return {"source": "git", "git_head": head, "tree": tree, "dirty": bool(status), "verified": bool(tree),
             "problems": [] if tree else ["tree id unavailable"], "dirty_entries": status.splitlines()[:5]}
 
@@ -109,7 +112,7 @@ def write_source(root: Path, out: Path) -> dict:
     prov = from_git(root)
     if prov is None:
         raise SystemExit("not a git checkout")
-    code, listing = _git(root, "ls-files", "-s", "--", ".")
+    code, listing = _git(root, "ls-files", "-s", "--", ".", *[sib for sib in SIBLINGS if (root / sib).is_dir()])
     files = {}
     for line in listing.splitlines():
         meta, rel = line.split("\t", 1)
