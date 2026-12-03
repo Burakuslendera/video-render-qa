@@ -2,7 +2,7 @@
 //! workspace (`fuzz/examples/probe_overflow.rs`). Each of them used to panic (debug), wrap silently (release)
 //! or overflow the stack; each must now be a plain error.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mjbx_io::check::digest::Digest3;
 use mjbx_io::check::kink;
@@ -39,11 +39,22 @@ fn xml_nesting_is_capped() {
 
 #[test]
 fn xml_declarations_scan_linearly() {
-    // `<!x>` repeated: each one used to rescan the whole rest of the document for a '['
-    let doc = format!("{}<mujoco/>", "<!x>".repeat(200_000));
-    let t = Instant::now();
-    assert!(parse_xml(&doc).is_ok());
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // `<!x>` repeated: each one used to rescan the whole rest of the document for a '['. A wall-clock bound would
+    // depend on the machine (and on Valgrind), so compare the growth: 4x the input must cost about 4x, not 16x.
+    let best = |n: usize| {
+        let doc = format!("{}<mujoco/>", "<!x>".repeat(n));
+        (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                assert!(parse_xml(&doc).is_ok());
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (best(25_000), best(100_000));
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
+    assert!(ratio < 9.0, "4x the declarations cost {ratio:.1}x ({small:?} -> {large:?}): not linear");
     assert!(parse_xml("<!DOCTYPE a [<!ENTITY e \"x\">]><mujoco/>").is_err());
 }
 
