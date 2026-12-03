@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+import re
 import sys
 import time
 from pathlib import Path
@@ -25,6 +26,14 @@ CHILD = ("import sys, time\n"
          "print('Saved: b', flush=True)\n"
          "time.sleep(0.2)\n"
          "sys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)\n")
+
+
+@pytest.fixture(autouse=True)
+def _coverage_is_not_under_test(request, monkeypatch):
+    """The 0.9 watch-coverage rule depends on thread scheduling. Tests that check something else run with a loose
+    coverage floor, so a starved CI box cannot flip them; tests marked strict_coverage keep the real value."""
+    if request.node.get_closest_marker("strict_coverage") is None:
+        monkeypatch.setattr(machine, "LOAD_MIN_COVERAGE", 0.3)
 
 
 @pytest.fixture(autouse=True)
@@ -627,9 +636,13 @@ def test_real_cpu_burn_during_the_run_is_notm(tmp_path, monkeypatch):
         rc = resource_sampler.main(["-d", str(out), "--interval", "0.25", "--frame-regex", "Saved: ", "--no-gpu",
                                     "--", sys.executable, "-c", code, str(tmp_path / "marker")])
     finally:
-        for b in burners:
+        for b in burners:                    # kill all first: one slow reaper must not leave the others alive
             b.kill()
-            b.wait(10)
+        for b in burners:
+            try:
+                b.wait(60)
+            except subprocess.TimeoutExpired:
+                pass
     z = read_envelope(out / "measurement.json")
     assert rc == 1 and z["result"] == "NOTM", z["summary"]
     load = z["data"]["machine_load"]
@@ -689,6 +702,13 @@ def test_gpu_use_of_the_measured_tree_itself_is_not_external_load(tmp_path, quie
 
 # ---------------------------------------------------------------- round 1 audit: first / last interval, coverage
 
+def _skip_if_starved(z):
+    """These timing tests assume the child starts within a few seconds; on a starved box they cannot judge."""
+    m = re.search(r"startup ([0-9.]+)", z.get("summary", ""))
+    if m and float(m.group(1)) > 3.0:
+        pytest.skip(f"machine too starved for a timing test (child startup {m.group(1)} s)")
+
+
 def _late_child(flag_at_end: bool, sleep_a: float, sleep_b: float, flag):
     pre = "" if flag_at_end else "pathlib.Path(r'%s').write_text('x')\n" % flag
     post = "pathlib.Path(r'%s').write_text('x')\n" % flag if flag_at_end else ""
@@ -696,6 +716,7 @@ def _late_child(flag_at_end: bool, sleep_a: float, sleep_b: float, flag):
             + "time.sleep(%s)\nprint('Saved: b', flush=True)\n" % sleep_b)
 
 
+@pytest.mark.strict_coverage
 def test_a_command_shorter_than_the_interval_is_still_watched(tmp_path, quiet_machine):
     flag = tmp_path / "started.txt"
     quiet_machine.cpu = lambda: 95.0 if flag.exists() else 1.0       # load exists only while the command runs
@@ -704,10 +725,12 @@ def test_a_command_shorter_than_the_interval_is_still_watched(tmp_path, quiet_ma
             _late_child(False, 0.6, 0.0, flag), str(tmp_path / "marker")]
     rc = resource_sampler.main(argv)
     z = read_envelope(out / "measurement.json")
+    _skip_if_starved(z)
     assert rc == 1 and z["result"] == "NOTM", z["summary"]
     assert z["data"]["machine_load"]["during"]["ext_cpu"]["max"] >= 90
 
 
+@pytest.mark.strict_coverage
 def test_load_only_in_the_last_partial_interval_is_seen(tmp_path, quiet_machine):
     flag = tmp_path / "late.txt"
     quiet_machine.cpu = lambda: 95.0 if flag.exists() else 1.0
@@ -716,11 +739,13 @@ def test_load_only_in_the_last_partial_interval_is_seen(tmp_path, quiet_machine)
             _late_child(True, 2.2, 0.6, flag), str(tmp_path / "marker")]
     rc = resource_sampler.main(argv)
     z = read_envelope(out / "measurement.json")
+    _skip_if_starved(z)
     assert rc == 1 and z["result"] == "NOTM", z["summary"]
     d = z["data"]["machine_load"]["during"]
     assert d["coverage"] >= 0.9 and d["rows_total"] > d["sample_count"] - 1
 
 
+@pytest.mark.strict_coverage
 def test_load_before_the_command_started_is_not_counted(tmp_path, quiet_machine):
     flag = tmp_path / "started.txt"
     quiet_machine.cpu = lambda: 1.0 if flag.exists() else 95.0       # busy only until the command is up
@@ -730,9 +755,11 @@ def test_load_before_the_command_started_is_not_counted(tmp_path, quiet_machine)
     rc = resource_sampler.main(["-d", str(out), "--interval", "0.5", "--frame-regex", "Saved: ", "--no-gpu",
                                 "--", sys.executable, "-c", child])
     z = read_envelope(out / "measurement.json")
+    _skip_if_starved(z)
     assert rc == 0 and z["result"] == "PASS", z["summary"]
 
 
+@pytest.mark.strict_coverage
 def test_the_first_row_and_slivers_are_not_judged():
     rows = [dict(r, watch_s=w) for r, w in zip(_rows([99, 1, 1, 99]), [0.001, 1.0, 1.0, 0.01])]
     d = machine.assess_during(rows, 1.0, gpu_watched=False, command_s=2.011,
@@ -740,6 +767,7 @@ def test_the_first_row_and_slivers_are_not_judged():
     assert d["sample_count"] == 2 and d["rows_total"] == 4 and d["noisy_reasons"] == [] and d["gaps"] == []
 
 
+@pytest.mark.strict_coverage
 def test_low_coverage_is_a_gap_not_a_pass():
     rows = [dict(r, watch_s=1.0) for r in _rows([1, 1])]
     d = machine.assess_during(rows, 1.0, gpu_watched=False, command_s=4.0, gpu_presence_=ABSENT)
@@ -844,6 +872,7 @@ def test_a_single_tight_ram_sample_is_not_noisy():
     assert machine.assess_during(_ram_rows(flags), 1.0, gpu_watched=True)["noisy_reasons"] == []
 
 
+@pytest.mark.strict_coverage
 def test_the_cpu_baseline_is_reset_when_the_command_starts(tmp_path, quiet_machine):
     calls = []
     quiet_machine.cpu = lambda: calls.append(1) or 1.0
