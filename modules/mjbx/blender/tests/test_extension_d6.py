@@ -484,13 +484,8 @@ def _good_zip(tmp_path, wheel_names, platforms=("windows-x64",)):
     """A manifest as ``--split-platforms`` leaves it in the zip of one platform: the source lists stay at the top and the
     ``[build.generated]`` table at the end carries the lists of that platform."""
     man = (BRIDGE / "mjbx_blender" / "blender_manifest.toml").read_text(encoding="utf-8")
-    gen = ("
-
-[build.generated]
-platforms = [" + ", ".join(f'"{p}"' for p in platforms) + "]
-wheels = ["
-           + ", ".join(f'"./wheels/{n}"' for n in wheel_names) + "]
-")
+    gen = ("\n\n[build.generated]\nplatforms = [" + ", ".join(f'"{p}"' for p in platforms) + "]\nwheels = ["
+           + ", ".join(f'"./wheels/{n}"' for n in wheel_names) + "]\n")
     return man + gen
 
 
