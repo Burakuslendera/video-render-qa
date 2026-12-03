@@ -342,6 +342,50 @@ Rust (`f64`, `#![forbid(unsafe_code)]`) rather than ad-hoc RPC calls, and the si
 (`fcurves.py`) with exact float32 readback gates (`mjbx-blender verify-apply`) enforces write fidelity before a
 `.blend` is saved.
 
+### Sanitizers, Miri, the PyO3 boundary and fuzzing (package D8)
+
+Evidence is separate from the verdict. The runners record raw facts (`d8-evidence/1`) and decide nothing; every
+verdict is made by `tools/d8_gate_report.py`, which merges them into one `gate-result/1` document (gates `QA01` to
+`QA08`, see `docs/GATE_RESULT.md`). A missing input, a runtime that is not installed, a selfcheck that did not run or
+a tool that did not see its deliberate bug is `NOTM` (exit 1), never `PASS`.
+
+| Gate | What | Runner |
+|---|---|---|
+| QA01/QA02 | AddressSanitizer on Windows MSVC (nightly): selfcheck of heap, stack and use-after-free, then the workspace | `tools/d8_san.py asan-win` |
+| QA03 | AddressSanitizer + LeakSanitizer on Linux: the same classes plus a leak | `tools/d8_san.py asan-linux` |
+| QA04 | Valgrind memcheck on Linux: heap, use-after-free and a definite leak, then the workspace | `tools/d8_san.py valgrind` |
+| QA05 | Miri on `mjbx-core` only (pure Rust; a crate with a `links` key or a `-sys` dependency is refused), with a test-count floor | `tools/d8_san.py miri` |
+| QA06 | PyO3 boundary: 100 000 calls per call shape (success and error paths) grow RSS by at most 1 MiB and change no reference count | `tools/pyo3_rss_gate.py` |
+| QA07 | libFuzzer, 10 minutes per target, 0 crashes, ooms and timeouts; a planted-bug target proves the harness catches a crash | `fuzz/run_fuzz.py` |
+| QA08 | roll-up of QA01 to QA07 | `tools/d8_gate_report.py` |
+
+```
+# Windows: ASan and Miri (devTools env first); the profile guard judges the user profile before and after
+python -I tools/d8_san.py asan-win --out <ev>/asan-win
+python -I tools/d8_san.py miri     --out <ev>/miri
+# PyO3: build the wheel (maturin, see package D6), unpack it, point the gate at the unpacked directory
+python -I tools/pyo3_rss_gate.py --module-dir <unpacked wheel> --out <ev>/pyo3.json
+# Linux (the agent-owned VM; the shared rules are below)
+python3 -I tools/d8_san.py asan-linux --out <ev>/asan-linux
+python3 -I tools/d8_san.py valgrind   --out <ev>/valgrind
+python3 fuzz/run_fuzz.py --out <ev>/fuzz --seconds 600 --corpus <seeds> --dict fuzz/dictionaries/edge_numbers.dict
+# the verdict
+python -I tools/d8_gate_report.py --out gate.json --asan-win <ev>/asan-win --asan-linux <ev>/asan-linux     --valgrind <ev>/valgrind --miri <ev>/miri --pyo3 <ev>/pyo3.json --fuzz <ev>/fuzz
+```
+
+Linux runs need a CPU that valgrind can use: start the VM with `-cpu host` (on a generic virtual CPU valgrind can
+stop with SIGILL; this was not reproduced here, the VM runs fine, and `d8_san.py` records that as a failed preflight, i.e. `NOTM`). On Arch the glibc and
+`glibc-debug` packages must be the same version, or valgrind refuses to start (memcmp redirection). The fuzz
+workspace (`fuzz/`) has its own `Cargo.lock` and `unsafe_code = "forbid"`; the targets are built by `cargo fuzz` with
+debug assertions and overflow checks on. `fuzz/examples/seed_gen.rs` and `fuzz/seed_corpus.py` write the seed corpus
+from the real writers and the repository fixtures; `fuzz/examples/probe_overflow.rs` is the hand probe of the
+overflow and recursion candidates (see `crates/mjbx-io/tests/check_d8_hardening.rs` for what it found).
+
+Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
+leak is not detectable by the PyO3 gate (its selfcheck injects 16 bytes per call); libFuzzer found none of the
+overflow and recursion bugs of the probe within minutes, so a clean fuzz run is evidence about the reached code, not a
+proof.
+
 ## Commands
 
 Toolchain only through the shared Rust devTools environment script (`env.ps1` for PowerShell, `env.sh`
