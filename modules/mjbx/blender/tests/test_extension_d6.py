@@ -323,7 +323,7 @@ def _run_blender(exe, args, resources, timeout=600):
 
 def _profile_guard():
     ps = Path(MJBX / "tools" / "profile-guard.ps1")
-    if os.name != "nt":
+    if os.name != "nt" or os.environ.get("MJBX_D6_SKIP_PROFILE_GUARD") == "1":      # the switch is for mutant runs only
         return None, None
     snap = Path(os.environ.get("TEMP", ".")) / f"mjbx-d6-profile-{os.getpid()}.txt"
     cmd = ["powershell", "-NoProfile", "-File", str(ps)]
