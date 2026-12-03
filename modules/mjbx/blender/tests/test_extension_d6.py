@@ -219,10 +219,10 @@ def _sample_request():
     sys.path.insert(0, str(REPO / "modules" / "physanim" / "src"))
     from physanim import ref_backend as RB
     tk = np.array([0.0, 0.05, 0.10, 0.15, 0.20])
-    Q = np.array([[0.1 * i, 0.3 * np.sin(i)] for i in range(5)])
+    Q = np.array([[0.1 * i, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.3 * np.sin(i)] for i in range(5)])   # free root + one hinge
     n = RB.grid_samples(tk, 0.0)
     return RB.build_request(key_t=tk, key_q=Q, t0=0.0, n=n, tangent="bessel", contact_flags=np.ones((n, 1), bool),
-                            contact_names=("foot",), joint_names=("a", "b"))
+                            contact_names=("foot",), joint_names=("a",))
 
 
 def test_sample_json_equals_mjbx_sample_bytes(native, mjbx_exe, tmp_path):
@@ -389,7 +389,9 @@ def _check_round_trip(m, Q, work, res):
     assert rep["site_world_err_max_mm"] <= 0.01
     assert d["apply_transfer"]["DT01"][0] == "PASS" and d["apply_transfer"]["DT03"][0] == "PASS"
     assert d["apply_transfer"]["DT02"][0] in ("PASS", "SKIP")
-    for part in ("apply_transfer", "export_transfer", "export_transfer_source"):
+    n4 = len(load_clip(work / "out4" / "probe.npz")["t"])
+    assert n4 == d["export_samples"] and n4 > 3 * len(clip["t"]), (n4, len(clip["t"]))     # density 4: about four times the frames
+    for part in ("apply_transfer", "export_transfer", "export_transfer_source", "export1_transfer"):
         for gid, (status, val) in d[part].items():
             assert status in ("PASS", "SKIP") and (val is None or val <= 0.02), (part, gid, status, val)
     assert all(d["export_transfer"][g][0] == "PASS" for g in ("DT01", "DT02", "DT03"))
@@ -462,3 +464,92 @@ def test_headless_bpy_round_trip(wheels, tmp_path):
     record("d6_headless_bpy_round_trip", {"bpy": d["bpy"], "python": d["python"], "site_world_err_max_mm": rep["site_world_err_max_mm"],
                                           "apply": d["apply_transfer"], "export": d["export_transfer"],
                                           "native_file": d["native_file_kind"]})
+
+
+# --- the checker of the zips and the install gate catch what they are there for -------------------------------------
+
+def _good_zip(tmp_path, wheel_names):
+    """A zip as ``verify_zip`` expects it for windows-x64, built by hand so single faults can be injected."""
+    man = (BRIDGE / "mjbx_blender" / "blender_manifest.toml").read_text(encoding="utf-8")
+    man = re.sub(r"(?ms)^platforms\s*=\s*\[.*?\]\s*$", 'platforms = ["windows-x64"]', man, count=1)
+    wl = "wheels = [\n" + "".join(f'  "./wheels/{n}",\n' for n in wheel_names) + "]"
+    man = re.sub(r"(?ms)^wheels\s*=\s*\[.*?^\]\s*$", wl, man, count=1)
+    return man
+
+
+def _write_zip(path, manifest, extra=(), wheels=("mjbx-0.1.0-cp311-abi3-win_amd64.whl",), drop=()):
+    members = {"blender_manifest.toml": manifest}
+    for n in ("__init__.py", "bridge.py", "apply_clip.py", "export_clip.py", "transfer.py", "rig.py", "fcurves.py"):
+        members[n] = "x = 1\n"
+    for w in wheels:
+        members["wheels/" + w] = "wheel"
+    for n in extra:
+        members[n] = "x"
+    with zipfile.ZipFile(path, "w") as z:
+        for n, c in members.items():
+            if n not in drop:
+                z.writestr(n, c)
+    return path
+
+
+def test_zip_verifier_accepts_the_good_zip_and_rejects_each_fault(tmp_path):
+    win, lin = "mjbx-0.1.0-cp311-abi3-win_amd64.whl", "mjbx-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl"
+    man = _good_zip(tmp_path, [win])
+    facts, problems = build_extension.verify_zip(_write_zip(tmp_path / "ok.zip", man), "windows-x64", "0.1.0")
+    assert problems == [], problems
+    faults = {
+        "the manylinux wheel is also in the windows zip":
+            dict(manifest=_good_zip(tmp_path, [win, lin]), wheels=(win, lin)),
+        "only the manylinux wheel is in the windows zip": dict(manifest=_good_zip(tmp_path, [lin]), wheels=(lin,)),
+        "no wheel at all": dict(manifest=_good_zip(tmp_path, []), wheels=()),
+        "blender_version_max missing": dict(manifest=re.sub(r"(?m)^blender_version_max.*$", "", man)),
+        "blender_version_max is 6.0.0": dict(manifest=man.replace('"5.4.0"', '"6.0.0"')),
+        "blender_version_min is 4.2.0": dict(manifest=man.replace('"5.3.0"', '"4.2.0"')),
+        "the manifest lists a wheel the zip does not hold": dict(manifest=_good_zip(tmp_path, [win, lin])),
+        "a tests folder ships": dict(manifest=man, extra=("tests/test_x.py",)),
+        "a __pycache__ ships": dict(manifest=man, extra=("__pycache__/bridge.cpython-313.pyc",)),
+        "a module is missing": dict(manifest=man, drop=("transfer.py",)),
+        "the benchmark script ships": dict(manifest=man, extra=("decimate_bench.py",)),
+        "the version is wrong": dict(manifest=man.replace('version = "0.1.0"', 'version = "0.1.1"', 1)),
+    }
+    caught = {}
+    for what, kw in faults.items():
+        z = _write_zip(tmp_path / f"{abs(hash(what))}.zip", **kw)
+        _, probs = build_extension.verify_zip(z, "windows-x64", "0.1.0")
+        assert probs, f"the verifier let this fault through: {what}"
+        caught[what] = len(probs)
+    record("d6_zip_verifier_faults_caught", caught)
+
+
+def test_register_refuses_a_missing_or_foreign_native_module(native, monkeypatch):
+    import mjbx_blender
+    mjbx_blender.register()
+    assert mjbx_blender.native_version() == bridge.EXPECTED_NATIVE_VERSION
+    mjbx_blender.unregister()
+    assert mjbx_blender.native_version() is None
+    monkeypatch.setattr(bridge, "EXPECTED_NATIVE_VERSION", "0.0.99")
+    with pytest.raises(bridge.BridgeError, match="0.0.99"):
+        mjbx_blender.register()
+    assert mjbx_blender.native_version() is None
+    monkeypatch.undo()
+    monkeypatch.setitem(sys.modules, "mjbx", None)
+    with pytest.raises(bridge.BridgeError, match="not installed"):
+        mjbx_blender.register()
+
+
+def test_nan_positions_are_never_a_pass_and_both_backends_agree(cli, native, tmp_path):
+    n, k = 12, 2
+    truth = np.zeros((n, k, 3)) + np.linspace(0, 1, n)[:, None, None]
+    names = np.asarray(["a", "b"])
+    for tag, bad in (("nan", np.nan), ("inf", np.inf)):
+        b = truth.copy()
+        b[5, 1, 2] = bad
+        np.savez(tmp_path / f"b_{tag}.npz", names=names, pos=b)
+        np.savez(tmp_path / f"t_{tag}.npz", names=names, pos=truth)
+        args = ["check-transfer", "--blender", tmp_path / f"b_{tag}.npz", "--truth", tmp_path / f"t_{tag}.npz", "--no-frame-slices"]
+        (rc, so, se), (nrc, nso, nse), _, _ = _same_run(cli, native, args)
+        assert (nrc, nso, nse) == (rc, so, se)
+        assert rc != 0, f"{tag} positions gave exit 0"
+        if so.strip():
+            assert not any(g["status"] == "PASS" for g in json.loads(so)["gates"]), so[:300]
+        record(f"d6_nan_inf_{tag}", {"exit": rc})

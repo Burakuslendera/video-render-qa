@@ -3,7 +3,7 @@
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
 the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2),
 `mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
-`modules/mjbx/blender/mjbx_blender` (package D5).
+`modules/mjbx/blender/mjbx_blender` (package D5), and `mjbx-py`, the PyO3 wheel and the Blender extension (package D6).
 
 ## mjbx-core
 
@@ -281,6 +281,39 @@ too. Not measured is never a pass.
 only positions are measured (not geom orientation); the blur reference between ticks is the dense clip interpolated
 linearly (a design choice); the glTF preview needs a whole number of ticks per render frame; the lever-arm floor
 (0.0448 m) is tuned on the P2 rig. Blender's `Decimate` is compared in `blender/mjbx_blender/decimate_bench.py`.
+
+### The wheel and the Blender 5.3 extension (package D6)
+
+`crates/mjbx-py` builds `mjbx._native`, a PyO3 `abi3` extension module (`cp311-abi3`: one wheel for every CPython
+3.11 or newer; Blender 5.3 embeds 3.13). It has no NumPy dependency and no logic of its own: `blender_run(args)`
+calls `mjbx_blender::cli::run`, the one implementation of the `mjbx-blender` command line (the executable calls the
+same function), and `sample_json(request)` calls `mjbx_sample::sample`. An error is an exception of the `MjbxError`
+family, a panic is `InternalError`, the GIL is released while Rust computes. The crate is the only one that does not
+inherit `unsafe_code = "forbid"` (the PyO3 macros expand to unsafe code): it denies it and allows it on one module.
+
+`bridge.find_bin()` chooses the backend: a named executable (`--bin`, `$MJBX_BLENDER_BIN`) runs as before; with none
+named the module is required, and a missing or foreign-version module is a `BridgeError`. Neither is a fallback of the
+other; `$MJBX_BACKEND=native|cli` makes the choice strict.
+
+```
+maturin build --release                                    # cp311-abi3-win_amd64 (or the platform you are on)
+maturin build --release --zig --compatibility manylinux_2_28   # Linux wheel that runs on glibc >= 2.28
+python -I tools/build_extension.py --wheels <dir> --out <dir> --blender <blender 5.3>
+blender --command extension install-file -r user_default -e <dir>/mjbx-<version>-<platform>.zip
+```
+
+`build_extension.py` stages `blender/mjbx_blender` with the wheels, lets Blender write one zip per platform
+(`--split-platforms`) and reads each zip back (one wheel, its own platform, manifest fields, no tests or caches).
+Wheels and zips are build products and stay out of the repository. In the extension the glue is imported as
+`bl_ext.<repo>.mjbx` with relative imports; run as a script (`blender -P apply_clip.py`) the modules still import
+`mjbx_blender` from the checkout. For a Python without Blender: `pip install bpy mjbx-<version>-<tag>.whl`, put
+`modules/mjbx/blender` on `sys.path` and import `mjbx_blender.apply_clip` / `export_clip`.
+
+Tests: `blender/tests/test_extension_d6.py` (set `MJBX_D6_WHEEL_DIR`, `MJBX_BLENDER_BIN`, `RENDER_QA_BLENDER`,
+`MJBX_BPY_PYTHON`; `MJBX_D6_REQUIRED=1` turns every skip into a failure). A Blender test uses a temporary
+`BLENDER_USER_RESOURCES` and a normal start (not `--factory-startup`, which loads no extensions).
+Known: `apply_clip` calls `read_factory_settings`, which resets the preferences of the running Blender and so
+disables the extension in that session; the loaded modules keep working and the next start installs the wheel again.
 
 ### Why not `mcp-for-blender` as a server
 

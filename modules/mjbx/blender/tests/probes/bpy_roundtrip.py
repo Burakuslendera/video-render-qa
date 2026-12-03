@@ -35,7 +35,8 @@ os.makedirs(work, exist_ok=True)
 blend = os.path.join(work, "probe.blend")
 a = apply_clip.apply_clip(rig, clip, blend, bin_path=None, frame_start=2)
 bpy.ops.wm.open_mainfile(filepath=blend)
-e = export_clip.export_clip(os.path.join(work, "out"), "probe", density=4, bin_path=None)
+e1 = export_clip.export_clip(os.path.join(work, "out"), "probe", density=1, bin_path=None)
+e = export_clip.export_clip(os.path.join(work, "out4"), "probe", density=4, bin_path=None)
 
 
 def gates(doc):
@@ -44,7 +45,7 @@ def gates(doc):
 
 out = {"bpy": bpy.app.version_string, "python": sys.version.split()[0], "backend": "native", "frame_start": 2, "density": 4,
        "native_version": native.__version__, "native_file_kind": os.path.basename(nf),
-       "apply_transfer": gates(a["transfer"]), "export_transfer": gates(e["transfer"]),
+       "apply_transfer": gates(a["transfer"]), "export_transfer": gates(e["transfer"]), "export1_transfer": gates(e1["transfer"]),
        "export_transfer_source": gates(e["transfer_source"]), "clip": e["out"]}
 with open(result_json, "w", encoding="utf-8") as f:
     json.dump(out, f, indent=1, sort_keys=True)
