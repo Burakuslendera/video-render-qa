@@ -503,7 +503,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
     rows: list[dict] = []
     recorded: set[int] = set()
     last_watch = t_watch0       # the counters were reset at t_watch0 (right after Popen, see _measure)
-    last_tree_pct = 0.0
+    last_job_cpu = 0.0          # job CPU seconds at the previous row (the job starts at 0)
     last_pids: set[int] = set()
     t_end = 0.0
     try:
@@ -587,13 +587,20 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
                     else:
                         ext_gpu_vram = round(ext_vram, 1)
             vm = psutil.virtual_memory()
+            job_cpu = job.cpu_seconds() if job is not None else None
             if final:
-                # the tree is gone: assume it kept using what the last row saw (the external share is then an
-                # estimate, rounded against us only when the tree sped up in its last moments)
-                cpu_tree = last_tree_pct * ncpu
+                # the tree is gone, so psutil has nothing to read. Windows job accounting still has the CPU time
+                # of every process the job held: use its delta over this interval. Without a job the tree's share
+                # is not measurable: count it as 0 (external = all of the system load), which can only push the
+                # run toward NOTM, never hide external load.
+                if job_cpu is not None and watch_s > 0:
+                    cpu_tree = max(0.0, job_cpu - last_job_cpu) / watch_s * 100.0
+                else:
+                    cpu_tree = 0.0
             else:
-                last_tree_pct = cpu_tree / ncpu
                 last_pids = {sp.pid for sp in procs}
+            if job_cpu is not None:
+                last_job_cpu = job_cpu
             row = {"t_s": round(t, 3), "ws_mb": round(ws, 1), "private_mb": round(priv, 1), "processes": alive,
                    "cpu_tree_pct": round(cpu_tree / ncpu, 1), "cpu_system_pct": round(sys_cpu, 1),
                    "cpu_external_pct": round(max(0.0, sys_cpu - cpu_tree / ncpu), 1),

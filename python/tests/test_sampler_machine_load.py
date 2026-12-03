@@ -911,3 +911,61 @@ class TestGpuPresence:
 
     def test_a_failing_nvidia_smi_is_unknown_not_absent(self, monkeypatch):
         assert self._run(monkeypatch, (9, ""), {})["present"] is None
+
+    def test_a_missing_drm_directory_on_linux_is_unknown_not_absent(self, monkeypatch):
+        monkeypatch.setattr(machine.sys, "platform", "linux")
+        monkeypatch.setattr(machine.Path, "is_dir", lambda self: False)
+        r = self._run(monkeypatch, FileNotFoundError("x"), {})
+        assert r["present"] is None and any("cannot tell" in e for e in r["evidence"])
+
+    def test_dxgi_enumeration_errors_other_than_not_found_are_unreadable(self):
+        assert pdh_gpu.dxgi_enum_step(0) is True
+        assert pdh_gpu.dxgi_enum_step(pdh_gpu.DXGI_ERROR_NOT_FOUND - (1 << 32)) is False     # as a signed HRESULT
+        assert pdh_gpu.dxgi_enum_step(pdh_gpu.DXGI_ERROR_NOT_FOUND) is False
+        for hr in (0x887A0005, 0x80004005, -2147467259):       # DEVICE_REMOVED, E_FAIL (unsigned and signed)
+            with pytest.raises(OSError):
+                pdh_gpu.dxgi_enum_step(hr)
+
+
+# ---------------------------------------------------------------- round 2 audit: the final partial row's tree CPU
+
+def _final_row_run(tmp_path, quiet_machine, monkeypatch, *flags):
+    """The auditor's repro: the tree uses 50% of a 16-core box, then goes quiet; in the last ~0.8 s an outside
+    process adds load (system 60%). The old code copied the tree's 50% into the last row and saw 10% external."""
+    flag = tmp_path / "late.txt"
+    monkeypatch.setattr(psutil.Process, "cpu_percent", lambda self, interval=None: 0.0 if flag.exists() else 400.0)
+    quiet_machine.cpu = lambda: 60.0 if flag.exists() else 50.0
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 16)
+    child = ("import sys,time,pathlib\nprint('Saved: a',flush=True)\ntime.sleep(1.1)\nprint('Saved: b',flush=True)\n"
+             "pathlib.Path(r'%s').write_text('x')\ntime.sleep(0.7)\n" % flag)
+    out = tmp_path / "m"
+    rc = resource_sampler.main(["-d", str(out), "--interval", "1.0", "--frame-regex", "Saved: ", "--no-gpu", *flags,
+                                "--", sys.executable, "-c", child])
+    return rc, read_envelope(out / "measurement.json")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job object accounting is Windows only")
+def test_final_row_tree_cpu_comes_from_the_job_accounting(tmp_path, quiet_machine, monkeypatch):
+    rc, z = _final_row_run(tmp_path, quiet_machine, monkeypatch)
+    _skip_if_starved(z)
+    assert rc == 1 and z["result"] == "NOTM", z["summary"]
+    assert z["data"]["machine_load"]["during"]["ext_cpu"]["mean"] > machine.LOAD_CPU_PCT
+
+
+def test_final_row_without_a_job_never_lowers_the_external_estimate(tmp_path, quiet_machine, monkeypatch):
+    rc, z = _final_row_run(tmp_path, quiet_machine, monkeypatch, "--no-job")
+    _skip_if_starved(z)
+    assert rc == 1 and z["result"] == "NOTM", z["summary"]
+    assert z["data"]["machine_load"]["during"]["ext_cpu"]["mean"] > machine.LOAD_CPU_PCT
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job object accounting is Windows only")
+def test_job_cpu_seconds_counts_finished_processes():
+    from render_qa import winjob
+    p, job, mode = winjob.popen_in_job([sys.executable, "-c", "import time\ne=time.time()+0.6\nwhile time.time()<e: pass\n"])
+    try:
+        p.wait(120)
+        assert job is not None and mode == "kill-on-close job"
+        assert job.cpu_seconds() > 0.2          # the process is gone, its CPU time is still in the job
+    finally:
+        job.close()

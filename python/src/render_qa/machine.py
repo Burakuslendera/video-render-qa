@@ -250,8 +250,7 @@ def gpu_presence() -> dict:
         cards = [c for c in Path("/sys/class/drm").glob("card*") if re.fullmatch(r"card\d+", c.name)] \
             if Path("/sys/class/drm").is_dir() else None
         if cards is None:
-            ad_negative = True
-            ev.append("no /sys/class/drm")
+            ev.append("no /sys/class/drm (cannot tell)")       # unknown, not absent
         elif cards:
             positive = True
             ev.append(f"{len(cards)} DRM card(s)")

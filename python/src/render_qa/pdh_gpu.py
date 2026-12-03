@@ -113,6 +113,21 @@ def adapter_names() -> dict[str, str]:
     return adapter_names_checked() or {}
 
 
+DXGI_ERROR_NOT_FOUND = 0x887A0002
+
+
+def dxgi_enum_step(hr: int) -> bool:
+    """Result of one IDXGIFactory1::EnumAdapters1 call: True = got an adapter, False = the list ended
+    (DXGI_ERROR_NOT_FOUND). Any other error means the list cannot be trusted: raise, so the caller reports
+    'unreadable' instead of 'no adapter'."""
+    hr &= 0xFFFFFFFF
+    if hr == 0:
+        return True
+    if hr == DXGI_ERROR_NOT_FOUND:
+        return False
+    raise OSError(f"EnumAdapters1 failed: 0x{hr:08X}")
+
+
 def adapter_names_checked() -> dict[str, str] | None:
     """luid -> adapter description (DXGI); None when the adapter list could not be read (an empty dict is a
     real answer: no adapters)."""
@@ -141,7 +156,7 @@ def adapter_names_checked() -> dict[str, str] | None:
         i = 0
         while True:
             adapter = C.c_void_p()
-            if EnumAdapters1(factory, i, C.byref(adapter)) != 0:
+            if not dxgi_enum_step(EnumAdapters1(factory, i, C.byref(adapter))):
                 break
             avt = C.cast(C.cast(adapter, C.POINTER(C.c_void_p))[0], C.POINTER(C.c_void_p))
             GetDesc1 = C.WINFUNCTYPE(C.c_long, C.c_void_p, C.POINTER(DESC))(avt[10])
