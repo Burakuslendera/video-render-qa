@@ -120,6 +120,64 @@ def _mutate(spec):
     return _BASE.replace(old, new, 1)
 
 
+# the option fields of issue #33 item 1: each silently PASSED before rev 2 (equal hash, ok comparison)
+_OPT = 'timestep="0.002"'
+_OPTION_MUTATIONS = {
+    "impratio": ('replace', _OPT, _OPT + ' impratio="10"'),
+    "noslip_iterations": ('replace', _OPT, _OPT + ' noslip_iterations="5"'),
+    "iterations": ('replace', _OPT, _OPT + ' iterations="7"'),
+    "tolerance": ('replace', _OPT, _OPT + ' tolerance="1e-6"'),
+    "solver": ('replace', _OPT, _OPT + ' solver="CG"'),
+    "flag override": ('replace', '<option timestep="0.002" gravity="0 0 -9.81"/>',
+                      '<option timestep="0.002" gravity="0 0 -9.81"><flag override="enable"/></option>'),
+    "o_solref": ('replace', _OPT, _OPT + ' o_solref="0.05 1"'),
+    "o_solimp": ('replace', _OPT, _OPT + ' o_solimp="0.5 0.6 0.01 0.5 2"'),
+    "o_margin": ('replace', _OPT, _OPT + ' o_margin="0.01"'),
+    "density": ('replace', _OPT, _OPT + ' density="1.2"'),
+    "wind": ('replace', _OPT, _OPT + ' wind="1 0 0"'),
+}
+
+
+@pytest.mark.parametrize("name", list(_OPTION_MUTATIONS))
+def test_option_mutation_fails(name):
+    ref = mujoco.MjModel.from_xml_string(_BASE)
+    xml = _mutate(_OPTION_MUTATIONS[name])
+    r = check_xml_matches_model(xml, ref)
+    assert not r["ok"], f"{name}: silent PASS"
+    assert digest_hash(ref) != digest_hash(mujoco.MjModel.from_xml_string(xml))
+
+
+def test_every_numeric_option_field_is_in_the_digest():
+    """A future MuJoCo option field must be added to the digest or listed here as not covered on purpose."""
+    from physanim import model as M
+    m = mujoco.MjModel.from_xml_string(_BASE)
+    covered = set(M._OPT_FLOATS) | set(M._OPT_EXACT)
+    fields = {n for n in dir(m.opt) if not n.startswith("_") and not callable(getattr(m.opt, n))}
+    assert fields - covered == set(), f"mjOption fields missing from the digest: {sorted(fields - covered)}"
+
+
+def test_digest_json_rejects_nan_and_inf_tokens_in_both_directions():
+    dg = model_digest(mujoco.MjModel.from_xml_string(_BASE))
+    for bad in (float("nan"), float("inf"), -float("inf")):
+        d2 = digest_from_json(digest_to_json(dg))
+        d2["floats"]["opt_impratio"] = np.array(bad)
+        with pytest.raises(ModelError):
+            digest_to_json(d2)
+    text = digest_to_json(dg).replace('"data": [0.002]', '"data": [NaN]')
+    assert "NaN" in text
+    with pytest.raises(ModelError, match="NaN"):
+        digest_from_json(text)
+
+
+def test_mujoco_version_mismatch_is_a_warning_not_a_failure():
+    a = model_digest(mujoco.MjModel.from_xml_string(_BASE))
+    b = digest_from_json(digest_to_json(a))
+    assert compare_digests(a, b)["warnings"] == []
+    b["mujoco"] = "0.0.0"
+    r = compare_digests(a, b)
+    assert r["ok"] and len(r["warnings"]) == 1 and "0.0.0" in r["warnings"][0]
+
+
 def test_there_are_20_mutations():
     assert len(_MUTATIONS) == 20
 
@@ -231,7 +289,7 @@ def test_free_joint_qpos0_quaternion_sign():
 def test_json_round_trip_and_stored_hash():
     m = mujoco.MjModel.from_xml_string(_XML)
     dg = model_digest(m)
-    assert dg["format"] == "physanim-model-digest" and dg["rev"] == 1 and dg["mujoco"] == mujoco.__version__
+    assert dg["format"] == "physanim-model-digest" and dg["rev"] == 2 and dg["mujoco"] == mujoco.__version__
     text = digest_to_json(dg)
     back = digest_from_json(text)
     assert compare_digests(dg, back)["ok"] and all(v == 0.0 for v in compare_digests(dg, back)["fields"].values())
@@ -263,5 +321,5 @@ def test_non_finite_values_fail(bad):
     assert not r["ok"] and r["fields"]["body_mass"] == float("inf")
     r = compare_digests(other, other)                 # identical non-finite on both sides is still a FAIL
     assert not r["ok"]
-    again = digest_from_json(digest_to_json(other))   # NaN/inf survive the JSON text
-    assert not np.isfinite(again["floats"]["body_mass"][1])
+    with pytest.raises(ModelError, match="non-finite"):  # NaN/inf tokens are not JSON: never written
+        digest_to_json(other)
