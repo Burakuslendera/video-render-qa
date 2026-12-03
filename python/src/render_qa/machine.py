@@ -25,6 +25,8 @@ LOAD_GPU_PCT = 20.0          # external GPU engine utilization, % (busiest adapt
 LOAD_RAM_USED_PCT = 90.0     # system RAM in use above this: paging risk distorts timings
 LOAD_RAM_FREE_MB = 2048.0    # less available RAM than this: same
 LOAD_SUSTAINED_S = 2.0       # during a run: this long in a row above a limit (and >= 2 samples) is "noisy"
+LOAD_MIN_COVERAGE = 0.9      # watched time / command wall time below this: the run was not watched -> unknown
+MIN_WATCH_FRACTION = 0.25    # a sample covering less than this share of --interval is too short to judge
 PRE_SAMPLES = 2              # before-check window: this many 1 s readings, the worst counts
 PRE_INTERVAL_S = 1.0
 
@@ -151,25 +153,33 @@ def _open_pdh():
         return None
 
 
-def external_gpu_pct(data: dict, exclude_pids: set[int]) -> float | None:
+def external_gpu_pct(data: dict, exclude_pids: set[int], system_util: float | None = None) -> float | None:
     """GPU engine use (0..100) of every process NOT in `exclude_pids`, from one PDH collection; None when the
-    table holds no engine instance at all (unreadable, never 0%). Like nvidia-smi's utilization.gpu it is the
-    busiest engine: per adapter and engine type (3D, Copy, VideoDecode, ...) the processes are summed (capped
-    at 100), then the largest value counts. Without the per-type table the per-process totals are summed per
-    adapter (an overestimate, never an underestimate)."""
+    table holds no engine instance at all (unreadable, never 0%).
+
+    What is used, exactly: per adapter and engine type (3D, Copy, VideoDecode, Compute_0 ...) the outside
+    processes are SUMMED (capped at 100) and the busiest type counts. When nvidia-smi's system wide
+    `utilization.gpu` (`system_util`, which includes the measured tree) is readable, the result is at least
+    `system_util` minus the tree's own busiest engine type, so a load split over several engine types (3D plus
+    Compute) is not under-counted. Without the per-type table the per-process totals are summed per adapter
+    (an overestimate)."""
     by_type = data.get("engine_by_type")
     acc: dict = {}
+    tree_acc: dict = {}
     if by_type:
         for (pid, luid, etype), pct in by_type.items():
-            if pid not in exclude_pids:
-                acc[(luid, etype)] = acc.get((luid, etype), 0.0) + pct
+            tgt = acc if pid not in exclude_pids else tree_acc
+            tgt[(luid, etype)] = tgt.get((luid, etype), 0.0) + pct
     elif data.get("engine"):
         for (pid, luid), pct in data["engine"].items():
             if pid not in exclude_pids:
                 acc[luid] = acc.get(luid, 0.0) + pct
     else:
         return None
-    return round(min(100.0, max(acc.values(), default=0.0)), 1)
+    ext = min(100.0, max(acc.values(), default=0.0))
+    if system_util is not None:
+        ext = max(ext, system_util - min(100.0, max(tree_acc.values(), default=0.0)))
+    return round(min(100.0, max(0.0, ext)), 1)
 
 
 def _pdh_util(pdh) -> float | None:
@@ -200,6 +210,60 @@ def _cmdline(p: psutil.Process) -> list[str]:
         return []
 
 
+def gpu_presence() -> dict:
+    """Is there a GPU at all? {"present": True | False | None, "evidence": [...]}. False (absent) only when it is
+    MEASURED: nvidia-smi is missing or lists no GPU AND the adapter list (Windows DXGI; Linux /sys/class/drm)
+    is empty. Anything unclear is None (unknown), never False."""
+    ev: list[str] = []
+    positive = False
+    nv_negative = False
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and re.search(r"^GPU \d+", r.stdout, re.M):
+            positive = True
+            ev.append("nvidia-smi lists a GPU")
+        elif r.returncode == 0:
+            nv_negative = True
+            ev.append("nvidia-smi lists no GPU")
+        else:
+            ev.append(f"nvidia-smi exit {r.returncode}")
+    except FileNotFoundError:
+        nv_negative = True
+        ev.append("nvidia-smi not found")
+    except Exception as e:
+        ev.append(f"nvidia-smi failed: {type(e).__name__}")
+    ad_negative = False
+    if sys.platform == "win32":
+        from .pdh_gpu import adapter_names_checked
+        names = adapter_names_checked()
+        if names is None:
+            ev.append("DXGI adapter list unreadable")
+        else:
+            real = [n for n in names.values() if "basic render" not in n.lower()]
+            if real:
+                positive = True
+                ev.append(f"DXGI lists {len(real)} GPU adapter(s)")
+            else:
+                ad_negative = True
+                ev.append("DXGI lists no GPU adapter")
+    elif sys.platform.startswith("linux"):
+        cards = [c for c in Path("/sys/class/drm").glob("card*") if re.fullmatch(r"card\d+", c.name)] \
+            if Path("/sys/class/drm").is_dir() else None
+        if cards is None:
+            ad_negative = True
+            ev.append("no /sys/class/drm")
+        elif cards:
+            positive = True
+            ev.append(f"{len(cards)} DRM card(s)")
+        else:
+            ad_negative = True
+            ev.append("no DRM card")
+    else:
+        ev.append("adapter list not available on this OS")
+    present = True if positive else (False if (nv_negative and ad_negative) else None)
+    return {"present": present, "evidence": ev}
+
+
 def ram_pressure(used_pct: float, available_mb: float) -> str | None:
     """Reason text when RAM is tight enough to distort a timing (paging), else None."""
     if used_pct > LOAD_RAM_USED_PCT:
@@ -211,68 +275,110 @@ def ram_pressure(used_pct: float, available_mb: float) -> str | None:
 
 THRESHOLDS = {
     "ext_cpu_pct": LOAD_CPU_PCT, "ext_gpu_pct": LOAD_GPU_PCT, "ram_used_pct": LOAD_RAM_USED_PCT,
-    "ram_free_mb": LOAD_RAM_FREE_MB, "sustained_s": LOAD_SUSTAINED_S, "pre_samples": PRE_SAMPLES,
+    "ram_free_mb": LOAD_RAM_FREE_MB, "sustained_s": LOAD_SUSTAINED_S, "min_coverage": LOAD_MIN_COVERAGE, "pre_samples": PRE_SAMPLES,
     "pre_interval_s": PRE_INTERVAL_S,
 }
 
 
-def _stat(values: list[float], limit: float, interval: float) -> dict:
-    """Mean / max of the readings and how long a row of readings above `limit` lasted (>= 2 readings)."""
-    best = cur = 0
-    for v in values:
-        cur = cur + 1 if v > limit else 0
-        best = max(best, cur)
-    sustained = round(best * interval, 3) if best >= 2 else 0.0
-    return {"mean": round(sum(values) / len(values), 2), "max": round(max(values), 2),
+def _stat(values: list[float], weights: list[float], limit: float) -> dict:
+    """Time-weighted mean / max of the readings, and how long (s) a row of readings above `limit` lasted
+    (needs 2+ readings in a row)."""
+    best_t = cur_t = 0.0
+    best_n = cur_n = 0
+    for v, w in zip(values, weights):
+        if v > limit:
+            cur_t += w
+            cur_n += 1
+        else:
+            cur_t, cur_n = 0.0, 0
+        if cur_t > best_t:
+            best_t, best_n = cur_t, cur_n
+    sustained = round(best_t, 3) if best_n >= 2 else 0.0
+    tw = sum(weights) or 1.0
+    mean = sum(v * w for v, w in zip(values, weights)) / tw
+    return {"mean": round(mean, 2), "max": round(max(values), 2),
             "over_limit": sum(1 for v in values if v > limit), "sustained_s": sustained,
-            "noisy": (sum(values) / len(values)) > limit or sustained >= LOAD_SUSTAINED_S}
+            "noisy": mean > limit or sustained >= LOAD_SUSTAINED_S}
 
 
-def assess_during(rows: list[dict], interval: float, *, gpu_watched: bool, gpu_error: str | None = None) -> dict:
-    """Judge the load of OTHER processes while the command ran. `rows` are the sampler's samples.csv rows
-    (cpu_external_pct, ext_gpu_engine_pct (None = not observed), ram_used_pct, ram_available_mb,
-    ram_external_mb). Noisy: the mean over the run is above the limit, or the limit was exceeded for
-    LOAD_SUSTAINED_S in a row (a single spike never decides). Not observed is a gap, never zero."""
+def assess_during(rows: list[dict], interval: float, *, gpu_watched: bool, gpu_error: str | None = None,
+                  command_s: float | None = None, gpu_presence_: dict | None = None) -> dict:
+    """Judge the load of OTHER processes while the command ran. `rows` are samples.csv rows (cpu_external_pct,
+    ext_gpu_engine_pct (None = not observed), ram_used_pct, ram_available_mb, ram_external_mb, watch_s = the
+    time the row's counters cover). Rows that cover less than MIN_WATCH_FRACTION of the interval (the row taken
+    at start, a sliver at the end) are not judged. Noisy: the time-weighted mean over the run is above the
+    limit, or the limit was exceeded for LOAD_SUSTAINED_S in a row (a single spike never decides). With
+    `command_s` (the command's wall time) the watched share must reach LOAD_MIN_COVERAGE, else the run was not
+    watched: a gap. Not observed is a gap, never zero. A GPU shown to be absent (`gpu_presence_`) is no gap."""
     reasons: list[str] = []
     gaps: list[str] = []
-    out: dict = {"sample_count": len(rows), "interval_s": interval}
+    allrows = rows
+    floor = max(0.05, MIN_WATCH_FRACTION * interval)
+    rows = [r for r in allrows if float(r.get("watch_s", interval)) >= floor]
+    weights = [float(r.get("watch_s", interval)) for r in rows]
+    out: dict = {"sample_count": len(rows), "rows_total": len(allrows), "interval_s": interval}
+    watched = sum(weights)
+    if command_s:
+        out["coverage"] = round(min(1.0, watched / command_s), 3)
+        out["watched_s"] = round(watched, 3)
+        out["command_s"] = round(command_s, 3)
     if not rows:
-        gaps.append("no sample was taken during the run (it ended before the first sample)")
-        out.update(ext_cpu=None, ext_gpu=None, ram=None)
+        gaps.append("during: no interval of the run was watched (it ended before a full sample)")
+        out.update(ext_cpu=None, ext_gpu=None, ram=None, gpu="unobservable")
         return out | {"noisy_reasons": reasons, "gaps": gaps}
-    cpu = _stat([float(r["cpu_external_pct"]) for r in rows], LOAD_CPU_PCT, interval)
+    if command_s and watched / command_s < LOAD_MIN_COVERAGE:
+        gaps.append(f"during: only {100 * watched / command_s:.0f}% of the command's time was watched "
+                    f"(need {100 * LOAD_MIN_COVERAGE:.0f}%)")
+    cpu = _stat([float(r["cpu_external_pct"]) for r in rows], weights, LOAD_CPU_PCT)
     out["ext_cpu"] = cpu
     if cpu["noisy"]:
         reasons.append(f"during: external CPU mean {cpu['mean']}% max {cpu['max']}% sustained {cpu['sustained_s']} s "
                        f"(limit {LOAD_CPU_PCT:.0f}%)")
-    gvals = [float(r["ext_gpu_engine_pct"]) for r in rows if r.get("ext_gpu_engine_pct") is not None]
-    if gpu_watched:
-        if not gvals:
+    absent = gpu_presence_ is not None and gpu_presence_.get("present") is False
+    gv = [(float(r["ext_gpu_engine_pct"]), w) for r, w in zip(rows, weights) if r.get("ext_gpu_engine_pct") is not None]
+    if absent:
+        out["ext_gpu"] = None
+        out["gpu"] = "absent"
+        out["gpu_presence"] = gpu_presence_
+    elif gpu_watched:
+        out["gpu"] = "watched"
+        if not gv:
             gaps.append("during: external GPU load could not be observed" + (f" ({gpu_error})" if gpu_error else ""))
             out["ext_gpu"] = None
+            out["gpu"] = "unobservable"
         else:
-            g = _stat(gvals, LOAD_GPU_PCT, interval)
-            out["ext_gpu"] = g | {"observed_samples": len(gvals)}
+            g = _stat([v for v, _ in gv], [w for _, w in gv], LOAD_GPU_PCT)
+            out["ext_gpu"] = g | {"observed_samples": len(gv)}
             if g["noisy"]:
                 reasons.append(f"during: external GPU mean {g['mean']}% max {g['max']}% sustained {g['sustained_s']} s "
                                f"(limit {LOAD_GPU_PCT:.0f}%)")
-            if len(gvals) < len(rows):
-                gaps.append(f"during: external GPU load observed in {len(gvals)} of {len(rows)} samples"
+            if len(gv) < len(rows):
+                gaps.append(f"during: external GPU load observed in {len(gv)} of {len(rows)} samples"
                             + (f" ({gpu_error})" if gpu_error else ""))
     else:
-        out["ext_gpu"] = None            # --no-gpu: GPU is not part of this measurement (the before-check skips it too)
+        # --no-gpu: the GPU is not watched, and no measurement shows there is none: unknown, never clean
+        out["ext_gpu"] = None
+        out["gpu"] = "not watched"
+        gaps.append("during: the GPU was not watched (--no-gpu) and no measurement shows the machine has none")
     tight = [ram_pressure(float(r["ram_used_pct"]), float(r["ram_available_mb"])) is not None for r in rows]
-    best = cur = 0
-    for t in tight:
-        cur = cur + 1 if t else 0
-        best = max(best, cur)
-    sustained = round(best * interval, 3) if best >= 2 else 0.0
+    best_t = cur_t = 0.0
+    best_n = cur_n = 0
+    for t_, w in zip(tight, weights):
+        if t_:
+            cur_t += w
+            cur_n += 1
+        else:
+            cur_t, cur_n = 0.0, 0
+        if cur_t > best_t:
+            best_t, best_n = cur_t, cur_n
+    sustained = round(best_t, 3) if best_n >= 2 else 0.0
     ext = [float(r["ram_external_mb"]) for r in rows]
+    frac = sum(w for t_, w in zip(tight, weights) if t_) / (watched or 1.0)
     out["ram"] = {"peak_used_pct": max(float(r["ram_used_pct"]) for r in rows),
                   "min_available_mb": min(float(r["ram_available_mb"]) for r in rows),
                   "pressure_samples": sum(tight), "sustained_s": sustained,
                   "ext_mb_mean": round(sum(ext) / len(ext), 1), "ext_mb_peak": round(max(ext), 1)}
-    if sum(tight) / len(tight) > 0.5 or sustained >= LOAD_SUSTAINED_S:
+    if frac > 0.5 or sustained >= LOAD_SUSTAINED_S:
         reasons.append(f"during: RAM pressure in {sum(tight)} of {len(rows)} samples (used > {LOAD_RAM_USED_PCT:.0f}% "
                        f"or < {LOAD_RAM_FREE_MB:.0f} MB available)")
     return out | {"noisy_reasons": reasons, "gaps": gaps}
@@ -300,7 +406,8 @@ def machine_load(before: dict | None, during: dict | None, *, allow_busy: bool, 
         "allow_busy": allow_busy,
         "reasons": reasons,
         "telemetry_gaps": gaps,
-        "gpu_watched": gpu_watched,
+        "gpu_watched": bool(during and during.get("gpu") == "watched") if during is not None else gpu_watched,
+        "gpu": (during or {}).get("gpu", "watched" if gpu_watched else "not watched"),
         "thresholds": dict(THRESHOLDS),
         "before": None if before is None else {
             k: before.get(k) for k in ("time", "idle", "load_label", "cpu_pct", "cpu_mean_pct", "cpu_samples",
@@ -396,15 +503,23 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
     gpu_last = gpu_ok[-1] if gpu_ok else (gpu_reads[-1] if gpu_reads else {})
     gpu_readable: bool | None
     unknown: list[str] = []
+    presence = None
     if not read_gpu:
         gpu_readable, gpu_util = None, None
+        presence = gpu_presence()
+        if presence["present"] is not False:
+            unknown.append("GPU not read (--no-gpu) and not shown to be absent")
     else:
         gpu_readable = bool(gpu_util_samples) and not gpu_failed
         # nvidia-smi gives util (and memory); a PDH fallback gives util only
         gpu_util = max(gpu_util_samples) if gpu_util_samples else None
         if not gpu_readable:
-            why = next((g["error"] for g in gpu_reads if "error" in g), "no reading")
-            unknown.append(f"GPU telemetry unreadable ({why})")
+            presence = gpu_presence()
+            if presence["present"] is False:       # measured: there is no GPU to watch
+                gpu_readable, gpu_util = None, None
+            else:
+                why = next((g["error"] for g in gpu_reads if "error" in g), "no reading")
+                unknown.append(f"GPU telemetry unreadable ({why})")
     lock_config_error = None
     try:
         lock = gpu_lock_dir()
@@ -454,6 +569,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
         "ram_free_mb": ram_free_mb,
         "gpu": gpu_last,
         "gpu_readable": gpu_readable,
+        "gpu_presence": presence,
         "gpu_utilization_peak_pct": gpu_util,
         "gpu_util_samples": [round(u, 1) for u in gpu_util_samples],
         "gpu_processes": _gpu_processes() if read_gpu else [],

@@ -52,7 +52,9 @@ other processes during it. A noisy machine, or one whose load cannot be verified
 - without `--allow-busy`: result `NOTM`, exit 1; when the problem is known before the run the command is **not started**;
 - with `--allow-busy`: the command runs and the result is `WARN` (exit 0, the gate-result/1 convention for WARN);
   `machine_load.label` says `noisy` or `unknown`;
-- a command that crashes (non-zero exit, no frame events) stays `FAIL`, apart from the machine state.
+- a command that crashes (non-zero exit, no frame events) stays `FAIL`, apart from the machine state; a single
+  frame event (no measured render phase) is `NOTM`;
+- `--no-gpu` stops only the tree's GPU sampling: on a machine with a GPU an unwatched GPU is `unknown`;
 
 Files in `--output-dir`: `measurement.json` (envelope, backward compatible, `data.machine_load`), `gate-result.json`
 (gate-result/1: `RS01` machine load, `RS02` command), `samples.csv` (with the external load columns), `log.txt`,

@@ -79,6 +79,10 @@ CLEAN_STATE = {"time": "t", "idle": True, "load_label": "clean", "blockers": [],
                "busy_processes": [], "sample_interval_s": 1.0, "sample_count": 2}
 
 
+ABSENT = {"present": False, "evidence": ["nvidia-smi not found", "DXGI lists no GPU adapter"]}
+PRESENT = {"present": True, "evidence": ["nvidia-smi lists a GPU"]}
+
+
 class FakeVm:
     def __init__(self, total_gb=32.0, available_gb=20.0, percent=37.5):
         self.total, self.available, self.percent = int(total_gb * 2**30), int(available_gb * 2**30), percent
@@ -95,11 +99,15 @@ def quiet_machine(monkeypatch):
     box.cpu = lambda: 1.0
     box.vm = FakeVm()
     box.calls = []
+    # by default the machine has no GPU (measured: absent), so a test may run with --no-gpu and still be clean;
+    # tests about an unwatched GPU set `box.presence = PRESENT`
+    box.presence = ABSENT
 
     def fake_state(interval=1.0, exclude_pids=None, *, samples=1, read_gpu=True):
         box.calls.append({"interval": interval, "samples": samples, "read_gpu": read_gpu})
         return dict(box.state)
     monkeypatch.setattr(machine, "machine_state", fake_state)
+    monkeypatch.setattr(machine, "gpu_presence", lambda: box.presence)
     monkeypatch.setattr(psutil, "cpu_percent", lambda *a, **k: box.cpu())
     monkeypatch.setattr(psutil, "virtual_memory", lambda: box.vm)
     return box

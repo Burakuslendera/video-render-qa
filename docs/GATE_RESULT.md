@@ -83,7 +83,7 @@ record lives in **`RS01.detail.machine_load`**, never on the top level.
 | Gate | Meaning | Status |
 | --- | --- | --- |
 | `RS01` | the machine was clean before **and during** the run (`value` is the label `clean`, `noisy` or `unknown`) | `PASS` for `clean`; `NOTM` for `noisy` or `unknown`; `WARN` for the same two with `--allow-busy` |
-| `RS02` | the command exited 0 and frame events were found | `PASS`, `FAIL`, or `SKIP` when the command was not started |
+| `RS02` | the command exited 0 and a render phase was measured (2+ frame events) | `PASS`; `FAIL` (non-zero exit or no frame event); `NOTM` (ran, but phase split not measured, e.g. one frame event); `SKIP` (command not started) |
 
 | Situation | RS01 | RS02 | Verdict | Exit |
 | --- | --- | --- | --- | --- |
@@ -92,6 +92,7 @@ record lives in **`RS01.detail.machine_load`**, never on the top level.
 | clean before, noisy or unwatched during the run, no `--allow-busy` | NOTM | PASS | NOTM | 1 |
 | noisy or unknown, `--allow-busy`, command ok | WARN | PASS | WARN | 0 (the exit code of WARN above) |
 | `--no-machine` | NOTM (WARN with `--allow-busy`) | | NOTM / WARN | 1 / 0 |
+| a single frame event (no render phase measured) | PASS | NOTM | NOTM | 1 |
 | the command crashed or no frame events, any machine state | any | FAIL | FAIL | 1 |
 
 A dirty machine is never a FAIL and a crash is never a NOTM. `machine_load` holds `label`, `allow_busy`, `reasons`

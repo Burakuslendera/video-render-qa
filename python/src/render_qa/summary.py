@@ -36,7 +36,8 @@ def collect(paths: list[str], skipped: list[dict] | None = None) -> list[dict]:
             records.append({"file": str(f), "tool": d["tool"], "groups": [str(g) for g in d.get("groups") or []],
                             "result": d["result"], "summary": d.get("summary", ""),
                             "criterion": d.get("criterion", ""), "time": d.get("measured_at", ""),
-                            "machine_idle": None if (not m or m.get("skipped")) else m.get("idle")})
+                            "machine_idle": None if (not m or m.get("skipped")) else m.get("idle"),
+                            "gpu_watch": ((d.get("data") or {}).get("machine_load") or {}).get("gpu")})
     return records
 
 
@@ -88,14 +89,15 @@ def markdown(records: list[dict], title: str, include_info: bool, expected: list
             lines.append(f"| {md_escape(g)} | **{v['status']}** | {v['measurements']} | {v['failed']} | "
                          f"{v['notm']} | {v['warn']} |")
         lines.append("")
-    lines += ["## Measurements", "", "| Groups | Tool | Result | Summary | Criterion | Machine idle | File |",
-              "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines += ["## Measurements", "", "| Groups | Tool | Result | Summary | Criterion | Machine idle | GPU watch | File |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in sorted(records, key=_order):
         if not include_info and r["result"] == RESULT_INFO:
             continue
         mi = {True: "yes", False: "NO", None: "-"}[r["machine_idle"]]
         lines.append(f"| {md_escape(','.join(r['groups'])) or '-'} | {r['tool']} | **{r['result']}** | "
-                     f"{md_escape(r['summary'])} | {md_escape(r['criterion'])} | {mi} | `{Path(r['file']).name}` |")
+                     f"{md_escape(r['summary'])} | {md_escape(r['criterion'])} | {mi} | {r.get('gpu_watch') or '-'} | "
+                     f"`{Path(r['file']).name}` |")
     return "\n".join(lines) + "\n"
 
 

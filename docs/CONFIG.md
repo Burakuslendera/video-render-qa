@@ -102,15 +102,33 @@ constants of `render_qa.machine`; the record's `thresholds` repeats them:
 | Limit | Value | Reason |
 | --- | --- | --- |
 | external CPU, % of all cores | > 20 | unchanged from `machine-idle`; not loosened. The before-check reads a 2 x 1 s window and the **worst** reading counts, so it is never looser than the old single reading |
-| external GPU engine use, % | > 20 | unchanged; busiest adapter, sum over the engines of processes outside the measured tree, capped at 100 |
+| external GPU engine use, % | > 20 | unchanged limit. What is measured, exactly: per adapter and engine type (3D, Copy, VideoDecode, Compute_0 ...) the processes outside the measured tree are summed (capped at 100) and the busiest type counts; when nvidia-smi's system wide `utilization.gpu` is readable, the value is at least that reading minus the tree's own busiest engine type, so a load split over several types is not under-counted. Without PDH (Linux) the outside load cannot be separated |
 | RAM | > 90% used or < 2048 MB available | paging distorts timings; system wide, because pressure from any source (also the measured tree) does |
-| during the run | mean over the run above the limit, or above it for 2 s in a row (and 2+ samples) | one spike (an antivirus scan tick) is recorded but does not decide; a sustained load does |
-| unknown | GPU unreadable, PDH failed or missing while the GPU is watched, no sample taken, `--no-machine`, machine check raised | an unreadable value is never read as 0% |
+| during the run | time-weighted mean above the limit, or above it for 2 s in a row (and 2+ samples) | one spike (an antivirus scan tick) is recorded but does not decide; a sustained load does. RAM pressure: more than half the run, or 2 s in a row |
+| coverage | watched time / command time >= 0.9, and at least one full sample | the CPU and PDH baselines are reset when the command starts, so the first row covers no command time and is not judged; the last, partial interval is measured (the tree is gone then, so its CPU share is assumed to equal the last row's: an estimate). A command too short to be watched is `unknown`, never clean |
+| unknown | GPU unreadable, PDH failed or missing while the GPU is watched, GPU not watched (`--no-gpu`) on a machine not shown to be GPU-less, coverage too low, no sample taken, `--no-machine`, machine check raised | an unreadable or unwatched value is never read as 0% |
 
-Reference: a quiet RTX class desktop idles at about 0% GPU and a few hundred MB of VRAM; VRAM and the list of compute processes are recorded but are not limits, because an idle desktop lists
-many graphics processes there. `--no-gpu` takes the GPU out of the check (before and during), on purpose, for
-machines without a GPU; the record says `gpu_watched: false`. On Linux the per-process split of GPU load is not
-available (no PDH): with the GPU watched the label is `unknown` there unless `--allow-busy` is given or `--no-gpu`.
+`--no-gpu` only stops the sampling of the measured tree (nvidia-smi reader, PDH tree columns). The machine's GPU is
+still read before the run, so a busy GPU stays a blocker. During the run an unwatched GPU is `unknown` (NOTM, WARN with
+`--allow-busy`), unless the absence of a GPU is itself measured: nvidia-smi is missing or lists none AND the adapter
+list is empty (Windows DXGI without the Basic Render Driver; Linux no `/sys/class/drm/card*`). Then the label can be
+`clean` and the record says `gpu: absent` with the evidence (`during.gpu_presence`). Every summary line says
+`GPU watch watched | absent | not watched`, and the `summary` table has a "GPU watch" column.
+
+The phase split is its own gate: RS02 is `PASS` only with a measured render phase (two or more frame events, so
+`render_s` > 0 and `ms_per_frame` set). A single frame event, or none that give a phase, is `NOTM` ("phase split not
+measured"); a failed command or no frame event at all is `FAIL`.
+
+Known limits: a short-lived process in the measured tree that starts and ends between two samples is missing from
+the tree's CPU, and a process seen for the first time reports 0 CPU once; both push CPU into the "external" share,
+so a render that spawns many short ffmpeg/Chrome helpers can read noisier than it is (a false NOTM, the safe
+direction). `summary --strict` treats `WARN` like gate-result/1 does (exit 0) and names the WARN groups on stderr;
+`FAIL`, `NOTM` and "not measured" fail it.
+
+Reference: a quiet RTX class desktop idles at about 0% GPU and a few hundred MB of VRAM; VRAM and the list of compute
+processes are recorded but are not limits, because an idle desktop lists many graphics processes there. On Linux the
+per-process split of GPU load is not available (no PDH): with the GPU watched the label is `unknown` there, and the
+result NOTM, unless `--allow-busy` is given (the result is then WARN) or no GPU is present.
 
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under

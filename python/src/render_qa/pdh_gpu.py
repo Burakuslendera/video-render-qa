@@ -110,6 +110,12 @@ class PdhGpu:
 
 def adapter_names() -> dict[str, str]:
     """luid -> adapter description (DXGI). Empty on failure."""
+    return adapter_names_checked() or {}
+
+
+def adapter_names_checked() -> dict[str, str] | None:
+    """luid -> adapter description (DXGI); None when the adapter list could not be read (an empty dict is a
+    real answer: no adapters)."""
     try:
         import ctypes as C
         import uuid
@@ -128,7 +134,7 @@ def adapter_names() -> dict[str, str]:
         IID = (C.c_byte * 16).from_buffer_copy(iid)
         factory = C.c_void_p()
         if dxgi.CreateDXGIFactory1(C.byref(IID), C.byref(factory)) != 0:
-            return {}
+            return None
         vt = C.cast(C.cast(factory, C.POINTER(C.c_void_p))[0], C.POINTER(C.c_void_p))
         EnumAdapters1 = C.WINFUNCTYPE(C.c_long, C.c_void_p, C.c_uint, C.POINTER(C.c_void_p))(vt[12])
         out = {}
@@ -148,4 +154,4 @@ def adapter_names() -> dict[str, str]:
         C.WINFUNCTYPE(C.c_ulong, C.c_void_p)(vt[2])(factory)
         return out
     except Exception:
-        return {}
+        return None
