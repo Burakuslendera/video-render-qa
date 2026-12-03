@@ -57,7 +57,12 @@ mod boundary {
     create_exception!(_native, MjbxError, PyException, "Base class of every error of mjbx._native.");
     create_exception!(_native, SchemaError, MjbxError, "The input text is not the document the call expects.");
     create_exception!(_native, SamplerError, MjbxError, "The sampler refused the request.");
-    create_exception!(_native, InternalError, MjbxError, "A bug: a panic or an impossible state, caught at the boundary.");
+    create_exception!(
+        _native,
+        InternalError,
+        MjbxError,
+        "A bug: a panic or an impossible state, caught at the boundary."
+    );
 
     /// `blender_run(args)`: run one `mjbx-blender` command in process; returns `(exit_code, stdout, stderr)`.
     /// The exit code is the one the executable would have returned; the caller decides what a code means.

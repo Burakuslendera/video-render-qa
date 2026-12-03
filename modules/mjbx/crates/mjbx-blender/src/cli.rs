@@ -19,11 +19,11 @@
 //! NOTM or nothing measured, 2 usage, 3 I/O, 4 internal. An output is never an input (compared by file
 //! identity), and an existing output needs `--overwrite`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
@@ -847,10 +847,7 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
 }
 
 /// Poses of the plan in `dir` at its render frames, the scene rate and the clip name.
-fn plan_poses(
-    dir: &Path,
-    fk: &crate::fk::Fk,
-) -> Result<(Vec<crate::gltf::PoseSample>, f64, String, String), Fail> {
+fn plan_poses(dir: &Path, fk: &crate::fk::Fk) -> Result<(Vec<crate::gltf::PoseSample>, f64, String, String), Fail> {
     let ptext = read_text(&dir.join("plan.json"))?;
     let arrays = read_dir_npz(dir, "plan.npz")?;
     let schema = serde_json::from_str::<serde_json::Value>(&ptext)
@@ -859,12 +856,7 @@ fn plan_poses(
     if schema.as_deref() == Some(crate::adaptive::ADAPTIVE_SCHEMA) {
         let plan = AdaptivePlan::from_parts(&ptext, &arrays)?;
         let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
-        Ok((
-            crate::gltf::samples_from_adaptive(&plan, fk)?,
-            fps,
-            plan.name.clone(),
-            sha256_hex(ptext.as_bytes()),
-        ))
+        Ok((crate::gltf::samples_from_adaptive(&plan, fk)?, fps, plan.name.clone(), sha256_hex(ptext.as_bytes())))
     } else {
         let plan = Plan::from_parts(&ptext, &arrays)?;
         let fps = f64::from(plan.scene.fps_num) / f64::from(plan.scene.fps_den);
