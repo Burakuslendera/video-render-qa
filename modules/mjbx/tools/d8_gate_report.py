@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""d8_gate_report.py: QA01-QA08 of package D8 as one ``gate-result/1`` document.
+
+    python -I d8_gate_report.py --out report.json [--asan-win <dir>] [--asan-linux <dir>] [--valgrind <dir>]
+                                [--miri <dir>] [--pyo3 <evidence.json> ...] [--fuzz <dir>]
+
+The evidence comes from ``d8_san.py`` (one directory per check), ``pyo3_rss_gate.py`` (one JSON per platform) and
+``fuzz/run_fuzz.py`` (one directory). Every verdict of the package is made here and nowhere else.
+
+Rules:
+
+* A gate that applies and cannot be measured is NOTM, never PASS: a missing input, a failed preflight (no runtime, no
+  nightly, no Valgrind), a skipped or timed-out step, a test count below its floor, a missing call shape.
+* A tool that was not shown to see the bug class is blind: its selfcheck is part of the verdict. Selfcheck missing or not
+  run is NOTM; selfcheck run and not reported is FAIL (the tool cannot see the bug); the workspace gate that depends on a
+  selfcheck is NOTM unless the selfcheck gate is PASS.
+* A sanitizer, Valgrind, Miri or fuzz finding in the workspace run is FAIL.
+* ``null`` (not 0.0) is the value of a measurement that was not made.
+
+Exit code 0 only when the document verdict is PASS or WARN (``gates.exit_code``); NOTM exits 1.
+
+Gate ids (``docs/GATE_RESULT.md``): QA01 Windows ASan selfcheck, QA02 Windows ASan workspace, QA03 Linux ASan + LSan,
+QA04 Linux Valgrind, QA05 Miri on a pure-Rust crate, QA06 PyO3 boundary growth, QA07 fuzzing, QA08 all of them.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[2] / "python" / "src"))
+from render_qa import gates as G  # noqa: E402
+
+TOOL = "d8_gate_report"
+TOOL_VERSION = "1"
+
+# ------------------------------------------------------------------------------------------------ thresholds
+WORKSPACE_MIN_TESTS = 400        # cargo test --workspace ran 431 on D6; fewer than this means tests did not run
+VALGRIND_MIN_PROCESSES = 12      # test executables that valgrind summarised in the workspace run
+MIRI_MIN_TESTS = 37              # mjbx-core has 38 integration tests; Miri must run at least 37
+MIRI_CRATES = ("mjbx-core",)     # crates that are pure Rust and may be judged by Miri
+RSS_LIMIT = 1_048_576            # 1 MiB over 100 000 calls
+SECOND_HALF_LIMIT = 262_144      # 256 KiB: growth in the second half is the slope, not a one-off
+GC_OBJECTS_LIMIT = 50            # objects the collector knows, after gc.collect (noise of the interpreter itself)
+MIN_CALLS = 100_000
+MIN_WARMUP = 1_000
+FUZZ_SECONDS = 595               # libFuzzer reports whole seconds; 600 requested
+FUZZ_MIN_RUNS = 10_000
+FUZZ_MAX_RSS_MB = 2048
+REQUIRED_TARGETS = ("fuzz_npy", "fuzz_npz_clip", "fuzz_mjcf_xml", "fuzz_scene_digest", "fuzz_sample_request",
+                    "fuzz_blender_schemas", "fuzz_core_primitives")
+REQUIRED_SHAPES = (
+    "sample_json.ok_small", "sample_json.ok_large", "sample_json.err_not_json", "sample_json.err_not_json_8kb",
+    "sample_json.err_unknown_field", "sample_json.err_sampler_refuses", "sample_json.err_wrong_type",
+    "sample_json.err_surrogate", "sample_json.err_no_argument", "blender_run.ok_help", "blender_run.ok_large_args",
+    "blender_run.err_usage_exit2", "blender_run.err_io_exit3", "blender_run.err_panic_exit4",
+    "blender_run.err_str_instead_of_list", "blender_run.err_item_not_str", "blender_run.err_no_argument",
+    "_selftest_panic.internal_error")
+SAN_CLASSES = {  # class -> (selfcheck test, marker that the tool must print)
+    "asan-win": {"heap_overflow": "AddressSanitizer: heap-buffer-overflow", "stack_overflow": "AddressSanitizer: stack-buffer-overflow",
+                 "use_after_free": "AddressSanitizer: heap-use-after-free"},
+    "asan-linux": {"heap_overflow": "AddressSanitizer: heap-buffer-overflow", "stack_overflow": "AddressSanitizer: stack-buffer-overflow",
+                   "use_after_free": "AddressSanitizer: heap-use-after-free", "memory_leak": "LeakSanitizer: detected memory leaks"},
+    "valgrind": {"heap_overflow": "Invalid read of size", "use_after_free": "Invalid read of size", "memory_leak": "definitely lost:"},
+    "miri": {"ub_out_of_bounds": "Undefined Behavior", "ub_use_after_free": "Undefined Behavior", "ub_aliasing": "Undefined Behavior"},
+}
+FILE_LINE = {"asan-win": r"asan_selfcheck[\\/]src[\\/]lib\.rs:\d+", "asan-linux": r"asan_selfcheck/src/lib\.rs:\d+"}
+
+NAMES = {
+    "QA01": "Windows AddressSanitizer selfcheck reports heap, stack and use-after-free",
+    "QA02": "Windows AddressSanitizer workspace run is clean",
+    "QA03": "Linux AddressSanitizer and LeakSanitizer: selfcheck and workspace run",
+    "QA04": "Linux Valgrind: selfcheck and workspace run",
+    "QA05": "Miri on a pure-Rust crate: selfcheck and run",
+    "QA06": "PyO3 boundary: 100000 calls per shape grow RSS by at most 1 MiB, refcount drift 0",
+    "QA07": "Fuzzing: 10 minutes per target, no crash, out-of-memory or timeout",
+    "QA08": "All of QA01-QA07 measured and PASS",
+}
+
+
+# ------------------------------------------------------------------------------------------------ evidence access
+
+class Evidence:
+    """A ``d8-evidence/1`` directory written by ``d8_san.py`` (steps with logs) or ``run_fuzz.py`` (targets)."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.doc: dict[str, Any] | None = None
+        self.error = ""
+        if path is None:
+            self.error = "no evidence given"
+            return
+        f = path / "evidence.json"
+        try:
+            self.doc = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.error = f"cannot read {f.name}: {type(exc).__name__}"
+            return
+        if not isinstance(self.doc, dict) or self.doc.get("schema") != "d8-evidence/1":
+            self.error = "not a d8-evidence/1 document"
+            self.doc = None
+
+    @property
+    def ok(self) -> bool:
+        return self.doc is not None
+
+    def step(self, name: str) -> dict | None:
+        for s in (self.doc or {}).get("steps", []):
+            if s.get("name") == name:
+                return s
+        return None
+
+    def text(self, rec: dict) -> str | None:
+        try:
+            return (self.path / rec["log"]).read_text(encoding="utf-8", errors="replace")  # type: ignore[operator]
+        except (OSError, KeyError, TypeError):
+            return None
+
+
+def _gate(gid: str, status: str, value: Any = None, threshold: str | None = None, detail: dict | None = None,
+          lesson: str | None = "D8") -> dict:
+    return G.make_gate(gid, NAMES[gid], status, value, threshold, lesson, detail or {})
+
+
+def _notm(gid: str, why: str, threshold: str | None = None, **detail: Any) -> dict:
+    return _gate(gid, G.NOTM, None, threshold, {"reason": why, **detail})
+
+
+# ------------------------------------------------------------------------------------------------ log parsing
+
+_RESULT = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored")
+
+
+def cargo_totals(text: str) -> dict[str, int]:
+    """Sum of every ``test result:`` line of a ``cargo test`` log."""
+    t = {"passed": 0, "failed": 0, "ignored": 0, "results": 0, "not_ok": 0}
+    for m in _RESULT.finditer(text):
+        t["results"] += 1
+        t["passed"] += int(m.group(2))
+        t["failed"] += int(m.group(3))
+        t["ignored"] += int(m.group(4))
+        if m.group(1) != "ok":
+            t["not_ok"] += 1
+    return t
+
+
+def _num(s: str) -> int:
+    return int(s.replace(",", ""))
+
+
+def valgrind_totals(text: str) -> dict[str, int]:
+    """Sums over every valgrind summary of a log (one per process that ran under valgrind)."""
+    errs = [_num(m) for m in re.findall(r"ERROR SUMMARY: ([\d,]+) errors", text)]
+    definite = [_num(m) for m in re.findall(r"definitely lost: ([\d,]+) bytes", text)]
+    indirect = [_num(m) for m in re.findall(r"indirectly lost: ([\d,]+) bytes", text)]
+    return {"processes": len(errs), "errors": sum(errs), "definitely_lost": sum(definite), "indirectly_lost": sum(indirect)}
+
+
+# ------------------------------------------------------------------------------------------------ sanitizer family
+
+def _ran(rec: dict | None) -> str | None:
+    """None when the step ran to a result; otherwise the reason it did not."""
+    if rec is None:
+        return "step missing"
+    if "skipped" in rec:
+        return f"skipped: {rec['skipped']}"
+    if rec.get("timed_out"):
+        return "timed out"
+    if rec.get("exit") == 127:
+        return "could not start"
+    return None
+
+
+def selfcheck_gate(gid: str, ev: Evidence, kind: str, threshold: str) -> dict:
+    """The tool must report every bug class it claims to cover. Blind tool: FAIL. Not run: NOTM."""
+    if not ev.ok:
+        return _notm(gid, ev.error, threshold)
+    pre = ev.doc["preflight"]  # type: ignore[index]
+    if not pre.get("ok"):
+        return _notm(gid, f"preflight: {pre.get('reason') or 'not ok'}", threshold)
+    classes = SAN_CLASSES[kind]
+    clean = ev.step("selfcheck.clean")
+    why = _ran(clean)
+    if why:
+        return _notm(gid, f"clean selfcheck: {why}", threshold)
+    clean_text = ev.text(clean) or ""  # type: ignore[arg-type]
+    if clean["exit"] != 0 or not re.search(r"test result: ok\. 1 passed", clean_text):  # type: ignore[index]
+        return _gate(gid, G.FAIL, None, threshold, {"reason": "the clean selfcheck test did not pass", "exit": clean["exit"]})  # type: ignore[index]
+    caught, blind = [], []
+    for cls, marker in classes.items():
+        rec = ev.step(f"selfcheck.{cls}")
+        why = _ran(rec)
+        if why:
+            return _notm(gid, f"selfcheck {cls}: {why}", threshold, caught=caught)
+        text = ev.text(rec) or ""  # type: ignore[arg-type]
+        ok = rec["exit"] != 0 and marker in text  # type: ignore[index]
+        if ok and kind in FILE_LINE:
+            ok = re.search(FILE_LINE[kind], text) is not None
+        if ok and kind == "valgrind":
+            ok = rec["exit"] == 99  # type: ignore[index]
+            if cls == "memory_leak":
+                m = re.search(r"definitely lost: ([\d,]+) bytes", text)
+                ok = ok and m is not None and _num(m.group(1)) > 0
+        (caught if ok else blind).append(cls)
+    if blind:
+        return _gate(gid, G.FAIL, len(caught), f"all {len(classes)} classes reported", {"blind_to": blind, "caught": caught})
+    return _gate(gid, G.PASS, len(caught), f"all {len(classes)} classes reported", {"caught": caught})
+
+
+def _selfcheck_dependency(gid: str, self_gate: dict, threshold: str) -> dict | None:
+    if self_gate["status"] != G.PASS:
+        return _notm(gid, f"{self_gate['id']} is {self_gate['status']}: a tool not shown to see the bug classes says nothing about a clean run",
+                     threshold)
+    return None
+
+
+def workspace_gate(gid: str, ev: Evidence, kind: str, self_gate: dict, threshold: str) -> dict:
+    dep = _selfcheck_dependency(gid, self_gate, threshold)
+    if dep:
+        return dep
+    rec = ev.step("workspace")
+    why = _ran(rec)
+    if why:
+        return _notm(gid, f"workspace: {why}", threshold)
+    text = ev.text(rec) or ""  # type: ignore[arg-type]
+    totals = cargo_totals(text)
+    detail: dict[str, Any] = {**totals, "exit": rec["exit"], "seconds": rec.get("seconds")}  # type: ignore[index]
+    findings = {"asan-win": ["AddressSanitizer"], "asan-linux": ["AddressSanitizer", "LeakSanitizer"], "valgrind": []}[kind]
+    hits = [f for f in findings if f in text]
+    if kind == "valgrind":
+        vt = valgrind_totals(text)
+        detail.update(vt)
+        if vt["errors"] or vt["definitely_lost"] or vt["indirectly_lost"] or re.search(r"Invalid (read|write)", text):
+            return _gate(gid, G.FAIL, vt["errors"] + vt["definitely_lost"] + vt["indirectly_lost"], threshold, {**detail, "reason": "valgrind reported"})
+    if hits:
+        return _gate(gid, G.FAIL, len(hits), threshold, {**detail, "reason": f"{hits} in the workspace log"})
+    if rec["exit"] != 0 or totals["failed"] or totals["not_ok"]:  # type: ignore[index]
+        return _gate(gid, G.FAIL, totals["failed"], threshold, {**detail, "reason": "tests failed or the run exited non-zero"})
+    if totals["passed"] < WORKSPACE_MIN_TESTS:
+        return _notm(gid, f"only {totals['passed']} tests ran (floor {WORKSPACE_MIN_TESTS})", threshold, **detail)
+    if kind == "valgrind" and detail["processes"] < VALGRIND_MIN_PROCESSES:
+        return _notm(gid, f"valgrind summarised {detail['processes']} processes (floor {VALGRIND_MIN_PROCESSES})", threshold, **detail)
+    return _gate(gid, G.PASS, totals["passed"], threshold, detail)
+
+
+def qa01(ev: Evidence) -> dict:
+    return selfcheck_gate("QA01", ev, "asan-win", "heap, stack and use-after-free reported with file:line")
+
+
+def qa02(ev: Evidence, g1: dict) -> dict:
+    thr = f">= {WORKSPACE_MIN_TESTS} tests passed, 0 ASan reports, profile unchanged"
+    out = workspace_gate("QA02", ev, "asan-win", g1, thr)
+    if out["status"] != G.PASS:
+        return out
+    chk = ev.step("profile.check")
+    why = _ran(chk)
+    if why:
+        return _notm("QA02", f"profile guard: {why}", thr, **out["detail"])
+    text = ev.text(chk) or ""  # type: ignore[arg-type]
+    changed = [m for m in re.findall(r"^CHANGED (miri-cache|blender-prefs)", text, re.M)]
+    if changed:
+        return _gate("QA02", G.FAIL, len(changed), thr, {**out["detail"], "reason": f"profile changed: {changed}"})
+    if chk["exit"] not in (0, 1) or not re.search(r"^unchanged ", text, re.M):  # type: ignore[index]
+        return _notm("QA02", "the profile guard produced no verdict", thr, **out["detail"])
+    return out
+
+
+def qa03(ev: Evidence) -> dict:
+    thr = f"selfcheck reports 4 classes; >= {WORKSPACE_MIN_TESTS} tests, 0 ASan or LSan reports"
+    s = selfcheck_gate("QA03", ev, "asan-linux", thr)
+    if s["status"] != G.PASS:
+        return s
+    w = workspace_gate("QA03", ev, "asan-linux", s, thr)
+    return w if w["status"] != G.PASS else _gate("QA03", G.PASS, w["value"], thr, {**w["detail"], "selfcheck": s["detail"]})
+
+
+def qa04(ev: Evidence) -> dict:
+    thr = f"selfcheck exit 99 for 3 classes; >= {WORKSPACE_MIN_TESTS} tests, 0 errors, 0 bytes lost"
+    s = selfcheck_gate("QA04", ev, "valgrind", thr)
+    if s["status"] != G.PASS:
+        return s
+    w = workspace_gate("QA04", ev, "valgrind", s, thr)
+    return w if w["status"] != G.PASS else _gate("QA04", G.PASS, w["value"], thr, {**w["detail"], "selfcheck": s["detail"]})
+
+
+def qa05(ev: Evidence) -> dict:
+    thr = f"selfcheck reports 3 UB classes; >= {MIRI_MIN_TESTS} tests, 0 ignored, 0 UB"
+    s = selfcheck_gate("QA05", ev, "miri", thr)
+    if s["status"] != G.PASS:
+        return s
+    extra = ev.doc.get("extra", {})  # type: ignore[union-attr]
+    crate = extra.get("crate")
+    pure = extra.get("pure_rust") or {}
+    if crate not in MIRI_CRATES:
+        return _notm("QA05", f"crate {crate!r} is not on the pure-Rust list {MIRI_CRATES}", thr)
+    if not pure.get("known") or pure.get("native"):
+        return _notm("QA05", f"the crate is not shown to be pure Rust: {pure.get('reason') or pure.get('native')}", thr)
+    if "-Zmiri-strict-provenance" not in str(extra.get("miriflags", "")):
+        return _notm("QA05", "Miri ran without strict provenance", thr)
+    rec = ev.step("workspace")
+    why = _ran(rec)
+    if why:
+        return _notm("QA05", f"miri run: {why}", thr)
+    text = ev.text(rec) or ""  # type: ignore[arg-type]
+    totals = cargo_totals(text)
+    detail = {**totals, "exit": rec["exit"], "crate": crate, "pure_rust_packages": pure.get("packages"), "selfcheck": s["detail"]}  # type: ignore[index]
+    if "Undefined Behavior" in text:
+        return _gate("QA05", G.FAIL, 1, thr, {**detail, "reason": "Miri reported undefined behavior"})
+    if rec["exit"] != 0 or totals["failed"] or totals["not_ok"]:  # type: ignore[index]
+        return _gate("QA05", G.FAIL, totals["failed"], thr, {**detail, "reason": "tests failed or the run exited non-zero"})
+    if totals["passed"] < MIRI_MIN_TESTS:
+        return _notm("QA05", f"only {totals['passed']} tests ran under Miri (floor {MIRI_MIN_TESTS})", thr, **detail)
+    if totals["ignored"] != 0:
+        return _notm("QA05", f"{totals['ignored']} tests were ignored", thr, **detail)
+    return _gate("QA05", G.PASS, totals["passed"], thr, detail)
+
+
+# ------------------------------------------------------------------------------------------------ PyO3 boundary
+
+def _pyo3_one(doc: dict) -> tuple[str, str, dict]:
+    """(status, reason, detail) of one platform's measurement."""
+    host = f"{doc.get('host', {}).get('system', '?')}"
+    detail: dict[str, Any] = {"platform": host, "python": doc.get("host", {}).get("python"), "module": doc.get("module", {})}
+    if doc.get("schema") != "d8-evidence/1" or doc.get("check") != "pyo3_rss":
+        return G.NOTM, "not a pyo3_rss evidence document", detail
+    if doc.get("errors"):
+        return G.NOTM, f"{len(doc['errors'])} shapes did not run: {[e.get('shape') for e in doc['errors']]}", detail
+    if not doc.get("module", {}).get("from_module_dir"):
+        return G.NOTM, "the module that was measured is not the one under test", detail
+    params = doc.get("params", {})
+    if params.get("calls", 0) < MIN_CALLS or params.get("warmup", 0) < MIN_WARMUP:
+        return G.NOTM, f"calls {params.get('calls')} / warmup {params.get('warmup')} below {MIN_CALLS} / {MIN_WARMUP}", detail
+    shapes = {s["name"]: s for s in doc.get("shapes", [])}
+    missing = [n for n in REQUIRED_SHAPES if n not in shapes]
+    if missing:
+        return G.NOTM, f"call shapes missing: {missing}", detail
+    exported = set(doc.get("module", {}).get("functions", []))
+    covered = {s["function"] for s in shapes.values()}
+    if not exported or not exported <= covered:
+        return G.NOTM, f"exported functions without a shape: {sorted(exported - covered)}", detail
+    selfc = {s["name"]: s for s in doc.get("selfchecks", [])}
+    rl, cl = selfc.get("selfcheck.rss_leak"), selfc.get("selfcheck.refcount_leak")
+    if rl is None or cl is None:
+        return G.NOTM, "the harness selfchecks (injected leaks) did not run", detail
+    blind = []
+    if rl["rss_delta"] <= RSS_LIMIT or rl["private_delta"] <= RSS_LIMIT:
+        blind.append(f"rss leak of {params.get('selfcheck_leak_bytes_per_call')} B/call not seen ({rl['rss_delta']} / {rl['private_delta']} B)")
+    if cl["refcount_delta"] <= 0:
+        blind.append("injected reference leak not seen")
+    if blind:
+        return G.NOTM, "harness is blind: " + "; ".join(blind), detail
+    bad = []
+    for n in REQUIRED_SHAPES:
+        s = shapes[n]
+        if s["calls"] < MIN_CALLS:
+            return G.NOTM, f"{n}: only {s['calls']} calls", detail
+        if s["rss_delta"] > RSS_LIMIT or s["private_delta"] > RSS_LIMIT:
+            bad.append(f"{n}: rss {s['rss_delta']} private {s['private_delta']}")
+        elif s["rss_second_half_delta"] > SECOND_HALF_LIMIT or s["private_second_half_delta"] > SECOND_HALF_LIMIT:
+            bad.append(f"{n}: second-half growth rss {s['rss_second_half_delta']} private {s['private_second_half_delta']}")
+        if s["refcount_delta"] != 0:
+            bad.append(f"{n}: refcount drift {s['refcount_changes']}")
+        if s["gc_objects_delta"] > GC_OBJECTS_LIMIT:
+            bad.append(f"{n}: {s['gc_objects_delta']} more collector objects")
+    detail["max_rss_delta"] = max(shapes[n]["rss_delta"] for n in REQUIRED_SHAPES)
+    detail["max_private_delta"] = max(shapes[n]["private_delta"] for n in REQUIRED_SHAPES)
+    detail["refcount_delta_total"] = sum(shapes[n]["refcount_delta"] for n in REQUIRED_SHAPES)
+    detail["shapes"] = len(REQUIRED_SHAPES)
+    detail["selfcheck_rss_leak_delta"] = rl["rss_delta"]
+    if bad:
+        detail["findings"] = bad
+        return G.FAIL, "; ".join(bad[:3]), detail
+    return G.PASS, "", detail
+
+
+def qa06(docs: list[dict | None], errors: list[str]) -> dict:
+    thr = f"every shape: rss growth <= {RSS_LIMIT} B over >= {MIN_CALLS} calls, refcount drift 0"
+    if not docs:
+        return _notm("QA06", "no measurement given", thr)
+    results = [_pyo3_one(d) for d in docs if d is not None]
+    if errors or not results:
+        return _notm("QA06", "; ".join(errors) or "no readable measurement", thr)
+    runs = [{"status": st, "reason": why, **d} for st, why, d in results]
+    if any(r["status"] == G.FAIL for r in runs):
+        bad = next(r for r in runs if r["status"] == G.FAIL)
+        return _gate("QA06", G.FAIL, bad.get("max_rss_delta"), thr, {"runs": runs, "reason": bad["reason"]})
+    if any(r["status"] == G.NOTM for r in runs):
+        bad = next(r for r in runs if r["status"] == G.NOTM)
+        return _notm("QA06", bad["reason"], thr, runs=runs)
+    return _gate("QA06", G.PASS, max(r["max_rss_delta"] for r in runs), thr, {"runs": runs})
+
+
+# ------------------------------------------------------------------------------------------------ fuzzing
+
+_DONE = re.compile(r"Done (\d+) runs in (\d+) second")
+_STAT = re.compile(r"stat::(\w+):\s+(\d+)")
+_COV = re.compile(r"#\d+\s+DONE\s+cov: (\d+) ft: (\d+) corp: (\d+)/")
+
+
+def fuzz_target_result(ev: Evidence, t: dict) -> dict:
+    text = ev.text(t) or ""
+    done = _DONE.search(text)
+    stats = {k: int(v) for k, v in _STAT.findall(text)}
+    cov = _COV.search(text)
+    bad_lines = [ln for ln in text.splitlines()
+                 if "ERROR: libFuzzer" in ln or "ERROR: AddressSanitizer" in ln or "ERROR: LeakSanitizer" in ln]
+    kinds = {"crash": 0, "oom": 0, "timeout": 0, "slow": 0, "other": 0}
+    for a in t.get("artifacts", []):
+        key = "crash" if a.startswith("crash-") else "oom" if a.startswith("oom-") else "timeout" if a.startswith("timeout-") \
+            else "slow" if a.startswith("slow-unit-") else "other"
+        kinds[key] += 1
+    return {"name": t.get("name"), "runs": int(done.group(1)) if done else None, "seconds": int(done.group(2)) if done else None,
+            "exec_per_s": stats.get("average_exec_per_sec"), "peak_rss_mb": stats.get("peak_rss_mb"),
+            "coverage": int(cov.group(1)) if cov else None, "features": int(cov.group(2)) if cov else None,
+            "corpus": int(cov.group(3)) if cov else None, "exit": t.get("exit"), "seed_files": t.get("seed_files"),
+            "optimised_without_overflow_checks": "-O" in t.get("argv", []), "artifacts": kinds, "error_lines": bad_lines[:3]}
+
+
+def qa07(ev: Evidence) -> dict:
+    thr = f"each of {len(REQUIRED_TARGETS)} targets: >= {FUZZ_SECONDS} s, >= {FUZZ_MIN_RUNS} runs, 0 crashes, 0 oom, 0 timeouts"
+    if not ev.ok:
+        return _notm("QA07", ev.error, thr)
+    pre = ev.doc["preflight"]  # type: ignore[index]
+    if not pre.get("ok"):
+        return _notm("QA07", f"preflight: {pre.get('reason')}", thr)
+    ran = {t.get("name"): t for t in ev.doc.get("targets", [])}  # type: ignore[union-attr]
+    missing = [n for n in REQUIRED_TARGETS if n not in ran]
+    if missing:
+        return _notm("QA07", f"targets not run: {missing}", thr)
+    res = [fuzz_target_result(ev, ran[n]) for n in REQUIRED_TARGETS]
+    findings = [r for r in res if r["exit"] != 0 or any(r["artifacts"][k] for k in ("crash", "oom", "timeout", "slow", "other"))
+                or r["error_lines"]]
+    detail = {"targets": res, "platform": ev.doc.get("host"), "tool": ev.doc.get("versions")}  # type: ignore[union-attr]
+    if findings:
+        crashes = sum(sum(r["artifacts"].values()) for r in res)
+        return _gate("QA07", G.FAIL, crashes, thr, {**detail, "reason": f"findings in {[r['name'] for r in findings]}"})
+    short = [r["name"] for r in res if r["runs"] is None or r["seconds"] is None or r["seconds"] < FUZZ_SECONDS or r["runs"] < FUZZ_MIN_RUNS
+             or not r["exec_per_s"] or not r["coverage"] or r["peak_rss_mb"] is None or r["peak_rss_mb"] > FUZZ_MAX_RSS_MB
+             or not r["seed_files"] or r["optimised_without_overflow_checks"]]
+    if short:
+        return _notm("QA07", f"not measured as required for {short}", thr, **detail)
+    return _gate("QA07", G.PASS, sum(r["runs"] for r in res), thr, detail)
+
+
+# ------------------------------------------------------------------------------------------------ whole document
+
+def qa08(gates: list[dict]) -> dict:
+    thr = "QA01-QA07 all present and PASS"
+    by = {g["id"]: g["status"] for g in gates}
+    want = [f"QA0{i}" for i in range(1, 8)]
+    missing = [g for g in want if g not in by]
+    states = {g: by.get(g) for g in want}
+    detail = {"states": states}
+    if any(s == G.FAIL for s in states.values()):
+        return _gate("QA08", G.FAIL, sum(1 for s in states.values() if s == G.PASS), thr, detail)
+    if missing or any(s != G.PASS for s in states.values()):
+        return _gate("QA08", G.NOTM, None, thr, {**detail, "reason": f"not PASS: {[g for g, s in states.items() if s != G.PASS]}"})
+    return _gate("QA08", G.PASS, 7, thr, detail)
+
+
+def build(asan_win: Path | None, asan_linux: Path | None, valgrind: Path | None, miri: Path | None, pyo3: list[Path],
+          fuzz: Path | None) -> dict:
+    ev = {"asan-win": Evidence(asan_win), "asan-linux": Evidence(asan_linux), "valgrind": Evidence(valgrind), "miri": Evidence(miri),
+          "fuzz": Evidence(fuzz)}
+    docs: list[dict | None] = []
+    errors: list[str] = []
+    inputs: dict[str, str] = {}
+    for p in pyo3:
+        try:
+            docs.append(json.loads(p.read_text(encoding="utf-8")))
+            inputs[f"pyo3:{p.name}"] = G.sha256_file(p)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{p.name}: {type(exc).__name__}")
+    for k, e in ev.items():
+        if e.ok:
+            inputs[f"{k}:evidence.json"] = G.sha256_file(e.path / "evidence.json")  # type: ignore[operator]
+    g1 = qa01(ev["asan-win"])
+    out = [g1, qa02(ev["asan-win"], g1), qa03(ev["asan-linux"]), qa04(ev["valgrind"]), qa05(ev["miri"]), qa06(docs, errors), qa07(ev["fuzz"])]
+    out.append(qa08(out))
+    return G.make_result(TOOL, TOOL_VERSION, out, inputs)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", required=True)
+    for n in ("asan-win", "asan-linux", "valgrind", "miri", "fuzz"):
+        ap.add_argument(f"--{n}", default="", help=f"{n} evidence directory")
+    ap.add_argument("--pyo3", action="append", default=[], help="pyo3_rss_gate evidence JSON (one per platform)")
+    a = ap.parse_args(argv)
+    p = lambda s: Path(s) if s else None  # noqa: E731
+    doc = build(p(a.asan_win), p(a.asan_linux), p(a.valgrind), p(a.miri), [Path(x) for x in a.pyo3], p(a.fuzz))
+    G.validate(doc)
+    G.write(a.out, doc)
+    for g in doc["gates"]:
+        print(f"{g['id']} {g['status']:5} {g['value']!s:>12}  {g['name']}")
+    print(f"overall {G.overall(doc)}, exit {G.exit_code(doc)}")
+    return G.exit_code(doc)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

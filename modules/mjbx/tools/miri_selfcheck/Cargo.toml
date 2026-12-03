@@ -1,0 +1,9 @@
+# Standalone crate (its own workspace) used by d8_san.py (miri) to prove that Miri reports undefined behavior.
+# It deliberately contains UB behind #[ignore]; nothing depends on it and it is not part of any normal build.
+[workspace]
+
+[package]
+name = "miri_selfcheck"
+version = "0.0.0"
+edition = "2024"
+publish = false
