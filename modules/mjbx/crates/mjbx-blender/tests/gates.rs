@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, verify_adaptive};
-use mjbx_blender::atransfer::{AdaptiveInput, MotionBlurState, classify_adaptive, evaluate_adaptive, shutter_times};
+use mjbx_blender::atransfer::{
+    AdaptiveInput, Archive, MotionBlurState, classify_adaptive, evaluate_adaptive, shutter_times,
+};
 use mjbx_blender::fk::Fk;
 use mjbx_blender::gltf::{
     GltfRead, PoseSample, check_gltf, expected_positions, gate_import, read_glb, samples_from_adaptive,
@@ -118,10 +120,7 @@ fn fixture(bump_tick: usize, bump_mm: f64) -> Fixture {
     Fixture { truth: world(n, &truth_pos), blender: world(n, &b) }
 }
 
-fn input<'a>(
-    f: &'a Fixture,
-    shutter: Option<(&'a BTreeMap<String, NpyArray>, &'a BTreeMap<String, NpyArray>)>,
-) -> AdaptiveInput<'a> {
+fn input<'a>(f: &'a Fixture, shutter: Option<(&'a Archive, &'a Archive)>) -> AdaptiveInput<'a> {
     AdaptiveInput {
         blender: &f.blender,
         truth: &f.truth,

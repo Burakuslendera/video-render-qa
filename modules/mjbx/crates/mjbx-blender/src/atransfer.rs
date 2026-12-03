@@ -45,6 +45,12 @@ fn structure(msg: impl Into<String>) -> IoError {
     IoError::data(Stage::Structure, msg)
 }
 
+/// Named arrays of an `.npz`.
+pub type Archive = BTreeMap<String, NpyArray>;
+
+/// Object names, sample count, positions and sample frames of a shutter archive.
+type ShutterTable = (Vec<String>, usize, Vec<f64>, Vec<f64>);
+
 /// The motion blur state read from the scene (`mb.json`). A field that was not read is `null`/absent.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,10 +190,10 @@ pub struct AdaptiveInput<'a> {
     /// The motion blur state; `None` when it was not read at all.
     pub motion_blur: Option<MotionBlurState>,
     /// Blender and truth positions at the shutter samples (`names`, `pos`, `frames`); `None` when not measured.
-    pub shutter: Option<(&'a BTreeMap<String, NpyArray>, &'a BTreeMap<String, NpyArray>)>,
+    pub shutter: Option<(&'a Archive, &'a Archive)>,
 }
 
-fn shutter_archive(a: &BTreeMap<String, NpyArray>, label: &str) -> Result<(Vec<String>, usize, Vec<f64>, Vec<f64>)> {
+fn shutter_archive(a: &Archive, label: &str) -> Result<ShutterTable> {
     for key in a.keys() {
         if !["names", "pos", "frames"].contains(&key.as_str()) {
             return Err(structure(format!("{label}: unexpected array {key:?}, expected names, pos and frames")));

@@ -386,8 +386,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<GltfRead> {
         let off = v["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
         let raw =
             bin.get(off..off + count * comps * 4).ok_or_else(|| structure("accessor reads outside the buffer"))?;
-        let vals: Vec<f64> =
-            raw.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        let vals: Vec<f64> = raw.as_chunks::<4>().0.iter().map(|c| f64::from(f32::from_le_bytes(*c))).collect();
         if vals.iter().any(|x| !x.is_finite()) {
             return Err(structure("an accessor holds a non-finite number"));
         }
@@ -572,6 +571,7 @@ pub fn check_gltf(
 ///
 /// Both archives hold `names` and `pos` (`samples x objects x 3`, metres); an object the importer did not produce is
 /// `NaN` in the Blender archive and counts as not compared (`NOTM`, never `PASS`).
+#[allow(clippy::needless_range_loop)]
 pub fn gate_import(
     blender: &BTreeMap<String, mjbx_io::npy::NpyArray>,
     truth: &BTreeMap<String, mjbx_io::npy::NpyArray>,

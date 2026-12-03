@@ -545,6 +545,7 @@ pub fn truth_positions(fk: &Fk, values: &[f64], n: usize) -> Result<Vec<[f64; 3]
 }
 
 /// Stage 1: lever arm per channel, metres.
+#[allow(clippy::needless_range_loop)]
 fn lever_arms(fk: &Fk, y: &[Vec<f64>], truth: &[[f64; 3]], n: usize, floor: f64) -> Vec<f64> {
     let k = fk.objects.len();
     let nh = fk.hinges.len();
