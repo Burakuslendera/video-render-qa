@@ -10,7 +10,7 @@ import pytest
 
 import conftest
 import synth
-from conftest import (TERMINAL, UNISSUED, FakeTTY, entry_ids, forge, gate, make_env, open_archive, select_fields,
+from conftest import (TERMINAL, UNISSUED, FakeTTY, entry_ids, forge, gate, make_env, open_archive, select_fields, select_row,
                       setup_preview, verify_doc)
 from motion_archive import catalog, human
 from motion_archive.errors import ArchiveError
@@ -159,7 +159,7 @@ def test_m2_a_log_quote_that_names_nothing_is_refused(tmp_path):
     with arc.lock():
         with pytest.raises(human.ConfirmationRefused):
             arc.append("select", select_fields(pv, mids[0], [], conf))
-        with pytest.raises(human.ConfirmationRefused, match="timestamp"):
+        with pytest.raises(human.ConfirmationRefused, match="decision row"):
             arc.append("select", select_fields(pv, mids[0], [], {**conf, "quote": "weather notes", "quote_at": "0"}))
     assert len(e.lines()) == n
 
@@ -178,9 +178,10 @@ def test_m2_a_quote_must_hold_the_answer_video_and_slot(tmp_path):
 
 
 def test_m2_one_quote_confirms_one_decision_only(tmp_path):
-    q = "I pick candidate 1 for vid slot1 now"
-    e, logf, arc, mids, pv = _log_arc(tmp_path, f"2026-12-01 10:00 {q}\n")
-    conf = human.log_confirmation(q, "2026-12-01 10:00", logf)
+    e, logf, arc, mids, pv = _log_arc(tmp_path, "notes\n")
+    q, at = select_row(pv, 1)
+    logf.write_text(q + "\n", encoding="utf-8")
+    conf = human.log_confirmation(q, at, logf)
     with arc.lock():
         first = arc.append("select", select_fields(pv, mids[0], [], conf))
         with pytest.raises(human.ConfirmationRefused, match="already confirm"):
