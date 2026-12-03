@@ -398,12 +398,39 @@ def test_qa05_without_strict_provenance_is_notm(tmp_path):
 
 # --------------------------------------------------------------------------------------------- QA06
 
-def shape(name, fn=None, **kw):
-    s = {"name": name, "function": fn or name.split(".")[0], "kind": "ok", "expect": "x", "calls": 100_000, "warmup": 2000, "arg_bytes": 1,
-         "seconds": 1.0, "rss_before": 1, "rss_after": 2, "rss_delta": 4096, "rss_second_half_delta": 0, "private_delta": 0,
+CALLS = 100_000
+BASE = 24_000_000
+
+
+def make_points(slope=0.0, half_slope=None, calls=CALLS, blocks=20, steps=None):
+    """Memory points of one run: a straight line (own slope in the second half when `half_slope` is given), plus `steps`."""
+    pts = []
+    for k in range(blocks + 1):
+        n = calls * k // blocks
+        y = BASE + slope * min(n, calls / 2) + (slope if half_slope is None else half_slope) * max(0, n - calls / 2)
+        if steps:
+            y += steps(n)
+        pts.append({"n": n, "rss": int(y) + 3_000_000, "private": int(y)})
+    return pts
+
+
+def shape(name, fn=None, rep=1, slope=0.0, half_slope=None, steps=None, **kw):
+    s = {"name": name, "function": fn or name.split(".")[0], "kind": "ok", "expect": "x", "calls": CALLS, "warmup": 2000, "arg_bytes": 1,
+         "seconds": 1.0, "rep": rep, "samples": make_points(slope, half_slope, steps=steps),
+         "rss_before": 1, "rss_after": 2, "rss_delta": 4096, "rss_second_half_delta": 0, "private_delta": 0,
          "private_second_half_delta": 0, "refcount_tracked": 12, "refcount_changes": {}, "refcount_delta": 0, "gc_objects_delta": 0}
     s.update(kw)
     return s
+
+
+def three(name, fn=None, slopes=(0.0, 0.0, 0.0), **kw):
+    """The three repetitions of one shape; `slopes` is the whole-run slope of each (B/call)."""
+    return [shape(name, fn, rep=i + 1, slope=sl, **kw) for i, sl in enumerate(slopes)]
+
+
+def square_wave(n):
+    """The bimodal noise of the harness selfcheck: 900 KiB held for 13 000 calls, then released."""
+    return 900 * 1024 * ((n // 13_000) % 2)
 
 
 def pyo3_doc():
@@ -411,14 +438,29 @@ def pyo3_doc():
             "provenance": dict(PROV), "argv": [],
             "module": {"file": "_native.pyd", "sha256": "0" * 64, "version": "0.1.0", "from_module_dir": True,
                        "functions": ["_selftest_panic", "blender_run", "sample_json"], "wheel": dict(WHEEL)},
-            "params": {"calls": 100_000, "warmup": 2000, "selfcheck_leak_bytes_per_call": 16},
-            "all_shapes": list(R.REQUIRED_SHAPES), "shapes": [shape(n) for n in R.REQUIRED_SHAPES],
-            "selfchecks": [shape("selfcheck.rss_leak", "(injected)", rss_delta=3_000_000, private_delta=3_000_000),
-                           shape("selfcheck.refcount_leak", "(injected)", refcount_delta=100_000)], "errors": []}
+            "params": {"calls": CALLS, "warmup": 2000, "samples": 20, "reps": 3, "selfcheck_leak_bytes_per_call": 16,
+                       "selfcheck_small_leak_bytes_per_call": 12},
+            "all_shapes": list(R.REQUIRED_SHAPES), "shapes": [r for n in R.REQUIRED_SHAPES for r in three(n)],
+            "selfchecks": [*three("selfcheck.rss_leak", "(injected)", slopes=(32.0, 31.0, 33.0)),
+                           *three("selfcheck.rss_leak_small", "(injected)", slopes=(24.0, 25.0, 23.0)),
+                           *three("selfcheck.refcount_leak", "(injected)", refcount_delta=100_000),
+                           *three("selfcheck.noise_bimodal", "(injected)", steps=square_wave)], "errors": []}
 
 
 def qa6(doc):
     return R.qa06([doc], [], EXPECT)
+
+
+def put(doc, name, recs):
+    """The document with every record of `name` replaced by `recs` (a list of record dicts)."""
+    d = copy.deepcopy(doc)
+    key = "selfchecks" if name.startswith("selfcheck.") else "shapes"
+    d[key] = [r for r in d[key] if r["name"] != name] + recs
+    return d
+
+
+def with_slopes(name, slopes, **kw):
+    return put(pyo3_doc(), name, three(name, None, slopes=slopes, **kw))
 
 
 def mod_shape(doc, name, **kw):
@@ -431,7 +473,8 @@ def mod_shape(doc, name, **kw):
 
 def test_qa06_passes(tmp_path):
     g = qa6(pyo3_doc())
-    assert status(g) == G.PASS and g["value"] == 4096 and g["detail"]["runs"][0]["shapes"] == len(R.REQUIRED_SHAPES)
+    assert status(g) == G.PASS and g["value"] == 0 and g["detail"]["runs"][0]["shapes"] == len(R.REQUIRED_SHAPES)
+    assert g["detail"]["runs"][0]["points_per_run"] == 21 and g["detail"]["runs"][0]["repetitions"] == 3
 
 
 def test_qa06_no_input_is_notm():
@@ -439,27 +482,102 @@ def test_qa06_no_input_is_notm():
     assert status(R.qa06([], ["x.json: ValueError"], EXPECT)) == G.NOTM
 
 
-def test_qa06_threshold_boundary_is_one_mib_inclusive():
+def test_theil_sen_is_the_median_of_pair_slopes_and_ignores_one_step():
+    assert R.theil_sen([0, 1, 2, 3], [0, 2, 4, 6]) == 2.0
+    assert R.theil_sen([0, 1, 2, 3, 4], [0, 1, 2, 3, 4000]) == 1.0      # one wild point
+    assert R.theil_sen([0, 1], [5, 5]) == 0.0
+    assert R.theil_sen([1], [1]) == 0.0
+
+
+def test_qa06_whole_run_slope_boundary_is_one_mib_per_100k_calls(monkeypatch):
+    monkeypatch.setattr(R, "HALF_SLOPE_LIMIT", 1e9)  # isolate the whole-run rule (a straight line trips the stricter half rule first)
+    ok = R.RSS_LIMIT / 100_000
+    assert status(qa6(with_slopes("sample_json.ok_small", (ok, ok, ok)))) == G.PASS
+    assert status(qa6(with_slopes("sample_json.ok_small", (ok + 0.05, ok + 0.05, ok + 0.05)))) == G.FAIL
+
+
+def test_qa06_second_half_slope_boundary_is_5_24_bytes_per_call(monkeypatch):
+    lim = R.HALF_SLOPE_LIMIT
+    monkeypatch.setattr(R, "WHOLE_SLOPE_LIMIT", 1e9)
+    assert round(lim, 2) == 5.24
+    d = put(pyo3_doc(), "blender_run.ok_help", [shape("blender_run.ok_help", rep=i, half_slope=lim) for i in (1, 2, 3)])
+    assert status(qa6(d)) == G.PASS
+    d = put(pyo3_doc(), "blender_run.ok_help", [shape("blender_run.ok_help", rep=i, half_slope=lim + 0.05) for i in (1, 2, 3)])
+    assert status(qa6(d)) == G.FAIL
+
+
+def test_qa06_a_one_off_step_is_not_a_leak_but_a_slope_is():
+    """A level shift of 900 KiB early in the run or in the last two points (what the old two-point rule failed on) has no slope.
+    A shift in the middle of the second half does look like a slope to a 11-point Theil-Sen (see the README); the repetition
+    rule is what keeps one such run from deciding."""
+    for step in (lambda n: 900 * 1024 if 20_000 <= n else 0, lambda n: 900 * 1024 if n >= 95_000 else 0):
+        d = put(pyo3_doc(), "sample_json.ok_large", [shape("sample_json.ok_large", rep=i, steps=step) for i in (1, 2, 3)])
+        assert status(qa6(d)) == G.PASS
+    d = put(pyo3_doc(), "sample_json.ok_large", [shape("sample_json.ok_large", rep=i, slope=12.0) for i in (1, 2, 3)])
+    assert status(qa6(d)) == G.FAIL
+
+
+def test_qa06_fails_only_when_every_repetition_exceeds():
+    """CPython regrtest -R: any 1 of 3 is not enough to fail, and not enough to pass either."""
+    over = 20.0
+    assert status(qa6(with_slopes("sample_json.ok_small", (over, over, over)))) == G.FAIL
+    for slopes in ((over, 0.0, 0.0), (0.0, over, 0.0), (0.0, 0.0, over), (over, over, 0.0), (0.0, over, over)):
+        g = qa6(with_slopes("sample_json.ok_small", slopes))
+        assert status(g) == G.NOTM and "ok_small" in g["detail"]["reason"], slopes
+
+
+def test_qa06_fewer_than_three_repetitions_or_points_is_notm():
     d = pyo3_doc()
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=R.RSS_LIMIT))) == G.PASS
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=R.RSS_LIMIT + 1))) == G.FAIL
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", private_delta=R.RSS_LIMIT + 1))) == G.FAIL
-
-
-def test_qa06_second_half_slope_is_judged():
+    d["params"]["reps"] = 2
+    assert status(qa6(d)) == G.NOTM
     d = pyo3_doc()
-    assert status(qa6(mod_shape(d, "blender_run.ok_help", rss_second_half_delta=R.SECOND_HALF_LIMIT))) == G.PASS
-    assert status(qa6(mod_shape(d, "blender_run.ok_help", rss_second_half_delta=R.SECOND_HALF_LIMIT + 1))) == G.FAIL
+    d["shapes"] = [s for s in d["shapes"] if not (s["name"] == "sample_json.ok_small" and s["rep"] == 3)]
+    assert status(qa6(d)) == G.NOTM
+    d = pyo3_doc()
+    for s in d["shapes"]:
+        if s["name"] == "sample_json.ok_small":
+            s["rep"] = 1  # three records, one repetition number
+    assert status(qa6(d)) == G.NOTM
+    d = pyo3_doc()
+    d["shapes"][0]["samples"] = [d["shapes"][0]["samples"][0], d["shapes"][0]["samples"][-1]]  # the old two-point measurement
+    assert status(qa6(d)) == G.NOTM
+    d = pyo3_doc()
+    d["shapes"][0]["samples"] = d["shapes"][0]["samples"][:20]  # 20 points: one short, and it stops before the end of the run
+    assert status(qa6(d)) == G.NOTM
+    d = pyo3_doc()
+    del d["shapes"][0]["samples"]
+    assert status(qa6(d)) == G.NOTM
 
 
-def test_qa06_refcount_drift_of_one_is_fail_even_when_rss_is_flat():
+def test_qa06_points_must_span_the_run_in_order():
+    d = pyo3_doc()
+    d["shapes"][0]["samples"][5]["n"] = d["shapes"][0]["samples"][4]["n"]
+    assert status(qa6(d)) == G.NOTM
+    d = pyo3_doc()
+    d["shapes"][0]["samples"][0]["n"] = 1000
+    assert status(qa6(d)) == G.NOTM
+
+
+def test_qa06_two_point_deltas_are_information_only():
+    d = pyo3_doc()
+    for s in d["shapes"]:
+        s.update(rss_delta=50_000_000, rss_second_half_delta=40_000_000, private_delta=50_000_000, private_second_half_delta=40_000_000)
+    assert status(qa6(d)) == G.PASS
+
+
+def test_qa06_the_rss_slope_is_information_only_private_bytes_decide():
+    d = put(pyo3_doc(), "sample_json.ok_small",
+            [dict(shape("sample_json.ok_small", rep=i), samples=[dict(p, rss=p["rss"] + 50 * p["n"]) for p in make_points()]) for i in (1, 2, 3)])
+    assert status(qa6(d)) == G.PASS
+
+
+def test_qa06_refcount_drift_of_one_is_fail_even_when_memory_is_flat():
     d = mod_shape(pyo3_doc(), "sample_json.err_not_json", refcount_delta=1, refcount_changes={"SchemaError": 1})
     assert status(qa6(d)) == G.FAIL
 
 
 def test_qa06_error_path_leak_is_fail():
-    d = mod_shape(pyo3_doc(), "sample_json.err_sampler_refuses", rss_delta=6_400_000)
-    g = qa6(d)
+    g = qa6(with_slopes("sample_json.err_sampler_refuses", (64.0, 60.0, 70.0)))
     assert status(g) == G.FAIL and "err_sampler_refuses" in g["detail"]["reason"]
 
 
@@ -484,21 +602,60 @@ def test_qa06_too_few_calls_or_warmup_is_notm():
     assert status(qa6(mod_shape(pyo3_doc(), "sample_json.ok_small", calls=1000))) == G.NOTM
 
 
-def test_qa06_harness_selfcheck_that_sees_no_leak_is_notm():
+@pytest.mark.parametrize("name", ["selfcheck.rss_leak", "selfcheck.rss_leak_small", "selfcheck.refcount_leak", "selfcheck.noise_bimodal"])
+def test_qa06_every_selfcheck_is_required(name):
     d = pyo3_doc()
-    d["selfchecks"][0]["rss_delta"] = 1000
-    assert status(qa6(d)) == G.NOTM
-    d = pyo3_doc()
-    d["selfchecks"][1]["refcount_delta"] = 0
+    d["selfchecks"] = [s for s in d["selfchecks"] if s["name"] != name]
     assert status(qa6(d)) == G.NOTM
     d = pyo3_doc()
     d["selfchecks"] = []
     assert status(qa6(d)) == G.NOTM
 
 
+@pytest.mark.parametrize("name", ["selfcheck.rss_leak", "selfcheck.rss_leak_small"])
+def test_qa06_a_selfcheck_leak_the_harness_does_not_see_is_notm(name):
+    """The leak selfchecks must be caught by the committed rule in all three repetitions; one blind run makes the gate blind."""
+    d = put(pyo3_doc(), name, three(name, "(injected)", slopes=(0.0, 0.0, 0.0)))
+    assert status(qa6(d)) == G.NOTM
+    d = put(pyo3_doc(), name, three(name, "(injected)", slopes=(30.0, 30.0, 0.0)))
+    assert status(qa6(d)) == G.NOTM
+
+
+def test_qa06_a_leak_of_12_bytes_per_call_is_inside_what_the_gate_must_see():
+    """Pre-registered sensitivity: a 12 B/call leak (above the 10.49 B/call limit) is FAIL in 3 of 3 runs."""
+    d = with_slopes("sample_json.ok_small", (12.0, 12.0, 12.0))
+    assert status(qa6(d)) == G.FAIL
+    d = put(pyo3_doc(), "selfcheck.rss_leak_small", three("selfcheck.rss_leak_small", "(injected)", slopes=(12.0, 12.0, 12.0)))
+    assert status(qa6(d)) == G.PASS
+
+
+def test_qa06_the_refcount_selfcheck_must_see_the_leak_in_every_run():
+    d = put(pyo3_doc(), "selfcheck.refcount_leak", three("selfcheck.refcount_leak", "(injected)", refcount_delta=0))
+    assert status(qa6(d)) == G.NOTM
+    recs = three("selfcheck.refcount_leak", "(injected)", refcount_delta=100_000)
+    recs[2]["refcount_delta"] = 0
+    assert status(qa6(put(pyo3_doc(), "selfcheck.refcount_leak", recs))) == G.NOTM
+
+
+def test_qa06_the_noise_selfcheck_must_pass_and_a_false_alarm_is_notm():
+    d = qa6(pyo3_doc())
+    assert status(d) == G.PASS and d["detail"]["runs"][0]["selfchecks"]["selfcheck.noise_bimodal"]["verdict"] == "PASS"
+    d = put(pyo3_doc(), "selfcheck.noise_bimodal", three("selfcheck.noise_bimodal", "(injected)", slopes=(30.0, 30.0, 30.0)))
+    g = qa6(d)
+    assert status(g) == G.NOTM and "false alarm" in g["detail"]["reason"]
+    d = put(pyo3_doc(), "selfcheck.noise_bimodal", three("selfcheck.noise_bimodal", "(injected)", slopes=(30.0, 0.0, 0.0)))
+    assert status(qa6(d)) == G.NOTM
+
+
+def test_qa06_the_bimodal_noise_pattern_has_no_slope_for_the_committed_rule():
+    xs = [float(p["n"]) for p in make_points()]
+    ys = [float(BASE + square_wave(x)) for x in xs]
+    assert abs(R.theil_sen(xs, ys)) < 1.0 and abs(R.theil_sen(xs[10:], ys[10:])) < 1.0
+
+
 def test_qa06_a_shape_that_did_not_run_is_notm():
     d = pyo3_doc()
-    d["errors"] = [{"shape": "sample_json.ok_small", "exit": 1}]
+    d["errors"] = [{"shape": "sample_json.ok_small", "rep": 2, "exit": 1}]
     assert status(qa6(d)) == G.NOTM
 
 
@@ -515,7 +672,7 @@ def test_qa06_measuring_a_foreign_module_is_notm():
 
 
 def test_qa06_two_platforms_all_must_pass():
-    good, bad = pyo3_doc(), mod_shape(pyo3_doc(), "sample_json.ok_small", rss_delta=R.RSS_LIMIT + 1)
+    good, bad = pyo3_doc(), with_slopes("sample_json.ok_small", (50.0, 50.0, 50.0))
     assert status(R.qa06([good, good], [], EXPECT)) == G.PASS
     assert status(R.qa06([good, bad], [], EXPECT)) == G.FAIL
 
@@ -690,14 +847,14 @@ def test_owner_fixed_numbers_are_literal():
     assert 590 <= R.FUZZ_SECONDS <= 600 and len(R.REQUIRED_TARGETS) == 7
     assert R.MIRI_CRATES == ("mjbx-core",)
     assert R.MIRI_MIN_TESTS >= 37 and 425 <= R.WORKSPACE_MIN_TESTS <= 435 and R.SECOND_HALF_LIMIT <= 262_144
+    assert abs(R.WHOLE_SLOPE_LIMIT - 10.48576) < 1e-9 and abs(R.HALF_SLOPE_LIMIT - 5.24288) < 1e-9
+    assert R.MIN_POINTS >= 20 and R.MIN_REPS >= 3
 
 
-def test_literal_rss_boundaries():
-    d = pyo3_doc()
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=1_048_576))) == G.PASS
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=1_048_577))) == G.FAIL
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", private_delta=1_048_577))) == G.FAIL
-    assert status(qa6(mod_shape(d, "sample_json.ok_small", calls=99_999))) == G.NOTM
+def test_literal_slope_boundaries():
+    assert status(qa6(with_slopes("sample_json.ok_small", (5.24288,) * 3))) == G.PASS
+    assert status(qa6(with_slopes("sample_json.ok_small", (5.3,) * 3))) == G.FAIL
+    assert status(qa6(mod_shape(pyo3_doc(), "sample_json.ok_small", calls=99_999))) == G.NOTM
 
 
 def test_literal_fuzz_and_test_floors(tmp_path):
@@ -1171,3 +1328,28 @@ def test_d8_prov_covers_the_sibling_fixtures_the_rust_tests_include(tmp_path):
     (dst / "physanim" / "golden.json").write_bytes(b"{2}\n")
     p = d8_prov.collect(dst / "mjbx")
     assert p["verified"] is False and any("golden.json" in x for x in p["problems"])
+
+
+def _fake_native():
+    return SimpleNamespace(sample_json=lambda *a: "{", blender_run=lambda *a: (0, "", ""), _selftest_panic=lambda: None,
+                           MjbxError=ValueError, SchemaError=ValueError, SamplerError=KeyError, InternalError=RuntimeError)
+
+
+def test_the_harness_records_21_ordered_points_and_every_selfcheck_runs():
+    sys.path.insert(0, str(TOOLS))
+    import pyo3_rss_gate as P
+    nat = _fake_native()
+    mod = SimpleNamespace()
+    sh = next(s for s in P.build_shapes(nat) if s.name == "sample_json.ok_small")
+    rec = P.run_shape(sh, mod, nat, 1000, 10, 20)
+    xs = [p["n"] for p in rec["samples"]]
+    assert len(xs) == 21 and xs[0] == 0 and xs[-1] == 1000 and xs == sorted(set(xs))
+    assert all(p["private"] > 0 and p["rss"] > 0 for p in rec["samples"])
+    assert rec["private_delta"] == rec["samples"][-1]["private"] - rec["samples"][0]["private"]
+    assert P.SELFCHECKS == ("selfcheck.rss_leak", "selfcheck.rss_leak_small", "selfcheck.refcount_leak", "selfcheck.noise_bimodal")
+    assert set(P.SELFCHECKS) == set(R.REQUIRED_SELFCHECKS)
+    for kind in P.SELFCHECKS:
+        r = P.run_selfcheck(kind, mod, nat, 400, 10, 20)
+        assert r["name"] == kind and len(r["samples"]) == 21
+    assert P.SELFCHECK_SMALL_LEAK_BYTES == 12 and P.DEFAULT_SAMPLES == 20 and P.DEFAULT_REPS == 3
+    assert R.MIN_POINTS == P.DEFAULT_SAMPLES + 1 and R.MIN_REPS == P.DEFAULT_REPS

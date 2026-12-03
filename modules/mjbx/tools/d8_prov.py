@@ -90,7 +90,11 @@ def from_source_file(root: Path) -> dict | None:
             problems.append(f"missing {rel}")
         elif blob_id(p) != want:
             problems.append(f"changed {rel}")
-    extra = sorted(_walk(root) - set(files))
+    seen = _walk(root)
+    for sib in SIBLINGS:  # fixtures of the sibling packages: a file that was never listed is as suspect as one in the tree
+        if (root / sib).is_dir():
+            seen |= {f"{sib}/{rel}" for rel in _walk(root / sib)}
+    extra = sorted(seen - set(files))
     problems += [f"extra {rel}" for rel in extra]
     return {"source": "source-file", "git_head": doc.get("git_head", ""), "tree": doc.get("tree", ""),
             "dirty": bool(doc.get("dirty", True)), "verified": not problems and bool(files), "problems": problems[:10],

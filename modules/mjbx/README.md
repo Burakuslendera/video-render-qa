@@ -355,7 +355,7 @@ a tool that did not see its deliberate bug is `NOTM` (exit 1), never `PASS`.
 | QA03 | AddressSanitizer + LeakSanitizer on Linux: the same classes plus a leak | `tools/d8_san.py asan-linux` |
 | QA04 | Valgrind memcheck on Linux: heap, use-after-free and a definite leak, then the workspace | `tools/d8_san.py valgrind` |
 | QA05 | Miri on `mjbx-core` only (pure Rust; a crate with a `links` key or a `-sys` dependency is refused), with a test-count floor | `tools/d8_san.py miri` |
-| QA06 | PyO3 boundary: 100 000 calls per call shape (success and error paths) grow RSS by at most 1 MiB and change no reference count | `tools/pyo3_rss_gate.py` |
+| QA06 | PyO3 boundary: 100 000 calls per call shape (success and error paths) grow the private memory by at most 1 MiB (a Theil-Sen slope, not a two-point difference) and change no reference count | `tools/pyo3_rss_gate.py` |
 | QA07 | libFuzzer, 10 minutes per target, 0 crashes, ooms and timeouts; a planted-bug target proves the harness catches a crash | `fuzz/run_fuzz.py` |
 | QA08 | roll-up of QA01 to QA07 | `tools/d8_gate_report.py` |
 
@@ -393,9 +393,27 @@ flag), a log that changed or lies outside its directory, and a wheel that is not
 `modules/mjbx` (this README included) changes the tree id, so the evidence must be collected again at the final commit.
 The Rust tests also include fixtures of `modules/physanim` and `modules/motion_archive`; the dirty flag and the
 `.d8_source.json` file list cover those two directories as well (their tree ids are not part of the recorded tree id).
+The evidence is not signed: it guards against accidents (a stale copy, another commit, a wrong command), not against
+someone who edits the record and its log hashes consistently.
+
+How QA06 decides (the same rule is in `pyo3_rss_gate.py` and `d8_gate_report.py`): every shape runs in 3 separate
+interpreters; each run records the resident set and the private bytes at 21 points (after the warm-up and after each 5 000
+calls, each time after `gc.collect()`). The report takes the Theil-Sen slope (the median of all pair slopes) of the private
+bytes over the whole run (limit: 1 MiB per 100 000 calls, 10.49 B/call) and over its second half (limit 5.24 B/call, the
+plan's 256 KiB per 50 000 calls); a run is "over" when either slope is. A shape FAILs only when all 3 runs are over (the
+repetition rule of CPython's `regrtest -R`); 1 or 2 runs over is NOT MEASURED, never PASS. The resident set is recorded
+for information only: the working set is trimmed under memory pressure. The two-point deltas (`rss_delta`,
+`private_delta`, second-half deltas) stay in the record for information. Four harness selfchecks run 3 times each and are
+required: a leak of 16 B/call and one of 12 B/call (`malloc` without `free`; both must FAIL in all 3 runs), a leaked
+reference (the count must change), and a noise shape that takes and returns 1 MiB on every call and holds 900 KiB for
+13 000 calls at a time (the memory jumps between two levels, as the allocator does for the 221 KB result of
+`sample_json.ok_large`; it must PASS, or the gate is NOT MEASURED because it false-alarms). A level shift in the middle
+of the second half of one run is read as a slope by an 11-point Theil-Sen, so such a run counts as over; this is what the
+3 repetitions are for.
 
 Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
-leak is not detectable by the PyO3 gate (its selfcheck injects 16 bytes per call); the `InternalError` path of
+leak is not detectable by the PyO3 gate (its selfchecks inject 16 and 12 bytes per call; `malloc` rounds up, the measured
+slope is in the evidence); the `InternalError` path of
 `sample_json` has no shape of its own (no request panics the sampler today; `_selftest_panic` builds the same exception
 class); Valgrind does not follow child processes (`--trace-children` is off: the 32 summarised processes are test
 executables and the CLI tests' own children run outside memcheck, recorded as `valgrind_trace_children: false`); the fuzz

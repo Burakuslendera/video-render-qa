@@ -8,19 +8,23 @@ The wheel is bound to a commit by ``d8_prov.py stamp-wheel`` (run right after ``
 wheel sha256, the head it was built from, and whether the imported ``_native`` is byte-identical to the one in the wheel.
 
 For every CALL SHAPE of every exported function (the happy path, the error paths of each exception class, wrong
-argument types, large arguments) the gate runs ``--warmup`` calls, collects garbage, measures, runs ``--calls`` calls,
-collects garbage and measures again. It records, per shape, the growth of the resident set (``rss``) and of the private
-bytes in bytes, the growth in the second half of the run (a leak is a slope, a one-off growth is not), the change of
-``sys.getrefcount`` of every tracked object, and the change of the number of objects the collector knows.
+argument types, large arguments) the gate runs ``--warmup`` calls, then ``--calls`` calls in ``--samples`` blocks. After
+every block it collects garbage and records the resident set (``rss``) and the private bytes, so that the evidence holds
+``--samples`` + 1 points per run, not two. It also records the change of ``sys.getrefcount`` of every tracked object and
+the change of the number of objects the collector knows. The two-point fields (``rss_delta``, ``private_delta`` and the
+second-half deltas) are kept as information only; the process memory of a large call moves in steps of about 1 MiB
+(the allocator keeps or returns a block), which a two-point difference reads as growth and a slope does not.
 
-Each shape runs in its own interpreter so that one shape cannot hide in the heap another one grew. Two SELFCHECK shapes
-inject a real leak (``malloc`` without ``free``, and a reference taken and never released) so that the evidence shows
-the harness can see both classes before a clean result is believed. Their measured growth is recorded; the verdicts
-(at most 1 MiB for 100 000 calls, a refcount change of 0, selfchecks that did detect) are made by ``d8_gate_report.py``.
+Every shape runs ``--reps`` times (default 3), each time in its own interpreter, so that one run cannot hide in the heap
+another one grew and one noisy run cannot decide alone (the repetition rule of CPython's ``regrtest -R``). Four SELFCHECK
+shapes run the same way: a leak of 16 bytes per call, a leak of 12 bytes per call (``malloc`` without ``free``), a
+reference taken and never released, and a NOISE shape that takes and returns 1 MiB on every call and holds 900 KiB for
+13 000 calls at a time (it must not be called a leak). The verdicts (Theil-Sen slope of the private bytes, refcount drift 0,
+selfchecks that did detect and did not false-alarm) are made by ``d8_gate_report.py``.
 
 Limit that the numbers cannot remove: 1 MiB over 100 000 calls is about 10 bytes per call, so a leak smaller than that
-is below what this gate can show; the selfcheck leak is therefore 16 bytes per call, the smallest the gate is shown to
-see.
+is below what this gate can show; the selfchecks show 16 and 12 bytes per call (the measured slope is in the evidence;
+``malloc`` rounds a request up, so the real growth per call is at least the nominal one).
 
 Standard library only; ``mjbx`` is imported from ``--module-dir`` (an unpacked wheel or a build tree), never from the
 interpreter's site-packages, and the file that was imported is recorded with its sha256.
@@ -45,6 +49,12 @@ import d8_prov  # noqa: E402
 
 SCHEMA = "d8-evidence/1"
 SELFCHECK_LEAK_BYTES = 16
+SELFCHECK_SMALL_LEAK_BYTES = 12
+NOISE_BLOCK_BYTES = 1 << 20     # taken and returned on every call
+NOISE_HELD_BYTES = 900 * 1024   # held for NOISE_HOLD_CALLS calls at a time, then returned
+NOISE_HOLD_CALLS = 13_000
+DEFAULT_SAMPLES = 20
+DEFAULT_REPS = 3
 
 
 # ------------------------------------------------------------------------------------------------ memory
@@ -193,7 +203,7 @@ def _refcounts(objs: list) -> list[int]:
     return [sys.getrefcount(o) for o in objs]
 
 
-def run_shape(shape: Shape, module, native, calls: int, warmup: int) -> dict:
+def run_shape(shape: Shape, module, native, calls: int, warmup: int, samples: int = DEFAULT_SAMPLES) -> dict:
     tracked = [module, native, native.sample_json, native.blender_run, native._selftest_panic, native.MjbxError,
                native.SchemaError, native.SamplerError, native.InternalError, *shape.tracked]
     names = ["mjbx", "mjbx._native", "sample_json", "blender_run", "_selftest_panic", "MjbxError", "SchemaError", "SamplerError",
@@ -212,14 +222,17 @@ def run_shape(shape: Shape, module, native, calls: int, warmup: int) -> dict:
             call()
         gc.collect()
         m0, r0, g0 = _memory(), _refcounts(tracked), len(gc.get_objects())
-        half = calls // 2
+        points = [{"n": 0, "rss": m0["rss"], "private": m0["private"]}]
+        done = 0
         t0 = time.perf_counter()
-        for _ in range(half):
-            call()
-        gc.collect()
-        m_mid = _memory()
-        for _ in range(calls - half):
-            call()
+        for k in range(1, samples + 1):
+            upto = calls * k // samples
+            for _ in range(upto - done):
+                call()
+            done = upto
+            gc.collect()
+            m = _memory()
+            points.append({"n": done, "rss": m["rss"], "private": m["private"]})
         seconds = time.perf_counter() - t0
         gc.collect()
         m1, r1, g1 = _memory(), _refcounts(tracked), len(gc.get_objects())
@@ -228,30 +241,60 @@ def run_shape(shape: Shape, module, native, calls: int, warmup: int) -> dict:
             os.dup2(saved_fd, 2)
             os.close(saved_fd)
     drift = {n: b - a for n, a, b in zip(names, r0, r1) if b != a}
+    mid = next((p for p in points if p["n"] >= calls // 2), points[-1])
     return {"name": shape.name, "function": shape.fn, "kind": shape.kind, "expect": shape.expect, "calls": calls,
-            "warmup": warmup, "arg_bytes": shape.args_bytes, "seconds": round(seconds, 2),
+            "warmup": warmup, "arg_bytes": shape.args_bytes, "seconds": round(seconds, 2), "samples": points,
             "rss_before": m0["rss"], "rss_after": m1["rss"], "rss_delta": m1["rss"] - m0["rss"],
-            "rss_second_half_delta": m1["rss"] - m_mid["rss"],
-            "private_delta": m1["private"] - m0["private"], "private_second_half_delta": m1["private"] - m_mid["private"],
+            "rss_second_half_delta": m1["rss"] - mid["rss"],
+            "private_delta": m1["private"] - m0["private"], "private_second_half_delta": m1["private"] - mid["private"],
             "refcount_tracked": len(tracked), "refcount_changes": drift, "refcount_delta": sum(abs(v) for v in drift.values()),
             "gc_objects_delta": g1 - g0}
 
 
 # ------------------------------------------------------------------------------------------------ selfchecks
 
-def run_selfcheck(kind: str, module, native, calls: int, warmup: int) -> dict:
-    """Inject a real leak per call and measure it with the same code path as a real shape."""
-    if kind == "selfcheck.rss_leak":
-        import ctypes
-        libc = ctypes.cdll.msvcrt if os.name == "nt" else ctypes.CDLL(None)
-        libc.malloc.restype = ctypes.c_void_p
-        libc.malloc.argtypes = [ctypes.c_size_t]
-        libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+SELFCHECKS = ("selfcheck.rss_leak", "selfcheck.rss_leak_small", "selfcheck.refcount_leak", "selfcheck.noise_bimodal")
+
+
+def _libc():
+    import ctypes
+    libc = ctypes.cdll.msvcrt if os.name == "nt" else ctypes.CDLL(None)
+    libc.malloc.restype = ctypes.c_void_p
+    libc.malloc.argtypes = [ctypes.c_size_t]
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+    return libc
+
+
+def run_selfcheck(kind: str, module, native, calls: int, warmup: int, samples: int = DEFAULT_SAMPLES) -> dict:
+    """Inject a leak (or a harmless one-off memory pattern) per call and measure it with the same code path as a real shape."""
+    if kind in ("selfcheck.rss_leak", "selfcheck.rss_leak_small"):
+        libc = _libc()
+        size = SELFCHECK_LEAK_BYTES if kind == "selfcheck.rss_leak" else SELFCHECK_SMALL_LEAK_BYTES
 
         def call():
-            p = libc.malloc(SELFCHECK_LEAK_BYTES)  # never freed; touched so that the page is resident
-            libc.memset(p, 1, SELFCHECK_LEAK_BYTES)
+            p = libc.malloc(size)  # never freed; touched so that the page is resident
+            libc.memset(p, 1, size)
         sh = Shape(kind, "(injected)", "selfcheck", call, "leak", 0)
+    elif kind == "selfcheck.noise_bimodal":
+        libc = _libc()
+        state = {"n": 0, "held": None}
+
+        def call():
+            # a block taken and returned on every call (the allocator keeps or returns it: steps of about 1 MiB), and a
+            # 900 KiB block held for 13 000 calls at a time: the memory toggles between two levels and has no trend
+            p = libc.malloc(NOISE_BLOCK_BYTES)
+            libc.memset(p, 1, NOISE_BLOCK_BYTES)
+            libc.free(p)
+            state["n"] += 1
+            if state["n"] % NOISE_HOLD_CALLS == 0:
+                if state["held"] is None:
+                    state["held"] = libc.malloc(NOISE_HELD_BYTES)
+                    libc.memset(state["held"], 1, NOISE_HELD_BYTES)
+                else:
+                    libc.free(state["held"])
+                    state["held"] = None
+        sh = Shape(kind, "(injected)", "selfcheck", call, "no leak", 0)
     else:
         import ctypes
         victim = ["a reference that is taken and never released"]
@@ -261,7 +304,7 @@ def run_selfcheck(kind: str, module, native, calls: int, warmup: int) -> dict:
         def call():
             inc(victim)
         sh = Shape(kind, "(injected)", "selfcheck", call, "leak", 0, tracked=[victim])
-    return run_shape(sh, module, native, calls, warmup)
+    return run_shape(sh, module, native, calls, warmup, samples)
 
 
 # ------------------------------------------------------------------------------------------------ main
@@ -277,10 +320,10 @@ def _import(module_dir: str):
 def child(a: argparse.Namespace) -> int:
     module, native = _import(a.module_dir)
     if a.shape.startswith("selfcheck."):
-        rec = run_selfcheck(a.shape, module, native, a.calls, a.warmup)
+        rec = run_selfcheck(a.shape, module, native, a.calls, a.warmup, a.samples)
     else:
         shape = next(s for s in build_shapes(native) if s.name == a.shape)
-        rec = run_shape(shape, module, native, a.calls, a.warmup)
+        rec = run_shape(shape, module, native, a.calls, a.warmup, a.samples)
     sys.stdout.write("RESULT " + json.dumps(rec) + "\n")
     return 0
 
@@ -321,26 +364,31 @@ def parent(a: argparse.Namespace) -> int:
                  "module": {"file": os.path.basename(path), "sha256": sha, "version": mod.__version__, "from_module_dir": under,
                             "functions": sorted(n for n in dir(native) if not n.startswith("__") and callable(getattr(native, n))
                                                 and not isinstance(getattr(native, n), type))},
-                 "params": {"calls": a.calls, "warmup": a.warmup, "selfcheck_leak_bytes_per_call": SELFCHECK_LEAK_BYTES},
+                 "params": {"calls": a.calls, "warmup": a.warmup, "samples": a.samples, "reps": a.reps,
+                            "selfcheck_leak_bytes_per_call": SELFCHECK_LEAK_BYTES,
+                            "selfcheck_small_leak_bytes_per_call": SELFCHECK_SMALL_LEAK_BYTES},
                  "provenance": d8_prov.collect(Path(__file__).resolve().parent.parent),
                  "argv": sys.argv[1:],
                  "all_shapes": all_shapes, "shapes": [], "selfchecks": [], "errors": []}
     doc["module"]["wheel"] = _wheel_block(a, sha)
-    jobs = [(n, False) for n in chosen] + [("selfcheck.rss_leak", True), ("selfcheck.refcount_leak", True)]
-    for name, is_self in jobs:
-        argv = [sys.executable, "-I", os.path.abspath(__file__), "--child", "--shape", name, "--module-dir", a.module_dir,
-                "--calls", str(a.calls), "--warmup", str(a.warmup)]
-        r = subprocess.run(argv, capture_output=True, text=True)
-        line = next((ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")), None)
-        if r.returncode != 0 or line is None:
-            doc["errors"].append({"shape": name, "exit": r.returncode, "stderr": r.stderr[-600:], "stdout": r.stdout[-300:]})
-            print(f"[pyo3_rss] {name}: ERROR exit {r.returncode}", flush=True)
-            continue
-        rec = json.loads(line[len("RESULT "):])
-        (doc["selfchecks"] if is_self else doc["shapes"]).append(rec)
-        print(f"[pyo3_rss] {name}: rss {rec['rss_delta']:+d} B (2nd half {rec['rss_second_half_delta']:+d}), private "
-              f"{rec['private_delta']:+d} B, refcount drift {rec['refcount_delta']}, gc objects {rec['gc_objects_delta']:+d}, "
-              f"{rec['seconds']} s", flush=True)
+    jobs = [(n, False) for n in chosen] + [(n, True) for n in SELFCHECKS]
+    for rep in range(1, a.reps + 1):
+        for name, is_self in jobs:
+            argv = [sys.executable, "-I", os.path.abspath(__file__), "--child", "--shape", name, "--module-dir", a.module_dir,
+                    "--calls", str(a.calls), "--warmup", str(a.warmup), "--samples", str(a.samples)]
+            r = subprocess.run(argv, capture_output=True, text=True)
+            line = next((ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")), None)
+            if r.returncode != 0 or line is None:
+                doc["errors"].append({"shape": name, "rep": rep, "exit": r.returncode, "stderr": r.stderr[-600:],
+                                      "stdout": r.stdout[-300:]})
+                print(f"[pyo3_rss] {name} rep {rep}: ERROR exit {r.returncode}", flush=True)
+                continue
+            rec = json.loads(line[len("RESULT "):])
+            rec["rep"] = rep
+            (doc["selfchecks"] if is_self else doc["shapes"]).append(rec)
+            print(f"[pyo3_rss] {name} rep {rep}: private {rec['private_delta']:+d} B (2nd half {rec['private_second_half_delta']:+d}), "
+                  f"rss {rec['rss_delta']:+d} B, refcount drift {rec['refcount_delta']}, gc objects {rec['gc_objects_delta']:+d}, "
+                  f"{rec['seconds']} s", flush=True)
     with open(a.out, "w", encoding="ascii") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
@@ -354,6 +402,8 @@ def main() -> int:
     ap.add_argument("--out", default="")
     ap.add_argument("--calls", type=int, default=100_000)
     ap.add_argument("--warmup", type=int, default=2_000)
+    ap.add_argument("--samples", type=int, default=DEFAULT_SAMPLES, help="blocks per run; samples + 1 memory points are recorded")
+    ap.add_argument("--reps", type=int, default=DEFAULT_REPS, help="independent runs per shape (the verdict needs all of them)")
     ap.add_argument("--shapes", default="")
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--shape", default="", help=argparse.SUPPRESS)

@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 import re
+import statistics
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -55,9 +56,14 @@ VALGRIND_MIN_PROCESSES = 12      # test executables that valgrind summarised in 
 MIRI_MIN_TESTS = 37              # mjbx-core has 38 integration tests; Miri must run at least 37
 MIRI_CRATES = ("mjbx-core",)     # crates that are pure Rust and may be judged by Miri
 RSS_LIMIT = 1_048_576            # 1 MiB over 100 000 calls
-SECOND_HALF_LIMIT = 262_144      # 256 KiB: growth in the second half is the slope, not a one-off
+SECOND_HALF_LIMIT = 262_144      # 256 KiB over the second 50 000 calls, as a slope: 5.24 B/call
+HALF_SLOPE_LIMIT = SECOND_HALF_LIMIT / 50_000
+WHOLE_SLOPE_LIMIT = RSS_LIMIT / 100_000   # 1 MiB over 100 000 calls, as a slope: 10.49 B/call
+MIN_POINTS = 21                  # memory points per run (20 blocks + the start); a slope from two points is noise
+MIN_REPS = 3                     # independent runs per shape; FAIL needs all of them, a mixed result is NOT MEASURED
 GC_OBJECTS_LIMIT = 50            # objects the collector knows, after gc.collect (noise of the interpreter itself)
 MIN_CALLS = 100_000
+REQUIRED_SELFCHECKS = ("selfcheck.rss_leak", "selfcheck.rss_leak_small", "selfcheck.refcount_leak", "selfcheck.noise_bimodal")
 MIN_WARMUP = 1_000
 FUZZ_SECONDS = 595               # libFuzzer reports whole seconds; 600 requested
 FUZZ_MIN_RUNS = 10_000
@@ -90,7 +96,7 @@ NAMES = {
     "QA03": "Linux AddressSanitizer and LeakSanitizer: selfcheck and workspace run",
     "QA04": "Linux Valgrind: selfcheck and workspace run",
     "QA05": "Miri on a pure-Rust crate: selfcheck and run",
-    "QA06": "PyO3 boundary: 100000 calls per shape grow RSS by at most 1 MiB, refcount drift 0",
+    "QA06": "PyO3 boundary: 100000 calls per shape grow private memory by at most 1 MiB (Theil-Sen slope), refcount drift 0",
     "QA07": "Fuzzing: 10 minutes per target, no crash, out-of-memory or timeout",
     "QA08": "All of QA01-QA07 measured and PASS",
 }
@@ -370,6 +376,45 @@ def _wheel_problem(doc: dict, expect: Expect) -> str | None:
     return None
 
 
+def theil_sen(xs: list[float], ys: list[float]) -> float:
+    """Median of the slopes of all point pairs (Sen 1968): a few displaced points or one step do not move it much."""
+    slopes = [(ys[j] - ys[i]) / (xs[j] - xs[i]) for i in range(len(xs)) for j in range(i + 1, len(xs)) if xs[j] != xs[i]]
+    return statistics.median(slopes) if slopes else 0.0
+
+
+def _by_name(recs: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for r in recs:
+        out.setdefault(r.get("name"), []).append(r)
+    return out
+
+
+def _rep_measure(rec: dict, calls: int) -> dict | str:
+    """The decisive numbers of one run (private bytes: slope over the whole run and over its second half), or a reason string."""
+    if rec.get("calls", 0) < MIN_CALLS or rec.get("calls") != calls:
+        return f"only {rec.get('calls')} calls"
+    pts = rec.get("samples")
+    if not isinstance(pts, list) or len(pts) < MIN_POINTS:
+        return f"{len(pts) if isinstance(pts, list) else 0} memory points, {MIN_POINTS} needed"
+    try:
+        xs = [float(p["n"]) for p in pts]
+        ys = [float(p["private"]) for p in pts]
+    except (KeyError, TypeError, ValueError):
+        return "memory points without n/private"
+    if xs[0] != 0 or xs[-1] != calls or any(b <= a for a, b in zip(xs, xs[1:])):
+        return "memory points do not span the run in order"
+    half = [(x, y) for x, y in zip(xs, ys) if x >= calls / 2]
+    whole = theil_sen(xs, ys)
+    second = theil_sen([x for x, _ in half], [y for _, y in half])
+    return {"whole": whole, "half": second, "exceeds": whole > WHOLE_SLOPE_LIMIT or second > HALF_SLOPE_LIMIT}
+
+
+def _repeat_verdict(meas: list[dict]) -> str:
+    """CPython regrtest -R rule: a leak counts only when every repetition shows it; a split result decides nothing."""
+    n = sum(1 for m in meas if m["exceeds"])
+    return "FAIL" if n == len(meas) else "PASS" if n == 0 else "MIXED"
+
+
 def _pyo3_one(doc: dict, expect: Expect) -> tuple[str, str, dict]:
     """(status, reason, detail) of one platform's measurement."""
     host = f"{doc.get('host', {}).get('system', '?')}"
@@ -397,38 +442,76 @@ def _pyo3_one(doc: dict, expect: Expect) -> tuple[str, str, dict]:
     covered = {s["function"] for s in shapes.values()}
     if not exported or not exported <= covered:
         return G.NOTM, f"exported functions without a shape: {sorted(exported - covered)}", detail
-    selfc = {s["name"]: s for s in doc.get("selfchecks", [])}
-    rl, cl = selfc.get("selfcheck.rss_leak"), selfc.get("selfcheck.refcount_leak")
-    if rl is None or cl is None:
-        return G.NOTM, "the harness selfchecks (injected leaks) did not run", detail
+    reps = params.get("reps", 0)
+    if not isinstance(reps, int) or reps < MIN_REPS:
+        return G.NOTM, f"{reps} repetitions per shape, {MIN_REPS} needed", detail
+    by_name = _by_name(doc.get("shapes", []))
+    selfc = _by_name(doc.get("selfchecks", []))
+    for grp, what in ((by_name, "shape"), (selfc, "selfcheck")):
+        short = sorted(n for n, recs in grp.items() if sorted(r.get("rep") for r in recs) != list(range(1, reps + 1)))
+        if short:
+            return G.NOTM, f"{what}s without repetitions 1..{reps}: {short[:3]}", detail
+    missing_self = [n for n in REQUIRED_SELFCHECKS if n not in selfc]
+    if missing_self:
+        return G.NOTM, f"the harness selfchecks did not run: {missing_self}", detail
+    calls_param = params.get("calls", 0)
+    verdicts: dict[str, tuple[str, list[dict]]] = {}
+    for n, recs in {**{k: by_name[k] for k in REQUIRED_SHAPES}, **selfc}.items():
+        meas = []
+        for r in recs:
+            m = _rep_measure(r, calls_param)
+            if isinstance(m, str):
+                return G.NOTM, f"{n} repetition {r.get('rep')}: {m}", detail
+            meas.append(m)
+        verdicts[n] = (_repeat_verdict(meas), meas)
     blind = []
-    if rl["rss_delta"] <= RSS_LIMIT or rl["private_delta"] <= RSS_LIMIT:
-        blind.append(f"rss leak of {params.get('selfcheck_leak_bytes_per_call')} B/call not seen ({rl['rss_delta']} / {rl['private_delta']} B)")
-    if cl["refcount_delta"] <= 0:
-        blind.append("injected reference leak not seen")
+    for n in ("selfcheck.rss_leak", "selfcheck.rss_leak_small"):
+        if verdicts[n][0] != "FAIL":
+            blind.append(f"{n} ({verdicts[n][0]}: slopes {[round(m['whole'], 1) for m in verdicts[n][1]]} B/call)")
+    if not all(r["refcount_delta"] > 0 for r in selfc["selfcheck.refcount_leak"]):
+        blind.append("injected reference leak not seen in every repetition")
     if blind:
         return G.NOTM, "harness is blind: " + "; ".join(blind), detail
-    bad = []
+    if verdicts["selfcheck.noise_bimodal"][0] != "PASS":
+        m = verdicts["selfcheck.noise_bimodal"]
+        return G.NOTM, (f"harness false alarm: the noise shape is {m[0]} (whole-run slopes {[round(x['whole'], 1) for x in m[1]]}, "
+                        f"second-half slopes {[round(x['half'], 1) for x in m[1]]} B/call)"), detail
+    bad, mixed = [], []
     for n in REQUIRED_SHAPES:
-        s = shapes[n]
-        if s["calls"] < MIN_CALLS:
-            return G.NOTM, f"{n}: only {s['calls']} calls", detail
-        if s["rss_delta"] > RSS_LIMIT or s["private_delta"] > RSS_LIMIT:
-            bad.append(f"{n}: rss {s['rss_delta']} private {s['private_delta']}")
-        elif s["rss_second_half_delta"] > SECOND_HALF_LIMIT or s["private_second_half_delta"] > SECOND_HALF_LIMIT:
-            bad.append(f"{n}: second-half growth rss {s['rss_second_half_delta']} private {s['private_second_half_delta']}")
-        if s["refcount_delta"] != 0:
-            bad.append(f"{n}: refcount drift {s['refcount_changes']}")
-        if s["gc_objects_delta"] > GC_OBJECTS_LIMIT:
-            bad.append(f"{n}: {s['gc_objects_delta']} more collector objects")
-    detail["max_rss_delta"] = max(shapes[n]["rss_delta"] for n in REQUIRED_SHAPES)
-    detail["max_private_delta"] = max(shapes[n]["private_delta"] for n in REQUIRED_SHAPES)
-    detail["refcount_delta_total"] = sum(shapes[n]["refcount_delta"] for n in REQUIRED_SHAPES)
+        verdict, meas = verdicts[n]
+        if verdict == "FAIL":
+            bad.append(f"{n}: private slope over the limit in all {reps} runs (whole {[round(m['whole'] * 100_000) for m in meas]} B/100k, "
+                       f"second half {[round(m['half'], 2) for m in meas]} B/call)")
+        elif verdict == "MIXED":
+            mixed.append(f"{n}: {sum(m['exceeds'] for m in meas)} of {reps} runs over the limit (whole "
+                         f"{[round(m['whole'] * 100_000) for m in meas]} B/100k, second half {[round(m['half'], 2) for m in meas]} B/call)")
+        for r in by_name[n]:
+            if r["refcount_delta"] != 0:
+                bad.append(f"{n}: refcount drift {r['refcount_changes']}")
+                break
+        for r in by_name[n]:
+            if r["gc_objects_delta"] > GC_OBJECTS_LIMIT:
+                bad.append(f"{n}: {r['gc_objects_delta']} more collector objects")
+                break
+    allm = [m for n in REQUIRED_SHAPES for m in verdicts[n][1]]
+    detail["max_private_growth_per_100k"] = round(max(m["whole"] for m in allm) * 100_000)
+    detail["max_second_half_slope"] = round(max(m["half"] for m in allm), 3)
+    detail["max_rss_delta"] = detail["max_private_growth_per_100k"]
+    detail["max_private_delta"] = max(r["private_delta"] for n in REQUIRED_SHAPES for r in by_name[n])
+    detail["refcount_delta_total"] = sum(r["refcount_delta"] for n in REQUIRED_SHAPES for r in by_name[n])
     detail["shapes"] = len(REQUIRED_SHAPES)
-    detail["selfcheck_rss_leak_delta"] = rl["rss_delta"]
+    detail["repetitions"] = reps
+    detail["points_per_run"] = min(len(r["samples"]) for n in REQUIRED_SHAPES for r in by_name[n])
+    detail["selfchecks"] = {n: {"verdict": verdicts[n][0], "whole_slope_B_per_call": [round(m["whole"], 2) for m in verdicts[n][1]],
+                                "second_half_slope_B_per_call": [round(m["half"], 2) for m in verdicts[n][1]]}
+                            for n in selfc if n != "selfcheck.refcount_leak"}
+    detail["slopes"] = {n: [[round(m["whole"], 2), round(m["half"], 2)] for m in verdicts[n][1]] for n in REQUIRED_SHAPES}
     if bad:
         detail["findings"] = bad
         return G.FAIL, "; ".join(bad[:3]), detail
+    if mixed:
+        detail["findings"] = mixed
+        return G.NOTM, "measurement not decisive (repetitions disagree): " + "; ".join(mixed[:3]), detail
     return G.PASS, "", detail
 
 
