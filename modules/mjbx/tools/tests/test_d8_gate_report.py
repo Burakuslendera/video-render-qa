@@ -1346,6 +1346,9 @@ def test_the_harness_records_21_ordered_points_and_every_selfcheck_runs():
     assert len(xs) == 21 and xs[0] == 0 and xs[-1] == 1000 and xs == sorted(set(xs))
     assert all(p["private"] > 0 and p["rss"] > 0 for p in rec["samples"])
     assert rec["private_delta"] == rec["samples"][-1]["private"] - rec["samples"][0]["private"]
+    assert rec["gc_objects_delta"] <= R.GC_OBJECTS_LIMIT, "sampling the memory must not add objects the collector knows"
+    big = P.run_shape(sh, mod, nat, 2000, 10, 20)  # more samples than the old two: the object count must not grow with them
+    assert big["gc_objects_delta"] <= R.GC_OBJECTS_LIMIT
     assert P.SELFCHECKS == ("selfcheck.rss_leak", "selfcheck.rss_leak_small", "selfcheck.refcount_leak", "selfcheck.noise_bimodal")
     assert set(P.SELFCHECKS) == set(R.REQUIRED_SELFCHECKS)
     for kind in P.SELFCHECKS:
@@ -1353,3 +1356,13 @@ def test_the_harness_records_21_ordered_points_and_every_selfcheck_runs():
         assert r["name"] == kind and len(r["samples"]) == 21
     assert P.SELFCHECK_SMALL_LEAK_BYTES == 12 and P.DEFAULT_SAMPLES == 20 and P.DEFAULT_REPS == 3
     assert R.MIN_POINTS == P.DEFAULT_SAMPLES + 1 and R.MIN_REPS == P.DEFAULT_REPS
+
+
+def test_the_small_leak_selfcheck_leaks_12_bytes_per_call_not_a_malloc_chunk():
+    sys.path.insert(0, str(TOOLS))
+    import pyo3_rss_gate as P
+    rec = P.run_selfcheck("selfcheck.rss_leak_small", SimpleNamespace(), _fake_native(), 40_000, 100, 20)
+    xs = [float(p["n"]) for p in rec["samples"]]
+    ys = [float(p["private"]) for p in rec["samples"]]
+    slope = R.theil_sen(xs, ys)
+    assert 11.0 <= slope <= 13.0, slope

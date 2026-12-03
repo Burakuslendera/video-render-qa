@@ -404,7 +404,8 @@ plan's 256 KiB per 50 000 calls); a run is "over" when either slope is. A shape 
 repetition rule of CPython's `regrtest -R`); 1 or 2 runs over is NOT MEASURED, never PASS. The resident set is recorded
 for information only: the working set is trimmed under memory pressure. The two-point deltas (`rss_delta`,
 `private_delta`, second-half deltas) stay in the record for information. Four harness selfchecks run 3 times each and are
-required: a leak of 16 B/call and one of 12 B/call (`malloc` without `free`; both must FAIL in all 3 runs), a leaked
+required: a leak of 16 B/call (`malloc` without `free`; the allocator's chunk makes it about 35 B/call) and a leak of
+exactly 12 B/call (one more page committed each time the calls have used the pages taken; both must FAIL in all 3 runs), a leaked
 reference (the count must change), and a noise shape that takes and returns 1 MiB on every call and holds 900 KiB for
 13 000 calls at a time (the memory jumps between two levels, as the allocator does for the 221 KB result of
 `sample_json.ok_large`; it must PASS, or the gate is NOT MEASURED because it false-alarms). A level shift in the middle
@@ -412,8 +413,8 @@ of the second half of one run is read as a slope by an 11-point Theil-Sen, so su
 3 repetitions are for.
 
 Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
-leak is not detectable by the PyO3 gate (its selfchecks inject 16 and 12 bytes per call; `malloc` rounds up, the measured
-slope is in the evidence); the `InternalError` path of
+leak is not detectable by the PyO3 gate (its selfchecks inject a leak of about 35 B/call and one of exactly 12 B/call; the
+measured slopes are in the evidence); the `InternalError` path of
 `sample_json` has no shape of its own (no request panics the sampler today; `_selftest_panic` builds the same exception
 class); Valgrind does not follow child processes (`--trace-children` is off: the 32 summarised processes are test
 executables and the CLI tests' own children run outside memcheck, recorded as `valgrind_trace_children: false`); the fuzz

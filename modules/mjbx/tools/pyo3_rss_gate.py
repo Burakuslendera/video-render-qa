@@ -17,14 +17,15 @@ second-half deltas) are kept as information only; the process memory of a large 
 
 Every shape runs ``--reps`` times (default 3), each time in its own interpreter, so that one run cannot hide in the heap
 another one grew and one noisy run cannot decide alone (the repetition rule of CPython's ``regrtest -R``). Four SELFCHECK
-shapes run the same way: a leak of 16 bytes per call, a leak of 12 bytes per call (``malloc`` without ``free``), a
+shapes run the same way: a leak of 16 bytes per call (``malloc`` without ``free``: it measures about 35 B/call, the allocator's chunk size), a
+leak of exactly 12 bytes per call (pages committed one by one), a
 reference taken and never released, and a NOISE shape that takes and returns 1 MiB on every call and holds 900 KiB for
 13 000 calls at a time (it must not be called a leak). The verdicts (Theil-Sen slope of the private bytes, refcount drift 0,
 selfchecks that did detect and did not false-alarm) are made by ``d8_gate_report.py``.
 
 Limit that the numbers cannot remove: 1 MiB over 100 000 calls is about 10 bytes per call, so a leak smaller than that
-is below what this gate can show; the selfchecks show 16 and 12 bytes per call (the measured slope is in the evidence;
-``malloc`` rounds a request up, so the real growth per call is at least the nominal one).
+is below what this gate can show; the selfchecks show a ``malloc`` leak (about 35 B/call measured) and an exact 12 B/call
+leak (the measured slope is in the evidence).
 
 Standard library only; ``mjbx`` is imported from ``--module-dir`` (an unpacked wheel or a build tree), never from the
 interpreter's site-packages, and the file that was imported is recorded with its sha256.
@@ -59,26 +60,39 @@ DEFAULT_REPS = 3
 
 # ------------------------------------------------------------------------------------------------ memory
 
+_WIN: dict = {}
+
+
+def _win_api():
+    """The Windows memory API, built once. ``ctypes`` keeps every Structure class (and its pointer type) alive, so a class
+    defined on each call adds objects the collector knows on each sample: 21 samples read as 560 leaked objects."""
+    if _WIN:
+        return _WIN
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t), ("PrivateUsage", ctypes.c_size_t)]
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    _WIN.update(ctypes=ctypes, Counters=Counters, k32=k32, psapi=psapi)
+    return _WIN
+
+
 def _memory() -> dict[str, int]:
     """Resident set and private bytes of this process, in bytes."""
     if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        class Counters(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
-                        ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
-                        ("PeakPagefileUsage", ctypes.c_size_t), ("PrivateUsage", ctypes.c_size_t)]
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-        c = Counters()
-        c.cb = ctypes.sizeof(c)
-        if not psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb):
-            raise OSError(ctypes.get_last_error(), "GetProcessMemoryInfo failed")
+        w = _win_api()
+        c = w["Counters"]()
+        c.cb = w["ctypes"].sizeof(c)
+        if not w["psapi"].GetProcessMemoryInfo(w["k32"].GetCurrentProcess(), w["ctypes"].byref(c), c.cb):
+            raise OSError(w["ctypes"].get_last_error(), "GetProcessMemoryInfo failed")
         return {"rss": int(c.WorkingSetSize), "private": int(c.PrivateUsage)}
     rss = priv = None
     with open("/proc/self/status", encoding="ascii") as fh:
@@ -266,15 +280,50 @@ def _libc():
     return libc
 
 
+def _exact_leak(per_call: int):
+    """A call that leaks exactly ``per_call`` bytes on average: it commits (Windows) or touches (Linux) one more page of a
+    reserved region each time the calls so far have used up the pages already taken. ``malloc`` cannot do this: it rounds a
+    12-byte request up to a 32-byte chunk, so a ``malloc`` leak measures about 35 B/call whatever the request."""
+    page, size = 4096, 64 << 20
+    state = {"k": 0, "pages": 0}
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.VirtualAlloc.restype = ctypes.c_void_p
+        k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
+        base = k32.VirtualAlloc(None, size, 0x2000, 0x04)  # MEM_RESERVE, PAGE_READWRITE
+        if not base:
+            raise OSError("VirtualAlloc(reserve) failed")
+
+        def take(i: int) -> None:
+            if not k32.VirtualAlloc(base + i * page, page, 0x1000, 0x04):  # MEM_COMMIT
+                raise OSError("VirtualAlloc(commit) failed")
+    else:
+        import mmap
+        region = mmap.mmap(-1, size)
+
+        def take(i: int) -> None:
+            region[i * page] = 1  # the first touch makes the page resident
+
+    def call() -> None:
+        state["k"] += 1
+        while state["pages"] * page < state["k"] * per_call:
+            take(state["pages"])
+            state["pages"] += 1
+    return call
+
+
 def run_selfcheck(kind: str, module, native, calls: int, warmup: int, samples: int = DEFAULT_SAMPLES) -> dict:
     """Inject a leak (or a harmless one-off memory pattern) per call and measure it with the same code path as a real shape."""
-    if kind in ("selfcheck.rss_leak", "selfcheck.rss_leak_small"):
+    if kind == "selfcheck.rss_leak":
         libc = _libc()
-        size = SELFCHECK_LEAK_BYTES if kind == "selfcheck.rss_leak" else SELFCHECK_SMALL_LEAK_BYTES
 
         def call():
-            p = libc.malloc(size)  # never freed; touched so that the page is resident
-            libc.memset(p, 1, size)
+            p = libc.malloc(SELFCHECK_LEAK_BYTES)  # never freed; touched so that the page is resident
+            libc.memset(p, 1, SELFCHECK_LEAK_BYTES)
+        sh = Shape(kind, "(injected)", "selfcheck", call, "leak", 0)
+    elif kind == "selfcheck.rss_leak_small":
+        call = _exact_leak(SELFCHECK_SMALL_LEAK_BYTES)
         sh = Shape(kind, "(injected)", "selfcheck", call, "leak", 0)
     elif kind == "selfcheck.noise_bimodal":
         libc = _libc()
