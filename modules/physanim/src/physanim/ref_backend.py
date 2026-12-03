@@ -89,6 +89,7 @@ DERIV_V_SAFETY = 4.0            # x dt^2/6 * |third derivative of q| (the stenci
 DERIV_KNOT_FACTOR = 0.5         # x dt x local range of q'' (at a knot the error is dt/4 |jump of q''|, doubled)
 DERIV_A_SAFETY = 2.0            # x local range of the central-difference acceleration (qacc is piecewise linear)
 DERIV_MIN_SAMPLES = 10
+KNOT_EPS = 1e-9                 # samples: a knot this close to a grid sample is "on" it (key times are grid-exact to ~1e-12)
 
 
 class RustUnavailable(RuntimeError):
@@ -614,7 +615,72 @@ def _third_diff(x, dt):
     return np.concatenate([np.repeat(d3[:1], 2, axis=0), d3, np.repeat(d3[-1:], 2, axis=0)], axis=0)
 
 
-def _g_derivs(R: dict, n_r: int) -> dict:
+def knot_positions(R: dict, req: dict | None = None) -> np.ndarray | None:
+    """Positions (in samples, fractional allowed) of every point where the sampler's ``qacc`` may jump.
+
+    Independent of the sampler's own acceleration output: the key times of the request (also off-grid ones), the grid
+    edges of its strict spans, and (from the result) the key / phase-knot mask and the strict-span edges. A phase knot
+    does not change the curve, so listing it only costs coverage. ``None`` when neither a request nor a ``key_mask`` is
+    given: nothing is known about the knots then."""
+    pos: list[float] = []
+    if req is not None:
+        t0 = float(req["t0"])
+        pos += [(float(t) - t0) * RATE_HZ for t in req["key_t"]]
+        for sp in req.get("strict_spans") or []:
+            pos += [float(sp["k0"]), float(sp["k0"]) + int(sp["q"]["rows"]) - 1]
+    km = R.get("key_mask")
+    if km is None and req is None:
+        return None
+    if km is not None:
+        pos += np.flatnonzero(np.asarray(km, bool)).astype(float).tolist()
+    sm = R.get("strict_mask")
+    if sm is not None and np.asarray(sm).any():
+        e = np.diff(np.concatenate([[0], np.asarray(sm, int), [0]]))
+        pos += np.flatnonzero(e == 1).astype(float).tolist() + (np.flatnonzero(e == -1) - 1).astype(float).tolist()
+    return np.asarray(pos, float)
+
+
+def _knot_flags(knots, n: int):
+    """``inside[g]``: a knot lies strictly inside ``(g, g+1)``; ``on[i]``: a knot lies on sample ``i`` (within KNOT_EPS)."""
+    inside, on = np.zeros(n, bool), np.zeros(n, bool)
+    for k in np.asarray(knots, float).ravel():
+        if not np.isfinite(k) or k < -KNOT_EPS or k > n - 1 + KNOT_EPS:
+            continue
+        r = int(round(k))
+        if abs(k - r) <= KNOT_EPS:
+            on[min(max(r, 0), n - 1)] = True
+        else:
+            inside[int(math.floor(k))] = True
+    return inside, on
+
+
+def _accel_candidates(v, knots, n: int):
+    """Exact acceleration estimates from ``qvel`` and where they are valid.
+
+    Between two knots ``qvel`` is a quadratic (``qacc`` linear), so three samples inside one piece give ``qacc`` exactly:
+    central ``(v[i+1]-v[i-1])/2dt`` (needs no knot inside ``[i-1, i+1]`` and none on ``i``), backward
+    ``(3v[i]-4v[i-1]+v[i-2])/2dt`` and forward ``(-3v[i]+4v[i+1]-v[i+2])/2dt`` (the two one-sided limits at a knot).
+    Returns ``(est, valid)`` with arrays of shape (3, n, nv) and (3, n)."""
+    nan = np.full(v.shape, np.nan)
+    C, B, F = nan.copy(), nan.copy(), nan.copy()
+    C[1:-1] = (v[2:] - v[:-2]) / (2.0 * DT)
+    B[2:] = (3.0 * v[2:] - 4.0 * v[1:-1] + v[:-2]) / (2.0 * DT)
+    F[:-2] = (-3.0 * v[:-2] + 4.0 * v[1:-1] - v[2:]) / (2.0 * DT)
+    inside, on = _knot_flags(knots, n)
+    i = np.arange(n)
+
+    def at(x, k):                                    # x[i + k], False outside the record
+        j = i + k
+        ok = (j >= 0) & (j < n)
+        return np.where(ok, x[np.clip(j, 0, n - 1)], False)
+
+    vC = (i >= 1) & (i <= n - 2) & ~at(inside, -1) & ~inside & ~on
+    vB = (i >= 2) & ~at(inside, -2) & ~at(inside, -1) & ~at(on, -1)
+    vF = (i <= n - 3) & ~inside & ~at(inside, 1) & ~at(on, 1)
+    return np.stack([C, B, F]), np.stack([vC, vB, vF])
+
+
+def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
     """SH09: the sampler's ``qvel`` / ``qacc`` must be the derivatives of its own ``q`` / ``qvel``.
 
     Method (independent of the sampler's own report). The central difference ``(f[i+1]-f[i-1])/(2 dt)`` equals the
@@ -626,15 +692,24 @@ def _g_derivs(R: dict, n_r: int) -> dict:
       difference centred on a knot is off by ``dt/4 |jump|`` (first order; measured: without this term the tolerance
       was exceeded exactly at the key samples); the factor 2 is a safety margin. Root orientation:
       ``w = 2 vec(conj(q) dq/dt)`` (body frame, ``qvel[3:6]``), same bound.
-    * acceleration: ``|qacc_i - (qvel_{i+1}-qvel_{i-1})/(2dt)| <= floor + 2 (max-min of E over i-2..i+2)`` where ``E`` is that
-      central difference of ``qvel``. ``qacc`` is piecewise linear with jumps at knots, ``E`` is the mean of ``qacc``
-      over the stencil, so the error at a sample is at most the jump (measured: it reaches 0.9 of it, always at keys),
-      and the jump is what ``E`` sweeps through across the stencil; the factor 2 is a safety margin.
+    * acceleration: ``qacc`` of a Hermite piece is linear, so ``qvel`` is a quadratic between two knots and three
+      samples inside one piece give ``qacc`` exactly (A2, issue #93; the earlier tolerance, twice the local range of
+      the central difference, was about 8 dt |jerk| and let a 1- or 2-sample shift and a +-2 average pass). ``knots``
+      are the positions (in samples) where ``qacc`` may jump: the keys of the request, the strict-span edges, the
+      phase knots (from the result's ``key_mask`` when no list is given). For each sample the valid estimates are the
+      central difference (no knot inside ``[i-1, i+1]``) and the backward / forward second-order differences (no knot
+      inside ``[i-2, i]`` / ``[i, i+2]``; at a knot they are the two one-sided limits, either is accepted). The
+      sample must match one valid estimate within ``DERIV_FLOOR (1 + max|estimate|)`` (round-off; measured about 1e-12
+      relative on real keys). Root angular acceleration (dofs 3..5) is not a polynomial (body-frame rate of a rotation),
+      so there the allowance adds ``DERIV_V_SAFETY dt^2 c max|j|`` (c = 1/6 central, 1/3 one-sided, ``j`` the
+      five-point third difference of ``qvel`` over ``i-2..i+2``). A sample with no valid estimate (knots within two
+      samples on both sides, strict-span rows, or no knot list at all) keeps the earlier coarse rule (twice the range
+      of the central difference over ``i-2..i+2``); the counts are in ``detail``.
 
     ``floor = 1e-9 (1 + max|difference|)`` is a round-off allowance, not a fit. Samples within two of a clamped sample
-    of the same dof and the first/last three samples are not evaluated (and reported). Non-finite values, an all-zero
-    ``qvel`` on a moving ``q`` and an all-zero ``qacc`` on a changing ``qvel`` are FAIL. Too few samples or nothing
-    evaluable is NOTM."""
+    of the same dof are not evaluated (and reported); the first/last samples are evaluated only by a valid exact
+    estimate. Non-finite values, an all-zero ``qvel`` on a moving ``q`` and an all-zero ``qacc`` on a changing
+    ``qvel`` are FAIL. Too few samples or nothing evaluable is NOTM."""
     name = "qvel / qacc are the derivatives of the sampler's own q / qvel (finite-difference consistency)"
     thr = (f"|q-triple-prime| + {DERIV_KNOT_FACTOR:g} dt R(q-second); "
            f"|qacc - dqvel/dt| <= {DERIV_FLOOR:g}(1+max) + {DERIV_A_SAFETY:g} local range; all-zero/non-finite FAIL")
@@ -703,8 +778,32 @@ def _g_derivs(R: dict, n_r: int) -> dict:
     # acceleration of every dof
     E = _pad_rows((v[2:] - v[:-2]) / (2.0 * DT), 1, 1)
     tola = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(E), axis=0)) + DERIV_A_SAFETY * _range(np.nan_to_num(E, nan=0.0), 2)
-    erra = np.abs(a - E)
-    maska = np.stack([(inner & ~near_clamp(d)) if d >= 6 else inner for d in range(nv)], axis=1)
+    erra = np.abs(a - E)                                      # the coarse rule (no knot list, or no exact estimate)
+    okcl = np.stack([~near_clamp(d) if d >= 6 else np.ones(n_r, bool) for d in range(nv)], axis=1)
+    maska = inner[:, None] & okcl
+    n_exact = 0
+    if knots is None:
+        knots = knot_positions(R)
+    if knots is not None:
+        est, valid = _accel_candidates(v, knots, n_r)
+        sm = R.get("strict_mask")
+        if sm is not None:                                    # span rows: qvel / qacc there are finite differences
+            valid = valid & ~(_local_max(np.asarray(sm, float)[:, None], 2)[:, 0] > 0)[None, :]
+        floor = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(np.where(valid[:, :, None], est, 0.0)), axis=(0, 1)))
+        trunc = np.zeros((n_r, nv))
+        if nv >= 6:
+            trunc[:, 3:6] = DERIV_V_SAFETY * DT ** 2 * _local_max(np.abs(_third_diff(v[:, 3:6], DT)), 2)
+        ratio = np.full((3, n_r, nv), np.inf)
+        for k, c in enumerate((1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0)):
+            e_k = np.abs(a - est[k])
+            ok = valid[k][:, None] & np.isfinite(e_k)
+            ratio[k] = np.where(ok, e_k / np.maximum(floor[None, :] + c * trunc, 1e-300), np.inf)
+        rb = ratio.min(axis=0)
+        use = valid.any(axis=0)[:, None] & okcl
+        erra = np.where(use, np.where(np.isfinite(rb), rb, np.inf), erra)
+        tola = np.where(use, 1.0, tola)
+        maska = maska | use
+        n_exact = int(use.sum())
     if maska.any():
         check("acceleration", erra, tola, maska)
     if not n_eval:
@@ -715,7 +814,9 @@ def _g_derivs(R: dict, n_r: int) -> dict:
     if bool(np.ptp(v, axis=0).max() > 1e-9) and not a.any():
         bad.append("qacc is all zero on a changing qvel")
     detail = {"violations": bad, "table": rows, "evaluated": n_eval,
-              "not_evaluated": "first/last 3 samples and samples within 2 of a clamped sample of the same dof"}
+              "acceleration_exact": n_exact, "acceleration_coarse": int(maska.sum()) - n_exact,
+              "not_evaluated": "samples within 2 of a clamped sample of the same dof; the first/last 3 samples "
+                               "unless a valid exact acceleration estimate reaches them"}
     return gate("SH09", name, FAIL if bad else PASS, worst[0], thr, detail=detail)
 
 
@@ -847,7 +948,7 @@ def _compare_rule(*, rule: str, req: dict, doc: dict | None, error: Exception | 
         return _doc(gates, rule)
     gates.append(_g_keys(R, req, n_r))
     gates.append(_g_continuity(doc))
-    gates.append(_g_derivs(R, n_r))
+    gates.append(_g_derivs(R, n_r, knot_positions(R, req)))
     gates.append(_g_spans(R, req, doc, rigid_spans_present))
     gates.append(_g_curves(R, legacy, req, n_r))
     gates.append(_g_clamp(R, legacy, req, n_r))

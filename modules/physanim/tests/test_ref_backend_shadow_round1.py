@@ -595,3 +595,63 @@ def test_timeout_setting_errors_stop_the_check_early(monkeypatch):
     monkeypatch.setenv(RB.ENV_TIMEOUT, "0")
     with pytest.raises(ValueError, match="PHYSANIM_REF_TIMEOUT_S"):
         check(m, c, cfg)
+
+
+# ------------------------------------------------------------------------------------------- A2: SH09 acceleration (issue #93)
+
+def _shift_qacc(R0, s):
+    R = dict(R0)
+    a = R0["qacc"].copy()
+    a[s:] = R0["qacc"][:-s]
+    R["qacc"] = a
+    return R
+
+
+def _avg_qacc(R0, w=2):
+    R = dict(R0)
+    p = np.pad(R0["qacc"], ((w, w), (0, 0)), mode="edge")
+    R["qacc"] = np.mean([p[k:k + len(R0["qacc"])] for k in range(2 * w + 1)], axis=0)
+    return R
+
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "pchip", "akima"])
+def test_real_keys_acceleration_is_judged_exactly_and_clean_data_has_no_false_fail(rule):
+    """Every sample of the 60-key clip (knot samples and the record ends included) is matched by an exact estimate;
+    the clean sampler output uses a tiny part of the tolerance."""
+    kw, n = _real()
+    req = RB.build_request(key_t=kw["key_t"], key_q=kw["key_q"], t0=kw["t0"], n=n, tangent=rule,
+                           contact_flags=kw["contact_flags"], contact_names=kw["contact_names"], joint_names=kw["joint_names"])
+    doc, _ = RB.call_sample(req, environ={RB.ENV_BIN: EXE})
+    R = RB.rust_arrays(doc)
+    for knots in (None, RB.knot_positions(R, req)):          # the result's own key_mask, and the request's key times
+        g = RB._g_derivs(R, n, knots)
+        d = g["detail"]
+        assert g["status"] == "PASS" and d["table"]["acceleration"]["violations"] == 0, g
+        assert d["acceleration_coarse"] == 0 and d["acceleration_exact"] == n * R["qacc"].shape[1]
+        assert d["table"]["acceleration"]["max_err_over_tol"] < 0.6          # measured 0.30-0.32 (root angular dofs)
+
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "pchip", "akima"])
+@pytest.mark.parametrize("attack", ["shift1", "shift2", "avg2"])
+def test_real_keys_misaligned_qacc_fails(rule, attack):
+    """Before A2 these passed 9/9, 6/9 and 7/9 (issue #93)."""
+    doc, n = _real_doc(rule)
+    R0 = RB.rust_arrays(doc)
+    R = {"shift1": lambda: _shift_qacc(R0, 1), "shift2": lambda: _shift_qacc(R0, 2), "avg2": lambda: _avg_qacc(R0, 2)}[attack]()
+    g = RB._g_derivs(R, n)
+    assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] > 100, g["detail"]
+    assert RB._g_derivs(R0, n)["status"] == "PASS"
+
+
+@rust
+def test_real_keys_qacc_error_of_one_sample_at_a_non_knot_sample_fails():
+    """The audit's 190-230 rad/s^2 errors at non-knot samples: a 1 rad/s^2 error is enough now."""
+    doc, n = _real_doc("akima")
+    R = RB.rust_arrays(doc)
+    k = int(np.flatnonzero(~R["key_mask"])[300])
+    R["qacc"] = R["qacc"].copy()
+    R["qacc"][k, 9] += 1.0
+    g = RB._g_derivs(R, n)
+    assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] == 1

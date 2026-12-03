@@ -48,6 +48,16 @@ measurement: without this term the tolerance was exceeded exactly at the key sam
 margins on these bounds, named in `ref_backend.py`; the real clips (keys46, P1 A/B, three rules) reach at most 0.71 of the
 tolerance, while zeroed or scaled derivatives, a one-sample sign flip or a one-sample spike fail.
 
+SH09 acceleration (package A2, issue #93): `qacc` of a Hermite piece is linear, so `qvel` is a quadratic between two knots
+and three samples inside one piece give `qacc` exactly. The gate takes the knots (key times of the request, strict-span
+edges, the result's key / phase-knot mask) and accepts a sample only if it matches the central difference (no knot inside
+`[i-1, i+1]`) or, at a knot, either one-sided second-order difference, within round-off (1e-9 relative; measured 1e-12 on the
+real keys). Root angular acceleration is not a polynomial and gets a third-difference allowance (0.30-0.32 of it on the real
+clips). A 1- or 2-sample shift of `qacc` and a +-2 moving average fail (before: they passed 9/9, 6/9 and 7/9), clean data
+has no false FAIL at knot samples. Samples with no exact estimate (knots within two samples on both sides, strict-span
+rows) keep the earlier coarse rule; `detail.acceleration_exact` / `acceleration_coarse` count them. A knot that the list
+does not know is not flagged (the data is still piecewise quadratic): only the sampler's own derivative consistency is judged.
+
 Not in M1-M2: switching the default (M3-M4), moving the old code to `_eski/`, the C33 flight metrics per rule, the PyO3
 wheel (package D6; `call_sample` is the one function it replaces), recorded key velocities for the `qvel` rule (a clip
 has none: NOTM).
