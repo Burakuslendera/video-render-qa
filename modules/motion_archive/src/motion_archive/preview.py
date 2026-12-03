@@ -583,6 +583,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
             else:
                 g2, _rb = exportcmd.evaluate(m, [p], fps, rc=br.returncode, timed_out=br.timed_out, stderr="", take=False)
             cdoc = exportcmd._doc(g2)
+            cdoc["inputs"] = {"candidate": cid}                 # the export receipt names its candidate (recheck compares it)
             rp = work / f"export_receipt_{number}.json"
             rq_gates.write(rp, cdoc)
             status = _worst([g["status"] for g in g2])
@@ -741,6 +742,21 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
                 bad.append("the receipt differs from the one the event hashed")
                 raise ValueError("receipt hash")
             det = json.loads(rp.read_text(encoding="utf-8"))["gates"][0]["detail"]
+            if det.get("candidates") != ev["candidates"]:      # the receipt must list the event's candidates, in order
+                bad.append("the receipt lists other candidates, or the same ones in another order, than the event")
+            for k in range(1, n + 1):                           # and each cell's export receipt must be its candidate's
+                cp = Path(str(path) + f".cell{k}.json")
+                if not cp.is_file():
+                    continue
+                if k > len(ev["export_receipts"]) or ids.sha256_file(cp) != ev["export_receipts"][k - 1]:
+                    bad.append(f"the export receipt of cell {k} is not the one the event hashed")
+                    continue
+                try:
+                    eid = (json.loads(cp.read_text(encoding="utf-8")).get("inputs") or {}).get("candidate")
+                except (ValueError, AttributeError):
+                    eid = None
+                if eid != ev["candidates"][k - 1]:
+                    bad.append(f"the export receipt of cell {k} belongs to another candidate")
             fps_list = [bytes.fromhex(x) for x in det["order_fingerprints"]]
             mids = [[int(k) for k in m] for m in det["order_frames"]]
             if len(fps_list) != n or len(mids) != n:
@@ -777,7 +793,7 @@ def ar34_for_verify(arc: Archive, f: catalog.Fold, quick: bool = False) -> dict 
             continue
         absent = g["status"] == "NOTM" and "not on this machine" in json.dumps(g.get("detail", {}))
         per[e["event_id"][:12]] = "ABSENT" if absent else g["status"]
-        if e.get("order_verified") is False:                 # the preview was recorded without a verified order
+        if e.get("order_verified") is not True:              # the preview was recorded without a verified order
             per[e["event_id"][:12]] = "NOTM" if per[e["event_id"][:12]] in ("PASS", "WARN", "ABSENT") else per[e["event_id"][:12]]
     sts = list(per.values())
     if "FAIL" in sts:

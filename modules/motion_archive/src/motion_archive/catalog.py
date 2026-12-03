@@ -183,6 +183,16 @@ def needs_confirmation(events: Mapping[str, Mapping[str, Any]], target_id: str) 
     return cur is not None and _is_decision(cur)
 
 
+def decision_root(events: Mapping[str, Mapping[str, Any]], target_id: str) -> Mapping[str, Any] | None:
+    """The decision event at the end of a chain of retracts that starts at ``target_id`` (``None`` if there is none)."""
+    seen: set[str] = set()
+    cur = events.get(target_id)
+    while cur is not None and cur["event"] == "retract" and cur["event_id"] not in seen:
+        seen.add(cur["event_id"])
+        cur = events.get(cur["target_event"])
+    return cur if cur is not None and _is_decision(cur) else None
+
+
 def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
     ev_by_id: dict[str, dict] = {}
     for e in events:
@@ -208,15 +218,16 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
             tgt = ev_by_id.get(e["target_event"])
             if tgt is None or not needs_confirmation(ev_by_id, tgt["event_id"]):
                 return []
-            return _conf_problems(e, human.expected_typed(e, target_event_id=tgt["event_id"]))
+            return _conf_problems(e, human.expected_typed(e, target_event_id=tgt["event_id"]), preview=tgt,
+                                  root=decision_root(ev_by_id, tgt["event_id"]))
         if not _is_decision(e):
             return []
         if kind == "plan-approve":
             return _conf_problems(e, human.expected_typed(e))
         if kind == "choice":
-            out = _conf_problems(e, human.expected_typed(e))
             b = e["basis"]
             base = ev_by_id.get(b["event_id"])
+            out = _conf_problems(e, human.expected_typed(e), preview=base)
             want = "preview" if b["kind"] == "preview" else "candidates"
             if base is None or base["event"] != want:
                 out.append("basis does not point at an existing " + want + " event")
@@ -244,7 +255,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
                     out.append("preview is for another video or slot")
                 if not eff(pv["event_id"], stack):
                     out.append("preview event is not effective")
-                if pv.get("order_verified") is False:
+                if pv.get("order_verified") is not True:
                     out.append("the preview was recorded without a verified cell order")
                 if e["chosen"] not in cands:
                     out.append("chosen id is not in the preview list")
@@ -258,7 +269,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
             return out
         return []
 
-    def _conf_problems(e: dict, expected: str | None, preview: dict | None = None) -> list[str]:
+    def _conf_problems(e: dict, expected: str | None, preview: dict | None = None, root: dict | None = None) -> list[str]:
         conf = e.get("confirmation")
         out = human.validate_confirmation(conf)
         if out:
@@ -268,7 +279,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         if conf["mode"] == "terminal" and "quote" in conf and conf["quote"] != human.english_statement(e, conf["typed"]):
             out.append("the recorded statement is not the one the tool generates for this decision")
         if conf["mode"] == "log":
-            out.extend(human.log_binding_problems(e, conf, expected, preview))
+            out.extend(human.log_binding_problems(e, conf, expected, preview, root))
             if e["event_id"] in reused:
                 out.append("this quote and timestamp already confirm another decision")
         return out

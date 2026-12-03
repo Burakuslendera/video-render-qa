@@ -165,13 +165,11 @@ def test_m2_a_log_quote_that_names_nothing_is_refused(tmp_path):
 
 
 def test_m2_a_quote_must_hold_the_answer_video_and_slot(tmp_path):
-    text = "2026-12-01 10:00 I pick candidate 1 for vid slot1 now\n"
-    e, logf, arc, mids, pv = _log_arc(tmp_path, text)
-    good = human.log_confirmation("I pick candidate 1 for vid slot1 now", "2026-12-01 10:00", logf)
-    for q in ("I pick candidate 2 for vid slot1 now", "I pick candidate 1 for other slot1 now",
-              "I pick candidate 1 for vid slot9 now"):
-        logf.write_text(text + f"2026-12-01 10:01 {q}\n", encoding="utf-8")
-        c = {**good, "quote": q, "quote_at": "2026-12-01 10:01"}
+    e, logf, arc, mids, pv = _log_arc(tmp_path, "notes\n")
+    rows = [select_row(pv, 2)[0], select_row(pv, 1, video="other")[0], select_row(pv, 1, slot="slot9")[0]]
+    logf.write_text("\n".join(rows) + "\n", encoding="utf-8")                      # row 1 names candidate 2 for chosen 1
+    for q in rows:
+        c = {"schema": "human-confirmation/1", "mode": "log", "quote": q, "quote_at": q[:16]}
         with arc.lock():
             with pytest.raises(human.ConfirmationRefused):
                 arc.append("select", select_fields(pv, mids[0], [], c))

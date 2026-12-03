@@ -19,6 +19,7 @@ BL = ROOT.parents[1] / "modules" / "mjbx" / "blender" / "mjbx_blender"
 W = "tests/test_a6_workflow.py"
 B = "tests/test_a6_preview_blender.py"
 H = "tests/test_human.py"
+R = "tests/test_a6_rows.py"
 
 
 def w(*names):
@@ -27,6 +28,10 @@ def w(*names):
 
 def b(*names):
     return [f"{B}::{n}" for n in names]
+
+
+def r(*names):
+    return [f"{R}::{n}" for n in names]
 
 
 AUTO = '''    _print_candidates(res, out)
@@ -169,6 +174,54 @@ MUTANTS = [
      w("test_a6_log_row_naming_a_candidate_outside_the_list_is_refused"), "a row may name a candidate outside the list", False),
     ("B47", "workflow.py", "        show_list(f, pv, out)\n        _c, typed", "        _c, typed",
      w("test_a6_09_terminal_prompt_names_the_preview_and_the_grid_file"), "the numbered list is not shown before the prompt", False),
+    # ---- round 2 (rows for choose / retract / approve, recheck binding, unverified previews)
+    ("D01", "human.py", '        if not str(event.get("target_event", "")).startswith(row["id"]):', '        if False and not str(event.get("target_event", "")).startswith(row["id"]):',
+     r("test_retract_attacks_are_refused_and_the_select_stays"), "a retract row may name another event", False),
+    ("D02", "human.py", '        if row["answer"] != event.get("answer"):', '        if False and row["answer"] != event.get("answer"):',
+     r("test_choose_attacks_are_refused_with_exit_1_and_write_nothing"), "a choose row may name another answer", False),
+    ("D03", "human.py", '    return verify_decision_line(log_text, conf["quote"], conf["quote_at"])\n\n\ndef _row_at_utc',
+     '    return verify_quote(log_text, conf["quote"], conf["quote_at"])\n\n\ndef _row_at_utc',
+     r("test_every_decision_check_uses_whole_lines_even_for_old_quotes", "test_retract_attacks_are_refused_and_the_select_stays"),
+     "choose, retract and approve accept a part of a line again (the audit blocker B1)", False),
+    ("D04", "human.py", '        out.extend(decision_row_problems(event, conf, preview, root))',
+     '        pass',
+     r("test_a_forged_choice_with_a_sentence_fragment_is_inert_and_ar33_fails",
+       "test_a_forged_retract_with_a_fragment_does_not_retract_a_human_select_and_ar33_fails"),
+     "the fold does not bind a choice or a retract to its row (A02)", False),
+    ("D05", "human.py", '        if (row["video"], row["slot"]) != want_vs:', '        if False and (row["video"], row["slot"]) != want_vs:',
+     r("test_retract_attacks_are_refused_and_the_select_stays"), "a retract row may leave out or change video and slot", False),
+    ("D06", "human.py", '        if row["code"] != want_code:', '        if False and row["code"] != want_code:',
+     r("test_approve_row_rules_with_weak_ok_and_drop_ids"), "an approve row may carry another decision code", False),
+    ("D07", "human.py", '        if row["n"] != want_n:', '        if False and row["n"] != want_n:',
+     r("test_choose_attacks_are_refused_with_exit_1_and_write_nothing"), "a choose row may name another count", False),
+    ("D08", "human.py", '        elif old:\n            out.append("the row is older than the event it rests on")', '        elif False:\n            out.append("the row is older than the event it rests on")',
+     r("test_choose_attacks_are_refused_with_exit_1_and_write_nothing", "test_retract_attacks_are_refused_and_the_select_stays"),
+     "an old row confirms a newer decision", False),
+    ("D09", "preview.py", '            if det.get("candidates") != ev["candidates"]:', '            if False and det.get("candidates") != ev["candidates"]:',
+     w("test_a6_05_recheck_compares_the_grid_hash_and_the_order"), "recheck does not compare the receipt candidates with the event (M1)", False),
+    ("D10", "preview.py", '                if eid != ev["candidates"][k - 1]:', '                if False and eid != ev["candidates"][k - 1]:',
+     w("test_a6_05_recheck_compares_the_grid_hash_and_the_order"), "recheck does not compare the export receipt entry ids (M1)", False),
+    ("D11", "workflow.py", '    if pv.get("order_verified") is not True:', '    if pv.get("order_verified") is False:',
+     w("test_a_preview_without_the_order_verified_key_counts_as_unverified"), "select accepts a preview without the key", False),
+    ("D12", "catalog.py", '                if pv.get("order_verified") is not True:', '                if pv.get("order_verified") is False:',
+     w("test_a_preview_without_the_order_verified_key_counts_as_unverified"), "the fold accepts a select on a preview without the key", False),
+    ("D13", "preview.py", '"order_verified": ar34["status"] in ("PASS", "WARN")', '"order_verified": True',
+     b("test_a6_writer_records_an_order_that_nobody_verified_as_unverified_and_select_is_refused"), "NOTM preview is recorded as verified (C07)", True),
+    ("D14", "preview.py", 'g["id"] == "AR34" and g["status"] in ("WARN", "NOTM")', 'g["id"] == "AR34" and g["status"] in ("WARN", "NOTM", "FAIL")',
+     b("test_a6_a_grid_that_fails_ar34_does_not_become_a_preview_event"), "a FAIL of AR34 still writes the preview (C08)", True),
+    ("D15", "preview.py", "ORDER_RATIO = 2.0 ", "ORDER_RATIO = 1.0 ",
+     w("test_a6_order_ratio_candidates_only_a_little_nearer_than_the_next_one_are_not_measured"), "ORDER_RATIO 1.0 (C10)", False),
+    ("D16", "preview.py", '        if e.get("order_verified") is not True:              # the preview', '        if e.get("order_verified") is False:              # the preview',
+     w("test_a6_verify_marks_a_preview_recorded_without_a_verified_order_as_notm",
+       "test_a_preview_without_the_order_verified_key_counts_as_unverified"), "verify ignores an unverified preview (C14)", False),
+    ("D17", "workflow_cli.py", '        out.say(f"few candidates ({len(res.rows)} of {low}); you may generate more', '        pass; out.say(f"({len(res.rows)} of {low}); you may generate more',
+     w("test_a6_few_candidates_line_is_printed_and_nothing_is_generated"), "the few-candidates line is missing (A13)", False),
+    ("D18", "workflow.py", '    if conf["mode"] == "log":\n        human.precheck_row(', '    if False:\n        human.precheck_row(',
+     r("test_choose_attacks_are_refused_with_exit_1_and_write_nothing"), "choose does not check its row before writing", False),
+    ("D19", "human.py", '(?P<pv>[0-9a-f]{12,64}) grid (?P<grid>[0-9a-f]{12,64})', '(?P<pv>[0-9a-f]{8,64}) grid (?P<grid>[0-9a-f]{8,64})',
+     r("test_ids_in_rows_are_twelve_hex_characters_and_a_longer_prefix_is_read"), "a row may name only 8 hex characters", False),
+    ("D20", "cli.py", '            human.precheck_row({"event": "retract", "target_event": target}', '            (lambda *a, **k: None)({"event": "retract", "target_event": target}',
+     r("test_retract_attacks_are_refused_and_the_select_stays"), "retract does not check its row before writing", False),
 ]
 
 

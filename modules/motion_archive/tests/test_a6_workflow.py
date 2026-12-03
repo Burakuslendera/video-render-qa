@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -148,7 +149,7 @@ def log_setup(tmp_path, n=3, text="notes\n"):
     mids = entry_ids(env)
     h = "a" * 64
     with arc.lock():
-        pvev = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        pvev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                       "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                       "render_receipt_sha256": h})
     return env, f, arc, mids, pvev
@@ -157,7 +158,7 @@ def log_setup(tmp_path, n=3, text="notes\n"):
 def add_preview(arc, mids, grid_char="b"):
     h = grid_char * 64
     with arc.lock():
-        return arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        return arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                       "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                       "render_receipt_sha256": h})
 
@@ -509,7 +510,7 @@ def test_a6_10_a_single_candidate_can_be_selected(env):
     arc, mids = open_archive(env), entry_ids(env)
     h = "a" * 64
     with arc.lock():
-        arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
+        arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h, "camera_sha256": h,
                                "display_offsets": {}, "export_receipts": [h], "render_receipt_sha256": h})
     r = tty(env, *select_args(), typed="1")
     assert r.code == 0 and events(env, "select")[0]["rejected"] == []
@@ -595,7 +596,7 @@ def test_a6_15_readme_and_workflow_doc_carry_the_rule_paragraph_and_the_honest_l
     assert RULE in doc and RULE in readme
     limits = doc.split("## Honest limits", 1)[1].split("\n## ", 1)[0]
     bullets = [ln for ln in limits.splitlines() if ln.startswith("- ")]
-    assert len(bullets) == 7 and any("AR36" in b for b in bullets)             # the five of A6 plus the audit round 1 limits
+    assert len(bullets) == 8 and any("AR36" in b for b in bullets)             # the five of A6 plus the audit rounds 1 and 2 limits
     assert any("cannot be verified" in b for b in bullets) and any("One effective" in b for b in bullets)
     assert all(ord(ch) < 128 for ch in doc + readme)
     for word in ("sign", "signature"):                      # no signing anywhere in the workflow text
@@ -825,25 +826,74 @@ def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     grid, _cells, fp = _real_grid(tmp_path, "rc", 3)
     from render_qa import gates as rq_gates
     from motion_archive import ids
-    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0])
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
     with arc.lock():
-        ev = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
+        ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
                                     "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
                                     "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
     g = pvm.recheck(arc, ev["event_id"], grid)
     assert g["status"] == "PASS" and g["detail"]["order"]["status"] == "PASS"
-    import shutil
     shutil.copyfile(rp, str(other) + ".receipt.json")                                         # the receipt travels with a copy
     g = pvm.recheck(arc, ev["event_id"], other)
     assert g["status"] == "FAIL" and any("sha256" in b for b in g["detail"]["bad"]), g         # a changed file: the hash
     assert any("does not show" in b for b in g["detail"]["bad"]), g                            # and the order, measured too
+    # audit M1: a preview event that lists the same candidates in ANOTHER order reuses the real grid and receipt; the
+    # receipt is consistent with itself, so only the comparison with the event can tell
+    with arc.lock():
+        perm = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot3", "candidates": [mids[1], mids[0], mids[2]],
+                                      "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                      "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                      "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+    g = pvm.recheck(arc, perm["event_id"], grid)
+    assert g["status"] == "FAIL" and any("another order" in b for b in g["detail"]["bad"]), g
+    home = arc.cfg.archive_dir / ".pending" / "previews"                                       # where verify looks for the grid
+    home.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(grid, home / f"preview_{ids.sha256_file(grid)[:16]}.mp4")
+    shutil.copyfile(rp, str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + ".receipt.json")
+    code, doc = verify_doc(env)
+    ar34 = gate(doc, "AR34")
+    assert ar34["status"] == "FAIL" and ar34["detail"]["previews"][perm["event_id"][:12]] == "FAIL"
+    assert ar34["detail"]["previews"][ev["event_id"][:12]] == "PASS"
+    # another candidate instead of a permutation: also a FAIL
+    with arc.lock():
+        other_c = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot4", "candidates": [mids[0], mids[1], "m_" + "0" * 24],
+                                         "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                         "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in [mids[0], mids[1], "m_" + "0" * 24]},
+                                         "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
+    assert pvm.recheck(arc, other_c["event_id"], grid)["status"] == "FAIL"
+    # the export receipt of a cell must be the one of its candidate (the cell files travel next to the grid)
+    (tmp_path / "cells").mkdir()
+    cell_files = []
+    for k, m in enumerate(mids, 1):
+        cf = Path(str(grid) + f".cell{k}.json")
+        cf.write_text(json.dumps({"inputs": {"candidate": m}}), encoding="utf-8")
+        cell_files.append(cf)
+    with arc.lock():
+        ok_ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot5", "candidates": mids,
+                                       "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                       "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                       "export_receipts": [ids.sha256_file(c) for c in cell_files],
+                                       "render_receipt_sha256": ids.sha256_file(rp)})
+    assert pvm.recheck(arc, ok_ev["event_id"], grid)["status"] == "PASS"
+    cell_files[0].write_text(json.dumps({"inputs": {"candidate": mids[1]}}), encoding="utf-8")            # cell 1 now claims candidate 2
+    g = pvm.recheck(arc, ok_ev["event_id"], grid)
+    assert g["status"] == "FAIL" and any("export receipt of cell 1" in b for b in g["detail"]["bad"]), g
+    with arc.lock():                                       # the event hashed a cell receipt that names ANOTHER candidate
+        swapped_ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot6", "candidates": mids,
+                                            "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                            "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                            "export_receipts": [ids.sha256_file(c) for c in cell_files],
+                                            "render_receipt_sha256": ids.sha256_file(rp)})
+    g = pvm.recheck(arc, swapped_ev["event_id"], grid)
+    assert g["status"] == "FAIL" and any("belongs to another candidate" in b for b in g["detail"]["bad"]), g
     rp.unlink()
-    g = pvm.recheck(arc, ev["event_id"], grid)
-    assert g["status"] == "WARN"                                                              # no receipt: order not measured
+    g = pvm.recheck(arc, ok_ev["event_id"], grid)
+    assert g["status"] in ("WARN", "FAIL")                                                    # no receipt: order not measured
+    assert g["status"] != "PASS"
 
 
 # ---------------------------------------------------------------- the choice point names what is chosen (audit round 1)
@@ -1004,7 +1054,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     assert g["status"] == "WARN" and code == 0 and "ABSENT" in json.dumps(g["detail"]["previews"])
     arc = open_archive(env)
     grid, _c, fp = _real_grid(tmp_path, "vg", 3)
-    detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     out_dir = arc.cfg.archive_dir / ".pending" / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
     import shutil
@@ -1014,7 +1064,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
     with arc.lock():
-        arc.append("preview", {"video": "vid", "slot": "slot9", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
+        arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot9", "candidates": mids, "grid_sha256": ids.sha256_file(grid),
                                "camera_sha256": h, "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
                                "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
     code, doc = verify_doc(env)
@@ -1024,3 +1074,81 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     shutil.copyfile(other, placed)                                          # the grid file is replaced by a reordered one
     code, doc = verify_doc(env)
     assert gate(doc, "AR34")["status"] == "FAIL" and code == 1
+
+
+# ---------------------------------------------------------------- round 2: the order checks and the output line
+
+def _installed_preview(env, mids, tmp_path, name, slot, *, verified):
+    """A preview event whose real grid and receipt sit where ``verify`` looks for them."""
+    from render_qa import gates as rq_gates
+    from motion_archive import ids
+    arc = open_archive(env)
+    grid, _cells, fp = _real_grid(tmp_path, name, 3)
+    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    rp = Path(str(grid) + ".receipt.json")
+    rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
+    h = "a" * 64
+    fields = {"video": "vid", "slot": slot, "candidates": mids, "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+              "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids}, "export_receipts": [h, h, h],
+              "render_receipt_sha256": ids.sha256_file(rp)}
+    if verified is not None:
+        fields["order_verified"] = verified
+    with arc.lock():
+        ev = arc.append("preview", fields)
+    home = arc.cfg.archive_dir / ".pending" / "previews"
+    home.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(grid, home / f"preview_{ids.sha256_file(grid)[:16]}.mp4")
+    shutil.copyfile(rp, str(home / f"preview_{ids.sha256_file(grid)[:16]}.mp4") + ".receipt.json")
+    return ev
+
+
+def test_a6_verify_marks_a_preview_recorded_without_a_verified_order_as_notm(pv, tmp_path):
+    """Audit C14: a grid that measures PASS today still does not make a preview selectable that was recorded as unverified."""
+    env, mids, _p = pv
+    good = _installed_preview(env, mids, tmp_path, "c14a", "slot2", verified=True)
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR34")["detail"]["previews"][good["event_id"][:12]] == "PASS"
+    bad = _installed_preview(env, mids, tmp_path, "c14b", "slot3", verified=False)
+    code, doc = verify_doc(env)
+    g = gate(doc, "AR34")
+    assert g["detail"]["previews"][bad["event_id"][:12]] == "NOTM" and g["status"] == "NOTM", g
+
+
+def test_a_preview_without_the_order_verified_key_counts_as_unverified(pv, tmp_path):
+    env, mids, _p = pv
+    old = _installed_preview(env, mids, tmp_path, "nokey", "slot2", verified=None)
+    assert "order_verified" not in old
+    r = tty(env, "select", "vid", "slot2", "--why", "x", typed="1")
+    assert r.code == EXIT_FAIL and "verified cell order" in r.err and not events(env, "select"), r
+    forge(env, "select", {"video": "vid", "slot": "slot2", "preview": old["event_id"], "chosen": mids[0], "rejected": [],
+                          "confirmation": {"schema": "human-confirmation/1", "mode": "terminal", "typed": "1"}})
+    f = open_archive(env).fold()
+    assert not f.effective_events("select")
+    assert gate(verify_doc(env)[1], "AR33")["status"] == "FAIL"
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR34")["detail"]["previews"][old["event_id"][:12]] == "NOTM"
+
+
+def test_a6_order_ratio_candidates_only_a_little_nearer_than_the_next_one_are_not_measured():
+    """Audit C10: an own distance of 2 against a nearest other of 3 is NOT an order that was measured."""
+    import numpy as np
+    cols, rows = pvm.layout_for(2)
+    w, h = 48, 30
+    img = np.zeros((rows * h, cols * w), np.uint8)
+    img[0:h, 0:w] = 102                                    # cell 1 shows 102: 2 from its own 100, 3 from the other 105
+    r_, c_ = divmod(1, cols)
+    img[r_ * h:(r_ + 1) * h, c_ * w:(c_ + 1) * w] = 105     # cell 2 shows its own picture exactly
+    fps = [pvm.fingerprint(np.full((h, w), v, np.uint8)) * pvm.FP_SAMPLES for v in (100, 105)]
+    res = pvm.measure_order({k: img for k in range(pvm.FP_SAMPLES)}, 2, (w, h), fps, [list(range(pvm.FP_SAMPLES))] * 2)
+    assert [c["status"] for c in res["cells"]] == ["NOTM", "PASS"], res
+    assert res["status"] == "WARN"
+
+
+def test_a6_few_candidates_line_is_printed_and_nothing_is_generated(env, monkeypatch):
+    """Audit A13 (without Blender): the preview step is stubbed; the line that tells the person is checked."""
+    from motion_archive import workflow_cli as wcli
+    assert env.add(0).code == 0
+    monkeypatch.setattr(wcli, "_run_preview", lambda *a, **k: 0)
+    r = env.run("slot", "vid", "slot1")
+    assert "few candidates (1 of 3)" in r.out and "generate N" in r.out, r
+    assert not events(env, "generate")

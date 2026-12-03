@@ -175,7 +175,7 @@ def setup_preview(env: Env, n: int = 3):
     arc = open_archive(env)
     h = "a" * 64
     with arc.lock():
-        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        pv = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                     "render_receipt_sha256": h})
     return arc, mids, pv

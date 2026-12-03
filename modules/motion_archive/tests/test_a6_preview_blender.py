@@ -346,3 +346,64 @@ def test_a6_nothing_shown_is_not_a_pass(tmp_path):
     assert r.code == EXIT_FAIL and not events(env, "preview")
     doc = json.loads((env.work / "n.json").read_text(encoding="utf-8"))
     assert gate(doc, "AR34")["status"] == "NOTM" and gate(doc, "AR36")["status"] == "NOTM"
+
+
+# ------------------------------------------------------------------------------------------------ round 2: what the writer records
+def _two_candidates(tmp_path):
+    env = make_env(tmp_path)
+    mids = [S.add_entry(env, f"w{i}", events=S.EVENTS, amp=0.5 + 0.3 * i) for i in range(2)]
+    return env, mids
+
+
+def test_a6_writer_records_an_order_that_nobody_verified_as_unverified_and_select_is_refused(tmp_path, monkeypatch):
+    """Audit M2 / C07: neither the pictures nor the drawn numbers could be measured -> AR34 NOTM, the event is written
+    with order_verified false, and no select can use it."""
+    env, mids = _two_candidates(tmp_path)
+    monkeypatch.setattr(pvm, "digit_template", lambda *a, **k: None)                 # the drawn numbers cannot be read
+    monkeypatch.setattr(pvm, "measure_order", lambda *a, **k: {"status": "WARN", "cells": [], "message": "inconclusive"})
+    r = env.run("slot", "vid", "jump", "--json", env.work / "w.json", "--timeout", "900")
+    doc = json.loads((env.work / "w.json").read_text(encoding="utf-8"))
+    assert gate(doc, "AR34")["status"] == "NOTM", gate(doc, "AR34")
+    pvs = events(env, "preview")
+    assert len(pvs) == 1 and pvs[0]["order_verified"] is False
+    r = tty(env, "select", "vid", "jump", "--why", "x", typed="1")
+    assert r.code == EXIT_FAIL and "verified cell order" in r.err and not events(env, "select"), r
+
+
+def test_a6_writer_records_a_verified_order_when_the_drawn_numbers_verify_even_if_the_pictures_are_alike(tmp_path, monkeypatch):
+    env, mids = _two_candidates(tmp_path)
+    monkeypatch.setattr(pvm, "measure_order", lambda *a, **k: {"status": "WARN", "cells": [], "message": "inconclusive"})
+    env.run("slot", "vid", "jump", "--json", env.work / "w.json", "--timeout", "900")
+    doc = json.loads((env.work / "w.json").read_text(encoding="utf-8"))
+    g = gate(doc, "AR34")
+    assert g["status"] == "WARN" and "drawn labels only" in json.dumps(g["detail"]), g
+    pvs = events(env, "preview")
+    assert len(pvs) == 1 and pvs[0]["order_verified"] is True
+    assert tty(env, "select", "vid", "jump", "--why", "x", typed="1").code == EXIT_OK
+
+
+def test_a6_a_grid_that_fails_ar34_does_not_become_a_preview_event(tmp_path, monkeypatch):
+    """Audit C08: a FAIL of the cell order or the drawn numbers writes no event and exits 1."""
+    env, mids = _two_candidates(tmp_path)
+    bad = {"status": "FAIL", "cells": [{"cell": 1, "status": "FAIL"}, {"cell": 2, "status": "FAIL"}]}
+    monkeypatch.setattr(pvm, "measure_digits", lambda *a, **k: bad)
+    r = env.run("slot", "vid", "jump", "--json", env.work / "w.json", "--timeout", "900")
+    doc = json.loads((env.work / "w.json").read_text(encoding="utf-8"))
+    assert gate(doc, "AR34")["status"] == "FAIL"
+    assert r.code == EXIT_FAIL and not events(env, "preview")
+
+
+def test_a6_recheck_of_a_real_permuted_preview_event_fails_ar34(five):
+    """Audit M1 on a real grid: the same grid and receipt under an event that lists the candidates in another order."""
+    env, pv = five["env"], five["pv"]
+    arc = open_archive(env)
+    c = list(pv["candidates"])
+    c[0], c[1] = c[1], c[0]
+    with arc.lock():
+        fake = arc.append("preview", {"order_verified": True, "video": pv["video"], "slot": pv["slot"], "candidates": c,
+                                      "grid_sha256": pv["grid_sha256"], "camera_sha256": pv["camera_sha256"],
+                                      "display_offsets": pv["display_offsets"], "export_receipts": pv["export_receipts"],
+                                      "render_receipt_sha256": pv["render_receipt_sha256"]})
+    g = pvm.recheck(arc, fake["event_id"])
+    assert g["status"] == "FAIL" and any("another order" in b for b in g["detail"]["bad"]), g
+    assert pvm.recheck(arc, pv["event_id"])["status"] == "PASS"                       # the real one is untouched

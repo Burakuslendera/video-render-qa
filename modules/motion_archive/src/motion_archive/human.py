@@ -176,32 +176,24 @@ def _has_token(text: str, token: str) -> bool:
 
 
 def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expected: str | None,
-                         preview: Mapping[str, Any] | None = None) -> list[str]:
-    """A log quote must say which decision it confirms: a timestamp-shaped ``quote_at``, a minimum length, the
-    expected answer (candidate number, count, plan or event prefix) and, for choice/select, the video and slot."""
+                         preview: Mapping[str, Any] | None = None, root: Mapping[str, Any] | None = None) -> list[str]:
+    """A log quote must be one whole decision row of the decisions file that names the decision field by field
+    (see the row grammar below). ``preview`` is the event the decision is based on (a select: its preview; a
+    choice: its basis; a retract: its direct target); ``root`` is, for a retract, the decision at the end of the
+    chain of targets."""
     out: list[str] = []
-    q, at = conf.get("quote", ""), conf.get("quote_at", "")
-    if event.get("event") == "select":                    # a select is confirmed by a decision row, field by field
+    kind = event.get("event")
+    if kind == "select":
         return select_row_problems(event, conf, expected, preview)
+    q, at = conf.get("quote", ""), conf.get("quote_at", "")
     if not _TS_RE.search(at):
-        out.append("confirmation.quote_at must look like a timestamp (for example 2026-12-01 10:00 or 01.12.2026 10.00)")
+        out.append("confirmation.quote_at must look like a timestamp (for example 2026-12-01 10:00)")
     if len(q.strip()) < QUOTE_MIN:
         out.append(f"confirmation.quote must have at least {QUOTE_MIN} characters")
-    if event.get("event") == "plan-approve" and isinstance(event.get("plan_sha256"), str):
-        expected = event["plan_sha256"][:8]               # a quote names the plan and, below, every id; no typed code
-    if expected is None:
-        out.append("the expected answer of this decision cannot be derived")
-    elif not _has_token(q, expected):
-        out.append("the quote does not contain the answer this decision expects")
-    if event.get("event") == "plan-approve":
-        for ref in sum(_plan_lists(event), []):          # each weak_ok and drop id must be named, one by one
-            if not _has_token(q, ref):
-                out.append("the quote does not name every weak_ok and drop id of this decision")
-                break
-    if event.get("event") in ("choice", "select"):
-        for k in ("video", "slot"):
-            if not _has_token(q, str(event.get(k))):
-                out.append(f"the quote does not mention the {k} of this decision")
+    if kind in ("choice", "retract", "plan-approve"):
+        out.extend(decision_row_problems(event, conf, preview, root))
+    else:
+        out.append("this event is not a decision that a quote can confirm")
     return out
 
 
@@ -210,23 +202,24 @@ def log_binding_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expe
 # In log mode a ``select`` is confirmed by ONE whole line of the person's decisions file, written after the person
 # watched the grid. The decision itself is a field of that line, never free text:
 #
-#     <YYYY-MM-DD HH:MM> select <N> preview <8 hex> grid <8 hex> video <V> slot <S> [; free text]
+#     <YYYY-MM-DD HH:MM> select <N> preview <12 hex> grid <12 hex> video <V> slot <S> [; free text]
 #
-# ``<8 hex>`` after ``preview`` is the prefix of the preview event id and after ``grid`` the prefix of the grid
+# ``<12 hex>`` after ``preview`` is the prefix of the preview event id and after ``grid`` the prefix of the grid
 # file hash that the person watched. The number, the preview, the grid, the video and the slot are parsed from the
 # fields; a fragment of a line, a line that names another number, an older line or a line that was written for
 # another (for example reordered) preview confirms nothing. The ``preview`` command prints the row to copy.
 
 SELECT_ROW_RE = re.compile(
-    r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) select (?P<n>\d{1,3}) preview (?P<pv>[0-9a-f]{8}) grid (?P<grid>[0-9a-f]{8}) "
+    r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) select (?P<n>\d{1,3}) preview (?P<pv>[0-9a-f]{12,64}) grid (?P<grid>[0-9a-f]{12,64}) "
     r"video (?P<video>\S+) slot (?P<slot>\S+)(?: ?; ?.*)?")
 CR, LF = chr(13), chr(10)
 CRLF = CR + LF
+ROW_HEX = 12                  # hex characters of an id or hash named in a row (48 bits; a prefix of 12 to 64 is read)
 _AT_SLACK_HOURS = 14          # a written local time may be this far from UTC
 
 
 def select_row_template(number: int, preview_id: str, grid_sha256: str, video: str, slot: str) -> str:
-    return f"select {number} preview {preview_id[:8]} grid {grid_sha256[:8]} video {video} slot {slot}"
+    return f"select {number} preview {preview_id[:ROW_HEX]} grid {grid_sha256[:ROW_HEX]} video {video} slot {slot}"
 
 
 def parse_select_row(quote: str) -> dict | None:
@@ -253,11 +246,9 @@ def verify_decision_line(log_text: str, quote: str, quote_at: str) -> tuple[bool
 
 
 def verify_log_confirmation(log_text: str, event: Mapping[str, Any], conf: Mapping[str, Any]) -> tuple[bool, str]:
-    """Check a log confirmation against the file. A ``select`` needs a whole decision row; other decisions keep the
-    older rule (the quote is verbatim in the file and the timestamp is near it)."""
-    if event.get("event") == "select":
-        return verify_decision_line(log_text, conf["quote"], conf["quote_at"])
-    return verify_quote(log_text, conf["quote"], conf["quote_at"])
+    """Check a log confirmation against the file: every decision (select, choice, plan-approve, retract) needs one
+    whole row of the decisions file, not a part of a line."""
+    return verify_decision_line(log_text, conf["quote"], conf["quote_at"])
 
 
 def _row_at_utc(at: str):
@@ -272,7 +263,7 @@ def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expec
     out: list[str] = []
     row = parse_select_row(conf.get("quote", ""))
     if row is None:
-        return ["the quote is not a decision row: '<date time> select N preview <8 hex> grid <8 hex> video V slot S'"]
+        return ["the quote is not a decision row: '<date time> select N preview <12 hex> grid <12 hex> video V slot S'"]
     if row["at"] != conf.get("quote_at"):
         out.append("the timestamp of the row is not quote_at")
     if expected is None:
@@ -294,6 +285,113 @@ def select_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], expec
         except (ValueError, KeyError, TypeError):
             out.append("the row time or the preview time cannot be read")
     return out
+
+
+# ---------------------------------------------------------------- choose, retract and approve rows
+#
+#     <YYYY-MM-DD HH:MM> choose generate <N> video <V> slot <S> [; free text]
+#     <YYYY-MM-DD HH:MM> choose stop video <V> slot <S> [; free text]
+#     <YYYY-MM-DD HH:MM> retract <12 hex of the event id> [video <V> slot <S>] [; free text]
+#     <YYYY-MM-DD HH:MM> approve plan <12 hex of the plan id> [code <8 hex>] [; free text]
+#
+# ``video``/``slot`` follow ``retract`` exactly when the retracted decision has them (a select or a choice), and
+# ``code`` follows ``approve`` exactly when the approval names weak_ok or drop ids (the code printed by the tool).
+
+_AT = r"(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) "
+_TAIL = r"(?: ?; ?.*)?"
+_VS = r"video (?P<video>\S+) slot (?P<slot>\S+)"
+CHOOSE_ROW_RE = re.compile(_AT + r"(?P<verb>choose) (?P<answer>generate|stop)(?: (?P<n>\d{1,3}))? " + _VS + _TAIL)
+RETRACT_ROW_RE = re.compile(_AT + r"(?P<verb>retract) (?P<id>[0-9a-f]{12,64})(?: " + _VS + r")?" + _TAIL)
+APPROVE_ROW_RE = re.compile(_AT + r"(?P<verb>approve) plan (?P<plan>[0-9a-f]{12,64})(?: code (?P<code>[0-9a-f]{8}))?" + _TAIL)
+
+
+def choose_row_template(answer: str, n: int | None, video: str, slot: str) -> str:
+    return f"choose {answer}" + (f" {n}" if answer == "generate" else "") + f" video {video} slot {slot}"
+
+
+def retract_row_template(target_id: str, root: Mapping[str, Any] | None) -> str:
+    vs = f" video {root['video']} slot {root['slot']}" if root and "video" in root and "slot" in root else ""
+    return f"retract {target_id[:ROW_HEX]}{vs}"
+
+
+def approve_row_template(plan_sha256: str, weak_ok: list[str], drop: list[str]) -> str:
+    wo, dr = _plan_lists({"weak_ok": weak_ok, "drop": drop})
+    return f"approve plan {plan_sha256[:ROW_HEX]}" + (f" code {_lists_digest(wo, dr)}" if (wo or dr) else "")
+
+
+def parse_decision_row(quote: str) -> dict | None:
+    """The fields of a choose, retract or approve row, or ``None`` when the text is not exactly one such row."""
+    for rx in (CHOOSE_ROW_RE, RETRACT_ROW_RE, APPROVE_ROW_RE):
+        m = rx.fullmatch(quote.strip())
+        if m is not None:
+            return m.groupdict()
+    return None
+
+
+def _row_older_than(row_at: str, created_utc: Any) -> bool | None:
+    """True when the row is older than ``created_utc`` (a UTC stamp) by more than the slack; None when unreadable."""
+    import datetime as _dt
+    try:
+        at = _row_at_utc(row_at)
+        t = _dt.datetime.strptime(created_utc, "%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, TypeError):
+        return None
+    return at < t - _dt.timedelta(hours=_AT_SLACK_HOURS)
+
+
+def decision_row_problems(event: Mapping[str, Any], conf: Mapping[str, Any], ref: Mapping[str, Any] | None,
+                          root: Mapping[str, Any] | None) -> list[str]:
+    """What a choose, retract or approve row must say to confirm exactly this event. ``ref`` is the event the
+    decision rests on (choice: its basis, retract: its target); the row may not be older than it."""
+    kind = event.get("event")
+    row = parse_decision_row(conf.get("quote", ""))
+    shape = {"choice": "'<date time> choose generate N video V slot S' or '<date time> choose stop video V slot S'",
+             "retract": "'<date time> retract <12 hex> [video V slot S]'",
+             "plan-approve": "'<date time> approve plan <12 hex> [code <8 hex>]'"}[kind]
+    if row is None:
+        return [f"the quote is not a decision row: {shape}"]
+    out: list[str] = []
+    if row["at"] != conf.get("quote_at"):
+        out.append("the timestamp of the row is not quote_at")
+    want_verb = {"choice": "choose", "retract": "retract", "plan-approve": "approve"}[kind]
+    if row["verb"] != want_verb:
+        return out + [f"the row is not a {want_verb} row"]
+    if kind == "choice":
+        if row["answer"] != event.get("answer"):
+            out.append("the row names another answer")
+        want_n = str(event.get("n")) if event.get("answer") == "generate" else None
+        if row["n"] != want_n:
+            out.append("the row names another count")
+        if (row["video"], row["slot"]) != (event.get("video"), event.get("slot")):
+            out.append("the row names another video or slot")
+    elif kind == "retract":
+        if not str(event.get("target_event", "")).startswith(row["id"]):
+            out.append("the row names another event than the one retracted")
+        want_vs = (root["video"], root["slot"]) if root and "video" in root and "slot" in root else (None, None)
+        if (row["video"], row["slot"]) != want_vs:
+            out.append("the row names another video or slot than the retracted decision, or leaves it out")
+    else:
+        if not str(event.get("plan_sha256", "")).startswith(row["plan"]):
+            out.append("the row names another plan")
+        wo, dr = _plan_lists(event)
+        want_code = _lists_digest(wo, dr) if (wo or dr) else None
+        if row["code"] != want_code:
+            out.append("the row does not carry the decision code of the weak_ok and drop ids (or carries one that is not needed)")
+    if ref is not None and kind != "plan-approve":
+        old = _row_older_than(row["at"], ref.get("created_utc"))
+        if old is None:
+            out.append("the row time or the time of the event it rests on cannot be read")
+        elif old:
+            out.append("the row is older than the event it rests on")
+    return out
+
+
+def precheck_row(event: Mapping[str, Any], conf: Mapping[str, Any], ref: Mapping[str, Any] | None = None,
+                 root: Mapping[str, Any] | None = None) -> None:
+    """Refuse (exit 1, nothing written) a choose, retract or approve row that does not confirm exactly ``event``."""
+    probs = decision_row_problems(event, conf, ref, root)
+    if probs:
+        raise QuoteRefused("log confirmation refused: " + "; ".join(probs[:3]))
 
 
 def english_statement(event: Mapping[str, Any], typed: str) -> str:
@@ -338,7 +436,7 @@ def read_log_file(path: Path | None) -> str:
         raise ConfirmationRefused("the configured decisions file cannot be read") from None
 
 
-def log_confirmation(quote: str, quote_at: str, log_file: Path | None, *, whole_line: bool = False) -> dict:
+def log_confirmation(quote: str, quote_at: str, log_file: Path | None, *, whole_line: bool = True) -> dict:
     """Build a log-mode confirmation after verifying it against the user's decisions file. ``whole_line`` is the
     rule of a select: the quote must be one whole line of the file (a failed check is a ``QuoteRefused``)."""
     conf = {"schema": CONF_SCHEMA, "mode": "log", "quote": quote, "quote_at": quote_at}

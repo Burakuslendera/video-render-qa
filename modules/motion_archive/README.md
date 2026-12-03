@@ -40,7 +40,7 @@ the same clip again is not an error.
 | Mode | What is recorded | How it is checked |
 |---|---|---|
 | `terminal` (default) | `{"mode": "terminal", "typed": "<text>"}` | typed on a real console (stdin and stdout; on Windows the NUL device does not count); the writer accepts it only if it was produced by the interactive helper in the same process, so a library call without a console is refused too. The text must equal what the decision expects: the 1-based candidate number for `select`, the count (or `0` for stop) for `choice`, the first 8 characters of the plan or target event id for `plan-approve` and `retract` |
-| `log` | `{"mode": "log", "quote": "<verbatim>", "quote_at": "<timestamp as written>"}` | the quote must be found verbatim in a file the user chose, with the timestamp on the quote's line or within 40 lines before it. It must also name the decision (the expected answer, plus video and slot for `choice`/`select`), be at least 8 characters, and a (quote, timestamp) pair confirms one decision only |
+| `log` | `{"mode": "log", "quote": "<verbatim>", "quote_at": "<timestamp as written>"}` | the quote must be ONE whole line of a file the user chose and start with the timestamp; that line is a decision row of its own grammar (`select`, `choose`, `retract`, `approve`; see `docs/MOTION_WORKFLOW.md`) whose fields are compared with the event: a part of a line or a sentence confirms nothing. A (quote, timestamp) pair confirms one decision only |
 
 Human confirmation quotes are English, printable ASCII. Non-ASCII quotes are rejected (exit 2, in the library
 writer as well as the CLI). This supersedes the earlier "verbatim quote of any language" wording.
@@ -94,11 +94,13 @@ motion-archive suitability ID VIDEO SLOT --verdict suitable|unsuitable --reason 
   setting; a call without a real terminal (terminal mode) or without a quote found in the decisions file (log mode)
   exits 2 and writes nothing. The cloud and every agent can run `slot`, `candidates`, `preview` and `generate`; none of
   them can write a choice. In log mode a `select` needs ONE whole row of the decisions file,
-  `<YYYY-MM-DD HH:MM> select N preview <8 hex> grid <8 hex> video V slot S`, passed as `--quote` (with the leading
+  `<YYYY-MM-DD HH:MM> select N preview <12 hex> grid <12 hex> video V slot S`, passed as `--quote` (with the leading
   timestamp as `--quote-at`); the number is read from the row, the row must name the preview and grid watched, and a
   fragment, another number, an older row or a row for another preview is refused (exit 1). The `preview` output prints
   the row to copy. In terminal mode the prompt names the preview and the grid file, and `--preview` is required when
-  several previews of the slot are effective. One effective `select` per video and slot.
+  several previews of the slot are effective. One effective `select` per video and slot. `choose`, `retract` and
+  `import-legacy approve` take a whole row in the same way (`choose generate N video V slot S`, `retract <12 hex>
+  [video V slot S]`, `approve plan <12 hex> [code <8 hex>]`); the refusal message prints the row.
 * `preview` renders 1 to 5 candidates in one Blender process (`modules/mjbx/blender/mjbx_blender/render_preview.py`)
   and builds one ffmpeg grid (`ffmpeg` on `PATH`). 0 or 6 candidates exit 2. Failed candidates are reported and not
   shown (`--show-failed` marks them red); nothing is padded. AR34 and AR36 are measured on every run. AR34 measures the
@@ -161,7 +163,7 @@ motion-archive import-legacy apply --plan <sha256> --json apply.json
 * **approve** records a `plan-approve` decision with a human confirmation (terminal or log mode, like `retract`).
   `--weak-ok REF` approves a weak delivery link, `--drop REF` leaves a candidate out. The confirmation is bound to
   these lists: in terminal mode the typed text is the plan prefix plus a short code of the two lists (the prompt shows
-  it), in log mode the quote must name every `--weak-ok` and `--drop` id. A link whose evidence is invalid or not
+  it), in log mode the row carries the same code (`approve plan <12 hex> code <8 hex>`). A link whose evidence is invalid or not
   measured can never be approved, and its candidate is never imported. Without a valid confirmation the event is
   inert and `apply` refuses the plan.
 * **apply** re-hashes every source, checks AR16 and lint for the whole batch, writes the zip, and only then the

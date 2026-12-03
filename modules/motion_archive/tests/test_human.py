@@ -325,9 +325,10 @@ def test_a1_26_log_mode_retract_of_a_decision(tmp_path):
         sel = arc.append("select", select_fields(pv, mids[0], [], conf))
     r = e.run("retract", "--event", sel["event_id"], "--reason", "r")
     assert r.code == 2 and "--quote" in r.err
-    rq = f"retract {sel['event_id'][:8]} as discussed"
-    logf.write_text(LOG_TEXT + row + "\n" + f"- {AT}: {rq}\n", encoding="utf-8")
-    r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", rq, "--quote-at", AT)
+    at2 = row_at
+    rq = f"{at2} retract {sel['event_id'][:12]} video vid slot slot1 ; as discussed"
+    logf.write_text(LOG_TEXT + row + "\n" + rq + "\n", encoding="utf-8")
+    r = e.run("retract", "--event", sel["event_id"], "--reason", "r", "--quote", rq, "--quote-at", at2)
     assert r.code == 0, r
     assert sel["event_id"] not in arc.fold().effective
 

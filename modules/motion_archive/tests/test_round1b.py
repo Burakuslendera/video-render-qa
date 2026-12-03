@@ -140,10 +140,11 @@ def test_ops_retract_asks_for_confirmation_up_front_for_a_retraction_of_a_confir
 def test_a_log_quote_shorter_than_the_minimum_is_a_binding_problem_on_its_own():
     from motion_archive import human
     conf = {"quote": "abcd", "quote_at": "2026-12-01 10:00"}
-    problems = human.log_binding_problems({"event": "retract"}, conf, "abcd")       # the answer is in the quote
+    ev = {"event": "retract", "target_event": "abcd1234ef56" + "0" * 52}
+    problems = human.log_binding_problems(ev, conf, "abcd1234")
     assert any("at least" in p for p in problems)
-    ok = human.log_binding_problems({"event": "retract"}, {**conf, "quote": "retract abcd"}, "abcd")
-    assert ok == []
+    row = "2026-12-01 10:00 retract abcd1234ef56"
+    assert human.log_binding_problems(ev, {**conf, "quote": row}, "abcd1234") == []
 
 
 def test_add_group_stable_is_refused_unless_classify_calls_the_clip_stable(tmp_path):

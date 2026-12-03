@@ -370,7 +370,7 @@ def test_a4_15_for_video_needs_a_recorded_select(tmp_path):
     arc = open_archive(env)
     h = "a" * 64
     with arc.lock():
-        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        pv = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                     "render_receipt_sha256": h})
     r = exportcmd.export_blender(arc, mids[0], tmp_path / "o.blend", for_video="vid", slot="slot1", timeout=200)
@@ -387,7 +387,7 @@ def test_a4_15_for_video_needs_a_recorded_select(tmp_path):
     assert gate(r.doc, "AR27")["detail"]["bound"] == "unbound"
     # a choice recorded for ANOTHER slot of the same video does not bind this slot (audit mutant X08)
     with arc.lock():
-        pv2 = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
+        pv2 = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
                                      "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                      "render_receipt_sha256": h})
         arc.append("select", {**select_fields(pv2, mids[1], [mids[0]], TERMINAL("2")), "slot": "slot2"})

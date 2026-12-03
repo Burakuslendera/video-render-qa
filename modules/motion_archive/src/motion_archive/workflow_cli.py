@@ -15,9 +15,10 @@ from .errors import EXIT_FAIL, EXIT_OK
 
 def _decision_opts(sp):
     sp.add_argument("--quote", help="log mode: the person's words in English, found verbatim in the decisions file "
-                                    "(a select needs the WHOLE decision row, see 'preview' output)")
+                                    "(every decision needs the WHOLE decision row: '<date time> select|choose|retract|approve ...', see the "
+                                    "output of 'preview' and the refusal message of the command)")
     sp.add_argument("--quote-at", help="log mode: the timestamp written next to the quote in the decisions file "
-                                       "(for a select: the start of the row)")
+                                       "(the date and time at the start of the row)")
 
 
 def _preview_opts(sp):

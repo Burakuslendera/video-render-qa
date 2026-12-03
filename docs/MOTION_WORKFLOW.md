@@ -44,17 +44,36 @@ Always on the person's own machine, in one of two modes (`[human-choice] mode`, 
    decision is a field of the line, never free text:
 
    ```text
-   <YYYY-MM-DD HH:MM> select <N> preview <8 hex> grid <8 hex> video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> select <N> preview <12 hex> grid <12 hex> video <V> slot <S> [; free text]
    ```
 
-   The `preview` command prints the row to copy. `<8 hex>` after `preview` is the prefix of the preview event id and
-   after `grid` the prefix of the grid file hash the person watched. The number is read from the row, never from
+   The `preview` command prints the row to copy. `<12 hex>` after `preview` is the prefix of the preview event id and
+   after `grid` the prefix of the grid file hash the person watched (12 hex characters are 48 bits; a longer prefix up
+   to the full hash is read too; an 8 character prefix is refused). The ids are content hashes of events and files that
+   are already in the archive, so a collision would need a forged preview whose id or grid hash starts with the same 48
+   bits as the real one, and the same preview, grid, video and slot would still have to be named. The number is read from the row, never from
    words around it (`--number` may only repeat it); the row must name the preview the select rests on, the grid hash of
    that preview, the video and the slot; it must not be older than the preview; a fragment of a line, a line that
    names another number, an older line and a line written for another (for example reordered) preview all confirm
    nothing and are refused with exit 1, nothing written; and one row confirms one decision. `verify` repeats every
-   check (AR33). `choose` and `retract` keep the older rule: a quote with a timestamp found in the file that names the
-   answer, the video and the slot.
+   check (AR33).
+
+   Every other decision is confirmed the same way, by one whole row (round-2 audit, B1): there is no older,
+   fragment-based rule left. The row grammar is checked field by field against the event and a part of a line, a
+   sentence that merely mentions the words, a row for another answer, count, event, plan, video or slot, and a row that
+   is older than the event it rests on (the basis of a `choose`, the target of a `retract`) confirm nothing (exit 1,
+   nothing written; in the catalog such an event is inert and AR33 FAILs):
+
+   ```text
+   <YYYY-MM-DD HH:MM> choose generate <N> video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> choose stop video <V> slot <S> [; free text]
+   <YYYY-MM-DD HH:MM> retract <12 hex of the event id> [video <V> slot <S>] [; free text]
+   <YYYY-MM-DD HH:MM> approve plan <12 hex of the plan id> [code <8 hex>] [; free text]
+   ```
+
+   `video` and `slot` follow `retract` exactly when the retracted decision (at the end of a chain of retracts) has them;
+   `code` follows `approve` exactly when the approval names `--weak-ok` or `--drop` ids (the code is printed by
+   `import-legacy approve` and is the same code the terminal mode types). A refused call prints the row to write.
 
 The mode is written into every record (`confirmation.mode`). There is no signing and no key handling. The cloud only
 produces candidates and the grid video; it has no way to record a choice: the choice record is made locally and synced
@@ -99,7 +118,14 @@ the per-cell export receipts and the render receipt.
   but such code can equally replace the console check itself.
 - One effective `select` per video and slot. A second `select` is refused; to change a choice the first one is
   retracted (a retract of a decision needs a confirmation too). Two effective selects that arrive by other means (a
-  merge) make AR33 FAIL and the AR39 binding is refused.
+  merge) make AR33 FAIL and the AR39 binding is refused. The refusal of a second `select` is checked before the
+  archive lock is taken, so two `select` commands started at the same moment can both write; this is fail-safe, not
+  silent: AR33 then FAILs, `export --for-video` refuses the binding, and one of the two must be retracted.
+- A `preview` event written without `order_verified: true` (an unverified order, or an event written by other
+  means without the key) counts as unverified: `select` refuses it, the fold ignores a `select` on it and `verify`
+  lists it as AR34 NOTM, whatever the stored grid measures today. `preview --recheck` and `verify` also compare the
+  candidates listed in the receipt, and the entry id of each stored cell receipt, with the preview event in order; a
+  preview event that lists the same candidates in another order is a FAIL.
 - The engine cannot stop someone who never uses the archive and hands a file straight to a render. The rule is applied
   on the archive path (`export --for-video`, AR39) and in the pipeline `bind` stage.
 - Anyone who can edit the configuration or the catalog files can change the rule. A change is only made visible

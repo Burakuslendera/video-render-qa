@@ -131,8 +131,12 @@ def cmd_retract(args, out: _Out, stdin, stdout) -> int:
         want = human.expected_typed({"event": "retract"}, target_event_id=target)
         if arc.cfg.human_mode == "log":
             if not args.quote or not args.quote_at:
-                raise human.ConfirmationRefused("log mode needs --quote and --quote-at")
+                root = catalog.decision_root(arc.fold().events, target)
+                raise human.ConfirmationRefused("log mode needs --quote and --quote-at: one whole row of the decisions file, "
+                                                "'<date time> " + human.retract_row_template(target, root) + "'")
             conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
+            human.precheck_row({"event": "retract", "target_event": target}, conf, arc.fold().events.get(target),
+                               catalog.decision_root(arc.fold().events, target))
         else:
             conf = human.prompt_terminal(
                 f"This retracts a recorded human decision. Type the first 8 characters of the event id ({want}) to confirm: ",
@@ -294,8 +298,10 @@ def cmd_import_approve(args, out: _Out, stdin, stdout) -> int:
     want = human.expected_typed({"event": "plan-approve", "plan_sha256": args.plan, "weak_ok": wo, "drop": dr})
     if arc.cfg.human_mode == "log":
         if not args.quote or not args.quote_at:
-            raise human.ConfirmationRefused("log mode needs --quote and --quote-at")
+            raise human.ConfirmationRefused("log mode needs --quote and --quote-at: one whole row of the decisions file, "
+                                            "'<date time> " + human.approve_row_template(args.plan, wo, dr) + "'")
         conf = human.log_confirmation(args.quote, args.quote_at, arc.cfg.log_file)
+        human.precheck_row({"event": "plan-approve", "plan_sha256": args.plan, "weak_ok": wo, "drop": dr}, conf)
     else:
         for label, items in (("weak links you accept (--weak-ok)", wo), ("candidates you drop (--drop)", dr)):
             if items:

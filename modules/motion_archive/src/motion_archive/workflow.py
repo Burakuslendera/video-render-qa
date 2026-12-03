@@ -235,14 +235,16 @@ def show_list(f: catalog.Fold, pv: dict, out) -> None:
 # ---------------------------------------------------------------- decisions
 
 def _confirmation(arc: Archive, kind_fields: dict, *, prompt_text: str, quote: str | None, quote_at: str | None,
-                  stdin, stdout, preview_candidates: list | None = None, whole_line: bool = False) -> tuple[dict, str]:
+                  stdin, stdout, preview_candidates: list | None = None, whole_line: bool = True,
+                  row_hint: str | None = None) -> tuple[dict, str]:
     """Produce the confirmation of one decision in the configured mode. Returns ``(confirmation, typed_or_quote)``.
 
     Terminal mode: the person types the answer on a real terminal (``human.prompt_terminal`` refuses anything else).
     Log mode: the quote must be in the person's decisions file. Nothing is written by this function."""
     if arc.cfg.human_mode == "log":
         if not quote or not quote_at:
-            raise human.ConfirmationRefused("log mode needs --quote and --quote-at (English, found verbatim in the decisions file)")
+            raise human.ConfirmationRefused("log mode needs --quote and --quote-at: one whole row of the decisions file"
+                                            + (f", '<date time> {row_hint}'" if row_hint else ""))
         return human.log_confirmation(quote, quote_at, arc.cfg.log_file, whole_line=whole_line), quote
     conf = human.prompt_terminal(prompt_text, stdin=stdin, stdout=stdout)
     return conf, conf["typed"]
@@ -254,7 +256,7 @@ def _grid_name(pv: dict) -> str:
 
 def _require_verified(pv: dict) -> None:
     """A preview recorded without a verified cell order (AR34 NOTM) cannot be the basis of a select: exit 1."""
-    if pv.get("order_verified") is False:
+    if pv.get("order_verified") is not True:
         raise GateFailure("the preview was recorded without a verified cell order (AR34 NOTM: the images were too alike "
                           "and the drawn numbers were not verified); make a preview with a verified order before selecting")
 
@@ -412,7 +414,10 @@ def record_choice(arc: Archive, video: str, slot: str, answer: str, n: int | Non
     expected = "0" if answer == "stop" else str(n)
     text = (f"Type {expected} to confirm: answer {answer}" + (f" {n} new candidate(s)" if answer == "generate" else "")
             + f" for video {video}, slot {slot}: ")
-    conf, _t = _confirmation(arc, {}, prompt_text=text, quote=quote, quote_at=quote_at, stdin=stdin, stdout=stdout)
+    conf, _t = _confirmation(arc, {}, prompt_text=text, quote=quote, quote_at=quote_at, stdin=stdin, stdout=stdout,
+                             row_hint=human.choose_row_template(answer, n, video, slot))
+    if conf["mode"] == "log":
+        human.precheck_row({"event": "choice", "video": video, "slot": slot, "answer": answer, "n": n}, conf, base)
     with arc.lock(lock_wait):
         arc.clean_partials()
         ev = arc.append("choice", {"video": video, "slot": slot,
