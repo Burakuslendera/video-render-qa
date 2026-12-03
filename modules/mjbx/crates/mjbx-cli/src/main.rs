@@ -32,8 +32,9 @@ const USAGE: &str = "usage:
              [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>] [--allow-synthetic]
              [--checks X01,X02,...] [--out <report.json>] [--overwrite]
   mjbx selftest [--out <report.json>] [--overwrite]
+  mjbx sample <request.json> [--out <sampled.json>] [--overwrite]
   mjbx upgrade <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]
-  mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
+  mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none [--events <events.json>]
                   --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]";
 
 struct Args {
@@ -329,6 +330,24 @@ fn cmd_check(args: &[String]) -> Result<i32, Fail> {
     Ok(doc.exit_code())
 }
 
+/// `mjbx sample`: one `mjbx_sample::SampleRequest` (JSON) in, the `Sampled` result (JSON, same bytes as the
+/// `sample_json` example writes) out. Exit 0 written, 1 the sampler refused the request (message on stderr; nothing is
+/// written), 2 usage, 3 I/O. A request that does not parse is a rejected input (exit 1), never a partial result.
+fn cmd_sample(args: &[String]) -> Result<i32, Fail> {
+    let a = parse(args, &["out"], &["overwrite"])?;
+    let [req_path] = a.pos.as_slice() else { return Err(Fail::Usage("sample takes one request .json".into())) };
+    let req_path = Path::new(req_path);
+    let bytes = read_file(req_path, Limits::default().max_file_bytes)?;
+    let req: mjbx_sample::SampleRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| Fail::Io(IoError::data(Stage::Structure, format!("request is not a SampleRequest: {e}"))))?;
+    let out =
+        mjbx_sample::sample(&req).map_err(|e| Fail::Io(IoError::data(Stage::Rules, format!("sampler error: {e}"))))?;
+    let text = serde_json::to_string(&out)
+        .map_err(|e| Fail::Io(IoError::internal(Stage::Write, format!("cannot serialise the result: {e}"))))?;
+    emit(&a, &text, &[req_path])?;
+    Ok(0)
+}
+
 fn cmd_selftest(args: &[String]) -> Result<i32, Fail> {
     let a = parse(args, &["out"], &["overwrite"])?;
     if !a.pos.is_empty() {
@@ -463,7 +482,11 @@ fn cmd_upgrade(args: &[String]) -> Result<i32, Fail> {
 }
 
 fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
-    let a = parse(args, &["rec", "label", "model", "joints", "foot-flags", "out", "stride", "name"], &["overwrite"])?;
+    let a = parse(
+        args,
+        &["rec", "label", "model", "joints", "foot-flags", "events", "out", "stride", "name"],
+        &["overwrite"],
+    )?;
     if !a.pos.is_empty() {
         return Err(Fail::Usage("import-rec takes only options".into()));
     }
@@ -492,19 +515,40 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
     let name = a.opt.get("name").cloned().unwrap_or(default_name);
     let lim = Limits::default();
     let bytes = read_file(rec, lim.max_file_bytes)?;
+    let events_text = match a.opt.get("events") {
+        Some(p) => Some(
+            String::from_utf8(read_file(Path::new(p), 64 << 20)?)
+                .map_err(|_| Fail::Io(IoError::data(Stage::Structure, "events.json is not UTF-8")))?,
+        ),
+        None => None,
+    };
     let (cf, rep) = import_rec(
         &bytes,
-        &RecOptions { label, joint_names: names, joint_source: source, stride, name: &name, foot_flags_none: true },
+        &RecOptions {
+            label,
+            joint_names: names,
+            joint_source: source,
+            stride,
+            name: &name,
+            foot_flags_none: true,
+            events_json: events_text.as_deref(),
+        },
         &lim,
     )?;
     let mut inputs: Vec<&Path> = vec![rec];
+    if let Some(e) = a.opt.get("events") {
+        inputs.push(Path::new(e));
+    }
     if let Some(m) = a.opt.get("model") {
         inputs.push(Path::new(m));
     }
     let (n, s) = save_clip(&cf, out, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
     let doc = json!({"command": "import-rec", "label": label, "rec_frames": rep.rec_frames, "clip_frames": rep.clip_frames,
                      "dropped_tail": rep.dropped_tail, "quat_flips": rep.quat_flips, "qvel_imported": rep.qvel_imported,
-                     "rec_sha256": rep.rec_sha256, "npz_sha256": n, "sidecar_sha256": s});
+                     "rec_sha256": rep.rec_sha256, "events": if events_text.is_some() { "imported" } else { "none" },
+                     "events_kept": rep.events_kept, "events_other_player": rep.events_other,
+                     "events_outside_clip": rep.events_outside,
+                     "events_unattributed": rep.events_unattributed, "npz_sha256": n, "sidecar_sha256": s});
     print!("{}", json::dumps(&doc));
     Ok(0)
 }
@@ -520,6 +564,7 @@ fn run(argv: Vec<String>) -> i32 {
         "verify" => cmd_verify(rest),
         "check" => cmd_check(rest),
         "selftest" => cmd_selftest(rest),
+        "sample" => cmd_sample(rest),
         "upgrade" => cmd_upgrade(rest),
         "import-rec" => cmd_import_rec(rest),
         "--help" | "-h" | "help" => {

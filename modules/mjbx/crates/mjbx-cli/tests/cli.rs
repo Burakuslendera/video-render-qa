@@ -218,6 +218,66 @@ fn import_rec_needs_the_foot_flag_decision_and_writes_a_verifiable_clip() {
     );
     assert_eq!(code(&o), 1);
     assert!(!d.join("x.npz").exists());
+    // --events: this player's hits become events of the clip; the sidecar and the report say whether they came
+    fs::write(
+        d.join("events.json"),
+        r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.05}, {"tur": "kontakt", "oyuncu": "B", "t_sim": 0.06}]"#,
+    )
+    .unwrap();
+    args.extend(["--events", "events.json", "--overwrite"]);
+    let o = run(&args, &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(
+        (doc["events"].as_str(), doc["events_kept"].as_u64(), doc["events_other_player"].as_u64()),
+        (Some("imported"), Some(1), Some(1))
+    );
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(side["import"]["events"], "imported");
+    assert_eq!(side["events"][0]["kind"], "kontakt");
+    assert_eq!(code(&run(&["verify", "clip.npz"], &d)), 0, "a clip with events verifies");
+    // the events file is an input: it is never overwritten by --out, and a missing one is an error without output
+    let o = run(
+        &[
+            "import-rec",
+            "--rec",
+            "rec.npz",
+            "--label",
+            "A",
+            "--joints",
+            "knee,ankle",
+            "--foot-flags",
+            "none",
+            "--events",
+            "missing.json",
+            "--out",
+            "y.npz",
+        ],
+        &d,
+    );
+    assert_ne!(code(&o), 0);
+    assert!(!d.join("y.npz").exists());
+    let o = run(
+        &[
+            "import-rec",
+            "--rec",
+            "rec.npz",
+            "--label",
+            "A",
+            "--joints",
+            "knee,ankle",
+            "--foot-flags",
+            "none",
+            "--events",
+            "events.json",
+            "--out",
+            "events.json",
+            "--overwrite",
+        ],
+        &d,
+    );
+    assert_ne!(code(&o), 0, "the output may not be the events file");
+    assert!(fs::read_to_string(d.join("events.json")).unwrap().contains("kontakt"));
 }
 
 #[test]
@@ -483,4 +543,79 @@ fn check_output_is_byte_identical_across_runs() {
     let b = run(&["check", "c.npz", "--scene", "scene.json"], &d);
     assert_eq!(a.stdout, b.stdout);
     assert!(!a.stdout.is_empty());
+}
+
+fn sample_request() -> Value {
+    // two keys one 30 fps frame apart (21 samples on the 600 Hz grid), one hinge, one contact column
+    let q0 = [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let q1 = [0.1, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.3];
+    let data: Vec<f64> = q0.iter().chain(q1.iter()).copied().collect();
+    serde_json::json!({
+        "t0": 0.0, "n": 21, "key_t": [0.0, 1.0 / 30.0],
+        "key_q": {"rows": 2, "cols": 8, "data": data},
+        "tangent": "bessel", "qvel_fc_limit": false,
+        "contact_flags": {"rows": 21, "cols": 1, "data": vec![true; 21]},
+        "contact_names": ["foot"],
+        "meta": {"joint_names": ["h1"], "model_profile": {"legs": "athlete", "ranges": "tennis"},
+                 "model_digest": null, "clip_sha256": null, "pad_s": {"pre": 0.0, "post": 0.0},
+                 "sim_time_of_clip_zero_s": 0.0}
+    })
+}
+
+#[test]
+fn sample_writes_the_sampled_json_and_refuses_bad_requests() {
+    let d = tmp("sample");
+    let req = d.join("req.json");
+    fs::write(&req, sample_request().to_string()).unwrap();
+    // stdout form
+    let o = run(&["sample", "req.json"], &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(doc["meta"]["source"], "mjbx-sample");
+    assert_eq!(doc["q"]["rows"], 21);
+    // --out writes the same bytes; a second write needs --overwrite
+    let o2 = run(&["sample", "req.json", "--out", "out.json"], &d);
+    assert_eq!(code(&o2), 0);
+    assert_eq!(fs::read(d.join("out.json")).unwrap(), o.stdout);
+    assert_ne!(code(&run(&["sample", "req.json", "--out", "out.json"], &d)), 0);
+    assert_eq!(code(&run(&["sample", "req.json", "--out", "out.json", "--overwrite"], &d)), 0);
+    // the output may not be the request
+    assert_eq!(code(&run(&["sample", "req.json", "--out", "req.json", "--overwrite"], &d)), 2);
+    // a sampler refusal (non-unit quaternion) is exit 1 and writes nothing
+    let mut bad = sample_request();
+    bad["key_q"]["data"][3] = serde_json::json!(1.05);
+    fs::write(d.join("bad.json"), bad.to_string()).unwrap();
+    let ob = run(&["sample", "bad.json", "--out", "bad_out.json"], &d);
+    assert_eq!(code(&ob), 1);
+    assert!(String::from_utf8_lossy(&ob.stderr).contains("sampler error"), "{}", String::from_utf8_lossy(&ob.stderr));
+    assert!(!d.join("bad_out.json").exists());
+    // an unknown key is refused (deny_unknown_fields), a missing file is exit 3, usage is exit 2
+    let mut typo = sample_request();
+    typo["strict_span"] = serde_json::json!([]);
+    fs::write(d.join("typo.json"), typo.to_string()).unwrap();
+    assert_eq!(code(&run(&["sample", "typo.json"], &d)), 1);
+    assert_eq!(code(&run(&["sample", "missing.json"], &d)), 3);
+    assert_eq!(code(&run(&["sample"], &d)), 2);
+}
+
+#[test]
+fn sample_refuses_overflowing_shapes_without_a_panic() {
+    // key_q {rows: 2, cols: 2^63, data: []}: rows * cols wraps to 0 in release arithmetic; it must be a clean refusal
+    let d = tmp("sample_overflow");
+    let mut r = sample_request();
+    r["key_t"] = serde_json::json!([0.0, 0.5]);
+    r["key_q"] = serde_json::json!({"rows": 2, "cols": 9223372036854775808u64, "data": []});
+    fs::write(d.join("ov.json"), r.to_string()).unwrap();
+    let o = run(&["sample", "ov.json", "--out", "ov_out.json"], &d);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("internal error"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!d.join("ov_out.json").exists());
+    // the same for the contact-flag matrix: n * columns wraps
+    let mut c = sample_request();
+    c["n"] = serde_json::json!(9223372036854775808u64);
+    c["contact_flags"] = serde_json::json!({"rows": 9223372036854775808u64, "cols": 2, "data": []});
+    fs::write(d.join("ov2.json"), c.to_string()).unwrap();
+    let o2 = run(&["sample", "ov2.json", "--out", "ov2_out.json"], &d);
+    assert_eq!(code(&o2), 1, "{}", String::from_utf8_lossy(&o2.stderr));
+    assert!(!String::from_utf8_lossy(&o2.stderr).contains("internal error"));
 }

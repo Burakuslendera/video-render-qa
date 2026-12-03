@@ -100,7 +100,7 @@ class Rules:
             for ln in lines:
                 w = ln.strip()
                 if w and not w.startswith("#"):
-                    r.words.append(re.compile(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", re.I))
+                    r.words.append(_Rx(re.compile(r"(?<![A-Za-z0-9])" + re.escape(_mask_traps(w)) + r"(?![A-Za-z0-9])", re.I), True))
         return r
 
     # -- checking -----------------------------------------------------------------------------
@@ -138,12 +138,45 @@ class Rules:
         return out
 
 
+# Python's re.IGNORECASE folds dotless i, dotted I, long s and the Kelvin letter into ASCII letters, so a class such as
+# [<Turkish letters>] would match every ASCII "i" or "I". JavaScript (the leak-guard) does not fold them. The four
+# characters are therefore moved to private-use code points in the pattern and in the text before matching.
+_FOLD_TRAPS = {"\u0131": "\ue001", "\u0130": "\ue002", "\u017f": "\ue003", "\u212a": "\ue004"}
+_TRAP_TABLE = {ord(k): v for k, v in _FOLD_TRAPS.items()}
+_TRAP_ESCAPES = {"u0131": "\ue001", "u0130": "\ue002", "u017f": "\ue003", "u212a": "\ue004"}
+
+
+def _mask_traps(text: str) -> str:
+    return text.translate(_TRAP_TABLE)
+
+
+def _mask_pattern(pattern: str) -> str:
+    out = _mask_traps(pattern)
+    for esc, ch in _TRAP_ESCAPES.items():
+        out = re.sub(r"\\" + esc, ch, out, flags=re.I)
+    return out
+
+
+class _Rx:
+    """A compiled pattern with ASCII-safe case folding; only ``search`` is needed by the rules."""
+
+    def __init__(self, rx, masked: bool):
+        self._rx = rx
+        self._masked = masked
+        self.pattern = rx.pattern
+
+    def search(self, text: str):
+        return self._rx.search(_mask_traps(text) if self._masked else text)
+
+
 def _compile(pattern: str, flags: str):
     f = 0
-    if "i" in flags:
+    ci = "i" in flags
+    if ci:
         f |= re.I
+        pattern = _mask_pattern(pattern)
     try:
-        return re.compile(pattern, f)
+        return _Rx(re.compile(pattern, f), ci)
     except re.error:
         raise ConfigError("lint: a configured pattern is not a valid regular expression") from None
 

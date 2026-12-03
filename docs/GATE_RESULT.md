@@ -42,15 +42,35 @@ typo cannot hide a field.
 | `S01`-`S07` | `render_qa.screen_gates` |
 | `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
 | `P01`-`P06` | `render_qa.provenance` |
-| `F01`-`F06` | physanim feasibility (`modules/physanim`) |
-| `W01`-`W10` | `mjbx-blender verify-apply` (what Blender holds after the write, package D5) |
+| `F01`-`F07` | physanim feasibility (`modules/physanim`); `F07` is the WARN-only flagged-sole penetration gate (below) |
+| `W01`-`W13` | `mjbx-blender verify-apply` (what Blender holds after the write; `W01`-`W10` package D5, `W11`-`W13` adaptive plan, package D7) |
 | `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
 | `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
+| `RD01`-`RD03` | `mjbx-blender plan --mode adaptive` (reduction converged, keys vs dense, pinned ticks; package D7) |
+| `AT01`-`AT03` | `mjbx-blender check-adaptive` (render-frame error, verified against the plan's tick count, stride and frame set, else NOTM; pinned-tick error incl. every clip event, FAIL if an event tick is not a key, NOTM or (with `--allow-unknown-contacts`) WARN when the events are unknown; all-tick error; package D7) |
+| `MB01` | `mjbx-blender check-adaptive` (explicit motion blur state and shutter-sample error; fewer samples than one per half tick is NOTM; package D7) |
+| `SP02` | `mjbx-blender shutter-plan` (shutter sample times; package D7) |
+| `GT01`-`GT04` | `mjbx-blender export-gltf` / `check-gltf` / `check-gltf-import` (glTF LINEAR preview round trip; package D7) |
 | `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |
 | `AD01`-`AD08` | `motion-archive doctor` |
+| `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
+
+## F07: flagged sole penetration (WARN only)
+
+`F07` (`physanim.flight.measure.f07`) judges the number that a candidate's `run.json` records as
+`stance_penetration.output`: the deepest flagged (stance) sole below the floor over the judged span.
+
+| Input | Status |
+| --- | --- |
+| `max_m` <= 5 mm (F03's own tolerance; exactly 5 mm passes) | `PASS` |
+| `max_m` > 5 mm | `WARN` (never `FAIL`) |
+| record null or missing (no flagged sample in the span, arrays not measurable, an older `run.json` without the field), `max_m` missing, not a finite number or negative | `NOTM` (never `PASS`) |
+
+Precedence is the one of `overall`: a `WARN` makes the overall verdict `WARN` (not a clean `PASS`, exit code 0
+unless another gate is `FAIL` or `NOTM`), a `NOTM` makes it `NOTM`. The F01-F06 thresholds are unchanged.
 
 ## Exit codes (all tools)
 
@@ -113,12 +133,13 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR10` | stored digests and identifiers recompute (`NOTM` with `--quick`) | A1 |
 | `AR11` | `quality_at_add` and `group` labels agree with the recomputed quality and `classify()` | A1 |
 | `AR12` | objects are routed to git-LFS (`SKIP` outside a git work tree) | A1 |
-| `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 % | A1 |
+| `AR13` | LFS storage share of the quota: `WARN` at 50 %, `FAIL` at 90 %. `sync` refuses at `FAIL`; the `archive` stage defers objects at `WARN` and adds nothing at `FAIL` | A1, A5 |
 | `AR14` | the stored clip is a valid `motion-l1/1` (`NOTM` with `--quick`) | A1 |
 | `AR15` | `run.json` digest and outputs match the entry | A1 |
 | `AR16` | normalisation covers every leaf of an imported record: each leaf of an original JSON is mapped, dropped for a reason from a closed list (`absolute_path`, `machine_local`, `duplicate_of_field`, `derived_recomputable` with a re-run `recompute`), or kept only as a hash; floats compare by `repr` (`import-legacy apply`, before the first write) | A3 |
 | `AR17` | observations of one entry agree on L0 and L2 (`WARN`) | A1 |
 | `AR20`-`AR31` | Blender export gates | A4 |
+| `AR30` | restore drill: clone, `git lfs pull`, local events present, LFS objects with their declared size, full `verify`, export at 30000/1001. Any step not measured (for example no Blender) is `NOTM`, never a pass (`drill`) | A5 |
 | `AR32` | delivery evidence grade: every link of an effective `delivery/1` is `sha256`, `content` or `frames` (strong) or a weak class listed in a confirmed `plan-approve.weak_ok`; `PASS`, `WARN` (approved weak links), `FAIL` (unapproved weak link, or a document that contradicts its class; such a link cannot be approved and its candidate is never imported), `NOTM` (evidence document missing), `SKIP` (no effective delivery). Written by `import-legacy apply` and `verify` | A3 |
 | `AR33` | human decisions are confirmed: every `plan-approve`, `choice`, `select` and the retract of one carries a valid `human-confirmation/1` (terminal: consistent typed text, reported as `WARN` because issuance cannot be verified on disk; log: a select needs a whole decision row naming number, preview, grid, video and slot and found in the user's file, every other decision (choose, retract, approve) a whole row of its own grammar, checked field by field, `NOTM` when the file is not configured; two effective selects for one video and slot are a `FAIL`). There is no signature | A1, A6 |
 | `AR34` | preview grid matches its event: pixel size and frame count of the finished file, empty cells black and filled cells not flat, camera hash equals the profile hash, cell order measured against the candidates' own frames (fingerprints in the receipt) and the drawn numbers matched to their position (`preview`; `preview --recheck` and `verify` re-measure an old event; `WARN` when candidates are too alike to order or the grid is not on this machine, never `PASS`) | A6 Order not verifiable by picture or by drawn numbers is NOTM (the preview is marked unverified and cannot be selected); verified by drawn numbers only is WARN. |
@@ -127,7 +148,9 @@ others are reserved for the packages named in the last column. A gate that appli
 | `AR37` | representatives passed the gates: every shortlisted candidate is `PASS` or `WARN` under `classify` (`NOTM` when nothing was shortlisted) | A7 |
 | `AR38` | originals untouched and zipped: the source-tree fingerprint (relative path, size, mtime) is equal before and after, and the deterministic originals zip, read back, matches every member hash (`import-legacy plan` and `apply`) | A3 |
 | `AR39` | binding has a recorded choice (a valid, effective, confirmed `select`; no signature is used, by owner decision of 2026-11-30) | A4, A5 |
-| `AR40` | render inputs equal bound entries | A5 |
+| `AR40` | render inputs equal bound entries: `FAIL` for an extra, missing or wrong input, or no recorded choice; `NOTM` when the render recorded no `inputs`; `SKIP` in `verify` without a `render` event. It compares DECLARED inputs only: `WARN` ("declared only") unless the render's `run.json` says `inputs_basis` is `opened`, which alone earns `PASS`; `opened` is the renderer's own claim that it hashed the bytes it read, and the engine cannot verify it. A delivery derived from a render without it has `path` evidence (weak), so AR32 is WARN at best (`stage render`, `verify`) | A5 |
+| `AS00`-`AS05` | pipeline stage receipts (`stage archive`, `stage bind`, `stage render`): run gates passed (`NOTM` when no gate document was given), entry added (`detail.entry_id`), bound files, blend, bind inputs, render event | A5 |
+| `AD09`, `AD10` | `doctor`: archive objects are not ignored by git (`git check-ignore`); catalog parts use `merge=union` | A5 |
 | `AR41` | `INFO`: LFS bandwidth is not measurable locally (never a pass) | A1 |
 
 `AD01`-`AD08` (`motion-archive doctor`): git work tree, git-lfs installed, LFS filter configured, objects routed to

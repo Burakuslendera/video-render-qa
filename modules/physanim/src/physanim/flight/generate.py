@@ -18,6 +18,7 @@ solved has ``l1 = None`` (its gates are then not measured).
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ import mujoco
 import numpy as np
 
 from ..reference import Reference600
+from .contact import floor_lift, sole_heights, stance_penetration
 from .measure import TOOL_VERSION, measure, output_reference
 from .phases import PhaseError, flights, shift_flags, windows
 from .solver import Candidate, SolveError, SolverConfig, _check_candidate, solve_batch
@@ -36,6 +38,7 @@ from .warp import (
     build_time_warp,
     clamp_joint_limits,
     delay_arm_dofs,
+    limit_aware_gain,
     resample_q,
     stance_envelope,
     warp_stance_flags,
@@ -50,6 +53,25 @@ from .warp import (
 #: measurement, not a guarantee: other bases and the corners of the accepted range can still be refused.
 MAX_TAKEOFF_SHIFT = 40
 MAX_ARM_PHASE = 40
+
+#: Solve-window pad (s) of the generator's candidates is computed from the base clip (:func:`pad_rule`), not set
+#: by hand. A perturbed candidate moves the contact flags and the stance poses; the base clip's sole can still be sunk
+#: by up to 15 mm for ~70 samples around the last landing (keys46: the left sole is below -1 mm on samples 1045..1114,
+#: flag at 1089) and the samples beyond the window are frozen at those base values, so a window ending right behind the
+#: sunk part leaves no room to bring the foot to the floor (F03 regime B, FLIGHT_SOLVER.md "Stance contact").
+#: The rule was fixed from the mechanics BEFORE any gate sweep (FLIGHT_SOLVER.md, "Pad rule"): for every corner of
+#: the fast-lane envelope (take-off shift +-20, flight scale 0.85 / 1.15) the last free sample of the last window,
+#: ``hi - edge - inset``, lies at least ``PAD_RULE_MARGIN`` (20) samples (one 30 fps frame) behind the last sample
+#: ``S_end`` of the first contiguous run of soles below ``PAD_RULE_SUNK_M`` (-1 mm) after the last base flight. For
+#: keys46 (S_end = 1114) that needs 133 samples (0.2217 s), rounded up to the 0.01 s grid: 0.23 s. The reference
+#: solve (``solve_batch`` with the config as given) is not affected. No headroom is added: a change of the margin
+#: needs new pre-registered held-out sets (issue #89).
+PAD_RULE_SUNK_M = -0.001
+PAD_RULE_MARGIN = 20
+PAD_RULE_SHIFT = 20
+PAD_RULE_SCALES = (0.85, 1.15)
+PAD_GRID_SAMPLES = 6                    # 0.01 s at 600 Hz
+WINDOW_INSET = 2                        # ``perturb`` default, shared with the rule
 
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")
 
@@ -132,6 +154,95 @@ def _runs(mask):
     return list(zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0] - 1))
 
 
+def _flight_shifts(fl0, takeoff_shift: int, flight_scale: float) -> list[tuple[int, int]]:
+    """``(dt_takeoff, dt_landing)`` of every flight for a take-off shift and a duration scale (shared by
+    :func:`perturb` and :func:`pad_rule`, so the rule sees the windows the generator builds)."""
+    shifts = []
+    for f in fl0:
+        L = f.n_air
+        L2 = int(round(L * flight_scale))
+        s_off = takeoff_shift - (L2 - L) // 2
+        shifts.append((int(s_off), int(s_off + L2 - L)))
+    return shifts
+
+
+def pad_rule(low: np.ndarray, flags: np.ndarray, *, min_air: int = 6, edge: int = 3, inset: int = WINDOW_INSET,
+             margin: int = PAD_RULE_MARGIN, sunk_m: float = PAD_RULE_SUNK_M, shift: int = PAD_RULE_SHIFT,
+             scales=PAD_RULE_SCALES) -> dict:
+    """The pre-registered pad rule of the generator, computed from the base clip (no gate is involved).
+
+    ``low`` is the ``(n, F)`` sole height (m) of the base clip (``contact.sole_heights``), ``flags`` its contact
+    flags. ``S_end`` is the last sample of the first contiguous run of samples after the last base flight whose
+    lowest sole point (any foot) is below ``sunk_m``. The rule value is the smallest pad (samples), rounded up to the
+    0.01 s grid, for which every corner of the envelope (take-off shift +-``shift`` x flight scale in ``scales``)
+    has ``hi - edge - inset - S_end >= margin`` with ``hi`` the end of the last solve window.
+
+    Returns plain JSON types: ``s_end`` (None when the rule does not apply), ``pad_samples`` (exact need), ``pad_s``
+    (0.0 when the rule does not apply), ``margin``, ``satisfiable`` and ``reason`` (None when applied). The rule does
+    not apply (``pad_s`` 0.0, so ``max(cfg.pad_s, rule)`` is the config) when no sole is sunk after the last flight,
+    when the sunk run reaches the last sample (open, no end to stay behind) or when no pad can satisfy it
+    (``satisfiable`` False); corners whose shifted flags are refused are skipped (the generator refuses those
+    candidates too) and listed in ``refused_corners``."""
+    low, flags = np.asarray(low, float), np.asarray(flags, bool)
+    if low.ndim != 2 or low.shape != flags.shape:
+        raise ValueError(f"low {low.shape} and flags {flags.shape} must be the same (n, feet) shape")
+    n = len(low)
+    out = {"s_end": None, "pad_samples": None, "pad_s": 0.0, "margin": int(margin), "sunk_m": float(sunk_m),
+           "satisfiable": True, "reason": None, "refused_corners": []}
+    fl0 = flights(flags, min_air)
+    if not fl0:
+        out["reason"] = "no flight"
+        return out
+    after = np.nonzero(low.min(axis=1) < sunk_m)[0]
+    after = after[after > fl0[-1].b]
+    if len(after) == 0:
+        out["reason"] = "no sunk sole after the last flight"
+        return out
+    e = int(after[0])
+    sunk = set(int(i) for i in after)
+    while e + 1 in sunk:
+        e += 1
+    if e >= n - 1:
+        out["reason"] = "the sunk run reaches the last sample"
+        return out
+    out["s_end"] = e
+    corners = []
+    for sh in (-int(shift), int(shift)):
+        for sc in scales:
+            try:
+                fl1 = flights(shift_flags(flags, _flight_shifts(fl0, sh, float(sc)), min_air), min_air)
+            except PhaseError:
+                out["refused_corners"].append([sh, float(sc)])
+                continue
+            corners.append(fl1)
+    if not corners:
+        out["reason"] = "every corner is refused"
+        out["satisfiable"] = False
+        return out
+    need = None
+    for pad in range(1, n + 1):
+        ok = True
+        for fl1 in corners:
+            try:
+                hi = windows(fl1, n, pad, edge)[-1][1]
+            except PhaseError:
+                ok = False
+                break
+            if hi - edge - inset - e < margin:
+                ok = False
+                break
+        if ok:
+            need = pad
+            break
+    if need is None:
+        out["reason"] = "no pad satisfies the rule inside the record"
+        out["satisfiable"] = False
+        return out
+    steps = -(-need // PAD_GRID_SAMPLES)
+    out["pad_samples"], out["pad_s"] = int(need), steps / 100.0
+    return out
+
+
 def perturb(
     m,
     base: Reference600,
@@ -145,6 +256,9 @@ def perturb(
     crouch_blend: int = 60,
     arm_blend: int = 80,
     inset: int = 2,
+    crouch_margin: float | None = 0.03,
+    crouch_radius: int = 40,
+    feet=None,
     report: dict | None = None,
 ):
     """``(q, flags, q_feet)`` of the perturbed candidate.
@@ -175,12 +289,7 @@ def perturb(
         )
 
     fl0 = flights(fl0_arr, min_air)
-    shifts = []
-    for f in fl0:
-        L = f.n_air
-        L2 = int(round(L * p.flight_scale))
-        s_off = p.takeoff_shift - (L2 - L) // 2
-        shifts.append((int(s_off), int(s_off + L2 - L)))
+    shifts = _flight_shifts(fl0, p.takeoff_shift, p.flight_scale)
     flags = shift_flags(fl0_arr, shifts, min_air) if fl0 else fl0_arr.copy()
     fl1 = flights(flags, min_air) if fl0 else []
     wins1 = windows(fl1, base.n, pad, edge) if fl1 else []
@@ -204,7 +313,12 @@ def perturb(
         cols = [qa for qa, *_ in _dof_cols(m, crouch_dofs)]
         nz = w > 0.0
         if np.any(nz):
-            scale = 1.0 + (p.crouch - 1.0) * w[nz]
+            gain_stats: dict | None = None
+            gain = np.ones_like(w)
+            if crouch_margin is not None:                     # None: clamp only (the first version)
+                gain_stats = {}
+                gain = limit_aware_gain(m, q_warped, cols, w, p.crouch, crouch_margin, crouch_radius, stats=gain_stats)
+            scale = 1.0 + (p.crouch - 1.0) * (w * gain)[nz]
             for qa in cols:
                 q[nz, qa] = q[nz, qa] * scale
             clamp_joint_limits(m, q, cols=cols, rows=nz, stats=rep["clamp"]["crouch"])
@@ -214,7 +328,7 @@ def perturb(
             st_rows = np.any(flags, axis=1) & inner
             rep["crouch"] = {"blend": int(crouch_blend), "max_weight": float(w.max()),
                              "mean_stance_weight": float(w[st_rows].mean()) if np.any(st_rows) else None,
-                             "samples_ge_0.99": int((w >= 0.99).sum())}
+                             "samples_ge_0.99": int((w >= 0.99).sum()), "limit_gain": gain_stats}
 
     # Root C: C2 smootherstep smooth arm_phase delay
     if p.arm_phase != 0 and arm_dofs:
@@ -223,6 +337,19 @@ def perturb(
                            stats=rep["clamp"]["arm"])
         rep["arm"] = {"blend": int(arm_blend), "max_delay_samples": float(abs(p.arm_phase) * ww_a.max()),
                       "samples_full_delay": int((ww_a >= 0.99).sum())}
+
+    # Root D: the stance-foot targets rest on the floor (contact-aware targets, ``physanim.flight.contact``)
+    rep["floor_lift"] = None
+    if feet is not None:
+        low = sole_heights(m, q_warped, feet)
+        inner = np.zeros(base.n, dtype=bool)
+        for lo, hi in wins1:
+            inner[lo + edge: hi - edge + 1] = True               # the samples the solver may move
+        dz = floor_lift(low, flags, rows=inner)
+        for fi in range(F):
+            q_feet[fi, :, 2] += dz[:, fi]
+        rep["floor_lift"] = {"max_m": [float(dz[:, fi].max()) for fi in range(F)],
+                             "samples": [int((dz[:, fi] > 0).sum()) for fi in range(F)]}
 
     return np.ascontiguousarray(q), np.ascontiguousarray(flags), np.ascontiguousarray(q_feet)
 
@@ -250,7 +377,10 @@ class FlightGenerator:
         if not flights(base.contact_flags, cfg.min_air_samples):
             # every variant would be a solver "skip": nothing solved can never be an output that passes
             raise ValueError(f"base reference has no flight of >= {cfg.min_air_samples} samples: nothing to solve")
-        self.m, self.base, self.feet, self.cfg = model, base, tuple(feet), cfg
+        self.m, self.base, self.feet = model, base, tuple(feet)
+        self.pad_rule = pad_rule(sole_heights(model, base.q, self.feet), base.contact_flags,
+                                 min_air=cfg.min_air_samples, edge=cfg.edge)
+        self.cfg = dataclasses.replace(cfg, pad_s=max(cfg.pad_s, self.pad_rule["pad_s"]))
         self.crouch_dofs, self.arm_dofs = tuple(crouch_dofs), tuple(arm_dofs)
         _dof_cols(model, self.crouch_dofs)
         _dof_cols(model, self.arm_dofs)
@@ -279,7 +409,7 @@ class FlightGenerator:
                 prep: dict = {}
                 q, flags, q_feet = perturb(self.m, self.base, pert, crouch_dofs=self.crouch_dofs, arm_dofs=self.arm_dofs,
                                            min_air=self.cfg.min_air_samples, pad=int(round(self.cfg.pad_s * 600)),
-                                           edge=self.cfg.edge, report=prep)
+                                           edge=self.cfg.edge, inset=WINDOW_INSET, feet=self.feet, report=prep)
                 c = Candidate(q=q, flags=flags, q_feet=q_feet)
                 _check_candidate(c, self.m, len(self.feet), self.base.n)
                 built.append((ps, pert, c, prep))
@@ -315,7 +445,7 @@ class FlightGenerator:
         d.mkdir(parents=True, exist_ok=True)
         rec = {"index": ps.index, "values": ps.values, "seed": ps.seed, "status": r.status,
                "iterations": r.iterations, "compute_s": repr(float(r.compute_s)), "wall_share_s": repr(float(wall_each)),
-               "perturbation": prep}
+               "window_pad_s": self.cfg.pad_s, "pad_rule": self.pad_rule, "perturbation": prep}
         l1 = None
         if r.q is not None and np.isfinite(r.q).all():
             prov = {"solver": "physanim.flight", "version": TOOL_VERSION, "status": r.status,
@@ -326,15 +456,32 @@ class FlightGenerator:
                 ref.save(l1)
                 doc = measure(self.m, ref, self.feet, result=r, span=self.span, input_q=c.q,
                               inputs={"l1": l1.name, "params_sha256": params_sha256(ps)})
+                # the penetration is measured BEFORE gates.json exists: when it cannot be measured the candidate is
+                # not measured at all and no PASS verdict is left on disk
+                rec["stance_penetration"] = self._penetration(c, ref)
                 (d / "gates.json").write_text(json.dumps(doc, indent=1, default=str))
                 rec["gates"] = {g["id"]: g["status"] for g in doc["gates"]}
             except Exception as ex:              # noqa: BLE001 - recorded, the candidate is then not measured
+                rec.pop("stance_penetration", None)
                 rec["error"] = f"{type(ex).__name__}: {ex}"
+                (d / "gates.json").unlink(missing_ok=True)       # a stale verdict of an earlier run must not survive
                 l1 = None
         rj = d / "run.json"
         rj.write_text(canon(rec))
         return Generated(ps.index, l1, {"values": ps.values, "seed": ps.seed}, rj,
                          [{"relation": "sweep", "params_sha256": params_sha256(ps)}], repr(float(r.compute_s)))
+
+    def _penetration(self, c, ref) -> dict:
+        """Deepest flagged-sole penetration (m) over the judged span, of the solver input and of the output;
+        a value that cannot be measured (no flagged sample in the span) is ``None``. A model or shape error is
+        not ``None``: it raises ``AssertionError`` (the candidate is then recorded as not measured)."""
+        out = {}
+        for tag, q in (("input", c.q), ("output", ref.q)):
+            try:
+                out[tag] = stance_penetration(sole_heights(self.m, q, self.feet), c.flags, self.span)
+            except ValueError as ex:
+                raise AssertionError(f"stance penetration of the {tag}: {ex}") from ex
+        return out
 
     def descriptors(self, l1: Path) -> dict:
         ref = Reference600.load(l1)

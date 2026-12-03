@@ -14,7 +14,7 @@ from typing import Any
 from render_qa import gates as rq_gates
 from render_qa import provenance as rq_prov
 
-from . import __version__, catalog, delivery, human, ids, quality
+from . import __version__, binding, catalog, delivery, human, ids, quality
 from .archive import Archive
 from .errors import ConfigError
 from .l1_min import L1Invalid, load_l1
@@ -193,6 +193,7 @@ def run_verify(arc: Archive, *, quick: bool = False) -> dict:
     # AR33 -------------------------------------------------------------------------------------------
     if f is not None:
         gates.append(_ar33(arc, f, events))
+        gates.append(binding.ar40_verify_gate(f))
         from . import preview as _preview
         g34 = _preview.ar34_for_verify(arc, f, quick)
         if g34 is not None:

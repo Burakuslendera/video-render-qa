@@ -17,6 +17,11 @@ use serde_json::{Value, json};
 
 use crate::plan::{Marker, Plan, SceneSpec};
 
+/// `max` that keeps a NaN: `f64::max` returns the other operand, which would let a NaN read back as "no difference".
+pub fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
 /// Schema string of `readback.json`.
 pub const READBACK_SCHEMA: &str = "mjbx-blender-readback/1";
 /// Frame quantisation above this fraction of a 600 Hz tick is a `WARN`.
@@ -74,14 +79,14 @@ fn rules(msg: impl Into<String>) -> IoError {
     IoError::data(Stage::Rules, msg)
 }
 
-fn f32s(a: &NpyArray, what: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_f32s(a: &NpyArray, what: &str) -> Result<Vec<f32>> {
     if a.descr != "<f4" {
         return Err(rules(format!("{what}: dtype {}, expected <f4", a.descr)));
     }
     Ok(a.data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
-fn u8s(a: &NpyArray, what: &str) -> Result<Vec<i64>> {
+pub(crate) fn read_u8s(a: &NpyArray, what: &str) -> Result<Vec<i64>> {
     if a.descr != "|u1" {
         return Err(rules(format!("{what}: dtype {}, expected |u1", a.descr)));
     }
@@ -100,6 +105,82 @@ pub fn parse_readback(text: &str) -> Result<Readback> {
 
 fn status_of(ok: bool) -> Status {
     if ok { Status::Pass } else { Status::Fail }
+}
+
+pub(crate) fn gate_enum_tables(rb: &Readback) -> Gate {
+    let mut table_errors = Vec::new();
+    let mut tables_checked = 0usize;
+    for (key, prop) in [
+        ("interpolation", EnumProp::Interpolation),
+        ("handle_type", EnumProp::HandleType),
+        ("easing", EnumProp::Easing),
+    ] {
+        match rb.enum_tables.get(key) {
+            None => table_errors.push(format!("{key}: not reported")),
+            Some(t) => {
+                tables_checked += 1;
+                if let Err(e) = prop.check_runtime_table(t) {
+                    table_errors.push(e.to_string());
+                }
+            }
+        }
+    }
+
+    Gate::new(
+        "W06",
+        "enum tables equal the compiled table",
+        if tables_checked == 0 { Status::Notm } else { status_of(table_errors.is_empty()) },
+    )
+    .rule("the table Blender reports at run time equals mjbx-core::blender_enum")
+    .with("compared", json!(tables_checked))
+    .with("total", json!(3))
+    .with("errors", json!(table_errors))
+}
+
+pub(crate) fn gate_scene(plan: &SceneSpec, rb: &Readback) -> Gate {
+    let s: &SceneSpec = plan;
+    let base32_ok = (rb.scene.fps_base as f32) == (s.fps_base as f32);
+    let scene_diffs: Vec<&str> = [
+        ("fps", rb.scene.fps == s.fps),
+        ("fps_base", base32_ok),
+        ("frame_start", rb.scene.frame_start == s.frame_start),
+        ("frame_end", rb.scene.frame_end == s.frame_end),
+    ]
+    .iter()
+    .filter(|(_, ok)| !ok)
+    .map(|(n, _)| *n)
+    .collect();
+
+    Gate::new("W07", "scene rate and range", status_of(scene_diffs.is_empty()))
+        .rule("fps, fps_base (as float32), frame_start and frame_end equal the plan")
+        .with("compared", json!(4))
+        .with("total", json!(4))
+        .with("differs", json!(scene_diffs))
+}
+
+pub(crate) fn gate_markers(plan_markers: &[Marker], rb: &Readback) -> Gate {
+    let mut want: Vec<(&str, i64)> = plan_markers.iter().map(|m| (m.name.as_str(), m.frame)).collect();
+    let mut have: Vec<(&str, i64)> = rb.markers.iter().map(|m| (m.name.as_str(), m.frame)).collect();
+    want.sort_unstable();
+    have.sort_unstable();
+    if want.is_empty() && have.is_empty() {
+        Gate::new("W08", "timeline markers", Status::Skip)
+            .rule("every planned marker exists at its frame")
+            .with("reason", json!("the plan has no markers"))
+    } else {
+        Gate::new("W08", "timeline markers", status_of(want == have))
+            .rule("the markers in Blender equal the planned ones (name and frame)")
+            .with("compared", json!(want.iter().filter(|w| have.contains(w)).count()))
+            .with("total", json!(want.len()))
+    }
+}
+
+pub(crate) fn gate_write_order(rb: &Readback) -> Gate {
+    let want_order = ["co", "interpolation", "handle_types", "handles", "update", "readback"];
+
+    Gate::new("W10", "write order", if rb.write_order == want_order { Status::Info } else { Status::Fail })
+            .rule("self-attested by the writer, not measured: a different order FAILs, the expected one is INFO.                    Expected: co, interpolation, handle types, handle coordinates, update(), read back (the handle                    steps do not run for LINEAR curves)")
+            .with("reported", json!(rb.write_order))
 }
 
 /// Compare. `inputs` maps file names to sha256 for the document.
@@ -150,8 +231,8 @@ pub fn verify_apply(
             missing.push(c);
             continue;
         };
-        let co = f32s(co, &format!("c{c}_co"))?;
-        let ip = u8s(ip, &format!("c{c}_interp"))?;
+        let co = read_f32s(co, &format!("c{c}_co"))?;
+        let ip = read_u8s(ip, &format!("c{c}_interp"))?;
         if co.len() != 2 * n || ip.len() != n {
             missing.push(c);
             continue;
@@ -168,8 +249,8 @@ pub fn verify_apply(
         for i in 0..n {
             let wf = f64::from(plan.frames[i] as f32);
             let wv = f64::from(plan.values[i * nc + c] as f32);
-            max_df = max_df.max((f64::from(co[2 * i]) - wf).abs());
-            max_dv = max_dv.max((f64::from(co[2 * i + 1]) - wv).abs());
+            max_df = nan_max(max_df, (f64::from(co[2 * i]) - wf).abs());
+            max_dv = nan_max(max_dv, (f64::from(co[2 * i + 1]) - wv).abs());
             cmp_frames += 1;
             cmp_values += 1;
         }
@@ -185,6 +266,7 @@ pub fn verify_apply(
         .with("compared", json!(cmp_frames))
         .with("total", json!(total_items))
         .with("max_abs_diff_frames", if cmp_frames == 0 { Value::Null } else { json!(max_df) })
+        .with("non_finite_readback", json!(max_df.is_nan()))
         .with("curves_without_arrays", json!(missing)),
     );
     gates.push(
@@ -196,7 +278,8 @@ pub fn verify_apply(
         .rule("Blender holds exactly the float32 of every planned value")
         .with("compared", json!(cmp_values))
         .with("total", json!(total_items))
-        .with("max_abs_diff", if cmp_values == 0 { Value::Null } else { json!(max_dv) }),
+        .with("max_abs_diff", if cmp_values == 0 { Value::Null } else { json!(max_dv) })
+        .with("non_finite_readback", json!(max_dv.is_nan())),
     );
     gates.push(
         Gate::new(
@@ -210,76 +293,16 @@ pub fn verify_apply(
         .with("curves_with_wrong_values", json!(bad_enum)),
     );
 
-    // W06 runtime enum tables
-    let mut table_errors = Vec::new();
-    let mut tables_checked = 0usize;
-    for (key, prop) in [
-        ("interpolation", EnumProp::Interpolation),
-        ("handle_type", EnumProp::HandleType),
-        ("easing", EnumProp::Easing),
-    ] {
-        match rb.enum_tables.get(key) {
-            None => table_errors.push(format!("{key}: not reported")),
-            Some(t) => {
-                tables_checked += 1;
-                if let Err(e) = prop.check_runtime_table(t) {
-                    table_errors.push(e.to_string());
-                }
-            }
-        }
-    }
-    gates.push(
-        Gate::new(
-            "W06",
-            "enum tables equal the compiled table",
-            if tables_checked == 0 { Status::Notm } else { status_of(table_errors.is_empty()) },
-        )
-        .rule("the table Blender reports at run time equals mjbx-core::blender_enum")
-        .with("compared", json!(tables_checked))
-        .with("total", json!(3))
-        .with("errors", json!(table_errors)),
-    );
+    gates.push(gate_enum_tables(rb));
 
-    // W07 scene
-    let s: &SceneSpec = &plan.scene;
-    let base32_ok = (rb.scene.fps_base as f32) == (s.fps_base as f32);
-    let scene_diffs: Vec<&str> = [
-        ("fps", rb.scene.fps == s.fps),
-        ("fps_base", base32_ok),
-        ("frame_start", rb.scene.frame_start == s.frame_start),
-        ("frame_end", rb.scene.frame_end == s.frame_end),
-    ]
-    .iter()
-    .filter(|(_, ok)| !ok)
-    .map(|(n, _)| *n)
-    .collect();
-    gates.push(
-        Gate::new("W07", "scene rate and range", status_of(scene_diffs.is_empty()))
-            .rule("fps, fps_base (as float32), frame_start and frame_end equal the plan")
-            .with("compared", json!(4))
-            .with("total", json!(4))
-            .with("differs", json!(scene_diffs)),
-    );
+    gates.push(gate_scene(&plan.scene, rb));
 
-    // W08 markers
-    let mut want: Vec<(&str, i64)> = plan.markers.iter().map(|m| (m.name.as_str(), m.frame)).collect();
-    let mut have: Vec<(&str, i64)> = rb.markers.iter().map(|m| (m.name.as_str(), m.frame)).collect();
-    want.sort_unstable();
-    have.sort_unstable();
-    gates.push(if want.is_empty() && have.is_empty() {
-        Gate::new("W08", "timeline markers", Status::Skip)
-            .rule("every planned marker exists at its frame")
-            .with("reason", json!("the plan has no markers"))
-    } else {
-        Gate::new("W08", "timeline markers", status_of(want == have))
-            .rule("the markers in Blender equal the planned ones (name and frame)")
-            .with("compared", json!(want.iter().filter(|w| have.contains(w)).count()))
-            .with("total", json!(want.len()))
-    });
+    gates.push(gate_markers(&plan.markers, rb));
 
     // W09 float32 cost
     let st = plan.f32_stats();
     let tick_s = 1.0 / 600.0;
+    let s: &SceneSpec = &plan.scene;
     let frame_err_s = st.frame_max_abs * f64::from(s.fps_den) / f64::from(s.fps_num);
     let warn = frame_err_s > FRAME_WARN_TICK_FRACTION * tick_s;
     gates.push(
@@ -292,13 +315,7 @@ pub fn verify_apply(
             .with("total", json!(n * nc)),
     );
 
-    // W10 write order
-    let want_order = ["co", "interpolation", "handle_types", "handles", "update", "readback"];
-    gates.push(
-        Gate::new("W10", "write order", if rb.write_order == want_order { Status::Info } else { Status::Fail })
-            .rule("self-attested by the writer, not measured: a different order FAILs, the expected one is INFO.                    Expected: co, interpolation, handle types, handle coordinates, update(), read back (the handle                    steps do not run for LINEAR curves)")
-            .with("reported", json!(rb.write_order)),
-    );
+    gates.push(gate_write_order(rb));
 
     let doc = GateDoc {
         tool: "mjbx-blender verify-apply".into(),

@@ -185,3 +185,26 @@ fn float32_frame_quantisation_above_a_tenth_of_a_tick_warns_w09() {
     let (rb, a) = base();
     assert_eq!(status(&run(&rb, &a), "W09"), Status::Info);
 }
+
+#[test]
+fn a_nan_in_the_dense_readback_fails_w03_and_w04_instead_of_reading_as_no_difference() {
+    // f64::max(0.0, NaN) is 0.0: a NaN key frame or value used to leave the maximum at 0 and the gate at PASS
+    let (rb, mut a) = base();
+    let col = a.get_mut("c0_co").unwrap();
+    col.data[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let d = run(&rb, &a);
+    assert_eq!(status(&d, "W03"), Status::Fail, "NaN key frame");
+    assert_eq!(d.gates.iter().find(|g| g.id == "W03").unwrap().detail["non_finite_readback"], true);
+    let (rb, mut a) = base();
+    let col = a.get_mut("c2_co").unwrap();
+    col.data[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+    let d = run(&rb, &a);
+    assert_eq!(status(&d, "W04"), Status::Fail, "NaN key value");
+    assert_eq!(d.exit_code(), 1);
+    // a NaN in the last key of the last curve (the fold must not forget it after a finite key)
+    let (rb, mut a) = base();
+    let col = a.get_mut("c9_co").unwrap();
+    let last = col.data.len() - 4;
+    col.data[last..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(status(&run(&rb, &a), "W04"), Status::Fail);
+}

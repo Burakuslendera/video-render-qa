@@ -519,6 +519,7 @@ fn rec_opts(stride: usize, foot_ok: bool) -> RecOptions<'static> {
         stride,
         name: "clip_a",
         foot_flags_none: foot_ok,
+        events_json: None,
     }
 }
 
@@ -947,4 +948,102 @@ fn v06_is_skip_when_every_optional_check_is_not_applicable() {
     assert_eq!(d.gates[5].detail["site_world"]["status"], json!("SKIP"));
     assert_eq!(d.gates[9].status, Status::Warn);
     assert!(list_has(&d, "carried_round_trip_only", "array:site_world"));
+}
+
+const EVENTS: &str = r#"[
+ {"tur": "adim_inis", "oyuncu": "A", "t_sim": 0.05, "adim": 30},
+ {"tur": "kontakt", "oyuncu": "A", "t_sim": 0.2000001, "adim": 120},
+ {"tur": "kontakt", "oyuncu": "B", "t_sim": 0.3, "adim": 180},
+ {"tur": "atis", "id": "P1.S0.atis", "t_sim": 0.1, "adim": 60},
+ {"tur": "itme", "id": "P1.A.itme", "t_sim": 0.15, "adim": 90},
+ {"tur": "itme", "id": "P1.B.itme", "t_sim": 0.16, "adim": 96},
+ {"tur": "sendeleme_bas", "oyuncu": "A", "t_sim": 0.1, "adim": 60},
+ {"tur": "kontakt", "oyuncu": "A", "t_sim": 9.0, "adim": 5400}
+]"#;
+
+fn with_events(text: &str) -> RecOptions<'_> {
+    RecOptions { events_json: Some(text), ..rec_opts(1, true) }
+}
+
+#[test]
+fn import_rec_events_keeps_this_players_hits_sorted_on_the_clip_axis_and_says_so() {
+    let rec = rec_with(200, 10, false);
+    let (cf, rep) = import_rec(&rec, &with_events(EVENTS), &lim()).unwrap();
+    // adim_inis is a footstep (the foot flags own it); B's hits and the ball's atis (segment S0) are not A's; the
+    // push (itme) carries its player only in the id: A's is kept, B's is not; 9.0 s is outside
+    let got: Vec<(&str, i64)> = cf.clip.events.iter().map(|e| (e.kind.as_str(), e.frame_sub)).collect();
+    assert_eq!(got, vec![("sendeleme_bas", 60), ("itme", 90), ("kontakt", 120)], "sorted by time, 600 Hz grid index");
+    assert_eq!((rep.events_kept, rep.events_other, rep.events_outside, rep.events_unattributed), (3, 3, 1, 0));
+    let imp = &cf.meta_extra["import"];
+    assert_eq!(imp["events"], "imported");
+    assert_eq!(imp["events_kept"], 3);
+    assert_eq!(imp["events_unattributed"], 0);
+    assert_eq!(imp["events_outside_clip"], 1);
+    assert_eq!(imp["events_sha256"].as_str().unwrap().len(), 64);
+    // without the file the clip has no events and the sidecar says it never had them
+    let (cf, rep) = import_rec(&rec, &rec_opts(1, true), &lim()).unwrap();
+    assert!(cf.clip.events.is_empty() && rep.events_kept == 0);
+    assert_eq!(cf.meta_extra["import"]["events"], "none");
+    assert!(cf.meta_extra["import"]["events_sha256"].is_null());
+}
+
+#[test]
+fn an_event_that_names_no_player_anywhere_is_counted_not_dropped() {
+    // neither the oyuncu field nor an id with a player part: the importer cannot say whose hit it is, so it says so
+    let rec = rec_with(200, 10, false);
+    let text = r#"[{"tur": "itme", "t_sim": 0.15}, {"tur": "itme", "id": "x", "t_sim": 0.16},
+                   {"tur": "kontakt", "oyuncu": "A", "t_sim": 0.2}]"#;
+    let (cf, rep) = import_rec(&rec, &with_events(text), &lim()).unwrap();
+    assert_eq!((rep.events_kept, rep.events_unattributed, rep.events_other), (1, 2, 0));
+    assert_eq!(cf.meta_extra["import"]["events_unattributed"], 2);
+}
+
+#[test]
+fn import_rec_events_follow_the_time_offset_and_the_stride() {
+    // the record starts at tick 300 (0.5 s): an event at 0.5 s + 5 ticks is the clip's tick 5
+    let mut m = read_npz(&rec_with(100, 10, false), &lim()).unwrap();
+    m.insert("t_step".into(), NpyArray::from_i64(&[100], &(300..400).collect::<Vec<_>>()).unwrap());
+    let rec = write_npz(&m).unwrap();
+    let text = r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.5083334}]"#;
+    let (cf, _) = import_rec(&rec, &with_events(text), &lim()).unwrap();
+    assert_eq!(cf.clip.events[0].frame_sub, 5);
+    assert!((cf.clip.events[0].t_sim - 5.0 / 600.0).abs() < 1e-6, "{}", cf.clip.events[0].t_sim);
+    // before the start of the record: outside
+    let text = r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.4}]"#;
+    let (cf, rep) = import_rec(&rec, &with_events(text), &lim()).unwrap();
+    assert!(cf.clip.events.is_empty() && rep.events_outside == 1);
+    // stride 20: the clip is at 30 Hz, the event stays at its 600 Hz time and lands between ticks
+    let rec = rec_with(200, 10, false);
+    let text = r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.2}]"#;
+    let opt = RecOptions { events_json: Some(text), ..rec_opts(20, true) };
+    let (cf, _) = import_rec(&rec, &opt, &lim()).unwrap();
+    assert_eq!(cf.clip.events[0].frame_sub, 120);
+    // the last kept tick bounds "inside": record of 200 samples at stride 20 keeps ticks 0..=9 (t < 0.3167 s)
+    let text = r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.31}]"#;
+    let opt = RecOptions { events_json: Some(text), ..rec_opts(20, true) };
+    assert_eq!(import_rec(&rec, &opt, &lim()).unwrap().1.events_kept, 1);
+    let text = r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.34}]"#;
+    let opt = RecOptions { events_json: Some(text), ..rec_opts(20, true) };
+    assert_eq!(import_rec(&rec, &opt, &lim()).unwrap().1.events_outside, 1);
+}
+
+#[test]
+fn import_rec_refuses_a_malformed_events_file_instead_of_dropping_events() {
+    let rec = rec_with(100, 10, false);
+    for bad in [
+        "not json",
+        r#"{"tur": "kontakt"}"#,
+        r#"[3]"#,
+        r#"[{"oyuncu": "A", "t_sim": 0.1}]"#,
+        r#"[{"tur": "kontakt", "oyuncu": "A"}]"#,
+        r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": "0.1"}]"#,
+        r#"[{"tur": "Kontakt", "oyuncu": "A", "t_sim": 0.1}]"#,
+    ] {
+        assert!(import_rec(&rec, &with_events(bad), &lim()).is_err(), "{bad}");
+    }
+    // a well-formed file without a single event of this player is fine and says so
+    let (cf, rep) = import_rec(&rec, &with_events("[]"), &lim()).unwrap();
+    assert!(cf.clip.events.is_empty());
+    assert_eq!(cf.meta_extra["import"]["events"], "imported", "an empty list is a statement, unlike no file");
+    assert_eq!(rep.events_kept, 0);
 }

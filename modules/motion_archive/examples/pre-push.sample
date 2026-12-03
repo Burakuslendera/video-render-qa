@@ -1,0 +1,10 @@
+#!/bin/sh
+# Sample pre-push hook for a repository that holds a motion archive.
+# git sends the list of refs on stdin. It is read ONCE and handed to every step: a step that reads stdin itself
+# would leave nothing for the next one.
+# Put your own checks before the git-lfs line and keep the git-lfs line last.
+REFS="$(cat)"
+# your checks go here, for example:
+#   printf '%s\n' "$REFS" | your-check "$@" || exit 1
+command -v git-lfs >/dev/null 2>&1 || { echo "git-lfs is not installed" >&2; exit 1; }
+printf '%s\n' "$REFS" | git lfs pre-push "$@" || exit 1

@@ -92,8 +92,7 @@ def test_sync_commits_only_lfs_pointers_and_pushes_with_remote_check(gitenv):
     assert r.code == 0, r
     res = json.loads(r.out)
     assert res["committed"] is True and res["pushed"] is True
-    assert res["lfs_missing_remote"] is None                      # not measured: never reported as a clean 0
-    assert "not measured" in res["remote_lfs_check"]
+    assert res["remote_lfs_measured"] is True and res["lfs_missing_remote"] == 0     # measured on the remote now
     # every committed object blob is a pointer, not the content
     names = git(e.base, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
     objs = [n for n in names if "/objects/" in n]

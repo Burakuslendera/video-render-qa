@@ -201,10 +201,12 @@ pub(crate) fn row(m: &Matrix, r: usize) -> &[f64] {
 }
 
 fn check_matrix(name: &str, m: &Matrix, rows: usize, cols: usize) -> Result<()> {
-    if m.rows != rows || m.cols != cols || m.data.len() != rows * cols {
+    // checked: a hostile `cols` must not wrap the product to the data length
+    let want = rows.checked_mul(cols);
+    if m.rows != rows || m.cols != cols || want != Some(m.data.len()) {
         return Err(SampleError::Shape(format!(
             "{name} must be {rows} x {cols} with {} values, got {} x {} with {}",
-            rows * cols,
+            want.map_or_else(|| "overflowing".to_string(), |w| w.to_string()),
             m.rows,
             m.cols,
             m.data.len()
@@ -285,7 +287,7 @@ impl SampleRequest {
             ));
         }
         let c = &self.contact_flags;
-        if c.rows != self.n || c.cols != f || c.data.len() != self.n * f {
+        if c.rows != self.n || c.cols != f || self.n.checked_mul(f) != Some(c.data.len()) {
             return Err(SampleError::Shape(format!(
                 "contact_flags must be {} x {f} (one column per contact name), got {} x {} with {}",
                 self.n,

@@ -15,6 +15,7 @@ import numpy as np
 from . import __version__, config
 
 RESULT_PASS, RESULT_FAIL, RESULT_INFO = "PASS", "FAIL", "INFO"
+RESULT_NOTM = "NOTM"      # not measured: the tool could not verify what it needs to (never a pass)
 
 
 # ---------------------------------------------------------------- output

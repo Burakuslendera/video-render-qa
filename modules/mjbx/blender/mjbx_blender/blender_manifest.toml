@@ -1,0 +1,36 @@
+schema_version = "1.0.0"
+
+id = "mjbx"
+version = "0.1.0"
+name = "mjbx: MuJoCo to Blender transfer"
+tagline = "Key MuJoCo clips onto a rig and export them back"
+maintainer = "mjbx contributors"
+type = "add-on"
+website = "https://github.com/Burakuslendera/video-render-qa"
+
+tags = ["Animation", "Import-Export"]
+
+# 5.3 only: the glue was measured on Blender 5.3 (maximum is exclusive)
+blender_version_min = "5.3.0"
+blender_version_max = "5.4.0"
+
+license = ["SPDX:MIT"]
+
+# One wheel per platform: the abi3 wheel of the crate mjbx-py (tools/build_extension.py puts them in wheels/).
+# `blender --command extension build --split-platforms` writes one zip per platform listed here.
+platforms = ["windows-x64", "linux-x64"]
+wheels = [
+  "./wheels/mjbx-0.1.0-cp311-abi3-win_amd64.whl",
+  "./wheels/mjbx-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+]
+
+[permissions]
+files = "Read and write the clip, rig and .blend files you name"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/tests/",
+  "*.pyc",
+  "decimate_bench.py",
+]

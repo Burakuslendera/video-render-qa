@@ -23,8 +23,11 @@ import numpy as np
 
 import bpy
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import apply_clip as _apply, bridge, export_clip as _export, transfer  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import apply_clip as _apply, bridge, export_clip as _export, transfer
+else:  # run as a script: blender -P archive_export.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import apply_clip as _apply, bridge, export_clip as _export, transfer  # noqa: E402
 
 FAULT_ENV = "MOTION_ARCHIVE_EXPORT_FAULTS"
 EPS32 = float(np.finfo(np.float32).eps)

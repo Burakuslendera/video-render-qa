@@ -338,7 +338,7 @@ def test_derived_delivery_follows_the_confirmed_choice(tmp_path):
     assert r.code == 1 and "no render event" in r.err
     l1 = ids.ref_hex(arc.fold().entries[chosen].latest["entry"]["layers"]["L1"]["object"])
     with arc.lock():
-        arc.append("render", {"video": "vid", "output_sha256": "c" * 64, "inputs": [{"id": chosen, "sha256": l1}], "run_digest": None})
+        arc.append("render", {"video": "vid", "output_sha256": "c" * 64, "inputs": [{"id": chosen, "sha256": l1}], "run_digest": None, "inputs_basis": "opened"})
     r = env.run("delivery", "derive", "vid")
     assert r.code == 0, r
     code, v = verify_doc(env)
