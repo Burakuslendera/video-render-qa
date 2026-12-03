@@ -49,6 +49,7 @@ typo cannot hide a field.
 | `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
 | `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |
 | `AD01`-`AD08` | `motion-archive doctor` |
+| `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 

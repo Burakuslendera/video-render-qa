@@ -226,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "mjbx-core",
  "mjbx-io",
+ "mjbx-sample",
  "same-file",
  "serde_json",
 ]

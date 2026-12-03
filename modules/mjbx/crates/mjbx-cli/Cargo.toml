@@ -1,6 +1,6 @@
 [package]
 name = "mjbx-cli"
-description = "The mjbx command line: inspect, import-rec, upgrade, verify, selftest"
+description = "The mjbx command line: inspect, import-rec, upgrade, verify, selftest, sample"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 mjbx-core = { path = "../mjbx-core" }
 mjbx-io = { path = "../mjbx-io" }
+mjbx-sample = { path = "../mjbx-sample" }
 same-file = "1.0.6"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
