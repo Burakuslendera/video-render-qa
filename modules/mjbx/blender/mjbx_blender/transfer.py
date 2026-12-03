@@ -360,6 +360,8 @@ def require_measured_adaptive(doc):
            if by_id[g]["status"] in ("FAIL", "NOTM", "WARN")]
     if by_id["AT01"]["status"] != "PASS":
         bad.append(f"AT01 is {by_id['AT01']['status']}, PASS is required")
+    if by_id["AT03"]["status"] != "INFO":
+        bad.append(f"AT03 is {by_id['AT03']['status']}, INFO (a measured all-tick error) is required")
     for gid in ("AT02", "MB01"):
         g = by_id[gid]
         if g["status"] == "SKIP" and not (g.get("detail") or {}).get("reason"):

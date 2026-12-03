@@ -300,3 +300,21 @@ fn chain_rig_geometry_is_used_by_the_reduction_report() {
     assert!(red["final_max_mm_f32_sim"].as_f64().unwrap() <= 1.0);
     assert_eq!(red["keys_dense"].as_u64().unwrap() as usize, 90 * (ROOT_CHANNELS + 3));
 }
+
+#[test]
+fn stage_4_repairs_what_the_per_channel_budget_cannot_guarantee() {
+    // alpha = 1 spends the whole world budget in every channel, so the channels add up above eps; only the global
+    // forward-kinematics loop (stage 4) brings the error back under the bound.
+    let n = 1200;
+    let fk = Fk::new(&chain_rig()).unwrap();
+    let values = wiggle(n);
+    let fr = frames(n);
+    let p = pins(n, &[]);
+    let sig = DenseSignals { values: &values, n, tick_frames: &fr, pinned: &p };
+    let opt = ReduceOpts { alpha: 1.0, ..ReduceOpts::default() };
+    let Reduction::Done(c, rep) = reduce(&fk, &sig, &opt).unwrap() else { panic!("no convergence") };
+    assert!(rep.initial_max_mm > opt.eps_safe_mm(), "the fixture must need stage 4: {rep:?}");
+    assert!(rep.fk_iters >= 1);
+    assert!(rep.final_max_mm <= opt.eps_safe_mm());
+    assert!(max_err_mm(&fk, &values, &c, n) <= 1.0, "and the measured world error is within 1 mm");
+}

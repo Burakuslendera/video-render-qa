@@ -329,7 +329,7 @@ def test_real_clip_curve_and_blender_measurement(bl, real_clip, apply_script):
     else:
         assert g["AT02"]["status"] == "PASS" and g["AT02"]["value"] <= 1.0
     record(f"d7_real_{real_clip['name']}", {"curve": rows, "AT01_mm": g["AT01"]["value"], "AT03_mm": g["AT03"]["value"],
-                                            "AT02": [g["AT02"]["status"], g["AT02"]["value"]], "blender": bl.version})
+                                            "AT02": [g["AT02"]["status"], g["AT02"].get("value")], "blender": bl.version})
 
 
 def test_real_clip_without_a_contact_source_is_refused_unless_accepted(bl, tmp_path_factory, apply_script):
@@ -347,3 +347,34 @@ def test_real_clip_without_a_contact_source_is_refused_unless_accepted(bl, tmp_p
     r = _apply(bl, apply_script, w / "rig.json", w / "c.npz", w / "x.blend", "--mode", "adaptive", check=False)
     assert r.exit_code != 0 and "AT02=NOTM" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-1500:]
     assert not (w / "x.blend").exists()
+
+
+# --- the Python glue refuses what was not measured (no Blender needed) ---------------------------------------------
+
+def _doc(**status):
+    base = {"AT01": ("PASS", 0.5), "AT02": ("SKIP", None), "AT03": ("INFO", 0.6), "MB01": ("SKIP", None)}
+    base.update(status)
+    gates = []
+    for gid, (st, val) in base.items():
+        g = {"id": gid, "name": gid, "status": st}
+        if val is not None:
+            g["value"] = val
+        if st == "SKIP":
+            g["detail"] = {"reason": "stated"}
+        gates.append(g)
+    return {"schema": "gate-result/1", "gates": gates}
+
+
+def test_require_measured_adaptive_refuses_every_gate_that_was_not_measured():
+    transfer.require_measured_adaptive(_doc())
+    transfer.require_measured_adaptive(_doc(MB01=("PASS", 0.9), AT02=("PASS", 0.1)))
+    for bad in ({"AT01": ("NOTM", None)}, {"AT01": ("FAIL", 1.2)}, {"AT01": ("WARN", 0.5)}, {"AT02": ("NOTM", None)},
+                {"AT02": ("FAIL", 2.0)}, {"MB01": ("NOTM", None)}, {"MB01": ("FAIL", 3.0)}, {"AT03": ("NOTM", None)}):
+        with pytest.raises(bridge.BridgeError):
+            transfer.require_measured_adaptive(_doc(**bad))
+    doc = _doc()
+    for g in doc["gates"]:
+        if g["id"] == "MB01":
+            g["detail"] = {}
+    with pytest.raises(bridge.BridgeError):
+        transfer.require_measured_adaptive(doc)        # a SKIP without a stated reason
