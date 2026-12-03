@@ -5,6 +5,12 @@ GPU selection is forwarded to every Remotion call (sequence render and each stil
 `--gl=<gl>` and `--chromium-flags=<JSON>` (Remotion >= 4.0.543), plus any extra `--remotion-arg`.
 Default: `--gl=angle` and `{"force_high_performance_gpu":true}`.
 
+The adapter is verified, never assumed (render_qa.gl_adapter): every call runs with `--log=verbose`, the `GL_ADAPTER`
+lines the scene prints are read from the log slice of each call, and unless software was asked for explicitly
+(`--gl swangle|swiftshader`, or `disable-gpu` in the Chromium flags) a software adapter (SwiftShader ...) or two different
+adapters in one run is a FAIL, and an adapter that cannot be verified (no line, masked name) is NOTM, never PASS.
+`--allow-unverified-gl` accepts a missing or masked adapter with a recorded warning (for scenes that print no adapter).
+
 Default frames: 29,1,15 (config seek_parity.frames). Frame 0 alone proves nothing (a still at frame 0 needs no
 seek), so the default seeks forward, then backward, then into the middle; set your own list for long scenes.
 
@@ -32,7 +38,8 @@ import numpy as np
 from . import config
 from .gpu_lock import RC_LOCK_SETUP, LockSetupError, held_by_ancestor
 from .proctree import run_tracked
-from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, gpu_lock, image_sequence,
+from . import gl_adapter
+from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, add_common_args, envelope, gpu_lock, image_sequence,
                      machine_record, npx_path, read_image_rgb, utf8_stdout, write_json)
 
 
@@ -111,17 +118,38 @@ def check_cmd_shim_args(program: str, args: list[str]) -> None:
                              f"{Path(program).name}; remove the character (e.g. use a props file in a plain path)")
 
 
+def log_args(extra: list[str] | None) -> list[str]:
+    """`--log=verbose` makes Remotion print the browser console (GL_ADAPTER) unless the caller chose a log level."""
+    if any(a == "--log" or a.startswith("--log=") for a in extra or []):
+        return []
+    return ["--log=verbose"]
+
+
 def sequence_command(npx: str, composition: str, out_dir: Path, last_frame: int, shared: list[str],
                      concurrency: int | None) -> list[str]:
     cmd = [npx, "remotion", "render", composition, str(out_dir), "--sequence", "--image-format=png",
-           f"--frames=0-{last_frame}", *shared]
+           f"--frames=0-{last_frame}", *log_args(shared), *shared]
     if concurrency:
         cmd.append(f"--concurrency={concurrency}")
     return cmd
 
 
 def still_command(npx: str, composition: str, target: Path, frame: int, shared: list[str]) -> list[str]:
-    return [npx, "remotion", "still", composition, str(target), f"--frame={frame}", "--image-format=png", *shared]
+    return [npx, "remotion", "still", composition, str(target), f"--frame={frame}", "--image-format=png",
+            *log_args(shared), *shared]
+
+
+def _log_size(log: Path) -> int:
+    return log.stat().st_size if log.exists() else 0
+
+
+def _log_slice(log: Path, start: int) -> str:
+    """The text one Remotion call appended to the shared log (bytes from `start` on)."""
+    if not log.exists():
+        return ""
+    with open(log, "rb") as f:
+        f.seek(start)
+        return f.read().decode("utf-8", errors="replace")
 
 
 def main(argv=None, runner=_run):
@@ -153,6 +181,9 @@ def main(argv=None, runner=_run):
     ap.add_argument("--concurrency", type=int, help="--concurrency for the sequential render")
     ap.add_argument("--props", help="--props JSON file or text (forwarded to both renders)")
     ap.add_argument("--fps", type=float, default=d["fps"], help="only used to report frame times")
+    ap.add_argument("--allow-unverified-gl", action="store_true",
+                    help="accept an adapter that cannot be verified (the scene prints no GL_ADAPTER line, or a masked "
+                         "name) with a recorded warning instead of NOTM; a software or mixed adapter is still a FAIL")
     ap.add_argument("--no-lock", action="store_true",
                     help="never take the GPU lock, even when a lock folder is set (the lock is opt-in: without "
                          "RENDER_QA_GPU_LOCK / paths.gpu_lock the renders run unlocked anyway)")
@@ -188,6 +219,7 @@ def main(argv=None, runner=_run):
     check_cmd_shim_args(npx, shared + [a.composition, str(work)])
     timings = {}
     commands = []
+    adapters_by_call = {}
     stack = contextlib.ExitStack()
     try:
         # opt-in lock; a parent that already holds this very lock (gpu-run, a studio wrapper) is not waited for
@@ -205,7 +237,9 @@ def main(argv=None, runner=_run):
             seq = work / "sequence"
             cmd = sequence_command(npx, a.composition, seq, max(frames), shared, a.concurrency)
             commands.append(cmd)
+            start = _log_size(log)
             rc, sec = runner(cmd, project, log, lock)
+            adapters_by_call["sequence"] = gl_adapter.adapters_in(_log_slice(log, start))
             timings["sequence_render_s"] = round(sec, 2)
             if rc != 0:
                 raise SystemExit(f"sequential render failed (rc={rc}); log: {log}")
@@ -213,7 +247,9 @@ def main(argv=None, runner=_run):
             target = work / f"still_{n:05d}.png"
             cmd = still_command(npx, a.composition, target, n, shared)
             commands.append(cmd)
+            start = _log_size(log)
             rc, sec = runner(cmd, project, log, lock)
+            adapters_by_call[f"still_{n}"] = gl_adapter.adapters_in(_log_slice(log, start))
             timings[f"still_{n}_s"] = round(sec, 2)
             if rc != 0:
                 raise SystemExit(f"still failed (frame {n}, rc={rc}); log: {log}")
@@ -232,16 +268,29 @@ def main(argv=None, runner=_run):
         results.append(rec)
     ok = all(s["identical"] for s in results)
     summary = ", ".join(f"frame {s['frame']}: {'identical' if s['identical'] else 'DIFFERENT'}" for s in results)
-    z = envelope("seek-parity", groups=a.group, result=RESULT_PASS if ok else RESULT_FAIL, summary=summary,
+    gl_check = gl_adapter.check(adapters_by_call, software_ok=gl_adapter.software_intended(a.gl or None, flags, extra),
+                                allow_unverified=a.allow_unverified_gl, sequence_unknown=bool(a.sequence_dir))
+    if gl_check["reason"]:
+        warnings.append(f"gl adapter: {gl_check['reason']}")
+        print(f"[seek-parity] gl adapter: {gl_check['reason']}", file=sys.stderr)
+    result = RESULT_PASS if ok else RESULT_FAIL
+    if gl_check["result"] == "FAIL":
+        result = RESULT_FAIL
+    elif gl_check["result"] == "NOTM" and result == RESULT_PASS:
+        result = RESULT_NOTM
+    if gl_check["result"]:
+        summary += f"; GL adapter {gl_check['verdict']}: {gl_check['reason']}"
+    z = envelope("seek-parity", groups=a.group, result=result, summary=summary,
                  criterion="pixel md5 of `still --frame=N` equals pixel md5 of frame N in the sequential render",
                  machine=machine,
                  data={"composition": a.composition, "project": str(project), "sequence_dir": str(seq),
                        "sequence_source": "provided (flags unknown)" if a.sequence_dir else "rendered",
                        "warnings": warnings,
+                       "gl_check": gl_check, "adapters": gl_check["per_call"],
                        "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "gpu_lock_mode": lock_mode, "timings": timings,
                        "frames": results, "log": str(log)})
     write_json(z, a.output)
-    return 0 if ok else 1
+    return 0 if result == RESULT_PASS else 1
 
 
 if __name__ == "__main__":
