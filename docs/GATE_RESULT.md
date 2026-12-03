@@ -43,6 +43,7 @@ typo cannot hide a field.
 | `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
 | `P01`-`P06` | `render_qa.provenance` |
 | `F01`-`F07` | physanim feasibility (`modules/physanim`); `F07` is the WARN-only flagged-sole penetration gate (below) |
+| `WK01`-`WK03` | `physanim.walk_gates` (package F4h): stance foot slide, no flight phase, loop over a full stride pair; rules and pre-registered thresholds in `modules/physanim/docs/WALK_GATES.md` |
 | `W01`-`W13` | `mjbx-blender verify-apply` (what Blender holds after the write; `W01`-`W10` package D5, `W11`-`W13` adaptive plan, package D7) |
 | `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |

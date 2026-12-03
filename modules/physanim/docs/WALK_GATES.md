@@ -43,8 +43,13 @@ Reasons for the numbers:
 4. FAIL at 10 mm, WARN at 2 mm: two levels so that a marginal clip is reported and kept, a visible one stops.
 
 NOTM when: positions or flags are missing, have a wrong shape or a non-finite value; fps is not a positive
-finite number; a foot has no stance run of at least 2 samples; a stance run has only 1 sample (a flag flicker
-that cannot be judged). FAIL wins over NOTM when both occur (as `mjbx check`).
+finite number; a foot has no stance run of at least 2 samples; a stance run inside the clip has only 1 sample
+(a flag flicker that cannot be judged). FAIL wins over NOTM when both occur (as `mjbx check`).
+
+Amendment 1 (found by the first synthetic run, before any slide number was read; thresholds untouched): a
+1-sample run that touches the first or last sample of the clip is a stance cut by the clip edge (a loop clip of
+N + 1 samples ends on a touchdown). It has no extent, so it is counted in `detail.edge_cut_runs`, not as a gap.
+A foot whose every run is such a stub still has no judged run and is NOTM.
 
 ### WK02 no flight phase
 
