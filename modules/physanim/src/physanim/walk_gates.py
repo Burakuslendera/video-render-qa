@@ -183,6 +183,12 @@ def _rising(col):
     return np.flatnonzero(c[1:] & ~c[:-1]) + 1
 
 
+def _to_heading_frame(v, yaw):
+    """The horizontal vector ``v`` expressed in the frame that is rotated by ``yaw`` about the vertical axis."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([c * v[0] + s * v[1], -s * v[0] + c * v[1]])
+
+
 def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_frames=None, pos_tol_m=LOOP_POS_TOL_M,
                      rot_tol_rad=LOOP_ROT_TOL_RAD, hinge_tol_rad=LOOP_HINGE_TOL_RAD, seam_warn_mm=SLIDE_WARN_MM,
                      seam_fail_mm=SLIDE_FAIL_MM) -> dict:
@@ -250,7 +256,12 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
             if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
                 gaps.append(f"foot {f}: non-finite position at a loop end")
                 continue
-            seam.append(round(float(np.linalg.norm((b - a) - d)) * 1000.0, 9))
+            # Looping repeats the clip under the rigid motion that takes the root pose at i0 to the one at i1, so a
+            # planted foot must keep its offset from the root *in the root's heading frame*: a yaw drift inside the
+            # tolerance rotates the world-frame offset and must not read as a foot jump.
+            oa = _to_heading_frame(a - root_pos[i0, :2], float(root_yaw[i0]))
+            ob = _to_heading_frame(b - root_pos[i1, :2], float(root_yaw[i1]))
+            seam.append(round(float(np.linalg.norm(ob - oa)) * 1000.0, 9))
     if not seam and not gaps:
         gaps.append("no foot is planted at both loop ends: the seam cannot be measured")
     broken = []
