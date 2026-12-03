@@ -62,17 +62,23 @@ The validator checks the id shape only; it does not enforce the namespace table.
 
 ## F07: flagged sole penetration (WARN only)
 
-`F07` (`physanim.flight.measure.f07`) judges the number that a candidate's `run.json` records as
-`stance_penetration.output`: the deepest flagged (stance) sole below the floor over the judged span.
+`F07` (`physanim.flight.measure.f07`) is computed inside `measure()` from the same sole-height arrays as F01-F03:
+the deepest flagged (stance) sole below the floor over the judged span. The generator records the same number as
+`stance_penetration.output` in `run.json`; a test pins the two as equal. `measure()` never reads `run.json`.
 
 | Input | Status |
 | --- | --- |
 | `max_m` <= 5 mm (F03's own tolerance; exactly 5 mm passes) | `PASS` |
 | `max_m` > 5 mm | `WARN` (never `FAIL`) |
-| record null or missing (no flagged sample in the span, arrays not measurable, an older `run.json` without the field), `max_m` missing, not a finite number or negative | `NOTM` (never `PASS`) |
+| record null or missing (no flagged sample in the span, or the arrays could not be measured), `max_m` missing, not a finite number or negative | `NOTM` (never `PASS`) |
 
 Precedence is the one of `overall`: a `WARN` makes the overall verdict `WARN` (not a clean `PASS`, exit code 0
 unless another gate is `FAIL` or `NOTM`), a `NOTM` makes it `NOTM`. The F01-F06 thresholds are unchanged.
+
+Legacy gate documents are not re-judged. A `gates.json` written before F07 existed has no `F07` row. `measure()`
+and its own accounting require the row, but the readers of a finished document (`render_qa.gates`, the Rust
+reader, `motion_archive`) do not require any particular id, so such a document still reads as `PASS` when its other
+rows pass. Re-run `measure()` on the stored reference to get an `F07` row; do not treat a missing row as measured.
 
 ## Exit codes (all tools)
 
