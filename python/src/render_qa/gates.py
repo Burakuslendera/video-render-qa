@@ -13,17 +13,28 @@ Rules:
 * The reader additionally understands legacy non-English verdict strings and maps them to the English
   values (see ``LEGACY_STATUS``). They are read, never written.
 * ``NOTM`` means "applies but could not be measured". It is never a pass.
+* An unknown or unreadable status never passes: ``overall`` counts it as NOTM (exit 1).
+* Malformed input fails loud with ``GateError`` (bad JSON, duplicate keys, nesting deeper than ``MAX_DEPTH``,
+  undecodable bytes), so a tool exits 3 and never 4 for a bad file.
 * Exit codes are the same in every tool: see ``EXIT_*``.
+
+Command line: ``python -m render_qa.gates validate FILE`` (exit 0 valid, 1 invalid, 3 unreadable).
 
 This module depends on the standard library only.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
 import os
 import re
+import sys
+import threading
+import time
+import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -59,6 +70,10 @@ NAMESPACES = {
     "RS": "render_qa resource-sampler (RS01-RS02)",
 }
 
+MAX_DEPTH = 64   # deepest nesting accepted inside one gate's ``value`` / ``detail`` (and the reader's JSON text)
+SHA256_RE = re.compile(r"[0-9a-f]{64}")      # used with fullmatch; ``strict`` mode for ``inputs`` values
+ADDON_MODES = ("report-only", "enforce", "off")   # ``audit.json["addons"]["mode"]``
+
 _GATE_KEYS = {"id", "name", "status", "value", "threshold", "lesson", "detail"}
 _REQUIRED_GATE_KEYS = {"id", "name", "status"}
 _TOP_KEYS = {"schema", "tool", "tool_version", "inputs", "gates"}
@@ -75,9 +90,13 @@ class GateError(ValueError):
 # ---------------------------------------------------------------- status
 
 def normalize_status(value: Any) -> str:
-    """Map a verdict string (English or legacy) to one of STATUSES. Raises GateError if unknown."""
+    """Map a verdict string (English or legacy) to one of STATUSES. Raises GateError if unknown.
+
+    The text is NFC-normalised first, so a decomposed (NFD) legacy word maps like the precomposed one. Nothing else is
+    folded: lower case, the dotless-I upper-casing mixed with a cedilla letter, and compatibility forms are all
+    rejected (a guess here could turn a failure into a pass)."""
     if isinstance(value, str):
-        v = value.strip()
+        v = unicodedata.normalize("NFC", value).strip()
         if v in STATUSES:
             return v
         if v in LEGACY_STATUS:
@@ -114,16 +133,25 @@ def exit_code(doc: Mapping[str, Any]) -> int:
     return EXIT_OK if overall(doc) in (PASS, WARN) else EXIT_FAIL
 
 
-def _status_or_none(v: Any) -> str | None:
+def _status_or_notm(v: Any) -> str:
+    """The English status of one gate status value; anything unknown or unreadable counts as NOTM."""
     try:
         return normalize_status(v)  # legacy words count too
     except GateError:
-        return None
+        return NOTM
 
 
 def overall(doc: Mapping[str, Any]) -> str:
-    """FAIL > NOTM > WARN > PASS (INFO and SKIP do not count). An empty gate list is NOTM."""
-    st = [_status_or_none(g.get("status")) for g in doc.get("gates", [])]
+    """FAIL > NOTM > WARN > PASS (INFO and SKIP do not count). An empty gate list is NOTM.
+
+    Anything that is not a readable status counts as NOTM, never as "ignore": a gate with an unknown or missing
+    status, a gate that is not an object, a gate list that is not a list, or a document that is not an object."""
+    if not isinstance(doc, Mapping):
+        return NOTM
+    raw = doc.get("gates", [])
+    if not isinstance(raw, (list, tuple)):
+        return NOTM
+    st = [_status_or_notm(g.get("status")) if isinstance(g, Mapping) else NOTM for g in raw]
     if FAIL in st:
         return FAIL
     if not any(s in (PASS, WARN, NOTM) for s in st) or NOTM in st:
@@ -134,27 +162,43 @@ def overall(doc: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------- validation
 
 def _json_ok(v: Any, path: str, errors: list[str]) -> None:
-    """Value must be strict JSON: no NaN / Infinity, string keys only."""
-    if isinstance(v, float):
-        if not math.isfinite(v):
-            errors.append(f"{path}: non-finite number")
-    elif isinstance(v, Mapping):
-        for k, x in v.items():
-            if not isinstance(k, str):
-                errors.append(f"{path}: non-string key {k!r}")
-            else:
-                _json_ok(x, f"{path}.{k}", errors)
-    elif isinstance(v, (list, tuple)):
-        for i, x in enumerate(v):
-            _json_ok(x, f"{path}[{i}]", errors)
-    elif v is None or isinstance(v, (str, int, bool)):
-        pass
-    else:
-        errors.append(f"{path}: not JSON-serialisable ({type(v).__name__})")
+    """Value must be strict JSON: no NaN / Infinity, string keys only, nesting at most ``MAX_DEPTH``.
+
+    Iterative on purpose: a deeply nested value must give an error text, never a RecursionError."""
+    stack: list[tuple[Any, str, int]] = [(v, path, 0)]
+    while stack:
+        x, p, depth = stack.pop()
+        if isinstance(x, (Mapping, list, tuple)) and depth >= MAX_DEPTH:
+            errors.append(f"{p}: nested deeper than {MAX_DEPTH} levels")
+        elif isinstance(x, float):
+            if not math.isfinite(x):
+                errors.append(f"{p}: non-finite number")
+        elif isinstance(x, Mapping):
+            for k, y in x.items():
+                if not isinstance(k, str):
+                    errors.append(f"{p}: non-string key {k!r}")
+                else:
+                    stack.append((y, f"{p}.{k}", depth + 1))
+        elif isinstance(x, (list, tuple)):
+            for i, y in enumerate(x):
+                stack.append((y, f"{p}[{i}]", depth + 1))
+        elif x is None or isinstance(x, (str, int, bool)):
+            pass
+        else:
+            errors.append(f"{p}: not JSON-serialisable ({type(x).__name__})")
 
 
-def validation_errors(doc: Any) -> list[str]:
-    """All problems of a document against the strict (writer) form. Empty list means valid."""
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_PRINTABLE_ASCII_RE = re.compile(r"[\x20-\x7e]+")
+
+
+def validation_errors(doc: Any, *, strict: bool = False) -> list[str]:
+    """All problems of a document against the strict (writer) form. Empty list means valid.
+
+    ``strict=True`` adds two opt-in rules that the default accepts for producers with other needs:
+    every ``inputs`` value is a sha256 hex digest (``^[0-9a-f]{64}$``) and every gate name is printable ASCII.
+    The default checks that an input hash is a non-empty string without control characters and that a name is
+    non-empty without control characters."""
     errs: list[str] = []
     if not isinstance(doc, Mapping):
         return ["document is not an object"]
@@ -168,8 +212,10 @@ def validation_errors(doc: Any) -> list[str]:
         errs.append("inputs must be an object")
     else:
         for k, v in inputs.items():
-            if not isinstance(k, str) or not isinstance(v, str) or not v:
+            if not isinstance(k, str) or not isinstance(v, str) or not v or _CTRL_RE.search(v):
                 errs.append(f"inputs[{k!r}] must map a name to a non-empty hash string")
+            elif strict and not SHA256_RE.fullmatch(v):
+                errs.append(f"inputs[{k!r}] is not a sha256 hex digest (strict)")
     for k in doc:
         if k not in _TOP_KEYS:
             errs.append(f"unknown top-level key {k!r}")
@@ -196,8 +242,10 @@ def validation_errors(doc: Any) -> list[str]:
                 errs.append(f"{p}: duplicate id {gid!r}")
             else:
                 seen.add(gid)
-        if "name" in g and (not isinstance(g["name"], str) or not g["name"]):
-            errs.append(f"{p}: name must be a non-empty string")
+        if "name" in g and (not isinstance(g["name"], str) or not g["name"] or _CTRL_RE.search(g["name"])):
+            errs.append(f"{p}: name must be a non-empty string without control characters")
+        elif strict and "name" in g and not _PRINTABLE_ASCII_RE.fullmatch(g["name"]):
+            errs.append(f"{p}: name must be printable ASCII (strict)")
         if "status" in g and g["status"] not in STATUSES:
             errs.append(f"{p}: status {g['status']!r} not in {'|'.join(STATUSES)}")
         for k in ("threshold", "lesson"):
@@ -212,9 +260,9 @@ def validation_errors(doc: Any) -> list[str]:
     return errs
 
 
-def validate(doc: Any) -> dict:
+def validate(doc: Any, *, strict: bool = False) -> dict:
     """Return ``doc`` if it follows gate-result/1 (English statuses), else raise GateError."""
-    errs = validation_errors(doc)
+    errs = validation_errors(doc, strict=strict)
     if errs:
         raise GateError(errs)
     return doc  # type: ignore[return-value]
@@ -225,17 +273,28 @@ def validate(doc: Any) -> dict:
 def dumps(doc: Mapping[str, Any], *, indent: int | None = 2) -> str:
     """Validated, ASCII-only JSON text (English statuses only; legacy values are rejected here)."""
     validate(doc)
-    return json.dumps(doc, indent=indent, ensure_ascii=True, allow_nan=False)
+    try:
+        return json.dumps(doc, indent=indent, ensure_ascii=True, allow_nan=False)
+    except RecursionError as e:  # validate() caps the depth, so this is a second line of defence
+        raise GateError(["document is nested too deeply to write"]) from e
 
 
 def write(path: str | Path, doc: Mapping[str, Any]) -> None:
     text = dumps(doc) + "\n"
     p = Path(path)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    # unique per call (pid, thread, random): two threads or two calls on one path never share a temp file
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:12]}.tmp")
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:  # LF on every OS: equal hashes
             f.write(text)
-        tmp.replace(p)
+        for attempt in range(40):
+            try:
+                tmp.replace(p)
+                break
+            except PermissionError:   # Windows: the target is being replaced or read by another writer right now
+                if attempt == 39:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -268,61 +327,175 @@ def normalize(doc: Any) -> dict:
     return out
 
 
-def loads(text: str) -> dict:
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """json.loads keeps the last of two equal keys silently; a second ``status`` must not overrule the first."""
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _parse_json(text: str) -> Any:
+    """Strict JSON text to a value: no NaN / Infinity, no duplicate keys; every failure is a GateError."""
     try:
-        data = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        return json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+                          object_pairs_hook=_no_duplicate_keys)
+    except RecursionError as e:
+        raise GateError(["invalid JSON: nested too deeply"]) from e
     except ValueError as e:
         raise GateError([f"invalid JSON: {e}"]) from e
-    return normalize(data)
+
+
+def loads(text: str) -> dict:
+    return normalize(_parse_json(text))
 
 
 def read(path: str | Path) -> dict:
-    return loads(Path(path).read_text(encoding="utf-8-sig"))
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:   # a ValueError, not an OSError: callers that catch GateError must see it
+        raise GateError([f"not valid UTF-8: {e}"]) from e
+    return loads(text)
 
 
 # ---------------------------------------------------------------- studio audit mapping
 
-def from_audit_row(row: Mapping[str, Any]) -> dict:
+def from_audit_row(row: Mapping[str, Any], *, report_only: bool = False) -> dict:
     """Map one studio ``audit.Report`` row to a gate.
 
-    Row keys: ``id, check, status, value, threshold, lesson, note``. Mapping:
-    ``check -> name``, ``note -> detail.note`` (only when non-empty); ``threshold`` and ``lesson`` are
-    kept as text. ``value`` is passed through (numpy scalars are converted to Python numbers).
+    Row keys: ``id, check, status, value, threshold, lesson, note`` and the optional ``addon`` tag. Mapping:
+    ``check -> name``, ``note -> detail.note`` (only when non-empty), ``addon -> detail.addon``; ``threshold`` and
+    ``lesson`` are kept as text. ``value`` is passed through (numpy scalars are converted to Python numbers); a
+    non-finite number becomes ``null`` and ``detail.nonfinite`` names it (see ``_plain``).
+
+    ``report_only=True`` is for a tagged add-on row that the audit shows but does not count: the gate keeps its
+    value and note, its status becomes ``INFO`` and ``detail.report_only_status`` holds the audit's own status, so
+    the row stays visible and cannot move the overall verdict or the exit code.
     """
     thr = row.get("threshold")
     les = row.get("lesson")
     note = row.get("note")
-    return make_gate(
-        row["id"], row["check"], normalize_status(row["status"]), _plain(row.get("value")),
-        None if thr is None else str(thr), None if les is None else str(les),
-        {"note": str(note)} if note else None)
+    addon = row.get("addon")
+    status = normalize_status(row["status"])      # an unknown status is a GateError even for a report-only row
+    detail: dict[str, Any] = {}
+    if note:
+        detail["note"] = str(note)
+    if addon:
+        detail["addon"] = str(addon)
+    value, nonfinite = _plain_value(row.get("value"))
+    if nonfinite:
+        detail["nonfinite"] = nonfinite
+    if report_only:
+        detail["report_only_status"] = status
+        status = INFO
+    return make_gate(row["id"], row["check"], status, value, None if thr is None else str(thr),
+                     None if les is None else str(les), detail or None)
 
 
 def from_audit_report(report: Any, *, tool: str = "audit", tool_version: str = "0",
-                      inputs: Mapping[str, str] | None = None) -> dict:
-    """Build a gate-result/1 document from an ``audit.Report`` (anything with ``.rows``) or a row list."""
+                      inputs: Mapping[str, str] | None = None, addons_mode: str | None = None) -> dict:
+    """Build a gate-result/1 document from an ``audit.Report`` (anything with ``.rows``), a row list, or an
+    ``audit.json`` dict (rows under ``checks``).
+
+    Add-on rows (tagged ``"addon": "<module>"``) count in the audit verdict only when the audit enforces add-ons.
+    The mode comes from, in order: the ``addons_mode`` argument, ``audit.json["addons"]["mode"]`` (dict input),
+    ``report.enforce_addons`` (an ``audit.Report``). Mode ``enforce`` counts the tagged rows; ``report-only`` and
+    ``off`` keep them as ``INFO`` gates (see ``from_audit_row``); any other mode is a GateError. With no mode known
+    at all (a bare row list, or an ``audit.json`` without an ``addons`` block) tagged rows count, which is the
+    stricter reading. With a mode, ``overall`` of the result equals the audit's exit code whenever the audit
+    measured at least one counted row.
+    """
+    mode = addons_mode
     rows = getattr(report, "rows", report)
+    if mode is None and hasattr(report, "enforce_addons"):
+        mode = "enforce" if report.enforce_addons else "report-only"
     if isinstance(rows, Mapping):  # an audit.json dict: rows live under "checks"
+        block = rows.get("addons")
+        if mode is None and isinstance(block, Mapping) and block.get("mode") is not None:
+            mode = block["mode"]
         rows = rows.get("checks")
+    if mode is not None and mode not in ADDON_MODES:
+        raise GateError([f"unknown add-on mode {mode!r} (expected {'|'.join(ADDON_MODES)})"])
     if not isinstance(rows, (list, tuple)):
         raise GateError(["audit report has no row list (expected .rows, a list, or a dict with 'checks')"])
     try:
-        gates_ = [from_audit_row(r) for r in rows]
+        gates_ = [from_audit_row(r, report_only=bool(mode in ("report-only", "off") and r.get("addon")))
+                  for r in rows]
     except (KeyError, TypeError, AttributeError) as e:
         raise GateError([f"bad audit row: {e!r}"]) from e
+    except RecursionError as e:
+        raise GateError(["audit row value is nested too deeply"]) from e
     return validate(make_result(tool, tool_version, gates_, inputs))
 
 
-def _plain(v: Any) -> Any:
+def _nonfinite_token(v: float) -> str:
+    return "NaN" if v != v else ("Infinity" if v > 0 else "-Infinity")
+
+
+def _plain_value(v: Any) -> tuple[Any, dict[str, str]]:
+    """``_plain`` plus the non-finite numbers found: ``(value, {"value[1]": "NaN"})``. A non-finite number
+    becomes ``null`` (the type of ``value`` does not change) and ``detail.nonfinite`` records where it was."""
+    found: dict[str, str] = {}
+    return _plain(v, "value", found), found
+
+
+def _plain(v: Any, path: str = "value", found: dict[str, str] | None = None) -> Any:
     """numpy scalars/arrays and tuples to plain JSON types, without importing numpy."""
     if hasattr(v, "tolist"):
         v = v.tolist()
     if isinstance(v, tuple):
         v = list(v)
     if isinstance(v, list):
-        return [_plain(x) for x in v]
+        return [_plain(x, f"{path}[{i}]", found) for i, x in enumerate(v)]
     if isinstance(v, dict):
-        return {str(k): _plain(x) for k, x in v.items()}
+        return {str(k): _plain(x, f"{path}.{k}", found) for k, x in v.items()}
     if isinstance(v, float) and not math.isfinite(v):
-        return "NaN" if v != v else ("Infinity" if v > 0 else "-Infinity")  # strict JSON has no NaN
+        if found is not None:
+            found[path] = _nonfinite_token(v)
+        return None                                  # strict JSON has no NaN; the token goes to detail.nonfinite
     return v
+
+
+# ---------------------------------------------------------------- command line
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m render_qa.gates validate FILE [--strict] [--legacy]``: exit 0 valid, 1 invalid, 3 unreadable
+    (missing file, not UTF-8, not strict JSON, nested too deeply), 2 usage error (argparse)."""
+    ap = argparse.ArgumentParser(prog="python -m render_qa.gates", description="gate-result/1 tools")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("validate", help="check one gate-result/1 file")
+    v.add_argument("file")
+    v.add_argument("--strict", action="store_true", help="inputs are sha256 hex and names are printable ASCII")
+    v.add_argument("--legacy", action="store_true", help="also accept the legacy status words (read form)")
+    args = ap.parse_args(argv)
+    try:
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+        print(f"unreadable: not valid UTF-8: {e}", file=sys.stderr)
+        return EXIT_IO
+    except OSError as e:
+        print(f"unreadable: {e}", file=sys.stderr)
+        return EXIT_IO
+    try:
+        doc = _parse_json(text)
+    except GateError as e:
+        print(f"unreadable: {e}", file=sys.stderr)
+        return EXIT_IO
+    try:
+        if args.legacy:
+            doc = normalize(doc)
+        errs = validation_errors(doc, strict=args.strict)
+    except GateError as e:
+        errs = e.errors
+    if errs:
+        for e in errs:
+            print(f"invalid: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    print("valid")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
