@@ -117,6 +117,46 @@ def _engine_rev(path: Path):
     return {"commit": c.stdout.strip(), "dirty": bool(d.stdout.strip())}
 
 
+_STATUSES = ("PASS", "FAIL", "WARN", "SKIP", "NOTM", "INFO")
+
+
+def _no_dup(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _read_gate_doc(path):
+    """A candidate's gates.json as a document, or None when it is not strict JSON (NaN token, duplicate key, bad bytes,
+    nesting) or not a gate list. The file is external input: None means NOTM, never PASS."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_no_dup,
+                         parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("gates"), list):
+        return None
+    if not all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in doc["gates"]):
+        return None
+    return doc
+
+
+def _judge(doc) -> str:
+    """The verdict of an external gate document, failing closed: any status outside the six exact English words
+    (``maybe``, a legacy word, ``fail``, `` FAIL``) is NOTM, as in ``render_qa.gates.overall``; a FAIL still wins."""
+    if doc is None:
+        return "NOTM"
+    st = [x.get("status") for x in doc["gates"]]
+    if "FAIL" in st:
+        return "FAIL"
+    if any(not isinstance(s, str) or s not in _STATUSES for s in st):
+        return "NOTM"
+    return overall(doc)
+
+
 def run_sweep(gen, slot, out_dir, *, k: int = 64, seed: int = 0, n_show: int = 5, params=None) -> dict:
     """Sweep, filter and select. Returns ``{"recipe": sweep/1 dict, "shown": [i], "survivors": [i], "l1": {i: path}}``."""
     out_dir = Path(out_dir)
@@ -136,10 +176,10 @@ def run_sweep(gen, slot, out_dir, *, k: int = 64, seed: int = 0, n_show: int = 5
         g = gens[p.index]
         doc = None
         if g.l1 is not None and (Path(g.l1).parent / "gates.json").exists():
-            doc = json.loads((Path(g.l1).parent / "gates.json").read_text())
-        verdict = overall(doc) if doc else "NOTM"
-        gates = {x["id"]: x["status"] for x in doc["gates"]} if doc else {}
-        c35 = next((x["value"] for x in doc["gates"] if x["id"] == "C35"), None) if doc else None
+            doc = _read_gate_doc(Path(g.l1).parent / "gates.json")
+        verdict = _judge(doc)
+        gates = {x["id"]: x.get("status") for x in doc["gates"]} if doc else {}
+        c35 = next((x.get("value") for x in doc["gates"] if x["id"] == "C35"), None) if doc else None
         row = {"i": p.index, "params_sha256": params_sha256(p), "verdict": verdict, "gates": gates,
                "descriptors": {}, "niche_cell": None, "rank": None, "compute_s": g.compute_s,
                "warns": sum(1 for s in gates.values() if s == "WARN"),

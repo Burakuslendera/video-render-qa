@@ -279,7 +279,12 @@ def summarize_gates(doc: Mapping) -> dict:
                     lessons.append(x.strip())
         if g["status"] in (gates.FAIL, gates.NOTM, gates.WARN) and len(worst) < 3:
             v = g.get("value")
-            worst.append(f"{g['id']} {g['status']}" + (f" value={v}" if v is not None else "")
+            nf = (g.get("detail") or {}).get("nonfinite")     # a non-finite measurement is value null + detail.nonfinite
+            tokens = ",".join(str(t) if k == "value" else f"{k}={t}" for k, t in nf.items()) if isinstance(nf, dict) and nf else None
+            shown = f" value={v}" if v is not None else (f" value={tokens}" if tokens else "")
+            if v is not None and tokens:
+                shown += f" nonfinite {tokens}"
+            worst.append(f"{g['id']} {g['status']}" + shown
                          + (f" ({g['threshold']})" if g.get("threshold") else ""))
     return {"overall": gates.overall(doc), "counts": counts, "worst": worst, "lessons": ", ".join(lessons)}
 
