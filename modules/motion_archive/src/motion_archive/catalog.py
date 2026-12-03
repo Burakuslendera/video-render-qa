@@ -244,6 +244,8 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
                     out.append("preview is for another video or slot")
                 if not eff(pv["event_id"], stack):
                     out.append("preview event is not effective")
+                if pv.get("order_verified") is False:
+                    out.append("the preview was recorded without a verified cell order")
                 if e["chosen"] not in cands:
                     out.append("chosen id is not in the preview list")
                 rej = [r["id"] for r in e["rejected"]]

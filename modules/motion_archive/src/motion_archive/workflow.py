@@ -252,6 +252,13 @@ def _grid_name(pv: dict) -> str:
     return f"preview_{pv['grid_sha256'][:16]}.mp4"
 
 
+def _require_verified(pv: dict) -> None:
+    """A preview recorded without a verified cell order (AR34 NOTM) cannot be the basis of a select: exit 1."""
+    if pv.get("order_verified") is False:
+        raise GateFailure("the preview was recorded without a verified cell order (AR34 NOTM: the images were too alike "
+                          "and the drawn numbers were not verified); make a preview with a verified order before selecting")
+
+
 def _select_conflict(f: catalog.Fold, video: str, slot: str) -> None:
     cur = effective_for(f, "select", video, slot)
     if cur:
@@ -317,6 +324,7 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
     _select_conflict(f, video, slot)
     if arc.cfg.human_mode == "terminal":
         pv = _pick_preview_terminal(f, video, slot, preview_ref)
+        _require_verified(pv)
         cands = list(pv["candidates"])
         n = len(cands)
         out.say(f"preview {pv['event_id'][:8]}  grid {_grid_name(pv)}  (sha256 {pv['grid_sha256'][:8]})")
@@ -339,6 +347,7 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
             raise human.QuoteRefused("the quote is not a decision row: '<date time> select N preview <8 hex> grid <8 hex> "
                                      "video V slot S' (the number is read from the row, never from free text)")
         pv = _pick_preview_log(f, video, slot, preview_ref, row)
+        _require_verified(pv)
         cands = list(pv["candidates"])
         n = len(cands)
         picked = row["n"]

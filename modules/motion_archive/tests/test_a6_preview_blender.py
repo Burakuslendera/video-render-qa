@@ -202,6 +202,7 @@ def test_a6_05_a_reordered_real_grid_fails_the_recheck_and_the_receipt_holds_the
     order = gate(doc, "AR34")["detail"]["order"]
     digits = gate(doc, "AR34")["detail"]["digits"]
     assert order["status"] == "PASS" and digits["status"] == "PASS", (order, digits)
+    assert pv["order_verified"] is True
     assert [c["status"] for c in order["cells"]] == ["PASS"] * 5 and [c["status"] for c in digits["cells"]] == ["PASS"] * 5
     gp = grid_path(env, pv)
     rec = json.loads(Path(str(gp) + ".receipt.json").read_text(encoding="utf-8"))["gates"][0]["detail"]

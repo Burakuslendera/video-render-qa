@@ -75,7 +75,10 @@ AR34 checks the finished file against the event: pixel size, frame count, empty 
 camera hash equals the profile's hash (this is a configuration comparison, not a measurement of the camera Blender
 used), and the cell order. The order is measured twice. First, each cell is compared with a fingerprint of the
 candidate's own rendered frame (written into the receipt, which the event hashes): a reversed or shuffled grid fails.
-Candidates that look too alike to be told apart by picture are reported as not measured (AR34 WARN, never PASS).
+Candidates that look too alike to be told apart by picture are reported as not measured, never PASS: if the drawn
+cell numbers verify, AR34 is WARN (order verified by drawn labels only, image fingerprint inconclusive) and the
+preview can be selected; if the drawn numbers are not verified either, AR34 is NOTM, the preview event is written
+with order_verified false, and `select` on it is refused (exit 1) until a preview with a verified order exists.
 Second, the number drawn in each cell is matched against a template of each number: the digit must be the cell's
 position. `preview --recheck EVENT` repeats the measurement on the stored grid, and `verify` lists AR34 for every
 effective preview (WARN when the grid file, which is local only, is not on this machine). AR36 checks that there was one Blender process, at most one lock acquisition and

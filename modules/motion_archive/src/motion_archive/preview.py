@@ -383,6 +383,21 @@ def measure_digits(first, n: int, cell: tuple, ffmpeg: str) -> dict:
     return {"status": "FAIL" if any(c["status"] == "FAIL" for c in cells) else "PASS", "cells": cells}
 
 
+def combine_order(failed: bool, order: str, digits: str | None) -> tuple:
+    """AR34 status from the two order measurements (``digits`` is ``None`` when it was not asked for).
+
+    FAIL when anything failed. The picture fingerprint verified the order: PASS (WARN when the drawn numbers were asked
+    for and could not be measured). Fingerprints inconclusive: WARN only when the drawn numbers verified the order,
+    otherwise NOTM, because an order nobody measured is never a pass."""
+    if failed:
+        return "FAIL", ""
+    if order == "PASS":
+        return ("WARN", "drawn numbers could not be measured") if digits == "WARN" else ("PASS", "")
+    if digits == "PASS":
+        return "WARN", "order verified by drawn labels only, image fingerprint inconclusive"
+    return "NOTM", "the cell order could not be verified (image fingerprint inconclusive and drawn numbers not verified)"
+
+
 def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str, profile_hash: str, ffmpeg_checks: list,
                fingerprints: list | None = None, digits: bool = False, ffmpeg: str | None = None) -> dict:
     """AR34: the grid matches what the event will say. Measured on the finished file:
@@ -447,9 +462,10 @@ def check_grid(grid: Path, cells: list, fps: Fps, cell: tuple, camera_hash: str,
         for c in digit["cells"]:
             if c["status"] == "FAIL":
                 bad.append({"problem": "the number drawn in the cell is not its position", "cell": c["cell"]})
-    soft = order["status"] == "WARN" or (digit is not None and digit["status"] == "WARN")
-    status = "FAIL" if bad else ("WARN" if soft else "PASS")
+    status, why = combine_order(bool(bad), order["status"], None if digit is None else digit["status"])
     res = {"status": status, "bad": bad, "cells": n, "size": [gw, gh], "frames": nb, "order": order}
+    if why:
+        res["message"] = why
     if digit is not None:
         res["digits"] = digit
     return res
@@ -657,7 +673,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
         res.grid = grid_path
         res.doc = doc
         hard = [g for g in doc["gates"] if g["id"] in ("AR34", "AR36", "AR27")
-                and (g["status"] != "PASS" and not (g["id"] == "AR34" and g["status"] == "WARN"))]
+                and (g["status"] != "PASS" and not (g["id"] == "AR34" and g["status"] in ("WARN", "NOTM")))]
         res.exit_code = rq_gates.exit_code(doc)
         if not hard:
             offsets = {c.id: {"x": c.offset[0], "y": c.offset[1]} for c in shown}
@@ -671,7 +687,8 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
                 arc.clean_partials()
                 res.event = arc.append("preview", {"video": video, "slot": slot, "candidates": [c.id for c in shown],
                                                    "grid_sha256": gsha, "camera_sha256": cam_hash, "display_offsets": offsets,
-                                                   "export_receipts": receipts, "render_receipt_sha256": ids.sha256_file(rp)})
+                                                   "export_receipts": receipts, "render_receipt_sha256": ids.sha256_file(rp),
+                                                   "order_verified": ar34["status"] in ("PASS", "WARN")})
         else:
             res.exit_code = EXIT_FAIL
         if res.dropped:
@@ -705,6 +722,18 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
     if len(ev["export_receipts"]) != n:
         bad.append("export receipts do not match the cell count")
     order = {"status": "WARN", "cells": [], "message": "the receipt with the cell fingerprints is not next to the grid"}
+    dig = None
+    try:
+        from render_qa import common
+        info = common.video_info(path, count=True)
+        gw, gh = int(info["width"]), int(info["height"])
+        cols, rows = layout_for(n)
+        grid_cell = (gw // cols, gh // rows)
+        f0 = common.read_video_frames(path, [0], None, pix="gray")[0].reshape(gh, gw)
+        dig = measure_digits(f0, n, grid_cell, common.ffmpeg_path())
+        bad += [f"cell {c['cell']} shows a number that is not its position" for c in dig["cells"] if c["status"] == "FAIL"]
+    except Exception:                                          # the grid cannot be decoded: nothing measured
+        dig = None
     rp = Path(str(path) + ".receipt.json")
     if rp.is_file():
         try:
@@ -716,24 +745,18 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
             mids = [[int(k) for k in m] for m in det["order_frames"]]
             if len(fps_list) != n or len(mids) != n:
                 raise ValueError("fingerprint count")
-            from render_qa import common
-            info = common.video_info(path, count=True)
-            gw, gh = int(info["width"]), int(info["height"])
-            cols, rows = layout_for(n)
-            frames = common.read_video_frames(path, sorted({k for m in mids for k in m} | {0}), None, pix="gray")
-            grid_cell = (gw // cols, gh // rows)
+            frames = common.read_video_frames(path, sorted({k for m in mids for k in m}), None, pix="gray")
             order = measure_order({k: v.reshape(gh, gw) for k, v in frames.items()}, n, grid_cell, fps_list, mids)
             bad += [f"cell {c['cell']} does not show the candidate of that position" for c in order["cells"] if c["status"] == "FAIL"]
-            dig = measure_digits(frames[0].reshape(gh, gw), n, grid_cell, common.ffmpeg_path())
-            bad += [f"cell {c['cell']} shows a number that is not its position" for c in dig["cells"] if c["status"] == "FAIL"]
-            if dig["status"] == "WARN" and order["status"] == "PASS":
-                order = {**order, "status": "WARN", "message": dig.get("message", "")}
-            order = {**order, "digits": dig}
         except Exception as e:                                # unreadable receipt or grid: not measured, never a pass
-            if not bad:
-                order = {"status": "WARN", "cells": [], "message": f"the cell order could not be measured ({type(e).__name__})"}
-    status = "FAIL" if bad else ("WARN" if order["status"] == "WARN" else "PASS")
-    return _g("AR34", status, n, "cells and order equal the event", {"bad": bad, "order": order})
+            order = {"status": "WARN", "cells": [], "message": f"the cell order could not be measured ({type(e).__name__})"}
+    status, why = combine_order(bool(bad), order["status"], "WARN" if dig is None else dig["status"])
+    detail = {"bad": bad, "order": order}
+    if dig is not None:
+        detail["digits"] = dig
+    if why:
+        detail["message"] = why
+    return _g("AR34", status, n, "cells and order equal the event", detail)
 
 
 def ar34_for_verify(arc: Archive, f: catalog.Fold, quick: bool = False) -> dict | None:
@@ -752,17 +775,19 @@ def ar34_for_verify(arc: Archive, f: catalog.Fold, quick: bool = False) -> dict 
         except Exception:                                # never a silent pass
             per[e["event_id"][:12]] = "NOTM"
             continue
-        per[e["event_id"][:12]] = g["status"]
+        absent = g["status"] == "NOTM" and "not on this machine" in json.dumps(g.get("detail", {}))
+        per[e["event_id"][:12]] = "ABSENT" if absent else g["status"]
+        if e.get("order_verified") is False:                 # the preview was recorded without a verified order
+            per[e["event_id"][:12]] = "NOTM" if per[e["event_id"][:12]] in ("PASS", "WARN", "ABSENT") else per[e["event_id"][:12]]
     sts = list(per.values())
-    local = [x for x in sts if x != "NOTM"]
     if "FAIL" in sts:
         st = "FAIL"
-    elif "NOTM" in sts and not local:
-        st = "WARN"
-    elif "NOTM" in sts or "WARN" in sts:
+    elif "NOTM" in sts:
+        st = "NOTM"
+    elif "WARN" in sts or "ABSENT" in sts:
         st = "WARN"
     else:
         st = "PASS"
     return _g("AR34", st, len(evs), "cells and order equal the event",
-              {"previews": per, "note": "a grid is local only: NOTM per preview means the file is not on this machine "
-                                        "(reported as WARN, never PASS)"})
+              {"previews": per, "note": "a grid is local only: ABSENT per preview means the file is not on this machine "
+                                        "(reported as WARN, never PASS); NOTM means the order could not be verified"})

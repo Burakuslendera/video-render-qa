@@ -673,7 +673,7 @@ def test_a6_05_ar34_check_grid_passes_a_good_grid_and_fails_each_kind_of_mismatc
     r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [], fingerprints=good_fp)
     assert r["status"] == "PASS" and r["cells"] == 5 and r["order"]["status"] == "PASS"
     r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [])                                           # no fingerprints
-    assert r["status"] == "WARN" and r["order"]["status"] == "WARN"                                        # order not measured: never PASS
+    assert r["status"] == "NOTM" and r["order"]["status"] == "WARN"                                        # order not measured: never PASS
     assert pvm.check_grid(good, _cells(5), fps, (480, 270), h, "b" * 64, [])["status"] == "FAIL"            # camera hash
     assert pvm.check_grid(good, _cells(5, frames=7), fps, (480, 270), h, h, [])["status"] == "FAIL"        # frame count
     assert pvm.check_grid(good, _cells(4), fps, (480, 270), h, h, [])["status"] == "FAIL"                  # 4 cells: cell 5 should be black
@@ -700,10 +700,10 @@ def test_a6_05_ar34_measures_the_cell_order(tmp_path):
     # candidates that look the same cannot be ordered by picture: reported as not measured (WARN), never PASS
     twin = _synthetic_grid(tmp_path / "t.mp4", perm=[0, 0, 2, 3, 4])
     r = pvm.check_grid(twin, _cells(5), fps, (480, 270), h, h, [], fingerprints=_grid_fps(twin, 5))
-    assert r["status"] == "WARN" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]
+    assert r["status"] == "NOTM" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]      # numbers not checked here
 
 
-def _real_grid(tmp_path, name, n, *, content=None, numbers=None):
+def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None):
     """A grid built by ``build_grid`` (numbers and captions included) from synthetic frames. ``content[p]`` is the
     candidate whose frames sit at position p, ``numbers[p]`` the number drawn there. Returns (grid, cells, fingerprints)."""
     import shutil
@@ -717,7 +717,7 @@ def _real_grid(tmp_path, name, n, *, content=None, numbers=None):
         d = work / f"c{k + 1}" / "frames"
         d.mkdir(parents=True)
         ramp = np.linspace(0, 60, w, dtype=np.float64)[None, :, None] * np.ones((h, 1, 3))
-        img = np.clip(20 + 45 * k + ramp, 0, 255).astype(np.uint8)
+        img = np.clip(20 + 45 * (k if levels is None else levels[k]) + ramp, 0, 255).astype(np.uint8)
         for fr in range(5):
             p = subprocess.run([ff, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-i", "-",
                                 "-frames:v", "1", str(d / f"{fr + 1:05d}.png")], input=img.tobytes(), capture_output=True)
@@ -763,6 +763,60 @@ def test_a6_05_a_close_cell_that_belongs_to_another_candidate_fails_even_when_it
     swapped = _synthetic_grid(tmp_path / "s2.mp4", step=2, perm=[1, 0, 2, 3, 4])
     r = pvm.check_grid(swapped, _cells(5), fps, (480, 270), h, h, [], fingerprints=fp)
     assert r["status"] == "FAIL" and [c["status"] for c in r["order"]["cells"]][:2] == ["FAIL", "FAIL"], r["order"]
+
+
+def test_a6_05_combine_order_table():
+    c = pvm.combine_order
+    assert c(True, "PASS", "PASS")[0] == "FAIL"
+    assert c(False, "PASS", "PASS")[0] == "PASS" and c(False, "PASS", None)[0] == "PASS"
+    assert c(False, "PASS", "WARN")[0] == "WARN"                              # numbers asked for and not measurable
+    st, why = c(False, "WARN", "PASS")
+    assert st == "WARN" and "drawn labels only" in why                       # fingerprints inconclusive, numbers verified
+    assert c(False, "WARN", None)[0] == "NOTM" and c(False, "WARN", "WARN")[0] == "NOTM"      # nobody verified the order
+
+
+def test_a6_05_alike_candidates_are_warn_when_the_drawn_numbers_verify_and_notm_when_they_do_not(tmp_path, monkeypatch):
+    fps = pvm.Fps.parse("30/1")
+    h = "a" * 64
+    grid, cells, fp = _real_grid(tmp_path, "twin", 3, levels=[0, 0, 2])      # candidates 1 and 2 look the same
+    r = pvm.check_grid(grid, cells, fps, (480, 270), h, h, [], fingerprints=fp, digits=True)
+    assert r["status"] == "WARN" and r["order"]["status"] == "WARN" and r["digits"]["status"] == "PASS", r
+    assert "drawn labels only" in r["message"]
+    r = pvm.check_grid(grid, cells, fps, (480, 270), h, h, [], fingerprints=fp, digits=False)           # numbers not asked for
+    assert r["status"] == "NOTM", r
+    monkeypatch.setattr(pvm, "digit_template", lambda *a, **k: None)                                    # templates unavailable
+    r = pvm.check_grid(grid, cells, fps, (480, 270), h, h, [], fingerprints=fp, digits=True)
+    assert r["status"] == "NOTM" and r["digits"]["status"] == "WARN", r
+
+
+def test_a6_05_a_preview_without_a_verified_order_cannot_be_selected(pv, tmp_path):
+    env, mids, _p = pv
+    arc = open_archive(env)
+    h = "c" * 64
+    with arc.lock():
+        bad_pv = arc.append("preview", {"video": "vid", "slot": "slot3", "candidates": mids, "grid_sha256": h,
+                                        "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                        "render_receipt_sha256": h, "order_verified": False})
+        ok_pv = arc.append("preview", {"video": "vid", "slot": "slot4", "candidates": mids, "grid_sha256": h,
+                                       "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                       "render_receipt_sha256": h, "order_verified": True})
+    r = tty(env, "select", "vid", "slot3", "--why", "x", typed="1")                    # terminal mode: refused, exit 1
+    assert r.code == EXIT_FAIL and "verified cell order" in r.err and not events(env, "select"), r
+    assert tty(env, "select", "vid", "slot4", "--why", "x", typed="1").code == EXIT_OK        # a verified preview is fine
+    # log mode: the same refusal
+    env2, f2, arc2, mids2, _p2 = log_setup(tmp_path)
+    with arc2.lock():
+        bp = arc2.append("preview", {"video": "vid", "slot": "slot3", "candidates": mids2, "grid_sha256": h,
+                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
+                                     "render_receipt_sha256": h, "order_verified": False})
+    row, at = select_row(bp, 1, slot="slot3")
+    f2.write_text(row + "\n", encoding="utf-8")
+    r = env2.run("select", "vid", "slot3", "--why", "x", "--quote", row, "--quote-at", at)
+    assert r.code == EXIT_FAIL and "verified cell order" in r.err and not events(env2, "select"), r
+    # a select on it that arrives some other way is inert and AR33 FAILs
+    forge(env2, "select", {"video": "vid", "slot": "slot3", "preview": bp["event_id"], "chosen": mids2[0], "rejected": [],
+                           "confirmation": {"schema": "human-confirmation/1", "mode": "log", "quote": row, "quote_at": at}})
+    assert gate(verify_doc(env2)[1], "AR33")["status"] == "FAIL"
 
 
 def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
@@ -947,7 +1001,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     env, mids, _pvev = pv
     code, doc = verify_doc(env)
     g = gate(doc, "AR34")                                                  # the fixture's grid never existed on disk
-    assert g["status"] == "WARN" and code == 0 and "NOTM" in json.dumps(g["detail"]["previews"])
+    assert g["status"] == "WARN" and code == 0 and "ABSENT" in json.dumps(g["detail"]["previews"])
     arc = open_archive(env)
     grid, _c, fp = _real_grid(tmp_path, "vg", 3)
     detail = {"order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
@@ -965,7 +1019,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
                                "export_receipts": [h, h, h], "render_receipt_sha256": ids.sha256_file(rp)})
     code, doc = verify_doc(env)
     stat = gate(doc, "AR34")["detail"]["previews"]
-    assert sorted(stat.values()) == ["NOTM", "PASS"], stat                  # the old fixture preview is still not here
+    assert sorted(stat.values()) == ["ABSENT", "PASS"], stat                # the old fixture preview is still not here
     other, _oc, _of = _real_grid(tmp_path, "vg2", 3, content=[2, 1, 0])
     shutil.copyfile(other, placed)                                          # the grid file is replaced by a reordered one
     code, doc = verify_doc(env)
