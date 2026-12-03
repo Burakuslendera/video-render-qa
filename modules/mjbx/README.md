@@ -236,16 +236,30 @@ then a global forward-kinematics check with causal knot insertion). Handles are 
 falls back to dense with a `WARN` on `RD01`, or with `--no-dense-fallback` fails and writes nothing.
 
 Adaptive mode has no permanent WARN band. On every **render frame** the forward-kinematics error is `PASS` at or
-below 1 mm and `FAIL` above (`AT01`). Keys are pinned on hit and contact ticks (`AT02`: `SKIP` only when the clip has no
-contact source and the run says so, otherwise `NOTM`). All-tick error is `INFO` (`AT03`). With motion blur on, the
-error is also measured at 9 shutter samples per frame (`MB01`); an unreadable blur state, a missing sample or a missing
-sample time is `NOTM`, never `PASS`. Not measured is never a pass.
+below 1 mm and `FAIL` above (`AT01`). `AT01` is `NOTM` unless the readback matches the plan: same tick count, the
+stride equals the plan's ticks per frame, the scene frame range matches, and (when recorded) the scene frame of every
+tick equals the plan's frame. All-tick error is `INFO` (`AT03`).
+
+Every hit and contact tick is pinned (`AT02`). `mjbx import-rec --events <events.json>` imports the clip player's
+`kontakt`, `sendeleme_bas` and `toparlandi`-style events (and the foot-flag edges) as pinned ticks; the sidecar records
+`events: imported|none`. `AT02` checks every event tick against the keys and is `FAIL` if one is missing, `NOTM` when
+the events are unknown (the clip was imported without `--events`), and `SKIP` only when the events are known and empty.
+`--allow-unknown-contacts` keeps the run going but stays honest: the hits are NOT pinned, `AT02` is `WARN`, never
+`PASS` or `SKIP`.
+
+The reducer bounds the error between ticks as well: `--blur-subsamples m` (default 0; `apply_clip` passes 4 when blur
+is on) adds `m` probe points per tick interval, and a failing probe inserts a key. With motion blur on, `MB01`
+measures the error at the shutter samples; it needs one sample every half tick at least (`min_shutter_steps`), so
+fewer samples is `NOTM`. The blur state of the render scene is stated explicitly (`apply_clip --motion-blur off|on
+--motion-blur-shutter S --motion-blur-position P`); the adaptive mode no longer reads it from the factory scene and an
+unknown state is `NOTM`. A `NaN` in a readback is `FAIL`/`NOTM` (`non_finite_readback`), never `PASS`, in dense mode
+too. Not measured is never a pass.
 
 | Command | What it does |
 | --- | --- |
 | `mjbx-blender plan --mode adaptive` | reduce, write the v2 plan and the `RD01`-`RD03` gates |
 | `mjbx-blender verify-apply` | routes on the plan schema; adaptive plans add `W11`-`W13` |
-| `mjbx-blender check-adaptive` | `AT01`-`AT03`, `MB01` from a Blender readback |
+| `mjbx-blender check-adaptive` | `AT01`-`AT03`, `MB01` from a Blender readback (`--clip`, `--sidecar` for the events) |
 | `mjbx-blender shutter-plan` | the shutter sample times (`SP02`) |
 | `mjbx-blender export-gltf` | a `.glb` with LINEAR samplers at render frames (`GT01`-`GT03`) |
 | `mjbx-blender check-gltf` | re-read a `.glb` with an independent reader (`GT01`, `GT02`) |

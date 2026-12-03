@@ -48,8 +48,8 @@ typo cannot hide a field.
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
 | `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
 | `RD01`-`RD03` | `mjbx-blender plan --mode adaptive` (reduction converged, keys vs dense, pinned ticks; package D7) |
-| `AT01`-`AT03` | `mjbx-blender check-adaptive` (render-frame error, pinned-tick error, all-tick error; package D7) |
-| `MB01` | `mjbx-blender check-adaptive` (motion blur state and shutter-sample error; package D7) |
+| `AT01`-`AT03` | `mjbx-blender check-adaptive` (render-frame error, verified against the plan's tick count, stride and frame set, else NOTM; pinned-tick error incl. every clip event, FAIL if an event tick is not a key, NOTM or (with `--allow-unknown-contacts`) WARN when the events are unknown; all-tick error; package D7) |
+| `MB01` | `mjbx-blender check-adaptive` (explicit motion blur state and shutter-sample error; fewer samples than one per half tick is NOTM; package D7) |
 | `SP02` | `mjbx-blender shutter-plan` (shutter sample times; package D7) |
 | `GT01`-`GT04` | `mjbx-blender export-gltf` / `check-gltf` / `check-gltf-import` (glTF LINEAR preview round trip; package D7) |
 | `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |

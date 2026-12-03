@@ -6,7 +6,7 @@
 //! (`<name>/rig.json`, a `physanim-rig` description of the same model). Without them the tests print why and return:
 //! a skip is not a pass.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
 use mjbx_blender::fk::Fk;
@@ -27,7 +27,7 @@ fn roots() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-fn import(rec_root: &PathBuf, name: &str, with_events: bool) -> (ClipFile, Vec<u64>) {
+fn import(rec_root: &Path, name: &str, with_events: bool) -> (ClipFile, Vec<u64>) {
     let dir = rec_root.join(name);
     let rec = std::fs::read(dir.join("rec.npz")).unwrap();
     let events = std::fs::read_to_string(dir.join("events.json")).unwrap();
