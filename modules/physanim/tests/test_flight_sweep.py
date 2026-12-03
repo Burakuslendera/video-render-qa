@@ -161,6 +161,7 @@ def test_run_batch_records_what_was_applied_and_refuses_what_cannot_be_warped(mo
     assert pert["warp"]["kind"] == "c2_bspline" and pert["warp"]["min_dtau"] > 0.0 and pert["warp"]["d1_join_err"] < 4e-4
     assert pert["crouch"]["blend"] == 60 and pert["crouch"]["mean_stance_weight"] > 0.0
     assert pert["arm"]["max_delay_samples"] == 10.0
+    assert 0.0 < pert["warp"]["min_arm_dtau"] < 1.0 and "min_arm_dtau" in pert["warp"]
     assert set(pert["clamp"]) == {"resample", "crouch", "arm"}
     bad = json.loads(out[1].run_json.read_text())
     assert out[1].l1 is None and "PhaseError" in bad["error"]

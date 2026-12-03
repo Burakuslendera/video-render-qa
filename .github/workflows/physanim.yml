@@ -1,0 +1,41 @@
+name: physanim
+
+# Runs the physanim tests on the oldest supported interpreter (3.11) with the dependency set that uv.lock pins for it
+# (scipy 1.17.1; the lock resolves scipy 1.18.1 only for Python >= 3.12). `--frozen` never re-resolves the lock.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "modules/physanim/**"
+      - ".github/workflows/physanim.yml"
+  pull_request:
+    paths:
+      - "modules/physanim/**"
+      - ".github/workflows/physanim.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tests-py311:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: modules/physanim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Sync the locked environment (Python 3.11)
+        run: uv sync --frozen --python 3.11
+      - name: Check the interpreter and the locked scipy
+        run: |
+          uv run --frozen --python 3.11 python - <<'PY'
+          import sys, scipy
+          assert sys.version_info[:2] == (3, 11), sys.version
+          assert scipy.__version__ == "1.17.1", scipy.__version__
+          print(sys.version.split()[0], "scipy", scipy.__version__)
+          PY
+      - name: physanim tests
+        run: uv run --frozen --python 3.11 pytest -q

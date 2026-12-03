@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import mujoco
+import math
+
 import numpy as np
 
 
@@ -54,6 +56,17 @@ def diff_pos(q1: np.ndarray, q2: np.ndarray, dt: float) -> np.ndarray:
     out[..., 3:6] = quat_log(quat_mul(quat_conj(q1[..., 3:7]), q2[..., 3:7])) / dt
     out[..., 6:] = (q2[..., 7:] - q1[..., 7:]) / dt
     return out
+
+
+def rowsum(x: np.ndarray) -> np.ndarray:
+    """Exactly rounded sum of every batch entry ``x[b]`` (any shape after the first axis), ``(B,)``.
+
+    The cost of a candidate must not depend on how many zero terms its arrays are padded with (the window of the
+    batch is the union of the windows of its candidates): ``np.einsum`` / ``np.sum`` add in an order that depends on
+    the array length and alignment, so the last bits of a merit would change with the batch, and the comparisons of
+    merits (accepted step, settled) with them. ``math.fsum`` returns the correctly rounded sum whatever the order.
+    """
+    return np.array([math.fsum(x[b].ravel().tolist()) for b in range(x.shape[0])])
 
 
 def integrate_pos(q: np.ndarray, v: np.ndarray, dt: float = 1.0) -> np.ndarray:

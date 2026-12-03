@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from .kin import diff_pos, fd_vel_acc, quat_conj, quat_log, quat_mul, sample_kinematics
+from .kin import diff_pos, fd_vel_acc, quat_conj, quat_log, quat_mul, rowsum, sample_kinematics
 
 H = 1.0 / 600.0
 P_BAND = 4
@@ -37,6 +37,7 @@ class Problem:
     com0: np.ndarray | None = None      # (Bc, K, 3) CoM of the input motion (kinematics index), "edge" rows
     cxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal CoM path (stage 1), tracked by "cxy" rows
     Lxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal angular momentum about the CoM
+    own: np.ndarray | None = None       # (Bc, nW) samples of the candidate's own solve range (its windows, edges included)
 
     @property
     def nW(self) -> int:
@@ -62,7 +63,7 @@ class Eval:
 def _add(A, rhs, cost, blocks, w, r, k0):
     offs = sorted(blocks)
     K = r.shape[1]
-    cost += 0.5 * np.einsum("bkr,bkr->b", w, r * r)
+    cost += 0.5 * rowsum(w * (r * r))
     for o1 in offs:
         J1w = blocks[o1] * w[..., None]
         sl1 = slice(k0 + o1, k0 + o1 + K)
@@ -103,7 +104,7 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
     wpri = np.where(fr[..., None], 1.0 / sig ** 2, FIXED_W)
     A[:, :, 0, ii, ii] += wpri
     rhs -= wpri * dev
-    parts["prior"] += 0.5 * np.einsum("bki,bki->b", np.where(fr[..., None], wpri, 0.0), dev * dev)
+    parts["prior"] += 0.5 * rowsum(np.where(fr[..., None], wpri, 0.0) * (dev * dev))
     # jerk on the deviation, stencil -1..2, cut at flag edges
     if "jerk" in groups:
         cj = {-1: -1.0, 0: 3.0, 1: -3.0, 2: 1.0}
@@ -120,7 +121,7 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
         js = np.r_[[cfg.jerk_lin_mps3] * 3, [cfg.jerk_ang_rps3] * (nvs - 3)] * H ** 3
         wj = jok.astype(float) / js ** 2
         rj = sum(cj[o] * dev[:, ks + o] for o in cj)
-        parts["jerk"] += 0.5 * np.einsum("bki,bki->b", wj, rj * rj)
+        parts["jerk"] += 0.5 * rowsum(wj * (rj * rj))
         for o1 in cj:
             rhs[:, ks + o1] -= cj[o1] * wj * rj
             for o2 in cj:
@@ -351,7 +352,7 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
         if q_.hulls is not None:
             continue
         v = np.where(np.isfinite(q_.x), np.maximum(q_.x, 0.0), 0.0)
-        parts[q_.name] += 0.5 * np.einsum("bkr,bkr->b", v, v)
+        parts[q_.name] += 0.5 * rowsum(v * v)
     return zcount, cop_frac, ineqs
 
 

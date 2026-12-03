@@ -18,6 +18,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import band
+from .kin import rowsum
 
 P_C = 2          # band width of the planning problem (stencil -1 .. 1)
 
@@ -72,14 +73,25 @@ def _cop(x, s, Fz, h):
 def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, mass: float,
          sigma_m: float = 0.02, acc_sigma_mps2: float = 2.0, sigma_L: float = 0.5, Ld_sigma: float = 20.0,
          cop_sigma_m: float = 5e-4, margin_m: float = 0.005, tol_mps2: float = 5e-3, tol_L: float = 1e-4,
-         max_iter: int = 40):
+         max_iter: int = 40, span=None):
     """Plan the horizontal CoM path and the horizontal angular momentum of ``R`` candidates over ``n`` samples.
 
     ``c0 (R, n, 2)``, ``L0 (R, n, 2)`` current path and angular momentum (x, y) about the CoM, ``z, Fz (R, n)`` CoM
     height and vertical force (frozen), ``cop_ok (R, n)`` samples with a CoP constraint, ``N, b`` their half-planes,
     ``ballistic (R, n)`` flight anchors (zero horizontal acceleration), ``L_const (R, n)`` anchors k with
     ``L[k+1] = L[k]``, ``fixed (R, n)`` samples that keep their current values. Newton on the convex, C1
-    squared-hinge objective with a backtracking line search. Returns ``(c, L, info)``."""
+    squared-hinge objective with a backtracking line search. Returns ``(c, L, info)``.
+
+    Every candidate is iterated on its own: it stops at its own convergence (or stall, or failed factorisation) and is
+    then frozen, so its path does not depend on which other candidates share the call (a candidate that has
+    converged is not moved by the slower ones). ``info`` holds ``iterations`` (the largest count), ``iterations_each``,
+    ``failed`` (the normal equations of that candidate were not positive definite; its path is the input) and the
+    per-candidate ``converged`` / ``stalled`` flags.
+
+    ``span (R, n)`` marks the samples of each candidate's own solve range (default: all). The acceleration and
+    angular-momentum-rate rows only exist where their whole stencil lies inside it, as they would in a plan of that
+    range alone, so the samples of a batch window that belong to another candidate are exactly decoupled (zero
+    blocks) and the result of a candidate does not depend on how wide the batch window is."""
     c0 = np.asarray(c0, float)
     L0 = np.asarray(L0, float)
     R, n, _ = c0.shape
@@ -106,7 +118,9 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
     w_ref = np.where(fixed[..., None], 1e12, np.r_[[1.0 / sigma_m ** 2] * 2, [1.0 / sigma_L ** 2] * 2])
     A0[:, :, 0] += w_ref[..., None] * np.eye(4)
     D2 = {-1: 1.0, 0: -2.0, 1: 1.0}
+    span = np.ones((R, n), bool) if span is None else np.asarray(span, bool)
     w_acc = np.where(ball, 1.0 / tol_mps2 ** 2, 1.0 / acc_sigma_mps2 ** 2) / h ** 4
+    w_acc = np.where(span[:, :-2] & span[:, 1:-1] & span[:, 2:], w_acc, 0.0)
     E2 = np.diag([1.0, 1.0, 0.0, 0.0])
     for o1, c1 in D2.items():
         for o2, c2 in D2.items():
@@ -114,6 +128,7 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
                 A0[:, ks + o1, o1 - o2] += (c1 * c2 * w_acc)[..., None, None] * E2
     kd = np.arange(n - 1)
     w_ld = np.where(lc, 1.0 / tol_L ** 2, 1.0 / (Ld_sigma * h) ** 2)
+    w_ld = np.where(span[:, :-1] & span[:, 1:], w_ld, 0.0)
     EL = np.diag([0.0, 0.0, 1.0, 1.0])
     for (o1, c1) in ((0, -1.0), (1, 1.0)):
         for (o2, c2) in ((0, -1.0), (1, 1.0)):
@@ -138,15 +153,19 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
         acc = x[:, 2:, :2] - 2 * x[:, 1:-1, :2] + x[:, :-2, :2]
         ra = np.where(ball[..., None], acc, acc - acc0)
         rl = np.where(lc[..., None], x[:, 1:, 2:] - x[:, :-1, 2:], x[:, 1:, 2:] - x[:, :-1, 2:] - dL0)
-        f = (0.5 * np.einsum("bki,bki->b", w_ref, (x - x0) ** 2) + 0.5 * np.einsum("bk,bki->b", w_acc, ra ** 2)
-             + 0.5 * np.einsum("bk,bki->b", w_ld, rl ** 2) + 0.5 * np.einsum("bkv,bkv->b", hinge, hinge))
+        f = (0.5 * rowsum(w_ref * (x - x0) ** 2) + 0.5 * rowsum(w_acc[..., None] * ra ** 2)
+             + 0.5 * rowsum(w_ld[..., None] * rl ** 2) + 0.5 * rowsum(hinge * hinge))
         return f, viol, ra, rl, hinge
 
     conv = np.zeros(R, bool)
     stalled = np.zeros(R, bool)
+    failed = np.zeros(R, bool)
+    done = np.zeros(R, bool)
+    n_it = np.zeros(R, int)
     f, viol, ra, rl, hinge = parts(x)
     it = 0
     for it in range(1, max_iter + 1):
+        live = ~done
         act = (hinge > 0).astype(float)
         A = A0.copy()
         rhs = -w_ref * (x - x0)
@@ -160,28 +179,37 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
             for o2 in (-1, 0, 1):
                 if o2 <= o1:
                     A[:, ks + o1, o1 - o2] += np.einsum("bkvi,bkvj->bkij", J1, Bc[..., o2 + 1, :])
-        dx = band.solve(A, rhs)
+        dx, solved = band.solve_each(A, rhs)
+        failed |= live & ~solved
+        done |= failed
+        live = ~done
         alpha = np.ones(R)
         x_new = x + dx
         f_new, *_ = parts(x_new)
         for _ in range(12):
-            bad = ~(f_new <= f + 1e-12 * np.abs(f))
+            bad = live & ~(f_new <= f + 1e-12 * np.abs(f))
             if not bad.any():
                 break
             alpha = np.where(bad, alpha * 0.5, alpha)
             x_new = x + alpha[:, None, None] * dx
             f_new, *_ = parts(x_new)
-        took = f_new <= f
+        took = live & (f_new <= f)
         dec = np.where(took, f - f_new, 0.0)
         x = np.where(took[:, None, None], x_new, x)
         f, viol, ra, rl, hinge = parts(x)
         # converged: a full Newton step with a negligible decrease, or a negligible step; a failed line search
         # (no decrease at all) is "stalled", never converged
         tiny = np.abs(dx).max(axis=(1, 2)) <= 1e-9 * (1.0 + np.abs(x).max(axis=(1, 2)))
-        conv = (took & (alpha == 1.0) & (dec <= 1e-9 * np.maximum(f, 1.0))) | tiny
-        stalled = ~took & ~conv
-        if (conv | stalled).all():
+        conv_now = (took & (alpha == 1.0) & (dec <= 1e-9 * np.maximum(f, 1.0))) | tiny
+        stalled_now = ~took & ~conv_now
+        n_it[live] = it
+        fin = live & (conv_now | stalled_now)
+        conv = np.where(fin, conv_now, conv)
+        stalled = np.where(fin, stalled_now, stalled)
+        done |= fin
+        if done.all():
             break
     worst = np.where(okk, (viol - margin_m).max(-1), -np.inf).max(1)      # viol is against b - margin
-    return x[..., :2], x[..., 2:], dict(iterations=it, max_violation_m=worst, converged=conv & ~stalled, stalled=stalled,
+    return x[..., :2], x[..., 2:], dict(iterations=it, iterations_each=n_it, max_violation_m=worst,
+                                        converged=conv & ~stalled & ~failed, stalled=stalled, failed=failed,
                                         active=int((hinge > 0).sum()))
