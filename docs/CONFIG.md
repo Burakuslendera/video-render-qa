@@ -71,7 +71,8 @@ uses that folder). Pass `--gpu-lock` to them for Blender and sampler runs that m
 level) and the `GL_ADAPTER <renderer>` lines the scene prints are read from the log slice of that call. With the GPU expected
 (the default), a software adapter (SwiftShader, llvmpipe, Microsoft Basic Render Driver ...) or two different adapters in one
 run (for example the sequence on the card, a still on SwiftShader) is a FAIL; an adapter that cannot be verified (no line, a
-masked or generic name) is NOTM (exit 1, `result` `NOTM`, never PASS). Software is accepted only when asked for explicitly:
+masked or generic name) is NOTM (exit 1, `result` `NOTM`, never PASS); this applies per call, so a still that prints no
+line is NOTM even when the sequence proved the card (a sequence that is not rendered because of `--sequence-dir` is exempt). Software is accepted only when asked for explicitly:
 `--gl swangle|swiftshader`, or `disable-gpu` in the Chromium flags. `--allow-unverified-gl` accepts a missing or masked adapter with
 a recorded warning (for scenes that print no adapter); it never excuses software or mixed adapters. The envelope records
 `data.adapters` (per call) and `data.gl_check`. A scene that is not channel-studio must print the line itself, for example

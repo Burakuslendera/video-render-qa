@@ -20,11 +20,13 @@ SWIFT = "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE))
 INTEL = "ANGLE (Intel, Intel(R) UHD Graphics (0x0000468B) Direct3D11 vs_5_0 ps_5_0, D3D11)"
 
 
-def _fake_runner(calls, corrupt_frame=None, adapter=RTX, still_adapter=None):
+def _fake_runner(calls, corrupt_frame=None, adapter=RTX, still_adapter=None, silent_stills=False):
     """adapter: what the scene prints per call (None: no GL_ADAPTER line at all); still_adapter overrides it for stills."""
     def run(cmd, cwd, log, lock=None):
         calls.append(cmd)
         name = adapter if (cmd[2] == "render" or still_adapter is None) else still_adapter
+        if cmd[2] != "render" and silent_stills:
+            name = None
         if name is not None:
             with open(log, "ab") as f:
                 f.write(f"\n[browser] GL_ADAPTER {name}\n".encode("utf-8"))
@@ -298,6 +300,26 @@ def test_no_adapter_line_is_notm_never_pass(tmp_path, fake_npx):
     assert all(f["identical"] for f in z["data"]["frames"])
 
 
+def test_a_still_that_prints_no_adapter_is_notm_even_when_the_sequence_proved_the_card(tmp_path, fake_npx):
+    rc, z = _main(tmp_path, runner=_fake_runner([], adapter=RTX, silent_stills=True))
+    assert rc == 1 and z["result"] == "NOTM", z["result"]
+    assert z["data"]["gl_check"]["verdict"] == "missing" and "still_3" in z["data"]["gl_check"]["reason"]
+    assert z["data"]["adapters"]["sequence"] == [RTX] and z["data"]["adapters"]["still_3"] == []
+    assert all(f["identical"] for f in z["data"]["frames"])
+    # the explicit opt-out accepts it, with a warning
+    rc, z = _main(tmp_path, "--allow-unverified-gl", runner=_fake_runner([], adapter=RTX, silent_stills=True))
+    assert rc == 0 and z["result"] == "PASS" and any("allow-unverified-gl" in w for w in z["data"]["warnings"])
+
+
+def test_check_flags_every_silent_call_and_exempts_only_an_unrun_sequence():
+    from render_qa import gl_adapter as g
+    r = g.check({"sequence": [RTX], "still_1": [], "still_2": [RTX]}, software_ok=False)
+    assert r["verdict"] == "missing" and r["result"] == "NOTM" and "still_1" in r["reason"] and "still_2" not in r["reason"]
+    r = g.check({"sequence": [], "still_1": [RTX]}, software_ok=False)
+    assert r["result"] == "NOTM" and "sequence" in r["reason"]
+    assert g.check({"sequence": [], "still_1": [RTX]}, software_ok=False, sequence_unknown=True)["verdict"] == "ok"
+
+
 def test_a_masked_adapter_is_notm(tmp_path, fake_npx):
     rc, z = _main(tmp_path, runner=_fake_runner([], adapter="MASKED:WebKit WebGL"))
     assert rc == 1 and z["result"] == "NOTM" and z["data"]["gl_check"]["verdict"] == "masked"
@@ -371,7 +393,7 @@ def test_gl_adapter_rules():
     for n in (SWIFT, "llvmpipe (LLVM 15)", "Microsoft Basic Render Driver", "ANGLE (Microsoft, Direct3D11 WARP)",
               "Mesa Offscreen", "softpipe", "Apple Software Renderer", "SWIFTSHADER"):
         assert g.classify(n) == "software", n
-    for n in ("", "null", "WebKit WebGL", "Mozilla", "MASKED:WebKit WebGL", "masked:ANGLE (NVIDIA)"):
+    for n in ("", "null", "WebKit WebGL", "Mozilla", "MASKED:WebKit WebGL", "masked:ANGLE (NVIDIA)", "ANGLE", "angle", " ANGLE "):
         assert g.classify(n) == "masked", n
     for n in (RTX, INTEL, "NVIDIA GeForce RTX 4060"):
         assert g.classify(n) == "hardware", n

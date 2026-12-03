@@ -101,6 +101,14 @@ def check(per_call: dict[str, list[str]], *, software_ok: bool, allow_unverified
             return rec
         return bad("missing", "NOTM", "no GL_ADAPTER line in the Remotion logs: the adapter cannot be verified "
                                       "(the scene must print it, see glProbe in channel-studio; or --allow-unverified-gl)")
+    silent = [k for k, names in per_call.items() if not names and not (sequence_unknown and k == "sequence")]
+    if silent:
+        # one call proved the card, another printed nothing: that call's adapter is unverified, never a PASS
+        if allow_unverified:
+            rec["reason"] = ("no GL_ADAPTER line from " + ", ".join(silent) + "; accepted by --allow-unverified-gl")
+            return rec
+        return bad("missing", "NOTM", "no GL_ADAPTER line from " + ", ".join(silent)
+                                      + ": that call's adapter cannot be verified")
     if classify(unique[0]) == "masked":
         if allow_unverified:
             rec["reason"] = f"adapter masked or generic ({unique[0] or 'empty'}); accepted by --allow-unverified-gl"
