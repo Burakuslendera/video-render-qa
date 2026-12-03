@@ -137,7 +137,12 @@ def test_adaptive_apply_measures_render_frames_in_blender(bl, tmp_path, apply_sc
     g = _gates(blend.with_name("ad.blend.mjbx") / "adaptive_gates.json")
     assert g["AT01"]["status"] == "PASS" and g["AT01"]["value"] <= 1.0
     assert g["AT03"]["status"] == "INFO"
-    assert g["MB01"]["status"] == "SKIP" and g["MB01"]["detail"]["reason"]
+    assert g["MB01"]["status"] == "SKIP" and "caller stated" in g["MB01"]["detail"]["reason"]
+    assert g["MB01"]["detail"]["state_source"] == "input"
+    # "off" is a statement of the caller, recorded in the plan; the bound between ticks is on all the same
+    head, red = _reduction(blend.with_name("ad.blend.mjbx"))
+    assert head["report"]["blur_declared"] == "off" and red["subticks"] == 4
+    assert g["MB01"]["detail"]["plan_blur"] == "off" and g["MB01"]["detail"]["plan_subticks"] == 4
     va = _gates(blend.with_name("ad.blend.mjbx") / "verify_apply.json")
     for gid in ("W01", "W02", "W03", "W04", "W05", "W11", "W12", "W13"):
         assert va[gid]["status"] == "PASS", (gid, va[gid])
@@ -464,6 +469,18 @@ def _warn_doc(reason):
     d = _doc(AT02=("WARN", 0.1))
     next(g for g in d["gates"] if g["id"] == "AT02")["detail"] = {"reason": reason}
     return d
+
+
+def test_a_plan_declared_off_is_not_covering_a_render_with_blur(tmp_path):
+    # the same plan, checked against a scene that has blur: MB01 is NOTM, never a quiet SKIP
+    _, _, rig, src, _ = _make600(tmp_path)
+    r, _ = _plan(rig, src, tmp_path / "po", "--blur-declared", "off")
+    assert r.returncode == 0, r.stderr
+    head, red = _reduction(tmp_path / "po")
+    assert head["report"]["blur_declared"] == "off" and red["subticks"] == 4
+    assert head["report"]["identity"]["clip_sha256"]
+    r, _ = _plan(rig, src, tmp_path / "pb", "--blur-declared", "sideways")
+    assert r.returncode == 2
 
 
 def test_an_at02_warn_is_accepted_only_with_the_flag_and_only_for_unpinned_hits():

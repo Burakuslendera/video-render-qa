@@ -3,7 +3,7 @@
 //! ```text
 //! mjbx-blender plan         --rig R --clip C.npz --out-dir D [--scene-fps F] [--frame-start N] [--stride K]
 //!                           [--name X] [--sidecar S | --no-sidecar] [--report P] [--overwrite]
-//!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--blur-subsamples <m>] [--no-dense-fallback]]
+//!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--blur-subsamples <m> (default 4)] [--blur-declared on|off] [--no-dense-fallback]]
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
@@ -200,6 +200,9 @@ fn parse_fps(s: &str) -> Result<Fps, Fail> {
     Fps::from_f64(x).map(|(f, _)| f).map_err(|e| Fail::Usage(e.to_string()))
 }
 
+/// Interior probe points per tick interval of a CLI adaptive plan: the error between ticks is always bounded.
+const DEFAULT_PLAN_SUBTICKS: usize = 4;
+
 fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     let a = parse(
         args,
@@ -219,6 +222,7 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
             "dp-window",
             "r-floor-m",
             "blur-subsamples",
+            "blur-declared",
         ],
         &["no-sidecar", "overwrite", "no-dense-fallback"],
     )?;
@@ -263,14 +267,15 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
     let mode = a.opt.get("mode").map_or("dense", String::as_str);
-    let adaptive_opts =
-        ["eps-mm", "alpha", "dp-window", "r-floor-m", "blur-subsamples"].iter().any(|k| a.opt.contains_key(*k))
-            || a.flag("no-dense-fallback");
+    let adaptive_opts = ["eps-mm", "alpha", "dp-window", "r-floor-m", "blur-subsamples", "blur-declared"]
+        .iter()
+        .any(|k| a.opt.contains_key(*k))
+        || a.flag("no-dense-fallback");
     let (files, doc) = match mode {
         "dense" => {
             if adaptive_opts {
                 return Err(Fail::Usage(
-                    "--eps-mm, --alpha, --dp-window, --r-floor-m, --blur-subsamples and --no-dense-fallback need --mode adaptive"
+                    "--eps-mm, --alpha, --dp-window, --r-floor-m, --blur-subsamples, --blur-declared and --no-dense-fallback need --mode adaptive"
                         .into(),
                 ));
             }
@@ -300,13 +305,29 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                 subticks: a
                     .opt
                     .get("blur-subsamples")
-                    .map_or(Ok(def.subticks), |s| s.parse())
+                    .map_or(Ok(DEFAULT_PLAN_SUBTICKS), |s| s.parse())
                     .map_err(|_| Fail::Usage("--blur-subsamples".into()))?,
                 ..def
             };
             let ao = AdaptiveOpts { reduce, dense_fallback: !a.flag("no-dense-fallback") };
             match plan_adaptive(&cf, &rig, scene_fps, frame_start, name, &ao)? {
-                AdaptiveOutcome::Adaptive(p) => adaptive_outputs(&p, &rig, &dir, inputs)?,
+                AdaptiveOutcome::Adaptive(mut p) => {
+                    // what the gates later hold the measurement against: the clip the plan was made from, and the
+                    // blur it assumed
+                    let declared = match a.opt.get("blur-declared").map(String::as_str) {
+                        None => serde_json::Value::Null,
+                        Some(b @ ("on" | "off")) => json!(b),
+                        Some(b) => return Err(Fail::Usage(format!("--blur-declared {b:?}: expected on or off"))),
+                    };
+                    if let Some(o) = p.report.as_object_mut() {
+                        o.insert(
+                            "identity".into(),
+                            json!({"clip_sha256": sha256_hex(&npz), "sidecar_sha256": side.as_ref().map(|b| sha256_hex(b))}),
+                        );
+                        o.insert("blur_declared".into(), declared);
+                    }
+                    adaptive_outputs(&p, &rig, &dir, inputs)?
+                }
                 AdaptiveOutcome::Dense { plan, reason } => {
                     plan_outputs(&plan, &rig, &dir, inputs, Some((&reason, ao.reduce.eps_mm)))?
                 }
@@ -762,7 +783,23 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
                 )
                 .into());
             }
-            mjbx_blender::atransfer::expected_event_ticks(&cf)
+            // the plan names the clip it was made from; a different clip or sidecar (fewer events) is not it
+            let ident = &plan.report["identity"];
+            let (want_c, want_s) = (ident["clip_sha256"].as_str(), ident["sidecar_sha256"].as_str());
+            let got_s = side.as_ref().map(|b| sha256_hex(b));
+            match want_c {
+                None => EventTicks::Unknown(
+                    "the plan records no clip identity, so the clip given cannot be tied to it".into(),
+                ),
+                Some(c) if c != sha256_hex(&npz) || want_s != got_s.as_deref() => {
+                    return Err(IoError::data(
+                        Stage::Cross,
+                        "the clip or its sidecar is not the one the plan was made from (the sha256 differs)",
+                    )
+                    .into());
+                }
+                Some(_) => mjbx_blender::atransfer::expected_event_ticks(&cf),
+            }
         }
     };
     let ch0 = plan.channels.first().ok_or_else(|| IoError::data(Stage::Rules, "the plan has no channel"))?;
@@ -785,6 +822,8 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
         allow_unknown_contacts: a.flag("allow-unknown-contacts"),
         frame_range: (plan.scene.frame_start, plan.scene.frame_end),
         motion_blur,
+        plan_blur: plan.report["blur_declared"].as_str().map(str::to_string),
+        plan_subticks: plan.report["reduction"]["subticks"].as_u64().unwrap_or(0) as usize,
         shutter: shutter.as_ref().map(|(b, t)| (b, t)),
     };
     let doc = mjbx_blender::atransfer::evaluate_adaptive(&inp, inputs)?;

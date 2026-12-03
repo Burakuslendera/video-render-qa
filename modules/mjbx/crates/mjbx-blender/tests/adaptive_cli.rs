@@ -297,15 +297,24 @@ fn check_adaptive_verifies_every_hit_of_the_clip_against_the_plans_pins() {
     assert_eq!(gate(&g, "AT01")["status"], "PASS", "{g}");
     assert_eq!(gate(&g, "AT02")["status"], "PASS", "{g}");
     assert_eq!(gate(&g, "AT02")["detail"]["expected_event_ticks"], 3, "contact frame and two hits");
-    // the plan of a clip that lost its events pins neither hit: the clip's hits are then unpinned -> FAIL, however
-    // small the error at the ticks that happen to be keyed (the second-hit failure of the first version)
+    // a sidecar of the same length with the events dropped is not the clip the plan was made from: refused, never
+    // a PASS of AT02 (the plan pins what the full clip says, the thinner clip would ask for less)
     let bare = wiggly_clip(300);
     let bare_clip = save_clip(&d, "bare", &bare);
     let (o, bare_plan) = plan_adaptive(&d, &rig, &bare_clip, "pb", &[]);
     assert_eq!(code(&o), 0);
-    let g = doc(&check_adaptive(&d, &bare_plan, &["--clip", s(&clip)]));
-    assert_eq!(gate(&g, "AT02")["status"], "FAIL", "{g}");
-    assert_eq!(gate(&g, "AT02")["detail"]["missing_event_ticks"], json!([120, 250]));
+    let o = check_adaptive(&d, &bare_plan, &["--clip", s(&clip)]);
+    assert_ne!(code(&o), 0, "the clip given is not the one the bare plan was made from");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not the one the plan was made from"));
+    let o = check_adaptive(&d, &plan, &["--clip", s(&bare_clip)]);
+    assert_ne!(code(&o), 0, "and the clip with fewer events is not the one the full plan was made from");
+    // same npz, other sidecar (fewer events): refused too
+    let thin = clip_with_events(300, &[120]);
+    let thin_clip = save_clip(&d, "thin", &thin);
+    let thin_json = d.join("thin.json");
+    let o = check_adaptive(&d, &plan, &["--clip", s(&clip), "--sidecar", s(&thin_json)]);
+    assert_ne!(code(&o), 0, "the same npz with a sidecar that lists fewer events is not the plan's clip");
+    let _ = thin_clip;
     // an error at a hit tick fails AT02 even where AT01 (a render frame) is the same tick
     archives(&d, &with, Some((250, 1.5)));
     let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
@@ -447,7 +456,12 @@ fn blur_subsamples_are_recorded_and_need_adaptive_mode() {
     let head: Value = serde_json::from_str(&fs::read_to_string(plan.join("plan.json")).unwrap()).unwrap();
     assert_eq!(head["report"]["reduction"]["subticks"], 4);
     assert!(head["report"]["reduction"]["final_sub_max_mm_f32_sim"].as_f64().unwrap() <= 0.975);
-    let (o, plan0) = plan_adaptive(&d, &rig, &clip, "p0", &[]);
+    // the error between ticks is bounded by default, whatever the blur: 0 has to be asked for
+    let (o, pland) = plan_adaptive(&d, &rig, &clip, "pd", &[]);
+    assert_eq!(code(&o), 0);
+    let head: Value = serde_json::from_str(&fs::read_to_string(pland.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(head["report"]["reduction"]["subticks"], 4, "the CLI default bounds the interval");
+    let (o, plan0) = plan_adaptive(&d, &rig, &clip, "p0", &["--blur-subsamples", "0"]);
     assert_eq!(code(&o), 0);
     let head: Value = serde_json::from_str(&fs::read_to_string(plan0.join("plan.json")).unwrap()).unwrap();
     assert_eq!(head["report"]["reduction"]["subticks"], 0);
@@ -518,4 +532,92 @@ fn the_expected_positions_file_carries_the_plans_scene_rate() {
         assert_eq!(fps.len(), 1);
         assert!((fps[0] - want).abs() < 1e-9, "{} against {want}", fps[0]);
     }
+}
+
+#[test]
+fn the_plan_records_the_blur_it_assumed_and_mb01_holds_the_scene_against_it() {
+    let d = scratch("blurdecl");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let cf = clip_with_events(300, &[120]);
+    let clip = save_clip(&d, "clip", &cf);
+    archives(&d, &cf, None);
+    let off = d.join("mb_off.json");
+    fs::write(&off, r#"{"use_motion_blur": false, "source": "input"}"#).unwrap();
+    let on = d.join("mb_on.json");
+    fs::write(&on, r#"{"use_motion_blur": true, "shutter": 0.5, "position": "CENTER", "steps": 5, "source": "input"}"#)
+        .unwrap();
+    // a plan made declaring blur off still bounds the error between ticks (the default), and says what it assumed
+    let (o, plan_off) = plan_adaptive(&d, &rig, &clip, "poff", &["--blur-declared", "off"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let head: Value = serde_json::from_str(&fs::read_to_string(plan_off.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(head["report"]["blur_declared"], "off");
+    assert_eq!(head["report"]["reduction"]["subticks"], 4);
+    assert_eq!(head["report"]["identity"]["clip_sha256"].as_str().unwrap().len(), 64);
+    let g = doc(&check_adaptive(&d, &plan_off, &["--clip", s(&clip), "--motion-blur", s(&off)]));
+    assert_eq!(gate(&g, "MB01")["status"], "SKIP", "{g}");
+    assert!(gate(&g, "MB01")["detail"]["reason"].as_str().unwrap().contains("caller stated"), "{g}");
+    // the scene has blur, the plan said off: not covered, never a silent SKIP and not a PASS
+    let g = doc(&check_adaptive(&d, &plan_off, &["--clip", s(&clip), "--motion-blur", s(&on)]));
+    assert_eq!(gate(&g, "MB01")["status"], "NOTM", "{g}");
+    assert_eq!(gate(&g, "MB01")["detail"]["plan_blur"], "off");
+    // a plan that declares nothing is covered by nothing either
+    let (o, plan_none) = plan_adaptive(&d, &rig, &clip, "pnone", &[]);
+    assert_eq!(code(&o), 0);
+    let g = doc(&check_adaptive(&d, &plan_none, &["--clip", s(&clip), "--motion-blur", s(&on)]));
+    assert_eq!(gate(&g, "MB01")["status"], "NOTM", "{g}");
+    // a plan reduced with no bound between ticks and a blurred scene
+    let (o, plan_zero) = plan_adaptive(&d, &rig, &clip, "pzero", &["--blur-declared", "on", "--blur-subsamples", "0"]);
+    assert_eq!(code(&o), 0);
+    let g = doc(&check_adaptive(&d, &plan_zero, &["--clip", s(&clip), "--motion-blur", s(&on)]));
+    assert_eq!(gate(&g, "MB01")["status"], "NOTM", "{g}");
+    assert_eq!(gate(&g, "MB01")["detail"]["plan_subticks"], 0);
+    // the declaration is on or off
+    let (o, _) = plan_adaptive(&d, &rig, &clip, "pbad", &["--blur-declared", "maybe"]);
+    assert_eq!(code(&o), 2);
+    let od = d.join("dense");
+    let o = run(&["plan", "--rig", s(&rig), "--clip", s(&clip), "--out-dir", s(&od), "--blur-declared", "on"]);
+    assert_eq!(code(&o), 2, "--blur-declared without --mode adaptive is a usage error");
+}
+
+#[test]
+fn an_event_without_a_player_makes_the_hits_unknown_not_absent() {
+    let d = scratch("unattr");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let mut cf = clip_with_events(300, &[120]);
+    cf.meta_extra.insert(
+        "import".into(),
+        json!({"source": "match-rec", "events": "imported", "events_kept": 1, "events_unattributed": 1,
+               "foot_contact_flags": "none"}),
+    );
+    let clip = save_clip(&d, "clip", &cf);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0);
+    archives(&d, &cf, None);
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "NOTM", "{g}");
+    assert!(gate(&g, "AT02")["detail"]["reason"].as_str().unwrap().contains("name no player"), "{g}");
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip), "--allow-unknown-contacts"]));
+    assert_eq!(gate(&g, "AT02")["status"], "WARN", "{g}");
+    assert_eq!(gate(&g, "AT02")["detail"]["hits_pinned"], false);
+}
+
+#[test]
+fn a_plan_that_records_no_clip_identity_cannot_vouch_for_the_clip_given() {
+    let d = scratch("noident");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let cf = clip_with_events(300, &[120]);
+    let clip = save_clip(&d, "clip", &cf);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0);
+    archives(&d, &cf, None);
+    // a plan of an older version: the same file without its identity record
+    let mut head: Value = serde_json::from_str(&fs::read_to_string(plan.join("plan.json")).unwrap()).unwrap();
+    head["report"].as_object_mut().unwrap().remove("identity").unwrap();
+    fs::write(plan.join("plan.json"), head.to_string()).unwrap();
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "NOTM", "{g}");
+    assert!(gate(&g, "AT02")["detail"]["reason"].as_str().unwrap().contains("clip identity"), "{g}");
 }

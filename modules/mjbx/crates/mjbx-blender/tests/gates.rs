@@ -149,6 +149,8 @@ fn input<'a>(f: &'a Fixture, shutter: Option<(&'a Archive, &'a Archive)>) -> Ada
         allow_unknown_contacts: false,
         frame_range: (1, 3),
         motion_blur: Some(mb(Some(false), None, None, None)),
+        plan_blur: Some("on".into()),
+        plan_subticks: 4,
         shutter,
     }
 }
@@ -678,4 +680,37 @@ fn a_nan_in_the_adaptive_readback_fails_w03_w04_and_w12() {
 
 fn gate_of<'d>(d: &'d GateDoc, id: &str) -> &'d mjbx_io::gate::Gate {
     d.gates.iter().find(|g| g.id == id).unwrap()
+}
+
+#[test]
+fn mb01_the_plan_must_have_been_made_for_the_blur_the_scene_has() {
+    let f = fixture(3, 0.1);
+    let (b, t) = shutter_pair(true, 0.0);
+    let mut i = input(&f, Some((&b, &t)));
+    i.motion_blur = Some(mb_on());
+    // a plan made for blur, with the between-tick bound: measured
+    assert_eq!(status(&run(&i), "MB01"), Status::Pass);
+    // a plan that declared blur off, a scene that has it: the assumption does not cover this render
+    i.plan_blur = Some("off".into());
+    let d = run(&i);
+    assert_eq!(status(&d, "MB01"), Status::Notm, "blur off in the plan, blur on in the scene");
+    assert!(gate(&d, "MB01").detail["reason"].as_str().unwrap().contains("off"));
+    // a plan that does not say
+    i.plan_blur = None;
+    assert_eq!(status(&run(&i), "MB01"), Status::Notm);
+    // a plan reduced without the between-tick bound, whatever it declared
+    i.plan_blur = Some("on".into());
+    i.plan_subticks = 0;
+    assert_eq!(status(&run(&i), "MB01"), Status::Notm, "no bound between ticks");
+    // blur off in the scene stays a SKIP, and the reason says whose statement it is
+    let mut j = input(&f, None);
+    j.plan_blur = Some("off".into());
+    let mut st = mb(Some(false), None, None, None);
+    st.source = Some("input".into());
+    j.motion_blur = Some(st);
+    let d = run(&j);
+    assert_eq!(status(&d, "MB01"), Status::Skip);
+    let g = gate(&d, "MB01");
+    assert!(g.detail["reason"].as_str().unwrap().contains("caller stated"), "{}", g.detail["reason"]);
+    assert_eq!(g.detail["state_source"], "input");
 }

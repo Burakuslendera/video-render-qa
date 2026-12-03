@@ -102,8 +102,9 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
             args += ["--eps-mm", eps_mm]
         if not dense_fallback:
             args += ["--no-dense-fallback"]
-        if mb_spec["use"]:
-            args += ["--blur-subsamples", BLUR_SUBSAMPLES]
+        # the error between ticks is bounded whatever the blur statement says: a .blend reduced without it would
+        # silently exceed the bound if it is rendered with blur later (+4 keys on P2, +2 on P3 measured)
+        args += ["--blur-subsamples", BLUR_SUBSAMPLES, "--blur-declared", "on" if mb_spec["use"] else "off"]
     bridge.run(exe, args)
     head, plan_arrays = _load_plan(work)
     adaptive = head["schema"] == ADAPTIVE_SCHEMA
@@ -149,6 +150,11 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     arm["clip_name"] = head["name"]
     arm["mjbx_rig"] = rig_text
     arm["mjbx_props"] = json.dumps(head["props"], sort_keys=True)
+    if adaptive:
+        # what the plan assumed about blur: a render with blur can refuse a plan that did not (MB01)
+        rep = head["report"]
+        arm["mjbx_blur"] = json.dumps({"declared": rep.get("blur_declared"),
+                                       "subticks": rep["reduction"]["subticks"]}, sort_keys=True)
 
     rb_dir = os.path.join(work, "readback")
     os.makedirs(rb_dir, exist_ok=True)

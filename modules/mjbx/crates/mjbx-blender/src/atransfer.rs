@@ -204,6 +204,10 @@ pub struct AdaptiveInput<'a> {
     pub frame_range: (i64, i64),
     /// The motion blur state; `None` when it was not read at all.
     pub motion_blur: Option<MotionBlurState>,
+    /// The blur the plan was made for (`"on"` or `"off"`, `plan --blur-declared`); `None` when the plan does not say.
+    pub plan_blur: Option<String>,
+    /// Interior probe points per tick interval the reducer bounded (`0`: the error between ticks is not bounded).
+    pub plan_subticks: usize,
     /// Blender and truth positions at the shutter samples (`names`, `pos`, `frames`); `None` when not measured.
     pub shutter: Option<(&'a Archive, &'a Archive)>,
 }
@@ -468,12 +472,30 @@ fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<G
     match mb.use_motion_blur {
         None => return Ok(notm("use_motion_blur could not be read from the scene".into())),
         Some(false) => {
+            // not measured, said so: the caller stated blur off, nothing here read the render scene
             return Ok(Gate::new("MB01", name, Status::Skip)
                 .rule(ADAPTIVE_THRESHOLD_TEXT)
-                .with("reason", json!("the scene reports use_motion_blur = false"))
+                .with("reason", json!("the caller stated use_motion_blur = false (not read from the render scene)"))
+                .with("state_source", json!(mb.source))
+                .with("plan_blur", json!(inp.plan_blur))
+                .with("plan_subticks", json!(inp.plan_subticks))
                 .with("engine", json!(mb.engine)));
         }
         Some(true) => {}
+    }
+    // blur is on: the plan must have been made for it
+    if inp.plan_blur.as_deref() != Some("on") {
+        return Ok(notm(format!(
+            "the scene has motion blur but the plan was made declaring blur {}: its assumption does not cover this render",
+            inp.plan_blur.as_deref().map_or("unstated".to_string(), |b| format!("{b:?}"))
+        ))
+        .with("plan_blur", json!(inp.plan_blur))
+        .with("plan_subticks", json!(inp.plan_subticks)));
+    }
+    if inp.plan_subticks == 0 {
+        return Ok(notm("the plan was reduced without the between-tick bound (blur subsamples 0)".into())
+            .with("plan_blur", json!(inp.plan_blur))
+            .with("plan_subticks", json!(inp.plan_subticks)));
     }
     let Some(tpf) = inp.stride else {
         return Ok(notm("the clip ticks are not on a whole-tick frame grid: the sample density cannot be set".into()));
@@ -540,6 +562,8 @@ fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<G
         .with("min_steps", json!(mb.shutter.map(|s| min_shutter_steps(s, tpf))))
         .with("samples", json!(times.len()))
         .with("state_source", json!(mb.source))
+        .with("plan_blur", json!(inp.plan_blur))
+        .with("plan_subticks", json!(inp.plan_subticks))
         .with("fail_mm", json!(ADAPTIVE_FAIL_MM)))
 }
 
@@ -567,6 +591,12 @@ pub fn expected_event_ticks(cf: &mjbx_io::clipfile::ClipFile) -> EventTicks {
         && imp.and_then(|i| i.get("events")).and_then(Value::as_str) != Some("imported")
     {
         return EventTicks::Unknown("the clip was imported without events.json (import-rec --events)".into());
+    }
+    let unattributed = imp.and_then(|i| i.get("events_unattributed")).and_then(Value::as_u64).unwrap_or(0);
+    if unattributed > 0 {
+        return EventTicks::Unknown(format!(
+            "{unattributed} event(s) of events.json name no player (neither the oyuncu field nor the id): they may be hits of this player"
+        ));
     }
     let n = c.n();
     let mut v = Vec::new();

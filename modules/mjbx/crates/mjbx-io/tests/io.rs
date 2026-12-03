@@ -954,7 +954,9 @@ const EVENTS: &str = r#"[
  {"tur": "adim_inis", "oyuncu": "A", "t_sim": 0.05, "adim": 30},
  {"tur": "kontakt", "oyuncu": "A", "t_sim": 0.2000001, "adim": 120},
  {"tur": "kontakt", "oyuncu": "B", "t_sim": 0.3, "adim": 180},
- {"tur": "atis", "t_sim": 0.1, "adim": 60},
+ {"tur": "atis", "id": "P1.S0.atis", "t_sim": 0.1, "adim": 60},
+ {"tur": "itme", "id": "P1.A.itme", "t_sim": 0.15, "adim": 90},
+ {"tur": "itme", "id": "P1.B.itme", "t_sim": 0.16, "adim": 96},
  {"tur": "sendeleme_bas", "oyuncu": "A", "t_sim": 0.1, "adim": 60},
  {"tur": "kontakt", "oyuncu": "A", "t_sim": 9.0, "adim": 5400}
 ]"#;
@@ -967,13 +969,15 @@ fn with_events(text: &str) -> RecOptions<'_> {
 fn import_rec_events_keeps_this_players_hits_sorted_on_the_clip_axis_and_says_so() {
     let rec = rec_with(200, 10, false);
     let (cf, rep) = import_rec(&rec, &with_events(EVENTS), &lim()).unwrap();
-    // adim_inis is a footstep (the foot flags own it), B's hit and the unplayered atis are not A's, 9.0 s is outside
+    // adim_inis is a footstep (the foot flags own it); B's hits and the ball's atis (segment S0) are not A's; the
+    // push (itme) carries its player only in the id: A's is kept, B's is not; 9.0 s is outside
     let got: Vec<(&str, i64)> = cf.clip.events.iter().map(|e| (e.kind.as_str(), e.frame_sub)).collect();
-    assert_eq!(got, vec![("sendeleme_bas", 60), ("kontakt", 120)], "sorted by time, 600 Hz grid index");
-    assert_eq!((rep.events_kept, rep.events_other, rep.events_outside), (2, 2, 1));
+    assert_eq!(got, vec![("sendeleme_bas", 60), ("itme", 90), ("kontakt", 120)], "sorted by time, 600 Hz grid index");
+    assert_eq!((rep.events_kept, rep.events_other, rep.events_outside, rep.events_unattributed), (3, 3, 1, 0));
     let imp = &cf.meta_extra["import"];
     assert_eq!(imp["events"], "imported");
-    assert_eq!(imp["events_kept"], 2);
+    assert_eq!(imp["events_kept"], 3);
+    assert_eq!(imp["events_unattributed"], 0);
     assert_eq!(imp["events_outside_clip"], 1);
     assert_eq!(imp["events_sha256"].as_str().unwrap().len(), 64);
     // without the file the clip has no events and the sidecar says it never had them
@@ -981,6 +985,17 @@ fn import_rec_events_keeps_this_players_hits_sorted_on_the_clip_axis_and_says_so
     assert!(cf.clip.events.is_empty() && rep.events_kept == 0);
     assert_eq!(cf.meta_extra["import"]["events"], "none");
     assert!(cf.meta_extra["import"]["events_sha256"].is_null());
+}
+
+#[test]
+fn an_event_that_names_no_player_anywhere_is_counted_not_dropped() {
+    // neither the oyuncu field nor an id with a player part: the importer cannot say whose hit it is, so it says so
+    let rec = rec_with(200, 10, false);
+    let text = r#"[{"tur": "itme", "t_sim": 0.15}, {"tur": "itme", "id": "x", "t_sim": 0.16},
+                   {"tur": "kontakt", "oyuncu": "A", "t_sim": 0.2}]"#;
+    let (cf, rep) = import_rec(&rec, &with_events(text), &lim()).unwrap();
+    assert_eq!((rep.events_kept, rep.events_unattributed, rep.events_other), (1, 2, 0));
+    assert_eq!(cf.meta_extra["import"]["events_unattributed"], 2);
 }
 
 #[test]

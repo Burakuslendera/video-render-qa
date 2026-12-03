@@ -3,8 +3,11 @@
 //! stays within the bound.
 //!
 //! Needs `MJBX_REAL_REC_ROOT` (folders `<name>/rec.npz`, `events.json`, `model.xml`) and `MJBX_REAL_RIG_ROOT`
-//! (`<name>/rig.json`, a `physanim-rig` description of the same model). Without them the tests print why and return:
-//! a skip is not a pass.
+//! (`<name>/rig.json`, a `physanim-rig` description of the same model; P1 shares the model of P2 and uses its rig).
+//!
+//! The tests are `#[ignore]`d: without the data they are reported as ignored (a skip), never as passed. Run them
+//! where the data is with `cargo test -p mjbx-blender --test real_rec -- --ignored`; with the variables unset they
+//! then fail loudly instead of returning early.
 
 use std::path::{Path, PathBuf};
 
@@ -20,11 +23,14 @@ use mjbx_io::rec::{RecOptions, import_rec, joint_names_from_mjcf};
 fn roots() -> Option<(PathBuf, PathBuf)> {
     match (std::env::var("MJBX_REAL_REC_ROOT"), std::env::var("MJBX_REAL_RIG_ROOT")) {
         (Ok(a), Ok(b)) => Some((a.into(), b.into())),
-        _ => {
-            eprintln!("SKIPPED: MJBX_REAL_REC_ROOT and MJBX_REAL_RIG_ROOT are not set (not a pass)");
-            None
-        }
+        _ => panic!("MJBX_REAL_REC_ROOT and MJBX_REAL_RIG_ROOT must be set to run the real-record tests (--ignored)"),
     }
+}
+
+/// The rig of a record (P1 has the model of P2).
+fn rig_of(rig_root: &Path, name: &str) -> RigDesc {
+    let dir = if rig_root.join(name).join("rig.json").is_file() { name } else { "P2" };
+    RigDesc::from_json(&std::fs::read_to_string(rig_root.join(dir).join("rig.json")).unwrap()).unwrap()
 }
 
 fn import(rec_root: &Path, name: &str, with_events: bool) -> (ClipFile, Vec<u64>) {
@@ -100,8 +106,9 @@ fn dense_values(cf: &ClipFile, rig: &RigDesc) -> Vec<f64> {
 }
 
 #[test]
+#[ignore = "needs the real records: MJBX_REAL_REC_ROOT, MJBX_REAL_RIG_ROOT"]
 fn every_hit_of_p2_and_p3_is_a_key_and_the_clip_without_events_pins_none_of_them() {
-    let Some((rec_root, rig_root)) = roots() else { return };
+    let (rec_root, rig_root) = roots().unwrap();
     for name in ["P2", "P3"] {
         let rig = RigDesc::from_json(&std::fs::read_to_string(rig_root.join(name).join("rig.json")).unwrap()).unwrap();
         let (cf, hits) = import(&rec_root, name, true);
@@ -130,8 +137,9 @@ fn every_hit_of_p2_and_p3_is_a_key_and_the_clip_without_events_pins_none_of_them
 }
 
 #[test]
+#[ignore = "needs the real records: MJBX_REAL_REC_ROOT, MJBX_REAL_RIG_ROOT"]
 fn p3_between_ticks_stays_within_a_millimetre_with_the_blur_bound_and_not_without() {
-    let Some((rec_root, rig_root)) = roots() else { return };
+    let (rec_root, rig_root) = roots().unwrap();
     let rig = RigDesc::from_json(&std::fs::read_to_string(rig_root.join("P3").join("rig.json")).unwrap()).unwrap();
     let (cf, _) = import(&rec_root, "P3", true);
     let fk = Fk::new(&rig).unwrap();
@@ -148,4 +156,29 @@ fn p3_between_ticks_stays_within_a_millimetre_with_the_blur_bound_and_not_withou
     assert!(between0 > 1.0, "the premise: without the bound the error between ticks is {between0} mm");
     let keys = |p: &AdaptivePlan| p.channels.iter().map(|c| c.ticks.len()).sum::<usize>();
     assert!(keys(&with) > keys(&without), "the bound costs keys: {} against {}", keys(&with), keys(&without));
+}
+
+#[test]
+#[ignore = "needs the real records: MJBX_REAL_REC_ROOT, MJBX_REAL_RIG_ROOT"]
+fn the_push_of_p1_carries_its_player_only_in_the_id_and_is_still_pinned() {
+    // the itme record has no `oyuncu` field (id `P1.A.itme`); the importer used to count it as another player's, which
+    // left tick 3367 unpinned at 0.706 mm
+    let (rec_root, rig_root) = roots().unwrap();
+    let rig = rig_of(&rig_root, "P1");
+    let (cf, _) = import(&rec_root, "P1", true);
+    let push: Vec<_> = cf.clip.events.iter().filter(|e| e.kind == "itme").collect();
+    assert_eq!(push.len(), 1, "P1.A.itme is A's: {:?}", cf.clip.events);
+    assert_eq!(cf.meta_extra["import"]["events_unattributed"], 0);
+    let tick = push[0].frame_sub as usize;
+    let p = plan(&cf, &rig, 4);
+    assert!(p.pinned_ticks.contains(&tick), "the push tick {tick} is not pinned");
+    for (c, ch) in p.channels.iter().enumerate() {
+        assert!(ch.ticks.binary_search(&tick).is_ok(), "channel {c} has no key on the push tick {tick}");
+    }
+    let fk = Fk::new(&rig).unwrap();
+    let dense = dense_values(&cf, &rig);
+    let (at_push, _) = errors_mm(&fk, &dense, &p.channels, p.n_ticks, &[tick], 1);
+    assert!(at_push < 0.05, "error at the push tick {at_push} mm (0.706 mm when it was not pinned)");
+    // B's push (P1.B.itme) is not A's
+    assert_eq!(cf.meta_extra["import"]["events_kept"].as_u64().unwrap() as usize, cf.clip.events.len());
 }

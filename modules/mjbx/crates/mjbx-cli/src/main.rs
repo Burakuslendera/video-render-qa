@@ -528,7 +528,8 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
                      "dropped_tail": rep.dropped_tail, "quat_flips": rep.quat_flips, "qvel_imported": rep.qvel_imported,
                      "rec_sha256": rep.rec_sha256, "events": if events_text.is_some() { "imported" } else { "none" },
                      "events_kept": rep.events_kept, "events_other_player": rep.events_other,
-                     "events_outside_clip": rep.events_outside, "npz_sha256": n, "sidecar_sha256": s});
+                     "events_outside_clip": rep.events_outside,
+                     "events_unattributed": rep.events_unattributed, "npz_sha256": n, "sidecar_sha256": s});
     print!("{}", json::dumps(&doc));
     Ok(0)
 }

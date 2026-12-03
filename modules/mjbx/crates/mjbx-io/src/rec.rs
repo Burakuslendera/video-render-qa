@@ -62,20 +62,38 @@ pub struct RecReport {
     pub events_other: usize,
     /// Events of this player whose time lies outside the clip, left out.
     pub events_outside: usize,
+    /// Events whose player could be read from neither the `oyuncu` field nor the id: they may be hits of this
+    /// player, so a consumer must not read the clip's events as complete.
+    pub events_unattributed: usize,
 }
 
 /// Kinds that are footsteps, not hits: the foot flags own them.
 const STEP_KINDS: [&str; 1] = ["adim_inis"];
 
-/// The events of `label` from an `events.json` text: `(kept, other_player, outside_clip)`.
+/// The player an event belongs to: its `oyuncu` field, else the second part of its id (`P1.A.itme` -> `A`).
+/// An id whose second part is a ball segment (`S0`, `S12`: serve, bounces) names no player. `None`: neither
+/// the field nor the id says.
+fn event_player(o: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if let Some(p) = o.get("oyuncu").and_then(serde_json::Value::as_str) {
+        return Some(p.to_string());
+    }
+    let id = o.get("id").and_then(serde_json::Value::as_str)?;
+    let mut parts = id.split('.');
+    let (_, who, _) = (parts.next()?, parts.next()?, parts.next()?);
+    let ball_segment = who.strip_prefix('S').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    // a ball segment is an event of the ball: reported as "other", never as this player's hit
+    Some(if ball_segment { String::new() } else { who.to_string() })
+}
+
+/// The events of `label` from an `events.json` text: `(kept, other, outside_clip, unattributed)`.
 ///
 /// `t_sim` is on the simulation axis; the clip axis starts at `t0` seconds. An event of this player is a record
 /// of the match: kept as `kind = tur`, sorted by time. A malformed entry is an error, not a skipped event.
-fn read_events(text: &str, label: &str, t0: f64, n: usize, fps: f64) -> Result<(Vec<Event>, usize, usize)> {
+fn read_events(text: &str, label: &str, t0: f64, n: usize, fps: f64) -> Result<(Vec<Event>, usize, usize, usize)> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| bad(format!("events.json is not valid JSON: {e}")))?;
     let list = v.as_array().ok_or_else(|| bad("events.json is not a list"))?;
-    let (mut keep, mut other, mut outside) = (Vec::new(), 0usize, 0usize);
+    let (mut keep, mut other, mut outside, mut unattributed) = (Vec::new(), 0usize, 0usize, 0usize);
     for (i, e) in list.iter().enumerate() {
         let o = e.as_object().ok_or_else(|| bad(format!("events.json entry {i} is not an object")))?;
         let tur = o
@@ -85,9 +103,16 @@ fn read_events(text: &str, label: &str, t0: f64, n: usize, fps: f64) -> Result<(
         if STEP_KINDS.contains(&tur) {
             continue;
         }
-        if o.get("oyuncu").and_then(serde_json::Value::as_str) != Some(label) {
-            other += 1;
-            continue;
+        match event_player(o) {
+            Some(p) if p == label => {}
+            Some(_) => {
+                other += 1;
+                continue;
+            }
+            None => {
+                unattributed += 1;
+                continue;
+            }
         }
         let ts = o
             .get("t_sim")
@@ -108,7 +133,7 @@ fn read_events(text: &str, label: &str, t0: f64, n: usize, fps: f64) -> Result<(
         keep.push(Event { kind, t_sim: t, frame_sub });
     }
     keep.sort_by(|a, b| (a.t_sim, a.kind.as_str()).partial_cmp(&(b.t_sim, b.kind.as_str())).expect("finite"));
-    Ok((keep, other, outside))
+    Ok((keep, other, outside, unattributed))
 }
 
 fn bad(msg: impl Into<String>) -> IoError {
@@ -207,9 +232,9 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         let nv = nq - 1;
         Matrix { rows: n, cols: nv, data: idx.iter().flat_map(|&r| v[r * nv..(r + 1) * nv].iter().copied()).collect() }
     });
-    let (events, events_other, events_outside) = match opt.events_json {
+    let (events, events_other, events_outside, events_unattributed) = match opt.events_json {
         Some(text) => read_events(text, opt.label, t0_step as f64 / 600.0, n, fps_stored)?,
-        None => (Vec::new(), 0, 0),
+        None => (Vec::new(), 0, 0, 0),
     };
     let events_kept = events.len();
     let clip = Clip {
@@ -241,6 +266,7 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
                "foot_contact_flags": "none", "joint_names_source": opt.joint_source,
                "events": if opt.events_json.is_some() { "imported" } else { "none" },
                "events_kept": events_kept, "events_outside_clip": events_outside,
+               "events_unattributed": events_unattributed,
                "events_sha256": opt.events_json.map(|t| sha256_hex(t.as_bytes())),
                "qvel_dtype": arrays.get(&qvel_key).map(|a| a.descr.clone()), "qpos_dtype": a.descr}),
     );
@@ -266,6 +292,7 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         events_kept,
         events_other,
         events_outside,
+        events_unattributed,
     };
     Ok((cf, report))
 }

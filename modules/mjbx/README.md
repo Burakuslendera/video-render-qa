@@ -241,14 +241,20 @@ stride equals the plan's ticks per frame, the scene frame range matches, and (wh
 tick equals the plan's frame. All-tick error is `INFO` (`AT03`).
 
 Every hit and contact tick is pinned (`AT02`). `mjbx import-rec --events <events.json>` imports the clip player's
-`kontakt`, `sendeleme_bas` and `toparlandi`-style events (and the foot-flag edges) as pinned ticks; the sidecar records
-`events: imported|none`. `AT02` checks every event tick against the keys and is `FAIL` if one is missing, `NOTM` when
+`kontakt`, `sendeleme_bas`, `toparlandi` and `itme` (push) events (and the foot-flag edges) as pinned ticks. An event
+belongs to the player in its `oyuncu` field, or, when that is missing, to the player in its id (`P1.A.itme`); ball events
+(`S0`, `S1` ... ids) are not a player's. An event whose player can be read from neither is counted
+(`events_unattributed`) and makes the clip's hits unknown (`AT02` NOTM). The sidecar records `events: imported|none`. `AT02` checks every event tick against the keys and is `FAIL` if one is missing, `NOTM` when
 the events are unknown (the clip was imported without `--events`), and `SKIP` only when the events are known and empty.
 `--allow-unknown-contacts` keeps the run going but stays honest: the hits are NOT pinned, `AT02` is `WARN`, never
 `PASS` or `SKIP`.
 
-The reducer bounds the error between ticks as well: `--blur-subsamples m` (default 0; `apply_clip` passes 4 when blur
-is on) adds `m` probe points per tick interval, and a failing probe inserts a key. With motion blur on, `MB01`
+The reducer bounds the error between ticks as well, always: `--blur-subsamples m` (CLI default 4, `apply_clip` passes 4
+whatever the blur statement says) adds `m` probe points per tick interval, and a failing probe inserts a key. The plan
+records the blur it assumed (`plan --blur-declared on|off`, `apply_clip` sets it from the blur statement) and the clip it
+was made from (`report.identity`: sha256 of the clip and its sidecar); `check-adaptive --clip` refuses a clip or sidecar
+that is not that one. `MB01` is `NOTM` when the scene has blur but the plan declared none or was reduced with
+`--blur-subsamples 0`; with blur off it is `SKIP`, and the reason says it is the caller's statement. With motion blur on, `MB01`
 measures the error at the shutter samples; it needs one sample every half tick at least (`min_shutter_steps`), so
 fewer samples is `NOTM`. The blur state of the render scene is stated explicitly (`apply_clip --motion-blur off|on
 --motion-blur-shutter S --motion-blur-position P`); the adaptive mode no longer reads it from the factory scene and an
