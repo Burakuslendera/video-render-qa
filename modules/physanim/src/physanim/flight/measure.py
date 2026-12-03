@@ -7,6 +7,9 @@ Gates (namespace F = flight solver; C33 / C35 are the studio audit add-ons, meas
 * ``F02`` CoP outside the support polygon: fraction of stance samples with ``Fz >= 0.3 BW`` whose CoP (from the
   inverse-dynamics root wrench) lies more than 0.02 m outside the hull of the flagged soles. Limit 5 %.
 * ``F03`` unflagged sole height: lowest point of an unflagged foot's sole capsules. Limit >= -5 mm.
+* ``F07`` flagged sole penetration (C6a-W, WARN only): deepest flagged (stance) sole below the floor over the judged
+  span, the ``stance_penetration`` number of ``run.json``. Deeper than F03's own 5 mm tolerance is WARN, never FAIL;
+  not measurable (null, missing, not finite) is NOTM, never PASS. F01-F06 limits are not touched.
 * ``F04`` solver converged (equality residuals within tolerance and the iteration settled) and its own
   whole-output plausibility check passed. Not converged, diverged, stalled or implausible is FAIL, never PASS;
   ``skip`` (no flight was solved) is NOTM.
@@ -29,6 +32,7 @@ import numpy as np
 
 from ..geometry import convex_hull, point_poly_dist
 from ..reference import Reference600, ReferenceError, events_from_contact
+from .contact import stance_penetration
 
 SCHEMA = "gate-result/1"
 TOOL = "physanim.flight"
@@ -39,7 +43,8 @@ COP_OUT_M = 0.02
 COP_MIN_FZ_BW = 0.3
 SOLE_LIMIT_M = -0.005
 RANGE_TOL_RAD = 1e-6
-GATE_IDS = ("F01", "F02", "F03", "F04", "F05", "F06", "C33", "C35")
+STANCE_WARN_M = -SOLE_LIMIT_M              # F07: penetration deeper than F03's own tolerance is WARN
+GATE_IDS = ("F01", "F02", "F03", "F04", "F05", "F06", "F07", "C33", "C35")
 PASS, FAIL, WARN, SKIP, NOTM = "PASS", "FAIL", "WARN", "SKIP", "NOTM"
 
 
@@ -289,11 +294,39 @@ def measure(m: mujoco.MjModel, ref: Reference600, feet, *, result=None, span: tu
     except Exception as ex:                      # noqa: BLE001
         gates.append(gate("F05", "joint range", NOTM, detail={"error": f"{type(ex).__name__}: {ex}"}))
     gates.append(_f06(m, ref, input_q))
+    gates.append(f07(stance_pen_of(arr)))
     gates.append(_c33(m, ref))
     gates.append(_c35(m, ref))
     doc = {"schema": SCHEMA, "tool": TOOL, "tool_version": TOOL_VERSION, "inputs": dict(inputs or {}), "gates": gates}
     _account(doc)
     return doc
+
+
+def stance_pen_of(arr) -> dict | None:
+    """The ``stance_penetration`` record (``{"max_m", "sample", "foot"}``, sample in record indices) of the
+    ``physics_arrays`` result ``arr``; ``None`` when ``arr`` is missing or no flagged sample was judged."""
+    if arr is None:
+        return None
+    pen = stance_penetration(arr["low"], arr["flags"])
+    if pen is not None:
+        pen = dict(pen, sample=int(arr["ks"][0]) + pen["sample"])
+    return pen
+
+
+def f07(pen) -> dict:
+    """Gate F07 from a ``stance_penetration`` record (``run.json``): WARN when the deepest flagged sole is more
+    than ``STANCE_WARN_M`` below the floor, PASS when it is not, NOTM when the record is null, missing, malformed
+    or not finite. Never FAIL, never PASS without a measured value."""
+    thr = f"<= {STANCE_WARN_M} m below the floor (WARN above; never FAIL)"
+    name = "flagged sole penetration"
+    if not isinstance(pen, dict) or "max_m" not in pen:
+        return gate("F07", name, NOTM, None, thr, detail={"reason": "stance penetration not measured"})
+    v = pen["max_m"]
+    if isinstance(v, bool) or not _finite(v) or float(v) < 0.0:
+        return gate("F07", name, NOTM, None, thr, detail={"reason": "stance penetration is not a finite depth"})
+    v = float(v)
+    st = WARN if v > STANCE_WARN_M else PASS
+    return gate("F07", name, st, v, thr, detail={"sample": pen.get("sample"), "foot": pen.get("foot")})
 
 
 def _c33(m, ref):
@@ -372,5 +405,5 @@ def _account(doc):
     for g in doc["gates"]:
         if g["status"] not in (PASS, FAIL, WARN, SKIP, NOTM):
             raise AssertionError(f"gate {g['id']}: unknown status {g['status']!r}")
-        if g["status"] == PASS and g["id"] in ("F01", "F02", "F03") and not _finite(g["value"]):
+        if g["status"] == PASS and g["id"] in ("F01", "F02", "F03", "F07") and not _finite(g["value"]):
             raise AssertionError(f"gate {g['id']}: PASS without a finite value")

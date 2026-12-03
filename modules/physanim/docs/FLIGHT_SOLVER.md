@@ -224,6 +224,7 @@ Floats are repr strings.
 | F04 | solver converged and plausible (see above); `skip` is NOTM | status ok |
 | F05 | hinge samples beyond range + 1e-6 rad | 0 |
 | F06 | whole-output plausibility against the input motion (NOTM without it) | see above |
+| F07 | flagged (stance) sole penetration over the judged span, the `stance_penetration.output` number of `run.json`; WARN only (C6a-W, issue #89) | PASS <= 5 mm, WARN above, NOTM when not measured; never FAIL |
 | C33 | `physanim.flight_metrics` + `check_limits`, enforce semantics (PASS only if every row is ok) | defaults |
 | C35 | `physanim.kinks.com_accel_kink_from_reference` | defaults |
 
@@ -416,7 +417,7 @@ Measured on 07c75d0 (fast-lane seeds 0-3): 36 of 60 candidates of sets 0-2 faile
   judged span, input and output: `{max_m, sample, foot}`; `null` when no flagged sample was measured, never 0).
   It is a measurement, not a gate: F03 still judges the unflagged samples only, so a flagged sole that sinks more
   than F03's own 5 mm tolerance is recorded in `run.json` but does not change any gate verdict or the overall result
-  (a WARN-only gate for it is a separate follow-up). No gate, threshold or tolerance changed.
+  (a WARN-only gate for it is a separate follow-up, since added as F07). No gate, threshold or tolerance changed.
 - **Regime A (crouch > 1).** Deeper knees and hips need more ankle dorsiflexion to keep the foot flat. The base left
   ankle is within 0.03-0.06 rad of its -50 deg limit for ~110 samples; the scaled ankle is clamped while knee and hip
   keep deepening, the input holds a foot that is not flat, and the solved foot tips onto its toes and sinks.
@@ -440,8 +441,13 @@ What was done (all in the generator; the solver, its rows, the gates and the ref
    rad; the solver's soft limit band is 0.005 rad), eroded over `crouch_radius = 40` samples and Gaussian-smoothed
    (sigma 10, support 40), so it is smooth and never above the raw gain. A first version with a plain
    `smoothmin` cap made the input implausible (input stance Fz down to -9.8 BW, 2 of 3 seeds `implausible`).
-3. **Window pad of the generator** (`generate.CANDIDATE_PAD_S = 0.23`): candidates are solved with `pad_s >= 0.23`
-   (`FlightGenerator` replaces the config's `pad_s` by the larger one). `solve_batch` with the config as given, the
+3. **Window pad of the generator** (`generate.pad_rule`, computed from the base clip; keys46 gives 0.23 s; update
+   2026-12-03: until then the value was the hand-set constant `CANDIDATE_PAD_S = 0.23`, now removed): candidates are
+   solved with `pad_s >= rule` (`FlightGenerator` replaces the config's `pad_s` by the larger of the two, `max(cfg.pad_s,
+   rule)`, and records the rule in `run.json` as `pad_rule`: `s_end`, `pad_samples`, `pad_s`, `margin`, `satisfiable`,
+   `reason`). Where the rule does not apply (no sunk sole after the last flight, a sunk run that reaches the last
+   sample, or no pad that satisfies it inside the record) it is 0.0 and the config stands, with the reason recorded.
+   Value and margin are unchanged (M = 20, no headroom: a change needs new pre-registered held-out sets). `solve_batch` with the config as given, the
    reference solve, is not changed. The value comes from a rule fixed before any gate sweep (next paragraph), not
    from the gate counts. A first version used 0.2; the round-1 audit found that 0.2 -> 0.22 alone moves set 0
    from 15 of 20 to 20 of 20 all-gates passes (five seeds change sides), i.e. 0.2 sat on a fragile edge.
@@ -455,6 +461,12 @@ What was done (all in the generator; the solver, its rows, the gates and the ref
    133 samples (0.2217 s); rounded up to the 0.01 s grid: 0.23 s (slack 25 samples; 0.22 has 19, 0.20 has 7). The
    number 20 is an assumption of the rule, stated before the sweep and not varied afterwards. Stability of the
    verdicts around the chosen value is reported in the table below; if it is not stable the text says so.
+
+   Correction of Amendment 1 (2026-12-03): the amendment of the pre-registered plan (the "first contiguous run"
+   definition, written before any sweep) said that the unamended definition (the last sunk sample after the last
+   flight, here sample 1429 of an unrelated later episode on 1366..1429) "would give a pad of 0.44 s". That number
+   is wrong: the unamended `S_end = 1429` needs 448 samples, 0.75 s (`test_keys46_unamended_s_end_needs_075_not_044`).
+   The amendment does not change the shipped value, but it shortened the pad by more than the text said.
 
 Measured results (fast lane, `fast_lane_params(20, seed)`, 07c75d0 against this head with `CANDIDATE_PAD_S = 0.23`; every
 gate counted over 20, all gates = F01-F06, C33, C35, F06 limit from the candidate's own input). The pad was fixed by the
@@ -512,7 +524,10 @@ observation on 60 candidates of one clip, not a proof.
   target there (a tracking gap of the solver on free samples; tilt <= 1.8 deg, ankle 0.4-0.8 rad from its limit; the
   cause is not measured: hypothesis, the CoM / posture terms follow the unlifted input). The frozen samples (base values)
   add a second, smaller part: the flagged sole there is at most 3.4 mm below the floor (right foot, sample 1394). This
-  sinking is measured in `run.json`, no gate judges it (a WARN-only gate is a separate follow-up).
+  sinking is measured in `run.json`; update 2026-12-03: gate F07 now judges it, WARN only (below). Re-evaluated on the
+  stored run outputs of these sets (no new solve): held-out set 4, 15 of 20 candidates are WARN (largest 6.2 mm), held-out
+  set 5, 11 of 20 (6.5 mm), sets 0-2, 35 of 60 (6.4 mm); the number of candidates without any WARN or FAIL falls from
+  19, 19 and 59 to 4, 8 and 24. No candidate is FAIL because of F07 and none is NOTM.
 - keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
   (max difference 0.0) and the perturbation identity is exact.
 

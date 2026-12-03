@@ -109,7 +109,8 @@ def test_run_batch_records_stance_penetration_before_and_after(model, tmp_path):
     pen = rec["stance_penetration"]
     assert pen["input"]["max_m"] == pytest.approx(0.008, abs=5e-4)           # the solver input keeps the base depth
     assert pen["output"] is not None and pen["output"]["max_m"] >= 0.0
-    assert rec["window_pad_s"] == pytest.approx(G.CANDIDATE_PAD_S)
+    assert rec["window_pad_s"] == pytest.approx(gen.cfg.pad_s)
+    assert rec["pad_rule"] == gen.pad_rule and rec["pad_rule"]["s_end"] is None   # the sunk run never ends: no rule
     assert rec["perturbation"]["floor_lift"]["max_m"][0] == pytest.approx(0.008, abs=5e-4)
 
 
@@ -206,11 +207,15 @@ def test_perturb_crouch_stays_inside_the_limit_margin_and_records_the_gain(model
 
 def test_generator_pads_the_window_but_never_shortens_it(model):
     Q, flags = jump(model)
+    Q = Q.copy()
+    Q[240:341, 2] -= 0.008                       # a closed sunk episode right behind the landing (sample 240)
     base = reference(model, Q, flags)
     kw = dict(crouch_dofs=("knee_r",), arm_dofs=("shoulder",))
     short = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), pad_s=0.1), **kw)
     long_ = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), pad_s=0.3), **kw)
-    assert short.cfg.pad_s == G.CANDIDATE_PAD_S and long_.cfg.pad_s == 0.3
+    rule = short.pad_rule
+    assert rule["s_end"] == 340 and 0.1 < rule["pad_s"] < 0.3
+    assert short.cfg.pad_s == rule["pad_s"] and long_.cfg.pad_s == 0.3
     assert SolverConfig(feet=feet(), pad_s=0.1).pad_s == 0.1                  # the caller's config is not changed
 
 
