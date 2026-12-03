@@ -52,7 +52,7 @@ def write_ev(tmp: Path, check: str, steps: dict, pre=(True, ""), extra=None) -> 
         if len(spec) > 2:
             rec.update(spec[2])
         recs.append(rec)
-    doc = {"schema": "d8-evidence/1", "check": check, "host": {"system": "Test"}, "preflight": {"ok": pre[0], "reason": pre[1]},
+    doc = {"schema": "d8-evidence/1", "check": check, "host": {"system": "Windows"}, "preflight": {"ok": pre[0], "reason": pre[1]},
            "versions": {}, "steps": recs, "extra": extra or {}}
     (tmp / "evidence.json").write_text(json.dumps(doc), encoding="utf-8")
     return tmp
@@ -182,6 +182,15 @@ def test_qa02_is_notm_when_the_selfcheck_did_not_pass(tmp_path):
     g1 = R.qa01(ev)
     g = R.qa02(ev, g1)
     assert status(g1) == G.FAIL and status(g) == G.NOTM
+
+
+def test_qa02_is_notm_when_the_selfcheck_is_notm(tmp_path):
+    ev = R.Evidence(win(tmp_path, pre=(False, "no runtime"), override={"selfcheck.clean": "preflight failed"}))
+    g1 = R.qa01(ev)
+    assert status(g1) == G.NOTM and status(R.qa02(ev, g1)) == G.NOTM
+    # a workspace that looks perfect still does not count when the tool was not shown to see
+    assert status(R.qa02(R.Evidence(win(tmp_path / "ok")), {"id": "QA01", "status": G.NOTM})) == G.NOTM
+    assert status(R.qa02(R.Evidence(win(tmp_path / "ok2")), {"id": "QA01", "status": G.FAIL})) == G.NOTM
 
 
 def test_qa02_asan_report_in_the_workspace_is_fail(tmp_path):
@@ -323,6 +332,8 @@ MIRI_SELF = {"selfcheck.clean": (0, CLEAN), "selfcheck.ub_out_of_bounds": (1, MI
 def miri_ev(tmp, ws=None, extra=None, override=None):
     steps = dict(MIRI_SELF)
     steps["workspace"] = (0, ws if ws is not None else ws_log(passed=40, ignored=0, results=4))
+    steps["profile.save"] = (0, "saved x"+chr(10))
+    steps["profile.check"] = (0, "unchanged miri-cache"+chr(10)+"unchanged blender-prefs"+chr(10))
     steps.update(override or {})
     e = {"crate": "mjbx-core", "miriflags": "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check",
          "pure_rust": {"known": True, "packages": 20, "native": []}}
@@ -363,6 +374,14 @@ def test_qa05_only_pure_rust_crates(tmp_path):
     assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "a", extra={"crate": "mjbx-io"})))) == G.NOTM
     assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "b", extra={"pure_rust": {"known": True, "packages": 3, "native": ["x-sys"]}})))) == G.NOTM
     assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "c", extra={"pure_rust": {"known": False, "reason": "no metadata"}})))) == G.NOTM
+
+
+def test_qa05_profile_guard_on_windows(tmp_path):
+    nl = chr(10)
+    bad = "CHANGED miri-cache: was [a] now [b]" + nl + "unchanged blender-prefs" + nl
+    assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "a", override={"profile.check": (1, bad)})))) == G.FAIL
+    assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "b", override={"profile.check": "no guard"})))) == G.NOTM
+    assert status(R.qa05(R.Evidence(miri_ev(tmp_path / "c", override={"profile.check": (0, "")})))) == G.NOTM
 
 
 def test_qa05_without_strict_provenance_is_notm(tmp_path):
@@ -508,8 +527,9 @@ def fuzz_log(runs=100_000, seconds=600, cov=1200, eps=1500, rss=500, extra=""):
             f"stat::average_exec_per_sec:     {eps}\nstat::peak_rss_mb:              {rss}\n" + extra)
 
 
-def fuzz_ev(tmp, per_target=None, drop=None, pre=(True, ""), argv_extra=()):
+def fuzz_ev(tmp, per_target=None, drop=None, pre=(True, ""), argv_extra=(), selfcheck="found"):
     tmp.mkdir(parents=True, exist_ok=True)
+    (tmp / "fuzz_selfcheck.log").write_text("==1==ERROR: libFuzzer: deadly signal\nthread panicked: planted bug: the fuzzer found it\n", encoding="utf-8")
     targets = []
     for n in R.REQUIRED_TARGETS:
         if n == drop:
@@ -523,6 +543,15 @@ def fuzz_ev(tmp, per_target=None, drop=None, pre=(True, ""), argv_extra=()):
         targets.append(rec)
     doc = {"schema": "d8-evidence/1", "check": "fuzz", "host": {"system": "Linux"}, "preflight": {"ok": pre[0], "reason": pre[1]},
            "versions": {"cargo_fuzz": "0.13"}, "extra": {}, "targets": targets}
+    if selfcheck == "found":
+        doc["selfcheck"] = {"log": "fuzz_selfcheck.log", "exit": 77, "seconds": 3.0, "artifacts": ["crash-abc"]}
+    elif selfcheck == "no_crash":
+        doc["selfcheck"] = {"log": "fuzz_selfcheck.log", "exit": 0, "seconds": 120.0, "artifacts": []}
+    elif selfcheck == "no_artifact":
+        doc["selfcheck"] = {"log": "fuzz_selfcheck.log", "exit": 77, "seconds": 3.0, "artifacts": []}
+    elif selfcheck == "other_crash":
+        (tmp / "fuzz_selfcheck.log").write_text("==1==ERROR: libFuzzer: deadly signal\n", encoding="utf-8")
+        doc["selfcheck"] = {"log": "fuzz_selfcheck.log", "exit": 77, "seconds": 3.0, "artifacts": ["crash-abc"]}
     (tmp / "evidence.json").write_text(json.dumps(doc), encoding="utf-8")
     return tmp
 
@@ -535,6 +564,12 @@ def test_qa07_passes(tmp_path):
 def test_qa07_cargo_fuzz_missing_is_notm(tmp_path):
     g = R.qa07(R.Evidence(fuzz_ev(tmp_path, pre=(False, "cargo-fuzz or nightly rustc missing"))))
     assert status(g) == G.NOTM
+
+
+@pytest.mark.parametrize("mode", ["none", "no_crash", "no_artifact", "other_crash"])
+def test_qa07_a_harness_that_cannot_find_its_planted_bug_is_notm(tmp_path, mode):
+    g = R.qa07(R.Evidence(fuzz_ev(tmp_path, selfcheck=mode)))
+    assert status(g) == G.NOTM and "selfcheck" in g["detail"]["reason"]
 
 
 def test_qa07_no_evidence_is_notm():
@@ -639,6 +674,32 @@ def test_cli_unreadable_pyo3_file_is_notm(tmp_path):
     bad.write_text("{nope")
     doc = R.build(None, None, None, None, [bad], None)
     assert doc["gates"][5]["status"] == G.NOTM
+
+
+def test_owner_fixed_numbers_are_literal():
+    """The numbers fixed by the owner must not move without this test changing."""
+    assert R.RSS_LIMIT == 1_048_576 and R.MIN_CALLS == 100_000
+    assert 590 <= R.FUZZ_SECONDS <= 600 and len(R.REQUIRED_TARGETS) == 7
+    assert R.MIRI_CRATES == ("mjbx-core",)
+    assert R.MIRI_MIN_TESTS >= 37 and R.WORKSPACE_MIN_TESTS >= 400 and R.SECOND_HALF_LIMIT <= 262_144
+
+
+def test_literal_rss_boundaries():
+    d = pyo3_doc()
+    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=1_048_576))) == G.PASS
+    assert status(qa6(mod_shape(d, "sample_json.ok_small", rss_delta=1_048_577))) == G.FAIL
+    assert status(qa6(mod_shape(d, "sample_json.ok_small", private_delta=1_048_577))) == G.FAIL
+    assert status(qa6(mod_shape(d, "sample_json.ok_small", calls=99_999))) == G.NOTM
+
+
+def test_literal_fuzz_and_test_floors(tmp_path):
+    assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "a", {"fuzz_npy": {"logkw": {"seconds": 594}}})))) == G.NOTM
+    assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "b", {"fuzz_npy": {"logkw": {"seconds": 600}}})))) == G.PASS
+    assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "c", {"fuzz_npy": {"logkw": {"runs": 9_999}}})))) == G.NOTM
+    ev = R.Evidence(win(tmp_path / "d", steps_kw={"ws": ws_log(passed=399)}))
+    assert status(R.qa02(ev, R.qa01(ev))) == G.NOTM
+    ev = R.Evidence(miri_ev(tmp_path / "e", ws=ws_log(passed=36, ignored=0, results=4)))
+    assert status(R.qa05(ev)) == G.NOTM
 
 
 def test_gate_ids_match_the_contract_and_are_documented():

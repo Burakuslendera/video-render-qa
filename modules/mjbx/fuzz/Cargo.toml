@@ -78,3 +78,14 @@ bench = false
 [[example]]
 name = "seed_gen"
 path = "examples/seed_gen.rs"
+
+[[bin]]
+name = "fuzz_selfcheck"
+path = "fuzz_targets/fuzz_selfcheck.rs"
+test = false
+doc = false
+bench = false
+
+[[example]]
+name = "probe_overflow"
+path = "examples/probe_overflow.rs"

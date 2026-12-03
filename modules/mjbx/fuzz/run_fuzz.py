@@ -36,6 +36,22 @@ def _cap(argv: list[str], timeout: float = 120.0) -> tuple[int, str]:
         return 127, str(exc)
 
 
+def run_selfcheck(work: Path, tc: list[str], seconds: int) -> dict:
+    """Run the planted-bug target: libFuzzer must find the crash and write a crash artifact."""
+    art = work / "artifacts" / "fuzz_selfcheck"
+    art.mkdir(parents=True, exist_ok=True)
+    corpus = work / "corpus" / "fuzz_selfcheck"
+    corpus.mkdir(parents=True, exist_ok=True)
+    log = work.parent / "fuzz_selfcheck.log"
+    argv = ["cargo", *tc, "fuzz", "run", "fuzz_selfcheck", str(corpus), "--", f"-max_total_time={seconds}", "-timeout=10",
+            f"-artifact_prefix={art}/"]
+    t0 = time.monotonic()
+    with open(log, "wb") as fh:
+        p = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=str(HERE), preexec_fn=lambda: os.nice(10))
+    return {"log": log.name, "exit": p.returncode, "seconds": round(time.monotonic() - t0, 1),
+            "artifacts": sorted(f.name for f in art.iterdir())}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -43,6 +59,9 @@ def main() -> int:
     ap.add_argument("--targets", default=",".join(TARGETS))
     ap.add_argument("--corpus", required=True, help="seed corpus directory (one sub-directory per target)")
     ap.add_argument("--toolchain", default="nightly")
+    ap.add_argument("--selfcheck-seconds", type=int, default=120)
+    ap.add_argument("--dict", default="", help="libFuzzer dictionary file passed to every target")
+    ap.add_argument("--max-len", type=int, default=0, help="libFuzzer -max_len (0: libFuzzer default 4096 or the longest seed)")
     ap.add_argument("--work", default="", help="working corpus and artifacts directory (default <out>/work)")
     a = ap.parse_args()
     out = Path(a.out)
@@ -58,6 +77,8 @@ def main() -> int:
                  "extra": {"seconds_requested": a.seconds, "platform_note": "libFuzzer + AddressSanitizer, x86_64 Linux"},
                  "targets": []}
     if doc["preflight"]["ok"]:
+        doc["selfcheck"] = run_selfcheck(work, tc, a.selfcheck_seconds)
+        print(f"[run_fuzz] selfcheck: {doc['selfcheck']}", flush=True)
         for t in [x for x in a.targets.split(",") if x]:
             corpus = work / "corpus" / t
             art = work / "artifacts" / t
@@ -69,6 +90,10 @@ def main() -> int:
             log = out / f"{t}.log"
             argv = ["cargo", *tc, "fuzz", "run", t, str(corpus), "--", f"-max_total_time={a.seconds}", "-rss_limit_mb=2048",
                     "-timeout=10", "-print_final_stats=1", f"-artifact_prefix={art}/"]
+            if a.dict:
+                argv.append(f"-dict={a.dict}")
+            if a.max_len:
+                argv.append(f"-max_len={a.max_len}")
             t0 = time.monotonic()
             with open(log, "wb") as fh:
                 p = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=str(HERE),

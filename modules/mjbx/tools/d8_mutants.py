@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""d8_mutants.py: mutation check of the D8 gate decisions (package D8).
+
+    python -I d8_mutants.py --out <mutants.json>
+
+Each mutant is one exact text change of ``d8_gate_report.py`` that would turn a gate decision the wrong way (NOTM into
+PASS, a selfcheck skipped, a test-count floor removed, a threshold loosened, a fuzz crash ignored, ...). The mutant is
+applied to a copy of the tools in a temporary tree and ``tests/test_d8_gate_report.py`` is run against the copy. A mutant
+is KILLED when the tests fail, SURVIVES when they still pass. A change that does not apply exactly once is an error: the
+mutant list must follow the code.
+
+Mutants of the runners and of the product (a sanitizer flag removed, a leak planted in the PyO3 boundary, a fuzz target
+that cannot crash) need the real tools and are run by hand; their results are in the package report.
+
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+REPORT = "d8_gate_report.py"
+
+# (id, what it breaks, old text, new text); every `old` occurs exactly once in d8_gate_report.py
+MUTANTS: list[tuple[str, str, str, str]] = [
+    ("R01", "selfcheck: a class the tool did not report counts as caught",
+     'ok = rec["exit"] != 0 and marker in text  # type: ignore[index]', "ok = True"),
+    ("R02", "selfcheck: a failed preflight (no runtime, no nightly) is not stopped",
+     'if not pre.get("ok"):\n        return _notm(gid, f"preflight:', 'if False:\n        return _notm(gid, f"preflight:'),
+    ("R03", "workspace gate no longer depends on the selfcheck being PASS (a NOTM selfcheck lets it through)",
+     'if self_gate["status"] != G.PASS:', 'if self_gate["status"] == G.FAIL:'),
+    ("R04", "test-count floor of the workspace runs removed", "WORKSPACE_MIN_TESTS = 400", "WORKSPACE_MIN_TESTS = 0"),
+    ("R05", "test-count floor of Miri removed (0 tests ran would pass)", "MIRI_MIN_TESTS = 37", "MIRI_MIN_TESTS = 0"),
+    ("R06", "RSS threshold loosened from 1 MiB to 100 MiB", "RSS_LIMIT = 1_048_576", "RSS_LIMIT = 104_857_600"),
+    ("R07", "refcount drift is not judged", 'if s["refcount_delta"] != 0:', "if False:"),
+    ("R08", "fuzz crash, oom and timeout artifacts are ignored",
+     'any(r["artifacts"][k] for k in ("crash", "oom", "timeout", "slow", "other"))', "False"),
+    ("R09", "fuzz minimum duration removed", 'or r["seconds"] < FUZZ_SECONDS', "or False"),
+    ("R10", "QA08 passes when a gate is NOTM", "if missing or any(s != G.PASS for s in states.values()):", "if missing:"),
+    ("R11", "PyO3 harness selfcheck (injected leaks) not required", "if rl is None or cl is None:", "if False:"),
+    ("R12", "PyO3 findings are computed and then dropped",
+     'return G.FAIL, "; ".join(bad[:3]), detail', 'return G.PASS, "", detail'),
+    ("R13", "a NOTM gate is written as PASS",
+     'return _gate(gid, G.NOTM, None, threshold, {"reason": why, **detail})',
+     'return _gate(gid, G.PASS, None, threshold, {"reason": why, **detail})'),
+    ("R14", "Valgrind leak selfcheck accepts a leak of 0 bytes",
+     "ok = ok and m is not None and _num(m.group(1)) > 0", "ok = ok and m is not None"),
+    ("R15", "a changed user profile (Miri cache, Blender prefs) is ignored", "if changed:", "if False:"),
+    ("R16", "a sanitizer report in the workspace log is ignored", "if hits:", "if False:"),
+    ("R17", "the process exits 0 whatever the verdict", "return G.exit_code(doc)", "return 0"),
+    ("R18", "PyO3 second-half growth (the slope) is not judged",
+     'elif s["rss_second_half_delta"] > SECOND_HALF_LIMIT or s["private_second_half_delta"] > SECOND_HALF_LIMIT:', "elif False:"),
+    ("R19", "fuzz harness selfcheck (planted bug) not required",
+     'if sc.get("exit") == 0 or not any(a.startswith("crash-") for a in sc.get("artifacts", [])) or "planted bug" not in sc_text:',
+     "if False:"),
+    ("R20", "Miri is allowed on a crate that is not shown to be pure Rust",
+     'if not pure.get("known") or pure.get("native"):', "if False:"),
+    ("R21", "Miri undefined behavior in the run is ignored", 'if "Undefined Behavior" in text:', "if False:"),
+    ("R22", "Valgrind process floor removed",
+     'if kind == "valgrind" and detail["processes"] < VALGRIND_MIN_PROCESSES:', "if False:"),
+    ("R23", "PyO3 minimum call count and warm-up not required",
+     'if params.get("calls", 0) < MIN_CALLS or params.get("warmup", 0) < MIN_WARMUP:', "if False:"),
+    ("R24", "a missing PyO3 call shape is not noticed",
+     'if missing:\n        return G.NOTM, f"call shapes missing: {missing}", detail',
+     'if False:\n        return G.NOTM, f"call shapes missing: {missing}", detail'),
+    ("R25", "fuzz: a target that did not run to the end counts (coverage, speed, seeds not required)",
+     'or not r["exec_per_s"] or not r["coverage"]', "or False"),
+    ("R26", "Valgrind errors in the workspace run are ignored", 'if vt["errors"] or vt["definitely_lost"]', "if False and vt['definitely_lost']"),
+]
+
+
+def run_one(mid: str, what: str, old: str, new: str, keep: bool = False) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"d8mut_{mid}_") as tmp:
+        root = Path(tmp)
+        (root / "modules" / "mjbx").mkdir(parents=True)
+        shutil.copytree(HERE, root / "modules" / "mjbx" / "tools", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.log"))
+        shutil.copytree(REPO / "python" / "src" / "render_qa", root / "python" / "src" / "render_qa",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (root / "docs").mkdir()
+        shutil.copy(REPO / "docs" / "GATE_RESULT.md", root / "docs" / "GATE_RESULT.md")
+        target = root / "modules" / "mjbx" / "tools" / REPORT
+        text = target.read_text(encoding="utf-8")
+        n = text.count(old)
+        if n != 1:
+            return {"id": mid, "what": what, "result": "ERROR", "detail": f"the change applies {n} times, expected 1"}
+        target.write_text(text.replace(old, new), encoding="utf-8")
+        r = subprocess.run([sys.executable, "-I", "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                            str(root / "modules" / "mjbx" / "tools" / "tests" / "test_d8_gate_report.py")],
+                           capture_output=True, text=True, cwd=str(root))
+        tail = [ln for ln in r.stdout.splitlines() if ln.startswith(("FAILED", "ERROR"))][:2]
+        res = "KILLED" if r.returncode != 0 else "SURVIVED"
+        return {"id": mid, "what": what, "result": res, "killed_by": tail}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="")
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    rows = []
+    for mid, what, old, new in MUTANTS:
+        if a.only and mid not in a.only.split(","):
+            continue
+        row = run_one(mid, what, old, new)
+        rows.append(row)
+        print(f"{row['id']} {row['result']:8} {row['what']}", flush=True)
+    killed = sum(r["result"] == "KILLED" for r in rows)
+    surv = [r["id"] for r in rows if r["result"] == "SURVIVED"]
+    err = [r["id"] for r in rows if r["result"] == "ERROR"]
+    print(f"{len(rows)} mutants: {killed} killed, survivors {surv}, errors {err}")
+    if a.out:
+        Path(a.out).write_text(json.dumps({"mutants": rows, "killed": killed, "survivors": surv, "errors": err}, indent=2) + "\n",
+                               encoding="ascii")
+    return 0 if not surv and not err else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

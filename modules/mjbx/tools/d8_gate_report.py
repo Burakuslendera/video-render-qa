@@ -251,22 +251,27 @@ def qa01(ev: Evidence) -> dict:
     return selfcheck_gate("QA01", ev, "asan-win", "heap, stack and use-after-free reported with file:line")
 
 
+def _profile_clear(gid: str, ev: Evidence, thr: str, detail: dict) -> dict | None:
+    """None when the user profile is shown unchanged; otherwise the FAIL or NOTM gate."""
+    chk = ev.step("profile.check")
+    why = _ran(chk)
+    if why:
+        return _notm(gid, f"profile guard: {why}", thr, **detail)
+    text = ev.text(chk) or ""  # type: ignore[arg-type]
+    changed = [m for m in re.findall(r"^CHANGED (miri-cache|blender-prefs)", text, re.M)]
+    if changed:
+        return _gate(gid, G.FAIL, len(changed), thr, {**detail, "reason": f"profile changed: {changed}"})
+    if chk["exit"] not in (0, 1) or not re.search(r"^unchanged ", text, re.M):  # type: ignore[index]
+        return _notm(gid, "the profile guard produced no verdict", thr, **detail)
+    return None
+
+
 def qa02(ev: Evidence, g1: dict) -> dict:
     thr = f">= {WORKSPACE_MIN_TESTS} tests passed, 0 ASan reports, profile unchanged"
     out = workspace_gate("QA02", ev, "asan-win", g1, thr)
     if out["status"] != G.PASS:
         return out
-    chk = ev.step("profile.check")
-    why = _ran(chk)
-    if why:
-        return _notm("QA02", f"profile guard: {why}", thr, **out["detail"])
-    text = ev.text(chk) or ""  # type: ignore[arg-type]
-    changed = [m for m in re.findall(r"^CHANGED (miri-cache|blender-prefs)", text, re.M)]
-    if changed:
-        return _gate("QA02", G.FAIL, len(changed), thr, {**out["detail"], "reason": f"profile changed: {changed}"})
-    if chk["exit"] not in (0, 1) or not re.search(r"^unchanged ", text, re.M):  # type: ignore[index]
-        return _notm("QA02", "the profile guard produced no verdict", thr, **out["detail"])
-    return out
+    return _profile_clear("QA02", ev, thr, out["detail"]) or out
 
 
 def qa03(ev: Evidence) -> dict:
@@ -316,6 +321,10 @@ def qa05(ev: Evidence) -> dict:
         return _notm("QA05", f"only {totals['passed']} tests ran under Miri (floor {MIRI_MIN_TESTS})", thr, **detail)
     if totals["ignored"] != 0:
         return _notm("QA05", f"{totals['ignored']} tests were ignored", thr, **detail)
+    if ev.doc.get("host", {}).get("system") == "Windows":  # type: ignore[union-attr]
+        bad = _profile_clear("QA05", ev, thr, detail)
+        if bad:
+            return bad
     return _gate("QA05", G.PASS, totals["passed"], thr, detail)
 
 
@@ -427,6 +436,13 @@ def qa07(ev: Evidence) -> dict:
     pre = ev.doc["preflight"]  # type: ignore[index]
     if not pre.get("ok"):
         return _notm("QA07", f"preflight: {pre.get('reason')}", thr)
+    sc = ev.doc.get("selfcheck") or {}  # type: ignore[union-attr]
+    if not sc:
+        return _notm("QA07", "the harness selfcheck (a planted bug that libFuzzer must find) did not run", thr)
+    sc_text = (ev.path / sc["log"]).read_text(encoding="utf-8", errors="replace") if sc.get("log") else ""  # type: ignore[operator]
+    if sc.get("exit") == 0 or not any(a.startswith("crash-") for a in sc.get("artifacts", [])) or "planted bug" not in sc_text:
+        return _notm("QA07", "the harness selfcheck did not find its planted bug: a crash of a real target would not be reported", thr,
+                     selfcheck=sc)
     ran = {t.get("name"): t for t in ev.doc.get("targets", [])}  # type: ignore[union-attr]
     missing = [n for n in REQUIRED_TARGETS if n not in ran]
     if missing:
@@ -434,7 +450,7 @@ def qa07(ev: Evidence) -> dict:
     res = [fuzz_target_result(ev, ran[n]) for n in REQUIRED_TARGETS]
     findings = [r for r in res if r["exit"] != 0 or any(r["artifacts"][k] for k in ("crash", "oom", "timeout", "slow", "other"))
                 or r["error_lines"]]
-    detail = {"targets": res, "platform": ev.doc.get("host"), "tool": ev.doc.get("versions")}  # type: ignore[union-attr]
+    detail = {"targets": res, "platform": ev.doc.get("host"), "tool": ev.doc.get("versions"), "selfcheck": sc}  # type: ignore[union-attr]
     if findings:
         crashes = sum(sum(r["artifacts"].values()) for r in res)
         return _gate("QA07", G.FAIL, crashes, thr, {**detail, "reason": f"findings in {[r['name'] for r in findings]}"})

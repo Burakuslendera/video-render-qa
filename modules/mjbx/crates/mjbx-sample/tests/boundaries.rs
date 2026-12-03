@@ -364,3 +364,16 @@ fn every_request_object_refuses_an_unknown_key() {
         assert!(checked.iter().any(|c| c == must), "{must:?} not covered: {checked:?}");
     }
 }
+
+/// D8 fuzz finding: `k0 + len` wrapped (release) or panicked (debug) for a span that starts near `usize::MAX`;
+/// it must be a plain `BadSpan` in both profiles.
+#[test]
+fn span_start_near_usize_max_is_a_bad_span_not_an_overflow() {
+    for k0 in [usize::MAX, usize::MAX - 1, usize::MAX - 2, usize::MAX - 20] {
+        let mut s = span(10, 20, None);
+        s.k0 = k0;
+        let mut r = base();
+        r.strict_spans = vec![s];
+        assert!(matches!(err(&r), SampleError::BadSpan(_)), "k0 = {k0}: {:?}", sample(&r).err());
+    }
+}

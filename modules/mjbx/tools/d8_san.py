@@ -204,7 +204,9 @@ def run_asan_win(a: argparse.Namespace) -> int:
                      {**env, "CARGO_TARGET_DIR": f"{tdir}-selfcheck"}, ["--target", WIN_TARGET])
     markers = {"heap_overflow": "AddressSanitizer: heap-buffer-overflow", "stack_overflow": "AddressSanitizer: stack-buffer-overflow",
                "use_after_free": "AddressSanitizer: heap-use-after-free"}
-    if _selfcheck_ok(ev, ASAN_CLASSES, markers):
+    if a.selfcheck_only:
+        ev.skipped("workspace", "--selfcheck-only")
+    elif _selfcheck_ok(ev, ASAN_CLASSES, markers):
         ev.step("workspace", [*cargo, "test", "--manifest-path", str(MJBX / "Cargo.toml"), "--workspace", "--target", WIN_TARGET],
                 env={**env, "CARGO_TARGET_DIR": str(tdir)}, timeout=a.timeout)
     else:
@@ -236,7 +238,9 @@ def run_asan_linux(a: argparse.Namespace) -> int:
                      {**env, "CARGO_TARGET_DIR": f"{tdir}-selfcheck"}, ["--target", LINUX_TARGET])
     markers = {"heap_overflow": "AddressSanitizer: heap-buffer-overflow", "stack_overflow": "AddressSanitizer: stack-buffer-overflow",
                "use_after_free": "AddressSanitizer: heap-use-after-free", "memory_leak": "LeakSanitizer: detected memory leaks"}
-    if _selfcheck_ok(ev, LSAN_CLASSES, markers):
+    if a.selfcheck_only:
+        ev.skipped("workspace", "--selfcheck-only")
+    elif _selfcheck_ok(ev, LSAN_CLASSES, markers):
         ev.step("workspace", [*cargo, "test", "--manifest-path", str(MJBX / "Cargo.toml"), "--workspace", "--target", LINUX_TARGET],
                 env={**env, "CARGO_TARGET_DIR": str(tdir)}, timeout=a.timeout)
     else:
@@ -295,7 +299,9 @@ def run_valgrind(a: argparse.Namespace) -> int:
         ev.step(f"selfcheck.{cls}", [vg, *VALGRIND_FLAGS, str(exe), "--ignored", test, "--test-threads=1"], timeout=600)
     markers = {"heap_overflow": "Invalid read of size", "use_after_free": "Invalid read of size",
                "memory_leak": "definitely lost:"}
-    if _selfcheck_ok(ev, VALGRIND_CLASSES, markers):
+    if a.selfcheck_only:
+        ev.skipped("workspace", "--selfcheck-only")
+    elif _selfcheck_ok(ev, VALGRIND_CLASSES, markers):
         runner = " ".join(["valgrind", *VALGRIND_FLAGS])
         key = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
         ev.step("workspace", [*cargo, "test", "--manifest-path", str(MJBX / "Cargo.toml"), "--workspace", "--target", LINUX_TARGET],
@@ -358,15 +364,23 @@ def run_miri(a: argparse.Namespace) -> int:
     ev.doc["extra"]["miriflags"] = flags
     cargo = ["cargo", *_toolchain_args(tc), "miri"]
     sm = HERE / "miri_selfcheck" / "Cargo.toml"
+    guard = HERE / "profile-guard.ps1"
+    before = ev.out / "profile-before.txt"
+    if os.name == "nt":  # Miri keeps a cache in the user profile unless MIRI_SYSROOT points elsewhere
+        ev.step("profile.save", ["pwsh", "-NoProfile", "-File", str(guard), "-Save", str(before)])
     ev.step("selfcheck.clean", [*cargo, "test", "--manifest-path", str(sm), "--", "clean_passes"], env={**env, "CARGO_TARGET_DIR": f"{tdir}-selfcheck"}, timeout=1800)
     for cls, test in MIRI_CLASSES.items():
         ev.step(f"selfcheck.{cls}", [*cargo, "test", "--manifest-path", str(sm), "--", "--ignored", test],
                 env={**env, "CARGO_TARGET_DIR": f"{tdir}-selfcheck"}, timeout=1800)
     markers = {c: "Undefined Behavior" for c in MIRI_CLASSES}
-    if _selfcheck_ok(ev, MIRI_CLASSES, markers):
+    if a.selfcheck_only:
+        ev.skipped("workspace", "--selfcheck-only")
+    elif _selfcheck_ok(ev, MIRI_CLASSES, markers):
         ev.step("workspace", [*cargo, "test", "--manifest-path", str(MJBX / "Cargo.toml"), "-p", a.crate], env=env, timeout=a.timeout)
     else:
         ev.skipped("workspace", "selfcheck did not report every bug class")
+    if os.name == "nt":
+        ev.step("profile.check", ["pwsh", "-NoProfile", "-File", str(guard), "-Check", str(before)])
     ev.write()
     return 0
 
@@ -386,6 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--toolchain", default=tc, help="rustup toolchain (+name); empty uses the default")
         p.add_argument("--target-dir", default="", help="CARGO_TARGET_DIR (default $CARGO_TARGET_DIR_BASE/<label>)")
         p.add_argument("--timeout", type=float, default=7200.0, help="seconds for the workspace step")
+        p.add_argument("--selfcheck-only", action="store_true", help="skip the workspace step (used by the mutant runs)")
         if name == "miri":
             p.add_argument("--crate", default="mjbx-core", help="pure-Rust crate to run under Miri")
         p.set_defaults(fn=fn)

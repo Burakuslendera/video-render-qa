@@ -84,4 +84,13 @@ fn main() {
     r2["tangent"] = json!("pchip");
     r2.as_object_mut().expect("object").remove("joint_range");
     put(out, "fuzz_sample_request", "request_pchip.json", r2.to_string().as_bytes());
+    // a request with a strict span (ordinary values: three samples of the first three grid indices)
+    let mut r3 = sample_request();
+    let row = vec![0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.1];
+    let three = [row.clone(), row.clone(), row].concat();
+    r3["strict_spans"] = json!([{"label": "hold", "k0": 0, "q": {"rows": 3, "cols": 8, "data": three}}]);
+    put(out, "fuzz_sample_request", "request_strict_span.json", r3.to_string().as_bytes());
+    // an ordinary MJCF-shaped document nested a few thousand levels deep (the fuzzer has to find the depth that breaks)
+    let deep = format!("<mujoco>{}{}</mujoco>", "<body>".repeat(3000), "</body>".repeat(3000));
+    put(out, "fuzz_mjcf_xml", "nested_3000.xml", deep.as_bytes());
 }
