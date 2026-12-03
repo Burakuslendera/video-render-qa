@@ -36,7 +36,13 @@ mjbx selftest [--out <report.json>] [--overwrite]
 mjbx upgrade  <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]   rev 1 to rev 2
 mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
                 --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
+mjbx sample   <request.json> [--out <sampled.json>] [--overwrite]       mjbx-sample: SampleRequest in, Sampled out (package D9)
 ```
+
+`mjbx sample` (package D9) runs `mjbx-sample` on one request file and writes the same JSON as the `sample_json`
+example. Exit 0 written, 1 the sampler refused the request (message on stderr, nothing written), 2 usage, 3 I/O. The
+Python side (`physanim.ref_backend`, `PHYSANIM_REF_BACKEND=shadow`) calls it through `MJBX_BIN`, one function that the
+PyO3 wheel (package D6) will replace; see `modules/physanim/docs/REF_BACKEND.md`.
 
 Exit codes: 0 PASS or WARN, 1 rejected input or FAIL, NOTM, nothing measured, 2 usage, 3 I/O, 4 internal.
 A malformed, truncated or unknown-revision input is always an error with a non-zero exit, never a partial

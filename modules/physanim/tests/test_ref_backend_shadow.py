@@ -437,6 +437,32 @@ def test_one_flipped_quaternion_fails_the_hemisphere_gate_although_the_angle_is_
 
 
 @rust
+def test_own_validity_checks_hold_without_reference600_validate(clip, env, monkeypatch):
+    """SH02 does not rely on Reference600.validate alone: with it switched off a NaN, a flipped hemisphere and a
+    non-unit quaternion are still failures."""
+    from physanim.reference import Reference600
+    monkeypatch.setattr(Reference600, "validate", lambda self: self)
+    req, doc, _ = sampled(clip)
+    nan_doc = copy.deepcopy(doc)
+    edit_matrix(nan_doc, "qvel", 30, 2, float("nan"))
+    g = gates(RB.shadow_run(environ=env, call=fake_call(nan_doc), **clip.kwargs()))["SH02"]
+    assert g["status"] == "FAIL" and "non-finite" in " ".join(g["detail"]["violations"])
+    flip = copy.deepcopy(doc)
+    for c in range(3, 7):
+        flip["q"]["data"][50 * flip["q"]["cols"] + c] *= -1.0
+    g = gates(RB.shadow_run(environ=env, call=fake_call(flip), **clip.kwargs()))["SH02"]
+    assert g["status"] == "FAIL" and "hemisphere" in " ".join(g["detail"]["violations"])
+    big = copy.deepcopy(doc)
+    for k in range(len(big["q"]["data"]) // big["q"]["cols"]):
+        for c in range(3, 7):
+            big["q"]["data"][k * big["q"]["cols"] + c] *= 1.05
+    g = gates(RB.shadow_run(environ=env, call=fake_call(big), **clip.kwargs()))["SH02"]
+    assert g["status"] == "FAIL" and "norm" in " ".join(g["detail"]["violations"])
+    ok = gates(RB.shadow_run(environ=env, call=fake_call(doc), **clip.kwargs()))["SH02"]
+    assert ok["status"] == "PASS"
+
+
+@rust
 def test_a_key_that_is_off_fails_the_key_node_gate(clip, env):
     req, doc, _ = sampled(clip)
     edit_matrix(doc, "q", 20, 1, doc["q"]["data"][20 * doc["q"]["cols"] + 1] + 1e-6)     # grid sample 20 is key 1
