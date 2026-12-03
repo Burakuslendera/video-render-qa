@@ -303,6 +303,8 @@ def write(path: str | Path, doc: Mapping[str, Any]) -> None:
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:  # LF on every OS: equal hashes
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())        # the content is on disk before the rename makes it the document
         for attempt in range(40):
             try:
                 tmp.replace(p)

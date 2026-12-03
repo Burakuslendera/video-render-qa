@@ -101,7 +101,8 @@ FINAL result:
    RUN but a plain hit still cannot be final.
 3. The `gate-result/1` document is derived from the run label in one place. A reused or drifted stage is a `WARN`
    row (never `PASS`), detail `preliminary: cache hit s1; drift NAMES`. Any label other than `final` (and other than
-   `failed` / `incomplete`, which are FAIL / NOTM already) adds a **run-level** `WARN` row named `run`, whose detail
+   `failed`, which is a FAIL already, and `incomplete`, which is a NOTM already: a stage row, or, when the run was
+   interrupted after every stage had a result, a run-level `NOTM` row named `run`) adds a **run-level** `WARN` row named `run`, whose detail
    is the label and its reasons: `preliminary: cache hit ...; drift ...; uncommitted changes in a repository (dirty
    tree)` or `partial: stages not run in this invocation (--from/--only): s1`. So an outside consumer (an outer
    pipeline, CI) reads `WARN`, never `PASS`, for a cache hit, drift, a dirty tree, `--from` and `--only` (exit code
@@ -120,7 +121,14 @@ observed mark the names captured. Nothing is pre-filled and nothing is assigned 
 covers (command, inputs, source tree, tool versions, declared and other environment) are read from what `collect`
 hashed and from what `observed_env` returned. `assert_coverage` also holds the marks to facts computed independently
 of the probes (a python program is never absent, node dependencies that exist are never keyed with 0 files,
-observable variables are never observed as an empty list, every declared input and tool is counted). `keying.assert_coverage`
+observable variables are never observed as an empty list, every declared input and tool is counted). It also
+binds the evidence to the key material (#58): each keyed digest is recomputed from the implicit key that went into the
+record and compared; the installed-packages hash is asked of the interpreter once more, the `node_modules` files and
+their signatures are recounted without the probe's helpers, the declared inputs and the environment slice are hashed
+again, and the record's digest must change when its inputs, command, environment, tools or implicit key change. A
+mutant that zeroes, drops or fakes one of these (well-formed evidence that is not the key's) is an internal error with
+the reason `input coverage broken`. Not yet bound: the `code_paths` digest (PYTHONPATH and `.pth` entries) and inputs
+above 32 MiB (only the shape of their hash is checked). `keying.assert_coverage`
 checks that at the end of every key evaluation, including the upstream check of `--from` / `--only` and dry runs (a
 category no probe set, or one without a reason, is an internal error, exit 4; the tests remove each probe in turn
 and expect it). Keyed inputs decide
@@ -201,6 +209,10 @@ Cache safety (issue #46):
   directory and from each script's directory. Their content is keyed by relative name, size and mtime of every file
   (a git-ignored dependency counts; measured on a studio tree of 18k files: 0.3 s warm, about 3 s with a cold disk cache). A tree that cannot be
   read or has more than 400,000 files makes the stage not cacheable and says so.
+* **Spellings of one path (#46).** Absolute tokens and path-like relative tokens (`./a/../b`, `a\b`, an existing
+  relative file) are resolved with `realpath` (links, `..`, 8.3 short names), written with forward slashes, folded to
+  lower case on Windows and made relative to the repository root, so one file has one key. `..` after a link is not
+  collapsed lexically. `~...` tokens stay as written.
 * **A3 verbatim command.** `-o` / `--out` values are part of a stage command's key. The dropping of the run.json
   path applies only to provenance's own argv (`provenance record -o run.json`).
 * **A4 dirty tree.** Uncommitted changes are inside the key, so a dirty run is cacheable, but its result is labelled
