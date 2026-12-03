@@ -69,6 +69,7 @@ WARN_HINGE_DEG = 3.0
 KINK_DV_LIMIT = 0.3             # m/s, kinks.DV_FAIL_ABOVE
 KINK_SPIKE_LIMIT = 0.5          # m/s, kinks.SPIKE_FAIL_ABOVE
 CLI_MS_LIMIT = 500.0            # one process start per clip
+SELF_COMPARE_EPS = 1e-9         # mm / deg: agreement this close on a curved clip means the same curve, not two methods
 UNBOUNDED = 1.0e9               # stands for a hinge without a range (JSON has no infinity; 1e9 rad never clamps)
 SAMPLE_TIMEOUT_S = 300.0
 
@@ -450,7 +451,7 @@ def _g_curves(R: dict, legacy: Legacy, req: dict, n_r: int) -> dict:
     kq = _mat(req["key_q"])
     curved = kq.shape[0] >= 4 and bool((np.ptp(kq, axis=0) > 0).any())
     worst_all = max(float(pos.max()), float(rot.max()), float(hq.max()) if hq.size else 0.0)
-    if curved and worst_all == 0.0:
+    if curved and worst_all < SELF_COMPARE_EPS:
         detail["reason"] = "identical to the old code on a curved clip: self-comparison suspected"
         return gate("SH06", name, FAIL, 0.0, thr, detail=detail)
     warn = (rows["root_pos_mm"]["max"] > WARN_ROOT_POS_MM or rows["root_quat_deg"]["max"] > WARN_ROOT_QUAT_DEG
@@ -596,7 +597,7 @@ def _json_safe(x):
 
 def _doc(gates: list[dict], rule: str) -> dict:
     return _json_safe({"schema": SCHEMA, "tool": TOOL, "tool_version": TOOL_VERSION, "inputs": {},
-                       "rule": rule, "gates": gates})
+                       "gates": gates})
 
 
 # ------------------------------------------------------------------------------------------- orchestration
