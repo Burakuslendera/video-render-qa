@@ -67,6 +67,16 @@ For agents and checkouts that should exclude each other, set the same `RENDER_QA
 `resource-sampler` still run unlocked; they take the lock only when given their own `--gpu-lock` flag (which then
 uses that folder). Pass `--gpu-lock` to them for Blender and sampler runs that must exclude other GPU jobs.
 
+**WebGL adapter check (seek-parity).** Every Remotion call runs with `--log=verbose` (unless `--remotion-arg=--log=...` chose a
+level) and the `GL_ADAPTER <renderer>` lines the scene prints are read from the log slice of that call. With the GPU expected
+(the default), a software adapter (SwiftShader, llvmpipe, Microsoft Basic Render Driver ...) or two different adapters in one
+run (for example the sequence on the card, a still on SwiftShader) is a FAIL; an adapter that cannot be verified (no line, a
+masked or generic name) is NOTM (exit 1, `result` `NOTM`, never PASS). Software is accepted only when asked for explicitly:
+`--gl swangle|swiftshader`, or `disable-gpu` in the Chromium flags. `--allow-unverified-gl` accepts a missing or masked adapter with
+a recorded warning (for scenes that print no adapter); it never excuses software or mixed adapters. The envelope records
+`data.adapters` (per call) and `data.gl_check`. A scene that is not channel-studio must print the line itself, for example
+`console.log('GL_ADAPTER ' + <unmasked renderer>)` once per canvas.
+
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under
 concurrent load: the JSON of `blender-run` and `seek-parity` records `gpu_lock_mode` (`held`, `inherited` or `off`),

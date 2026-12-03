@@ -430,16 +430,16 @@ def test_seek_parity_default_unlocked_and_opt_in_locked(unlocked, tmp_path, monk
     monkeypatch.setattr(seek_parity, "npx_path", lambda: "npx")
     seen = []
     out = tmp_path / "o.json"
-    assert seek_parity.main(["-c", "C", "--frames", "1", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
+    assert seek_parity.main(["-c", "C", "--frames", "1", "--allow-unverified-gl", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
     assert seen and all(s is None for s in seen)
     assert json.loads(out.read_text(encoding="utf-8"))["data"]["gpu_lock_mode"] == "off"
     seen.clear()
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(tmp_path / "sp.lock"))
-    assert seek_parity.main(["-c", "C", "--frames", "1", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
+    assert seek_parity.main(["-c", "C", "--frames", "1", "--allow-unverified-gl", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
     assert seen and all(s is not None for s in seen)
     assert json.loads(out.read_text(encoding="utf-8"))["data"]["gpu_lock_mode"] == "held"
     seen.clear()
-    assert seek_parity.main(["-c", "C", "--frames", "1", "--no-machine", "--no-lock", "-o", str(out)],
+    assert seek_parity.main(["-c", "C", "--frames", "1", "--allow-unverified-gl", "--no-machine", "--no-lock", "-o", str(out)],
                             runner=_seek_runner(seen)) == 0
     assert seen and all(s is None for s in seen)       # --no-lock wins over a set folder
 
@@ -452,7 +452,7 @@ def test_seek_parity_with_an_uncreatable_folder_is_exit_3_and_renders_nothing(un
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(blocker / "sub" / "gpu"))
     seen = []
     out = tmp_path / "o.json"
-    assert seek_parity.main(["-c", "C", "--frames", "1", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 3
+    assert seek_parity.main(["-c", "C", "--frames", "1", "--allow-unverified-gl", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 3
     assert not seen and not out.exists()
 
 
@@ -463,7 +463,7 @@ def test_seek_parity_under_a_parent_that_holds_the_lock_does_not_wait_for_it(unl
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(tmp_path / "held.lock"))
     seen = []
     out = tmp_path / "o.json"
-    assert seek_parity.main(["-c", "C", "--frames", "1", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
+    assert seek_parity.main(["-c", "C", "--frames", "1", "--allow-unverified-gl", "--no-machine", "-o", str(out)], runner=_seek_runner(seen)) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["data"]["gpu_lock_mode"] == "inherited"
     assert not (tmp_path / "held.lock").exists()
 

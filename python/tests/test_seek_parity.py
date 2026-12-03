@@ -15,11 +15,19 @@ from conftest import read_envelope, scene
 from render_qa import common, proctree, seek_parity
 
 DEFAULT_FLAGS = '{"force_high_performance_gpu":true}'
+RTX = "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028A0) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+SWIFT = "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+INTEL = "ANGLE (Intel, Intel(R) UHD Graphics (0x0000468B) Direct3D11 vs_5_0 ps_5_0, D3D11)"
 
 
-def _fake_runner(calls, corrupt_frame=None):
+def _fake_runner(calls, corrupt_frame=None, adapter=RTX, still_adapter=None):
+    """adapter: what the scene prints per call (None: no GL_ADAPTER line at all); still_adapter overrides it for stills."""
     def run(cmd, cwd, log, lock=None):
         calls.append(cmd)
+        name = adapter if (cmd[2] == "render" or still_adapter is None) else still_adapter
+        if name is not None:
+            with open(log, "ab") as f:
+                f.write(f"\n[browser] GL_ADAPTER {name}\n".encode("utf-8"))
         if cmd[2] == "render":
             out = cmd[4]
             last = int(re.search(r"--frames=0-(\d+)", " ".join(cmd)).group(1))
@@ -251,3 +259,126 @@ def test_run_tracked_records_the_tree_and_returns_the_exit_code(tmp_path):
     assert rc == 3
     assert calls and max(len(c) for c in calls) >= 2  # the child's own child was recorded too
     assert all({"pid", "create_time", "name"} <= set(r) for c in calls for r in c)
+
+
+# ---------------------------------------------------------------- the adapter is verified, not assumed
+
+def _main(tmp_path, *extra, runner):
+    out = tmp_path / "o.json"
+    rc = seek_parity.main(["-c", "Comp", "--frames", "3,1", "--no-machine", "-o", str(out), *extra], runner=runner)
+    return rc, read_envelope(out)
+
+
+def test_commands_ask_for_the_browser_log_unless_the_caller_chose_a_level(tmp_path, fake_npx):
+    calls = []
+    _main(tmp_path, runner=_fake_runner(calls))
+    assert all("--log=verbose" in c for c in calls)
+    calls.clear()
+    _main(tmp_path, "--remotion-arg=--log=info", runner=_fake_runner(calls))
+    assert all("--log=info" in c and "--log=verbose" not in c for c in calls)
+
+
+def test_default_gl_with_a_software_adapter_is_a_fail(tmp_path, fake_npx):
+    rc, z = _main(tmp_path, runner=_fake_runner([], adapter=SWIFT))
+    assert rc == 1 and z["result"] == "FAIL"           # the pixels are identical (both on SwiftShader): the adapter alone fails it
+    assert z["data"]["gl_check"]["verdict"] == "software" and "software rasteriser" in z["summary"]
+    assert all(f["identical"] for f in z["data"]["frames"])
+
+
+def test_sequence_on_the_card_and_a_still_on_another_adapter_is_a_fail(tmp_path, fake_npx):
+    for other in (SWIFT, INTEL):
+        rc, z = _main(tmp_path, runner=_fake_runner([], adapter=RTX, still_adapter=other))
+        assert rc == 1 and z["result"] == "FAIL", other
+        assert z["data"]["adapters"]["sequence"] == [RTX] and z["data"]["adapters"]["still_3"] == [other]
+
+
+def test_no_adapter_line_is_notm_never_pass(tmp_path, fake_npx):
+    rc, z = _main(tmp_path, runner=_fake_runner([], adapter=None))
+    assert rc == 1 and z["result"] == "NOTM" and z["data"]["gl_check"]["verdict"] == "missing"
+    assert all(f["identical"] for f in z["data"]["frames"])
+
+
+def test_a_masked_adapter_is_notm(tmp_path, fake_npx):
+    rc, z = _main(tmp_path, runner=_fake_runner([], adapter="MASKED:WebKit WebGL"))
+    assert rc == 1 and z["result"] == "NOTM" and z["data"]["gl_check"]["verdict"] == "masked"
+
+
+def test_a_pixel_diff_stays_a_fail_even_when_the_adapter_is_unverified(tmp_path, fake_npx):
+    out = tmp_path / "o.json"
+    rc = seek_parity.main(["-c", "Comp", "--frames", "3", "--no-machine", "-o", str(out)],
+                          runner=_fake_runner([], adapter=None, corrupt_frame=3))
+    assert rc == 1 and read_envelope(out)["result"] == "FAIL"
+
+
+def test_allow_unverified_gl_accepts_missing_and_masked_with_a_warning_but_not_software(tmp_path, fake_npx, capsys):
+    for adapter in (None, "MASKED:WebKit WebGL"):
+        rc, z = _main(tmp_path, "--allow-unverified-gl", runner=_fake_runner([], adapter=adapter))
+        assert rc == 0 and z["result"] == "PASS", adapter
+        assert any("allow-unverified-gl" in w for w in z["data"]["warnings"])
+    rc, z = _main(tmp_path, "--allow-unverified-gl", runner=_fake_runner([], adapter=SWIFT))
+    assert rc == 1 and z["result"] == "FAIL"
+
+
+def test_explicit_software_choices_may_use_swiftshader(tmp_path, fake_npx):
+    for extra in (("--gl", "swangle"), ("--gl", "swiftshader"), ("--chromium-flags", '{"disable-gpu":true}'),
+                  ("--remotion-arg=--gl=swangle",)):
+        rc, z = _main(tmp_path, *extra, runner=_fake_runner([], adapter=SWIFT))
+        assert rc == 0 and z["result"] == "PASS", extra
+        assert z["data"]["gl_check"]["software_intended"] is True
+    # an explicit software choice does not excuse an unverifiable adapter
+    rc, z = _main(tmp_path, "--gl", "swangle", runner=_fake_runner([], adapter=None))
+    assert rc == 1 and z["result"] == "NOTM"
+
+
+def test_hardware_adapter_passes_and_is_recorded(tmp_path, fake_npx):
+    rc, z = _main(tmp_path, runner=_fake_runner([]))
+    assert rc == 0 and z["result"] == "PASS"
+    assert z["data"]["gl_check"]["verdict"] == "ok" and z["data"]["gl_check"]["adapters"] == [RTX]
+    assert set(z["data"]["adapters"]) == {"sequence", "still_3", "still_1"}
+
+
+def test_adapters_of_an_earlier_run_in_the_shared_log_do_not_count(tmp_path, fake_npx):
+    """The log is appended to across runs: only the bytes a call wrote are read."""
+    work = tmp_path / "out" / "render-qa" / "seek-parity" / "Comp"
+    work.mkdir(parents=True)
+    (work / "remotion_log.txt").write_text(f"old run\nGL_ADAPTER {SWIFT}\n", encoding="utf-8")
+    rc, z = _main(tmp_path, runner=_fake_runner([]))
+    assert rc == 0 and z["data"]["gl_check"]["adapters"] == [RTX]
+
+
+def test_sequence_dir_checks_the_stills_and_says_the_sequence_adapter_is_unknown(tmp_path, fake_npx):
+    seq = tmp_path / "seq"
+    seq.mkdir()
+    for i in range(4):
+        Image.fromarray(scene(seed=i)).save(seq / f"element-{i}.png")
+    rc, z = _main(tmp_path, "--sequence-dir", str(seq), runner=_fake_runner([], adapter=SWIFT))
+    assert rc == 1 and z["result"] == "FAIL"
+    rc, z = _main(tmp_path, "--sequence-dir", str(seq), runner=_fake_runner([]))
+    assert rc == 0 and z["data"]["gl_check"]["sequence_adapter_unknown"] is True
+
+
+def test_notm_is_not_counted_as_a_measurement_by_summary(tmp_path, fake_npx):
+    from render_qa import summary
+    rc, z = _main(tmp_path, runner=_fake_runner([], adapter=None))
+    recs = [{"groups": ["g"], "result": z["result"]}]
+    assert summary.group_status(recs)["g"]["status"] != "PASS"
+
+
+def test_gl_adapter_rules():
+    from render_qa import gl_adapter as g
+    log = f"x\n\x1b[90mGL_ADAPTER {RTX}\x1b[0m\nGL_ADAPTER {SWIFT}\"\n"
+    assert g.adapters_in(log) == [RTX, SWIFT] and g.adapters_in("") == [] and g.adapters_in(None) == []
+    for n in (SWIFT, "llvmpipe (LLVM 15)", "Microsoft Basic Render Driver", "ANGLE (Microsoft, Direct3D11 WARP)",
+              "Mesa Offscreen", "softpipe", "Apple Software Renderer", "SWIFTSHADER"):
+        assert g.classify(n) == "software", n
+    for n in ("", "null", "WebKit WebGL", "Mozilla", "MASKED:WebKit WebGL", "masked:ANGLE (NVIDIA)"):
+        assert g.classify(n) == "masked", n
+    for n in (RTX, INTEL, "NVIDIA GeForce RTX 4060"):
+        assert g.classify(n) == "hardware", n
+    assert g.software_intended("swangle", None, None) and g.software_intended("angle", None, ["--gl=swiftshader"])
+    assert g.software_intended("angle", '{"disable-gpu":true}', None)
+    assert not g.software_intended("angle", '{"disable-gpu":false}', None) and not g.software_intended("", None, None)
+    assert not g.software_intended("angle", "not json", None)
+    assert g.check({"sequence": [RTX], "still_1": [RTX]}, software_ok=False)["verdict"] == "ok"
+    assert g.check({"sequence": [RTX], "still_1": [INTEL]}, software_ok=False)["verdict"] == "mixed"
+    assert g.check({"sequence": [SWIFT, SWIFT]}, software_ok=True)["verdict"] == "ok"
