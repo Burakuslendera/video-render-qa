@@ -11,6 +11,7 @@ Neither is a fallback of the other: an executable that is named is the one that 
 module is required, so a missing module is an error (``BridgeError``). ``$MJBX_BACKEND`` (``native`` or ``cli``)
 makes the choice strict: ``native`` ignores a named executable and refuses to run without the module.
 """
+import hashlib
 import json
 import math
 import os
@@ -78,6 +79,21 @@ def find_bin(explicit=None):
 def backend_name(exe):
     """``native`` or ``cli``: which backend ``find_bin`` returned."""
     return "native" if isinstance(exe, NativeBackend) else "cli"
+
+
+def backend_record(exe):
+    """What actually runs, for the receipt of an apply or an export: ``{"backend": "native", "native_version": ...,
+    "native_file": ...}`` or ``{"backend": "cli", "exe": <path>, "exe_sha256": <hash of the file>}``. A named executable
+    is an explicit choice (see the module docstring); this record is how a reader of the result can tell which one ran."""
+    if isinstance(exe, NativeBackend):
+        mod = exe.module
+        return {"backend": "native", "native_version": getattr(mod, "__version__", None),
+                "native_file": getattr(mod, "__file__", None)}
+    h = hashlib.sha256()
+    with open(exe, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return {"backend": "cli", "exe": str(exe), "exe_sha256": h.hexdigest()}
 
 
 def invoke(exe, args):

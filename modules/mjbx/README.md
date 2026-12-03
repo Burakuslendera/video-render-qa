@@ -293,7 +293,10 @@ inherit `unsafe_code = "forbid"` (the PyO3 macros expand to unsafe code): it den
 
 `bridge.find_bin()` chooses the backend: a named executable (`--bin`, `$MJBX_BLENDER_BIN`) runs as before; with none
 named the module is required, and a missing or foreign-version module is a `BridgeError`. Neither is a fallback of the
-other; `$MJBX_BACKEND=native|cli` makes the choice strict.
+other; `$MJBX_BACKEND=native|cli` makes the choice strict. A named executable is an explicit choice and wins even when
+the module is broken, so the result of `apply_clip` and `export_clip` has a `backend` record: `native` with the module
+version and file, or `cli` with the path and the sha256 of the executable that ran. A reader of a result can tell which
+one it was.
 
 ```
 maturin build --release                                    # cp311-abi3-win_amd64 (or the platform you are on)
@@ -303,7 +306,9 @@ blender --command extension install-file -r user_default -e <dir>/mjbx-<version>
 ```
 
 `build_extension.py` stages `blender/mjbx_blender` with the wheels, lets Blender write one zip per platform
-(`--split-platforms`) and reads each zip back (one wheel, its own platform, manifest fields, no tests or caches).
+(`--split-platforms`) and reads each zip back: one wheel whose content is checked, not its name (a zip; the `Tag:` lines of its `WHEEL`;
+one native member that is a PE of machine AMD64 for `win_amd64`, or an x86-64 ELF for a manylinux tag of glibc 2.28 or
+older that links only libraries of the manylinux list), the manifest fields, no tests or caches.
 Wheels and zips are build products and stay out of the repository. In the extension the glue is imported as
 `bl_ext.<repo>.mjbx` with relative imports; run as a script (`blender -P apply_clip.py`) the modules still import
 `mjbx_blender` from the checkout. For a Python without Blender: `pip install bpy mjbx-<version>-<tag>.whl`, put
@@ -314,6 +319,10 @@ Tests: `blender/tests/test_extension_d6.py` (set `MJBX_D6_WHEEL_DIR`, `MJBX_BLEN
 `BLENDER_USER_RESOURCES` and a normal start (not `--factory-startup`, which loads no extensions).
 Known: `apply_clip` calls `read_factory_settings`, which resets the preferences of the running Blender and so
 disables the extension in that session; the loaded modules keep working and the next start installs the wheel again.
+The profile guard (`tools/profile-guard.ps1`, Windows) judges `blender-prefs` and `miri-cache`; a change in `~/.cargo`
+or `~/.rustup` is reported and not judged. Where the guard does not run (Linux, or the mutant switch) the measurement
+records `NOTM`; the switch is refused when `MJBX_D6_REQUIRED=1`. Not tested: that `blender_run` releases the GIL
+(follow-up).
 
 ### Why not `mcp-for-blender` as a server
 

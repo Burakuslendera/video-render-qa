@@ -43,7 +43,10 @@ def gates(doc):
     return {g["id"]: [g["status"], g.get("value")] for g in doc["gates"]}
 
 
-out = {"bpy": bpy.app.version_string, "python": sys.version.split()[0], "backend": "native", "frame_start": 2, "density": 4,
+for r_ in (a, e1, e):
+    assert r_["backend"] == {"backend": "native", "native_version": native.__version__, "native_file": native.__file__}, r_["backend"]
+
+out = {"bpy": bpy.app.version_string, "python": sys.version.split()[0], "backend": a["backend"]["backend"], "frame_start": 2, "density": 4,
        "native_version": native.__version__, "native_file_kind": os.path.basename(nf),
        "apply_transfer": gates(a["transfer"]), "export_transfer": gates(e["transfer"]), "export1_transfer": gates(e1["transfer"]),
        "export_transfer_source": gates(e["transfer_source"]), "export_samples": e["samples"], "apply_keys": a["keys"], "clip": e["out"]}

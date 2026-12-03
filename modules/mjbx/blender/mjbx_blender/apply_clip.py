@@ -191,7 +191,7 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     return {"keys": n, "curves": len(head["curves"]), "write_seconds": write_s, "rig": info, "gates": doc,
             "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work,
             "armature": arm, "head": head, "mode_effective": "adaptive" if adaptive else "dense",
-            "fallback_to_dense": fallback}
+            "fallback_to_dense": fallback, "backend": bridge.backend_record(exe)}
 
 
 def _cli_motion_blur(opt):

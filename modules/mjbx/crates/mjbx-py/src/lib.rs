@@ -2,7 +2,7 @@
 //!
 //! The module is a thin shell. The `mjbx-blender` command line is [`mjbx_blender::cli::run`] and the sampler is
 //! [`mjbx_sample::sample`]; this crate adds only the Python boundary, so the executable and the extension module
-//! run the same code and cannot disagree (`blender/tests/test_native.py` measures that they do not).
+//! run the same code and cannot disagree (`blender/tests/test_extension_d6.py` measures that they do not).
 //!
 //! Rules of the boundary: a panic never unwinds into Python (it becomes `InternalError`), the GIL is released
 //! while Rust computes, every failure is an exception of the `MjbxError` family, and a number that was not

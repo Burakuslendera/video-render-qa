@@ -13,10 +13,12 @@ folder, so the real profile of the user is never read or written. The wheels and
 in ``--out``, never in the repository (``.gitignore`` lists ``*.whl`` and ``*.zip``).
 """
 import argparse
+import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,19 +28,131 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent / "blender" / "mjbx_blender"
-PLATFORM_OF_WHEEL = {"win_amd64": "windows-x64", "manylinux": "linux-x64"}
 WHEEL_RE = re.compile(r"^(?P<name>[A-Za-z0-9_]+)-(?P<ver>[0-9][^-]*)-cp311-abi3-(?P<plat>[A-Za-z0-9_.]+)\.whl$")
 FORBIDDEN_PARTS = ("__pycache__", "tests", "wheels_src")
+MANYLINUX_MAX_GLIBC = (2, 28)
+# the old manylinux names are aliases of glibc 2.5 / 2.12 / 2.17; every one of them is x86_64 here
+MANYLINUX_ALIASES = {"manylinux1_x86_64": (2, 5), "manylinux2010_x86_64": (2, 12), "manylinux2014_x86_64": (2, 17)}
+# the shared libraries the manylinux policy lets a wheel link (auditwheel's list for x86_64, without the X11/GL ones)
+MANYLINUX_NEEDED = frozenset({"libc.so.6", "libm.so.6", "libdl.so.2", "librt.so.1", "libpthread.so.0", "libutil.so.1",
+                              "libnsl.so.1", "libresolv.so.2", "libgcc_s.so.1", "libstdc++.so.6", "ld-linux-x86-64.so.2"})
+PE_MACHINE_AMD64 = 0x8664
+ELF_MACHINE_X86_64 = 62
+
+
+def platform_of_tag(plat):
+    """``windows-x64`` / ``linux-x64`` for an exact platform tag, else None. Only ``win_amd64`` and an x86_64 manylinux
+    tag of glibc 2.28 or older are accepted: ``manylinux_2_39_x86_64`` and ``manylinux_2_28_aarch64`` are not."""
+    if plat == "win_amd64":
+        return "windows-x64"
+    if plat in MANYLINUX_ALIASES:
+        return "linux-x64"
+    m = re.fullmatch(r"manylinux_(\d+)_(\d+)_x86_64", plat)
+    if m and (int(m[1]), int(m[2])) <= MANYLINUX_MAX_GLIBC:
+        return "linux-x64"
+    return None
 
 
 def wheel_platform(name):
     m = WHEEL_RE.match(name)
     if not m or m["name"] != "mjbx":
         raise SystemExit(f"{name}: not an mjbx cp311-abi3 wheel")
-    for key, plat in PLATFORM_OF_WHEEL.items():
-        if m["plat"].startswith(key):
-            return plat
-    raise SystemExit(f"{name}: platform {m['plat']!r} is not one of {sorted(PLATFORM_OF_WHEEL)}")
+    plat = platform_of_tag(m["plat"])
+    if plat is None:
+        raise SystemExit(f"{name}: platform {m['plat']!r} is not win_amd64 or an x86_64 manylinux tag of glibc <= 2.28")
+    return plat
+
+
+def elf_needed(data):
+    """The DT_NEEDED names of a 64-bit little-endian ELF, read from its program headers; ValueError when it is not one."""
+    if data[:4] != b"\x7fELF" or len(data) < 64 or data[4] != 2 or data[5] != 1:
+        raise ValueError("not a 64-bit little-endian ELF")
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    loads, dyn = [], None
+    for i in range(phnum):
+        p_type, _fl, p_off, p_vaddr, _pa, p_filesz, _ms, _al = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+        if p_type == 1:
+            loads.append((p_vaddr, p_off, p_filesz))
+        elif p_type == 2:
+            dyn = (p_off, p_filesz)
+
+    def off(vaddr):
+        for va, fo, sz in loads:
+            if va <= vaddr < va + sz:
+                return fo + vaddr - va
+        raise ValueError(f"virtual address {vaddr:#x} is in no PT_LOAD segment")
+
+    if dyn is None:
+        return []
+    needed, strtab = [], None
+    for k in range(dyn[1] // 16):
+        tag, val = struct.unpack_from("<qQ", data, dyn[0] + k * 16)
+        if tag == 0:
+            break
+        if tag == 1:
+            needed.append(val)
+        elif tag == 5:
+            strtab = off(val)
+    if needed and strtab is None:
+        raise ValueError("DT_NEEDED without DT_STRTAB")
+    names = []
+    for n in needed:
+        end = data.index(b"\0", strtab + n)
+        names.append(data[strtab + n:end].decode("ascii"))
+    return names
+
+
+def inspect_wheel(blob, want_platform, name):
+    """The problems of one wheel, read from its content and not from its name: a zip, the ``Tag:`` lines of ``WHEEL``,
+    exactly one native member, and that member is a PE (``.pyd``, machine AMD64) or an ELF (``.so``, machine x86-64,
+    linking only the libraries the manylinux policy allows) as the platform needs."""
+    out = []
+    try:
+        z = zipfile.ZipFile(io.BytesIO(blob))
+        names = z.namelist()
+    except zipfile.BadZipFile:
+        return [f"{name} is not a zip file"]
+    m = WHEEL_RE.match(name)
+    name_plat = m["plat"] if m else None
+    if name_plat is None or platform_of_tag(name_plat) != want_platform:
+        out.append(f"{name}: the platform in the file name is {name_plat!r}, not an allowed one for {want_platform}")
+    wheel_files = [n for n in names if n.endswith(".dist-info/WHEEL")]
+    if len(wheel_files) != 1:
+        return out + [f"{name}: {len(wheel_files)} WHEEL files"]
+    tags = re.findall(r"(?m)^Tag: (\S+)\s*$", z.read(wheel_files[0]).decode("utf-8", "replace"))
+    want_tags = [f"cp311-abi3-{name_plat}"] if name_plat else []
+    if tags != want_tags:
+        out.append(f"{name}: WHEEL says Tag {tags}, the file name says {want_tags}")
+    bins = [n for n in names if n.endswith((".pyd", ".so"))]
+    if len(bins) != 1:
+        return out + [f"{name}: {len(bins)} native members: {bins}"]
+    data = z.read(bins[0])
+    if want_platform == "windows-x64":
+        if not bins[0].endswith(".pyd"):
+            out.append(f"{name}: native member {bins[0]} is not a .pyd")
+        pe = struct.unpack_from("<I", data, 0x3C)[0] if len(data) >= 0x40 else 0
+        if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+            out.append(f"{name}: {bins[0]} is not a PE file")
+        elif struct.unpack_from("<H", data, pe + 4)[0] != PE_MACHINE_AMD64:
+            out.append(f"{name}: {bins[0]} is a PE file of another machine than AMD64")
+    else:
+        if not bins[0].endswith(".so"):
+            out.append(f"{name}: native member {bins[0]} is not a .so")
+        if data[:4] != b"\x7fELF":
+            out.append(f"{name}: {bins[0]} is not an ELF file")
+        else:
+            try:
+                machine = struct.unpack_from("<H", data, 18)[0]
+                if data[4] != 2 or data[5] != 1 or machine != ELF_MACHINE_X86_64:
+                    out.append(f"{name}: {bins[0]} is not a 64-bit little-endian x86-64 ELF (machine {machine})")
+                else:
+                    extra = sorted(set(elf_needed(data)) - MANYLINUX_NEEDED)
+                    if extra:
+                        out.append(f"{name}: {bins[0]} links libraries outside the manylinux list: {extra}")
+            except (ValueError, struct.error) as e:
+                out.append(f"{name}: {bins[0]} cannot be read as an ELF file ({e})")
+    return out
 
 
 def stage(wheels, work):
@@ -83,8 +197,7 @@ def verify_zip(path, want_platform, want_version=None):
     if len(wheels) != 1:
         problems.append(f"{len(wheels)} wheels in the zip: {wheels}")
     for w in wheels:
-        if wheel_platform(Path(w).name) != want_platform:
-            problems.append(f"wheel {w} is not of platform {want_platform}")
+        problems += inspect_wheel(z.read(w), want_platform, Path(w).name)
     listed = [Path(p).name for p in man.get("wheels", [])]
     if listed != [Path(w).name for w in wheels]:
         problems.append(f"the manifest lists {listed}, the zip holds {[Path(w).name for w in wheels]}")
@@ -124,6 +237,12 @@ def main(argv=None):
     wheels = sorted(a.wheels.glob("mjbx-*-cp311-abi3-*.whl"))
     if not wheels:
         raise SystemExit(f"no mjbx wheel in {a.wheels}")
+    pre = []
+    for w in wheels:
+        pre += inspect_wheel(w.read_bytes(), wheel_platform(w.name), w.name)
+    if pre:
+        print(json.dumps({"zips": [], "problems": pre}, indent=1, sort_keys=True))
+        return 1
     cargo = tomllib.loads((HERE.parent / "Cargo.toml").read_text(encoding="utf-8"))
     version = cargo["workspace"]["package"]["version"]
     r, work, res = build(wheels, a.out, a.blender)

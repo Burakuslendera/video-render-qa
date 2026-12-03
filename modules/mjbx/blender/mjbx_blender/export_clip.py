@@ -138,7 +138,7 @@ def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=Non
     for ext in (".npz", ".json"):
         os.replace(os.path.join(stage, name + ext), os.path.join(out_dir, name + ext))
     return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "transfer_source": sdoc, "out": out_npz,
-            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s}
+            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s, "backend": bridge.backend_record(exe)}
 
 
 def main(argv=None):
