@@ -134,3 +134,22 @@ Measured (walk_synth, N = stride): world-fixed feet, yaw 0.02/0.05/0.09 rad: sea
 root: 0 mm PASS; a 30 mm jump of one foot under either: 30 mm FAIL (>= 28 mm). Cost: with a yaw step s the other
 placement would show up to about s * (foot distance) (74 mm at 0.09 rad and 0.83 m) and is accepted; the yaw
 tolerance itself already accepts that heading step.
+
+### Amendment 3, note of round 2 (3 Dec 2026): `loop_placement`
+
+Round 2 of the audit measured that `min(world, heading)` alone is a new silent PASS against main: a rigidly rotated end
+pose at 0.02 / 0.05 / 0.09 / 0.099 rad has a world seam of 16.5 / 41.3 / 74.3 / 81.7 mm (main: FAIL) but passed, and a
+one-foot 20 mm slide gave only WARN. The sentence above that the yaw tolerance already accepts that heading step is
+withdrawn: a heading step moves a world-frame seam by up to s * (foot distance), and that is a real jump when the loop
+is repeated by translation. The placement cannot be read from the data, so the caller states it:
+
+- `loop_placement="translation"`: the seam is the world offset (worst planted foot); `"rigid"`: the offset in the
+  root heading frame. Both are exact for their placement, no tolerance is given away.
+- `loop_placement=None` (unknown): FAIL still needs a jump under both frames (min over the two frame maxima; one frame
+  holds for the whole cycle, a foot never picks its own), but a seam above the WARN threshold in either frame is at
+  least WARN, and `detail.placement_unknown` names both seams ("the seam depends on how the loop is repeated").
+- Any other value is NOTM. `check_walk` passes the argument through.
+
+Callers: no engine code calls WK03 besides the tests. The studio walk plan (`blender/walk_plan.py`, F4h) repeats a
+straight sagittal walk by shifting the cycle along x (translation) and builds `root_yaw` as zeros, so the two frames
+coincide there; it should pass `"translation"`. Curved walks are out of its scope.

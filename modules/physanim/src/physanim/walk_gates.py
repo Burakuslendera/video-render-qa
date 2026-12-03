@@ -191,18 +191,26 @@ def _to_heading_frame(v, yaw):
 
 def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_frames=None, pos_tol_m=LOOP_POS_TOL_M,
                      rot_tol_rad=LOOP_ROT_TOL_RAD, hinge_tol_rad=LOOP_HINGE_TOL_RAD, seam_warn_mm=SLIDE_WARN_MM,
-                     seam_fail_mm=SLIDE_FAIL_MM) -> dict:
+                     seam_fail_mm=SLIDE_FAIL_MM, loop_placement=None) -> dict:
     """WK03: [i0, i1] closes a loop over a whole number of stride pairs (docs/WALK_GATES.md, Amendment 2).
 
     ``pos`` (n, 2, >= 2) contact points; ``flags`` (n, 2) bool, column 0 the first foot (right), column 1 the
     second (left); ``hinges`` (n, H) rad; ``root_pos`` (n, 3) m; ``root_yaw`` (n,) rad; ``stride_frames`` the
     producer's stride period in frames (the window must be exactly k times it). Without it the period is read from
-    the touchdown spacing of the clip; with neither the gate is NOTM."""
+    the touchdown spacing of the clip; with neither the gate is NOTM.
+
+    ``loop_placement`` says how the loop is repeated: ``"translation"`` (the next cycle is the previous one moved by
+    the root offset; the seam is the world offset of each planted foot), ``"rigid"`` (the next cycle is the previous
+    one moved by the rigid motion that takes the root pose at i0 to the pose at i1; the seam is the offset in the
+    root heading frame) or ``None`` (unknown: FAIL needs a jump under both, but a seam above the WARN threshold in
+    either frame is at least WARN, because the seam then depends on how the loop is repeated)."""
     gid, name = "WK03", "loop closes over a full stride pair"
     thr = (f"same contact state, equal touchdown counts >= 1, window = k stride periods, lateral/height <= {pos_tol_m:g} m, "
            f"yaw <= {rot_tol_rad:g} rad, hinge <= {hinge_tol_rad:g} rad, planted-foot seam <= {seam_warn_mm:g} mm "
            f"(WARN <= {seam_fail_mm:g})")
     why = _flags_problem(flags, min_feet=2)
+    if why is None and loop_placement not in (None, "translation", "rigid"):
+        why = f"loop_placement must be 'translation', 'rigid' or None, got {loop_placement!r}"
     if why is None and np.asarray(flags).shape[1] != 2:
         why = f"stance flags need exactly 2 feet, got {np.asarray(flags).shape[1]}"
     if why:
@@ -256,16 +264,19 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
             if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
                 gaps.append(f"foot {f}: non-finite position at a loop end")
                 continue
-            # Two ways to repeat the cycle, and the producer's yaw tolerance allows a heading step at the seam in
-            # both: translation only (world offset, a world-fixed foot is seamless) or the rigid motion that takes
-            # the root pose at i0 to the one at i1 (offset in the root's heading frame, a foot that turns with the
-            # root is seamless). A foot jump is flagged only when it is a jump under BOTH (Amendment 3).
+            # Two ways to repeat the cycle: translation only (world offset) or the rigid motion that takes the root
+            # pose at i0 to the one at i1 (offset in the root's heading frame). Which one applies is
+            # loop_placement; unknown keeps both (Amendment 3, note of round 2).
             seam_world.append(float(np.linalg.norm((b - a) - d)))
             oa = _to_heading_frame(a - root_pos[i0, :2], float(root_yaw[i0]))
             ob = _to_heading_frame(b - root_pos[i1, :2], float(root_yaw[i1]))
             seam_head.append(float(np.linalg.norm(ob - oa)))
+    sw = max(seam_world) * 1000.0 if seam_world else None
+    sh = max(seam_head) * 1000.0 if seam_head else None
     if seam_world:
-        seam = [round(min(max(seam_world), max(seam_head)) * 1000.0, 9)]
+        # the worst foot first, then the frame: one frame must hold for the whole cycle, never one per foot
+        pick = sw if loop_placement == "translation" else sh if loop_placement == "rigid" else min(sw, sh)
+        seam = [round(pick, 9)]
     if not seam and not gaps:
         gaps.append("no foot is planted at both loop ends: the seam cannot be measured")
     broken = []
@@ -289,6 +300,7 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
     val = {"touchdowns": td, "lateral_m": lateral, "vertical_m": vertical, "yaw_rad": yaw, "hinge_rad": hinge,
            "seam_mm": seam_max}
     detail = {"i0": int(i0), "i1": int(i1), "same_contact_state": same_state, "broken": broken,
+              "loop_placement": loop_placement,
               "seam_world_mm": round(max(seam_world) * 1000.0, 9) if seam_world else None,
               "seam_heading_mm": round(max(seam_head) * 1000.0, 9) if seam_head else None,
               "stride_frames": None if stride_frames is None else int(stride_frames), "observed_period": obs,
@@ -302,18 +314,24 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
         st = NOTM
     elif seam_max > seam_warn_mm:
         st = WARN
+    elif loop_placement is None and round(max(sw, sh), 9) > seam_warn_mm:
+        st = WARN
+        detail["placement_unknown"] = (f"seam is {sw:.1f} mm in the world frame and {sh:.1f} mm in the heading frame: "
+                                       "the seam depends on how the loop is repeated; pass loop_placement")
     else:
         st = PASS
     return gate(gid, name, st, val, thr, "loop", detail)
 
 
-def check_walk(pos, flags, fps, hinges=None, root_pos=None, root_yaw=None, loop=None, stride_frames=None, inputs=None) -> dict:
+def check_walk(pos, flags, fps, hinges=None, root_pos=None, root_yaw=None, loop=None, stride_frames=None, inputs=None,
+               loop_placement=None) -> dict:
     """One ``gate-result/1`` document with WK01, WK02 and (when ``loop=(i0, i1)`` is given) WK03.
 
     A requested loop whose pose arrays are missing is a NOTM WK03, never absent."""
     gates = [wk01_stance_slide(pos, flags, fps), wk02_no_flight(flags, fps)]
     if loop is not None:
         i0, i1 = loop
-        gates.append(wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_frames=stride_frames))
+        gates.append(wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_frames=stride_frames,
+                                      loop_placement=loop_placement))
     return {"schema": SCHEMA, "tool": TOOL, "tool_version": TOOL_VERSION, "inputs": dict(inputs or {}),
             "gates": gates}
