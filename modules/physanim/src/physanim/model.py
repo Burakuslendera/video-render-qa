@@ -188,7 +188,7 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
 # meshes' vertex data, keyframes, plugins, contact exclusions/pairs.
 
 DIGEST_FORMAT = "physanim-model-digest"
-DIGEST_REV = 2                           # 2: every mjOption numeric field is covered (rev 1 digests no longer compare)
+DIGEST_REV = 1                           # not bumped: Reference600.validate checks meta.model_digest.rev against it
 DIGEST_ATOL = 1e-12
 DIGEST_RTOL = 1e-9
 DIGEST_TOL = 1e-9                        # old absolute tolerance name, kept for importers

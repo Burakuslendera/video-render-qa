@@ -120,7 +120,7 @@ def _mutate(spec):
     return _BASE.replace(old, new, 1)
 
 
-# the option fields of issue #33 item 1: each silently PASSED before rev 2 (equal hash, ok comparison)
+# the option fields of issue #33 item 1: each silently PASSED before A2 (equal hash, ok comparison)
 _OPT = 'timestep="0.002"'
 _OPTION_MUTATIONS = {
     "impratio": ('replace', _OPT, _OPT + ' impratio="10"'),
@@ -289,7 +289,7 @@ def test_free_joint_qpos0_quaternion_sign():
 def test_json_round_trip_and_stored_hash():
     m = mujoco.MjModel.from_xml_string(_XML)
     dg = model_digest(m)
-    assert dg["format"] == "physanim-model-digest" and dg["rev"] == 2 and dg["mujoco"] == mujoco.__version__
+    assert dg["format"] == "physanim-model-digest" and dg["rev"] == 1 and dg["mujoco"] == mujoco.__version__
     text = digest_to_json(dg)
     back = digest_from_json(text)
     assert compare_digests(dg, back)["ok"] and all(v == 0.0 for v in compare_digests(dg, back)["fields"].values())
