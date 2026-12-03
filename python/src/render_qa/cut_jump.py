@@ -15,6 +15,7 @@ from scipy import ndimage
 
 from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, ciede2000, envelope, machine_record, read_source,
                      rgb_hex, srgb_to_lab, utf8_stdout, write_json)
+from .config import guard as _config_guard
 
 
 def edge_map(lab_L: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -55,6 +56,7 @@ def phase_correlation(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float
     return float(dx), float(dy), sharpness
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

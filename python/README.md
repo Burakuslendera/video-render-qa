@@ -99,4 +99,7 @@ uv run --offline pytest      # pytest comes from the dev dependency group
 ```
 
 Without uv, run `.venv/Scripts/python -m pytest` (Windows) or `.venv/bin/python -m pytest`.
+This is the quick per-project venv. Reported results come from the shared dev venv built from the lock files:
+[docs/TESTING.md](../docs/TESTING.md). Tests marked `slow` (the real process table) are not run by default; use
+`pytest -m slow`.
 `ffmpeg`/`ffprobe` must be on `PATH` for video inputs. Tests only use synthetic data generated at run time.

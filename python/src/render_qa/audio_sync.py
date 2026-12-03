@@ -19,6 +19,7 @@ from scipy.io import wavfile
 
 from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, machine_record, read_input_json,
                      utf8_stdout, write_json)
+from .config import guard as _config_guard
 
 
 def read_wav(path) -> tuple[int, np.ndarray]:
@@ -129,6 +130,7 @@ def correlation_method(x: np.ndarray, sr: int, source_path: str, t_exp: float, w
             "source": str(p), "source_peak_offset_ms": round(k_peak / sr * 1000, 2)}
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

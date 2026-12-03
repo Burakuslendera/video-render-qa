@@ -51,6 +51,7 @@ from typing import Any, Mapping, Sequence
 from . import __version__, gates
 from .blender_run import kill_tree
 from .winjob import popen_in_job
+from .config import guard as _config_guard
 
 SCHEMA = "run-provenance/1"
 TOOL = "provenance"
@@ -824,6 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:

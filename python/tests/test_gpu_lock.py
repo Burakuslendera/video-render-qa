@@ -203,10 +203,10 @@ def test_mutex_of_a_killed_process_is_free_at_once():
     finally:
         if p.poll() is None:
             p.kill()
-    t0 = time.time()
-    with gl._mutex(lock, timeout_s=5):
+    t0 = time.monotonic()
+    with gl._mutex(lock, timeout_s=5):      # a mutex that stayed held would raise TimeoutError after 5 s
         pass
-    assert time.time() - t0 < 2
+    assert time.monotonic() - t0 < 4.5      # loose on purpose: a loaded machine once took more than 2 s
 
 
 def test_mutex_excludes_threads_of_the_same_process():
@@ -465,3 +465,177 @@ def test_creator_stalled_past_the_stale_limit_does_not_clobber_the_new_owner(mon
     assert lock.is_dir() and _token(lock) == "token-b"
     assert not (lock / gl.HOLDER_NOTE_FILE).exists()
     assert "replaced" in capsys.readouterr().err
+
+
+# --- B1 / #22: identity without created_id, wait bounded by max_s, remaining fault-injection stages ---------
+
+def test_transient_identity_failure_after_mkdir_still_acquires(monkeypatch):
+    """The first _dir_identity call fails (a scanner holds the folder); the quick retry reads it: normal lock."""
+    real = gl._dir_identity
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("injected: stat failed")
+        return real(path)
+
+    monkeypatch.setattr(gl, "_dir_identity", flaky)
+    with gl.gpu_lock("flaky", wait_s=0.05, max_s=5) as held:
+        assert held is not None and (gl.gpu_lock_dir() / gl.OWNER_FILE).is_file()
+    assert not gl.gpu_lock_dir().exists()
+
+
+def test_unknown_identity_never_writes_into_a_foreign_holder_note_lock(monkeypatch):
+    """_dir_identity never works after mkdir, and a foreign writer replaces our fresh directory with its own
+    holder-note-only lock while we stall. We must not write owner.json into it (nor delete it later)."""
+    lock = gl.gpu_lock_dir()
+    real_pr = gl.process_record
+    state = {"done": False}
+
+    def failing(_path):
+        raise OSError("injected: identity unreadable")
+
+    def stalled_process_record(pid=None):
+        if not state["done"]:
+            state["done"] = True
+            import shutil
+            shutil.rmtree(lock)
+            os.mkdir(lock)
+            (lock / gl.HOLDER_NOTE_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
+        return real_pr(pid)
+
+    monkeypatch.setattr(gl, "_dir_identity", failing)
+    monkeypatch.setattr(gl, "process_record", stalled_process_record)
+    monkeypatch.setattr(gl, "_created_identity", lambda _l: None)   # also with the quick retries exhausted
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
+            pytest.fail("must not take a lock whose directory identity is unknown")
+    assert lock.is_dir()
+    assert not (lock / gl.OWNER_FILE).exists()
+    assert (lock / gl.HOLDER_NOTE_FILE).read_text(encoding="utf-8").startswith("render.mjs")
+
+
+def test_holder_note_in_our_fresh_directory_is_never_overwritten(monkeypatch):
+    """Identity is known and equal, but a foreign note appeared in the directory: it is not ours to write."""
+    lock = gl.gpu_lock_dir()
+    real_pr = gl.process_record
+    state = {"done": False}
+
+    def noting_process_record(pid=None):
+        if not state["done"]:
+            state["done"] = True
+            (lock / gl.HOLDER_NOTE_FILE).write_text("render.mjs pid 1234\n", encoding="utf-8")
+        return real_pr(pid)
+
+    monkeypatch.setattr(gl, "process_record", noting_process_record)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
+            pytest.fail("a foreign holder note means the lock is not ours")
+    assert not (lock / gl.OWNER_FILE).exists()
+    assert (lock / gl.HOLDER_NOTE_FILE).read_text(encoding="utf-8").startswith("render.mjs")
+
+
+def test_wait_is_bounded_by_max_s_even_with_a_long_wait_interval():
+    """A live holder, wait_s=30 and max_s=2: the sleep is cut to the remaining time, so the wait ends at about
+    max_s, not after 30 s."""
+    lock = gl.gpu_lock_dir()
+    lock.mkdir(parents=True)
+    (lock / gl.OWNER_FILE).write_text(json.dumps({"token": "live", "owner": "me", **gl.process_record(), "tree": []}),
+                                      encoding="utf-8")
+    t0 = time.monotonic()
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("waiter", wait_s=30, max_s=2):
+            pass
+    dt = time.monotonic() - t0
+    assert 1.9 <= dt < 8, dt
+
+
+def test_process_record_raising_leaves_no_directory(monkeypatch):
+    def boom(pid=None):
+        raise OSError("injected: process record")
+
+    monkeypatch.setattr(gl, "process_record", boom)
+    with pytest.raises(OSError):
+        with gl.gpu_lock("faulty"):
+            pass
+    assert not gl.gpu_lock_dir().exists()
+
+
+def test_mutex_timeout_while_writing_the_owner_leaves_no_directory(monkeypatch):
+    real = gl._mutex
+    calls = {"n": 0}
+
+    @gl.contextmanager
+    def timing_out(lock, timeout_s=10.0):
+        calls["n"] += 1
+        if calls["n"] == 1:                 # the owner write; the release afterwards uses the real mutex
+            raise TimeoutError("injected: mutex busy")
+        with real(lock, timeout_s):
+            yield
+
+    monkeypatch.setattr(gl, "_mutex", timing_out)
+    with pytest.raises(TimeoutError):
+        with gl.gpu_lock("faulty"):
+            pass
+    assert not gl.gpu_lock_dir().exists()
+
+
+KILLED_BETWEEN = """
+import os, sys
+from render_qa import gpu_lock as gl
+def die(lock, record):
+    os._exit(7)                               # uncatchable: no finally, no release
+gl._write_holder_note = die
+with gl.gpu_lock("killed", wait_s=0.05, max_s=5):
+    pass
+"""
+
+
+def test_kill_between_owner_json_and_holder_note_is_reclaimed_by_the_next_acquisition():
+    lock = gl.gpu_lock_dir()
+    r = subprocess.run([sys.executable, "-c", KILLED_BETWEEN], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 7, r.stderr
+    assert (lock / gl.OWNER_FILE).is_file() and not (lock / gl.HOLDER_NOTE_FILE).exists()
+    with gl.gpu_lock("next", wait_s=0.05, max_s=10) as held:                 # the dead holder's lock is breakable
+        assert held is not None
+    assert not lock.exists()
+
+
+def test_unknown_identity_never_takes_an_empty_directory(monkeypatch):
+    """Identity unreadable even after the quick retries: nothing proves the empty directory is ours (someone may
+    have replaced it while we stalled), so no owner is written and the run gives up at max_s."""
+    monkeypatch.setattr(gl, "_created_identity", lambda _l: None)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
+            pytest.fail("a lock whose directory identity is unknown must not be taken")
+    assert not (gl.gpu_lock_dir() / gl.OWNER_FILE).exists()
+
+
+def test_a_foreign_owner_file_in_our_fresh_directory_is_never_overwritten(monkeypatch):
+    """Same directory identity, but someone wrote an owner.json into it while we stalled: not ours to write."""
+    lock = gl.gpu_lock_dir()
+    real_pr = gl.process_record
+    state = {"done": False}
+
+    def foreign_owner_process_record(pid=None):
+        if not state["done"]:
+            state["done"] = True
+            (lock / gl.OWNER_FILE).write_text(json.dumps({"token": "foreign", "owner": "other", **real_pr(), "tree": []}),
+                                              encoding="utf-8")
+        return real_pr(pid)
+
+    monkeypatch.setattr(gl, "process_record", foreign_owner_process_record)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
+            pytest.fail("a foreign owner file means the lock is not ours")
+    assert _token(lock) == "foreign"
+
+
+def test_unreadable_identity_says_so_instead_of_claiming_a_replacement(monkeypatch, capsys):
+    monkeypatch.setattr(gl, "_created_identity", lambda _l: None)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.4):
+            pass
+    err = capsys.readouterr().err
+    assert "could not read the identity" in err and "replaced" not in err

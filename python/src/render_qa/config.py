@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import tomllib
+import functools
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,6 +35,30 @@ class LockSetupError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
+
+
+class ConfigError(LockSetupError):
+    """The config file cannot be used (not valid TOML, not readable). Nothing is measured: the tools print one
+    line and exit 3 (a stage is NOT MEASURED), never a traceback and never a silent fall back to defaults.
+    It is a LockSetupError, so every handler that already turns that into exit 3 covers it."""
+
+
+def guard(main):
+    """Decorator for a tool's `main`. The config file is read (and so checked) before anything else runs, for every
+    tool, whether or not a setting from it is used: a file that is not valid TOML is one line on stderr and exit 3
+    (nothing run), never skipped. A ConfigError that surfaces later has the same result."""
+    @functools.wraps(main)
+    def wrapper(*a, **k):
+        try:
+            try:
+                load_file()
+            except SystemExit:
+                pass          # a missing RENDER_QA_CONFIG file: each tool reports that itself, as before
+            return main(*a, **k)
+        except ConfigError as e:
+            print(f"render-qa: {e.message}", file=sys.stderr, flush=True)
+            return RC_LOCK_SETUP
+    return wrapper
 
 
 def _state_dir() -> Path:
@@ -69,8 +94,14 @@ def _load(explicit: str | None, cwd: str) -> tuple[dict, Path | None]:
         p = find_config_file(Path(cwd))
         if p is None:
             return {}, None
-    with open(p, "rb") as f:
-        return tomllib.load(f), p.resolve().parent
+    try:
+        with open(p, "rb") as f:
+            return tomllib.load(f), p.resolve().parent
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        why = " ".join(str(e).split())
+        raise ConfigError(f"the config file {p} is not valid TOML ({why}); fix it or remove it, nothing was run") from None
+    except OSError as e:
+        raise ConfigError(f"the config file {p} cannot be read ({e.strerror or e}); nothing was run") from None
 
 
 def _loaded() -> tuple[dict, Path | None]:

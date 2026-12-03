@@ -134,17 +134,29 @@ def test_gpu_run_without_a_setting_runs_unlocked_and_says_so_calmly(unlocked, tm
     assert not unlocked.exists()
 
 
+# each child announces itself and then waits for the other one: only two runs that are alive at the same time can both
+# finish. A lock (or any serialisation) would let the first wait for a partner that can never start. No time bound on
+# the machine speed is involved; the 60 s limit only ends a hang.
+HANDSHAKE = """
+import os, sys, time
+me, other = sys.argv[1], sys.argv[2]
+open(me, 'w').write('up')
+end = time.time() + 60
+while not os.path.exists(other):
+    if time.time() > end:
+        sys.exit(9)
+    time.sleep(0.02)
+"""
+
+
 def test_two_unlocked_gpu_runs_overlap_without_waiting(unlocked, tmp_path):
-    sleeper = [PY, "-c", "import time; time.sleep(3)"]
-    a = subprocess.Popen([PY, "-m", "render_qa.gpu_run", "--", *sleeper], env=_child_env(), stderr=subprocess.PIPE,
-                         encoding="utf-8", errors="replace")
-    b = subprocess.Popen([PY, "-m", "render_qa.gpu_run", "--", *sleeper], env=_child_env(), stderr=subprocess.PIPE,
-                         encoding="utf-8", errors="replace")
-    import time
-    t0 = time.monotonic()
-    ea, eb = a.communicate(timeout=60)[1], b.communicate(timeout=60)[1]
-    assert a.returncode == 0 and b.returncode == 0
-    assert time.monotonic() - t0 < 5.5           # one after the other would need 6 s plus the start-up of both
+    fa, fb = str(tmp_path / "a.up"), str(tmp_path / "b.up")
+    a = subprocess.Popen([PY, "-m", "render_qa.gpu_run", "--", PY, "-c", HANDSHAKE, fa, fb], env=_child_env(),
+                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    b = subprocess.Popen([PY, "-m", "render_qa.gpu_run", "--", PY, "-c", HANDSHAKE, fb, fa], env=_child_env(),
+                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    ea, eb = a.communicate(timeout=120)[1], b.communicate(timeout=120)[1]
+    assert a.returncode == 0 and b.returncode == 0, (ea, eb)     # both were alive together
     assert "[lock] busy" not in ea + eb
 
 
@@ -468,7 +480,7 @@ def test_seek_parity_under_a_parent_that_holds_the_lock_does_not_wait_for_it(unl
     assert not (tmp_path / "held.lock").exists()
 
 
-def test_machine_record_names_no_lock_folder_by_default(unlocked, monkeypatch, tmp_path):
+def test_machine_record_names_no_lock_folder_by_default(unlocked, monkeypatch, tmp_path, fake_process_table):
     m = machine.machine_state(0.1)
     assert m["gpu_lock_folder"] is None and m["gpu_lock"] is None
     assert not any("GPU lock" in b for b in m["blockers"])
@@ -563,7 +575,7 @@ def test_pipeline_without_a_gpu_stage_ignores_an_uncreatable_gpu_lock_folder(unl
 
 # ---------------------------------------------------------------- a leaked STUDIO_GPU_LOCK_HELD is not a setting
 
-def test_a_leaked_held_variable_without_a_setting_does_not_opt_in(unlocked, tmp_path, monkeypatch):
+def test_a_leaked_held_variable_without_a_setting_does_not_opt_in(unlocked, tmp_path, monkeypatch, fake_process_table):
     """Audit mutant A4: HELD only says "a parent holds this folder"; with no folder set nothing is locked and the
     named folder is never created."""
     ghost = tmp_path / "leaked" / "gpu.lock"
@@ -593,15 +605,17 @@ def test_pipeline_run_blank_gpu_lock_flag_is_a_usage_error(unlocked, tmp_path, c
     assert code == 2 and "--gpu-lock needs a folder" in err and proj.runs("s1") == 0
 
 
-def test_machine_idle_with_a_malformed_lock_setting_is_exit_3_not_a_traceback(unlocked, tmp_path):
+def test_machine_idle_with_a_malformed_lock_setting_is_exit_3_not_a_traceback(unlocked, tmp_path, capsys,
+                                                                              fake_process_table):
     (tmp_path / "render-qa.toml").write_text("[paths]\ngpu_lock = 5\n", encoding="utf-8")
-    r = subprocess.run([PY, "-m", "render_qa.machine", "--interval", "0.1"], capture_output=True, encoding="utf-8",
-                       errors="replace", env=_child_env(), timeout=120, cwd=str(tmp_path))
-    assert r.returncode == 3, r.stdout + r.stderr
-    assert "must be a path string" in r.stderr and "Traceback" not in r.stderr
+    config.load_file.cache_clear()
+    rc = machine.main(["--interval", "0.1"])
+    err = capsys.readouterr().err
+    assert rc == 3, err
+    assert "must be a path string" in err and "Traceback" not in err
 
 
-def test_machine_record_survives_a_malformed_lock_setting(unlocked, tmp_path):
+def test_machine_record_survives_a_malformed_lock_setting(unlocked, tmp_path, fake_process_table):
     (tmp_path / "render-qa.toml").write_text("[paths]\ngpu_lock = 5\n", encoding="utf-8")
     config.load_file.cache_clear()
     m = machine.machine_state(0.1)

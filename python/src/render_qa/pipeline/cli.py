@@ -20,6 +20,7 @@ from . import manifest as mf
 from . import report
 from .mask import mask
 from .runner import IoProblem, Options, Runner, UsageProblem
+from ..config import guard as _config_guard
 
 EXIT_INTERRUPTED = 130
 
@@ -61,6 +62,7 @@ def _dry_run_text(res) -> str:
     return report._ascii(mask("\n".join(lines))) + "\n"
 
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
