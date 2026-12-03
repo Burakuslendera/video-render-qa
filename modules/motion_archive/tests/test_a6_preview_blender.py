@@ -196,6 +196,33 @@ def test_a6_05_ar34_cells_order_camera_and_hold(five):
     assert spread(*divmod(longest, 3)) > 40                                             # the longest one still moves
 
 
+def test_a6_05_a_reordered_real_grid_fails_the_recheck_and_the_receipt_holds_the_fingerprints(five, tmp_path):
+    env, pv, doc = five["env"], five["pv"], five["doc"]
+    arc = open_archive(env)
+    order = gate(doc, "AR34")["detail"]["order"]
+    digits = gate(doc, "AR34")["detail"]["digits"]
+    assert order["status"] == "PASS" and digits["status"] == "PASS", (order, digits)
+    assert [c["status"] for c in order["cells"]] == ["PASS"] * 5 and [c["status"] for c in digits["cells"]] == ["PASS"] * 5
+    gp = grid_path(env, pv)
+    rec = json.loads(Path(str(gp) + ".receipt.json").read_text(encoding="utf-8"))["gates"][0]["detail"]
+    assert len(rec["order_fingerprints"]) == 5 and all(len(x) == 2 * pvm.FP_ROWS * pvm.FP_COLS * pvm.FP_SAMPLES
+                                                       for x in rec["order_fingerprints"])
+    g = pvm.recheck(arc, pv["event_id"])
+    assert g["status"] == "PASS" and g["detail"]["order"]["status"] == "PASS"
+    # the same video with cells 1 and 2 exchanged (numbers and captions move with the pictures, so only the order
+    # against the candidates' own frames can tell)
+    swapped = tmp_path / "swapped.mp4"
+    w, h = 480, 270
+    g_ = ";".join(f"[0:v]crop={w}:{h}:{(i % 3) * w}:{(i // 3) * h}[k{i}]" for i in range(6))
+    graph = g_ + ";[k1][k0][k2][k3][k4][k5]xstack=inputs=6:layout=0_0|480_0|960_0|0_270|480_270|960_270[out]"
+    p = subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", "-i", str(gp), "-filter_complex", graph, "-map", "[out]",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", str(swapped)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    shutil.copyfile(Path(str(gp) + ".receipt.json"), str(swapped) + ".receipt.json")
+    g = pvm.recheck(arc, pv["event_id"], swapped)
+    assert g["status"] == "FAIL" and any("does not show the candidate" in b for b in g["detail"]["bad"]), g
+
+
 def test_a6_05_receipts_hash_to_the_event_and_carry_no_path(five):
     env, pv = five["env"], five["pv"]
     gp = grid_path(env, pv)

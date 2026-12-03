@@ -198,11 +198,13 @@ def test_a6_log_attack_1_a_fragment_of_the_owners_sentence_confirms_nothing(tmp_
     f.write_text(row + "\n", encoding="utf-8")
     fragments = [row[len(at) + 1:],                                       # no timestamp
                  "select 2 preview " + row.split(" preview ")[1],         # the start cut off and a number swapped in
-                 row.split(" ; ")[1],                                     # only the free text
-                 row[: row.index(" ; ")]]                                 # the row without its tail: not a whole line
+                 row.split(" ; ")[1]]                                     # only the free text
     for q in fragments:
         r = env.run(*row_args(q, at, "--number", "2"))
         assert r.code == EXIT_FAIL, (q, r)
+    # the row without its tail is a valid row but only a PART of the line in the file: not a whole line, refused
+    r = env.run(*row_args(row[: row.index(" ; ")], at))
+    assert r.code == EXIT_FAIL and "whole line" in r.err, r
     assert not events(env, "select")
 
 
@@ -253,7 +255,7 @@ def test_a6_log_attack_4_a_row_for_the_watched_preview_cannot_pick_from_a_reorde
     env2, f2, arc2, mids2, q1 = log_setup(tmp_path / "second")
     row2, at2 = select_row(q1, 2)
     f2.write_text(row2 + "\n", encoding="utf-8")
-    q2 = add_preview(arc2, [mids2[2], mids2[0], mids2[1]], "d")
+    q2 = add_preview(arc2, [mids2[2], mids2[0], mids2[1]], "a")      # the same grid hash: only the preview id tells them apart
     conf = {"schema": "human-confirmation/1", "mode": "log", "quote": row2, "quote_at": at2}
     forge(env2, "select", {"video": "vid", "slot": "slot1", "preview": q2["event_id"], "chosen": q2["candidates"][1],
                            "rejected": [], "confirmation": conf})
@@ -593,8 +595,8 @@ def test_a6_15_readme_and_workflow_doc_carry_the_rule_paragraph_and_the_honest_l
     assert RULE in doc and RULE in readme
     limits = doc.split("## Honest limits", 1)[1].split("\n## ", 1)[0]
     bullets = [ln for ln in limits.splitlines() if ln.startswith("- ")]
-    assert len(bullets) == 8 and any("AR36" in b for b in bullets)             # the five of A6 plus the audit round 1 limits
-    assert any("issuance" in b for b in bullets) and any("One effective" in b for b in bullets)
+    assert len(bullets) == 7 and any("AR36" in b for b in bullets)             # the five of A6 plus the audit round 1 limits
+    assert any("cannot be verified" in b for b in bullets) and any("One effective" in b for b in bullets)
     assert all(ord(ch) < 128 for ch in doc + readme)
     for word in ("sign", "signature"):                      # no signing anywhere in the workflow text
         for ln in doc.splitlines():
@@ -617,7 +619,7 @@ def test_a6_04_ar36_status_table(runs, locks, builds, want):
 
 
 def _synthetic_grid(path: Path, *, n_cells=5, frames=5, cell=(480, 270), flat_cell=None, lit_empty=False, size=None,
-                    perm=None):
+                    perm=None, step=40):
     """A grid whose cell k shows its own grey level plus a ramp (``perm[k]`` names the content shown instead)."""
     import numpy as np
     cols, rows = pvm.layout_for(n_cells)
@@ -630,7 +632,7 @@ def _synthetic_grid(path: Path, *, n_cells=5, frames=5, cell=(480, 270), flat_ce
             r, c = divmod(pos, cols)
             k = pos if perm is None else perm[pos]
             ramp = np.linspace(0, 60, w, dtype=np.float64)[None, :, None] * np.ones((h, 1, 3))
-            blk = np.clip(20 + 40 * k + ramp, 0, 255).astype(np.uint8)
+            blk = np.clip(20 + step * k + ramp, 0, 255).astype(np.uint8)
             if flat_cell == pos:
                 blk[:] = 120
             img[r * h:(r + 1) * h, c * w:(c + 1) * w] = blk
@@ -750,6 +752,19 @@ def test_a6_05_real_grid_order_and_numbers_are_measured(tmp_path):
     assert r["status"] == "FAIL" and any("number drawn" in b["problem"] for b in r["bad"]), r
 
 
+def test_a6_05_a_close_cell_that_belongs_to_another_candidate_fails_even_when_it_is_near(tmp_path):
+    """Grey levels only 2 apart: the own distance is small, but the content is nearer to another candidate."""
+    fps = pvm.Fps.parse("30/1")
+    h = "a" * 64
+    good = _synthetic_grid(tmp_path / "g2.mp4", step=2)
+    fp = _grid_fps(good, 5)
+    r = pvm.check_grid(good, _cells(5), fps, (480, 270), h, h, [], fingerprints=fp)
+    assert r["status"] == "PASS", r["order"]
+    swapped = _synthetic_grid(tmp_path / "s2.mp4", step=2, perm=[1, 0, 2, 3, 4])
+    r = pvm.check_grid(swapped, _cells(5), fps, (480, 270), h, h, [], fingerprints=fp)
+    assert r["status"] == "FAIL" and [c["status"] for c in r["order"]["cells"]][:2] == ["FAIL", "FAIL"], r["order"]
+
+
 def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     env, mids, _pvev = pv
     arc = open_archive(env)
@@ -784,6 +799,7 @@ def test_a6_09_terminal_prompt_names_the_preview_and_the_grid_file(pv):
     r = tty(env, *select_args(), typed="1")
     assert r.code == EXIT_OK, r
     assert pvev["event_id"][:8] in r.out and "preview_" + "a" * 16 + ".mp4" in r.out
+    assert all(m in r.out for m in mids)                                       # the numbered list is shown before the prompt
     prompt = [ln for ln in r.out.splitlines() if "Type the number" in ln][0]
     assert pvev["event_id"][:8] in prompt and "preview_" + "a" * 16 + ".mp4" in prompt
 

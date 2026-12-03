@@ -93,11 +93,19 @@ motion-archive suitability ID VIDEO SLOT --verdict suitable|unsuitable --reason 
 * `select` and `choose` write only with a human confirmation (see "Confirmation modes"). There is no `--auto`, `--yes` or
   setting; a call without a real terminal (terminal mode) or without a quote found in the decisions file (log mode)
   exits 2 and writes nothing. The cloud and every agent can run `slot`, `candidates`, `preview` and `generate`; none of
-  them can write a choice. In log mode `--quote` and `--quote-at` carry the person's words (English) and their timestamp.
+  them can write a choice. In log mode a `select` needs ONE whole row of the decisions file,
+  `<YYYY-MM-DD HH:MM> select N preview <8 hex> grid <8 hex> video V slot S`, passed as `--quote` (with the leading
+  timestamp as `--quote-at`); the number is read from the row, the row must name the preview and grid watched, and a
+  fragment, another number, an older row or a row for another preview is refused (exit 1). The `preview` output prints
+  the row to copy. In terminal mode the prompt names the preview and the grid file, and `--preview` is required when
+  several previews of the slot are effective. One effective `select` per video and slot.
 * `preview` renders 1 to 5 candidates in one Blender process (`modules/mjbx/blender/mjbx_blender/render_preview.py`)
   and builds one ffmpeg grid (`ffmpeg` on `PATH`). 0 or 6 candidates exit 2. Failed candidates are reported and not
-  shown (`--show-failed` marks them red); nothing is padded. AR34 and AR36 are measured on every run; `--recheck` re-measures
-  AR34 of an old event (`NOTM` when the grid file is not on this machine).
+  shown (`--show-failed` marks them red); nothing is padded. AR34 and AR36 are measured on every run. AR34 measures the
+  cell order (against the candidates' own frames) and the drawn numbers; candidates too alike to order give WARN, never
+  PASS. `--recheck` re-measures an old event and `verify` lists AR34 per preview (WARN when the grid file, which is
+  local only, is not on this machine). `verify` reports terminal-mode decisions as AR33 WARN (issuance cannot be checked
+  on disk).
 * `slot` stops at the choice point. Fewer candidates than `[workflow] min_candidates` only adds a line that more may be
   requested; generation never starts by itself.
 * `select` records `rejected` for every other candidate of the preview and one `suitability` note each (`--reject-reason`,
