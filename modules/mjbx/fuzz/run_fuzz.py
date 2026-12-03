@@ -14,6 +14,7 @@ Standard library only. Runs at low priority (``nice``) because the machine is sh
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -24,6 +25,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+import d8_prov  # noqa: E402
 TARGETS = ("fuzz_npy", "fuzz_npz_clip", "fuzz_mjcf_xml", "fuzz_scene_digest", "fuzz_sample_request", "fuzz_blender_schemas",
            "fuzz_core_primitives")
 
@@ -36,20 +39,20 @@ def _cap(argv: list[str], timeout: float = 120.0) -> tuple[int, str]:
         return 127, str(exc)
 
 
-def run_selfcheck(work: Path, tc: list[str], seconds: int) -> dict:
+def run_selfcheck(work: Path, out: Path, tc: list[str], seconds: int) -> dict:
     """Run the planted-bug target: libFuzzer must find the crash and write a crash artifact."""
     art = work / "artifacts" / "fuzz_selfcheck"
     art.mkdir(parents=True, exist_ok=True)
     corpus = work / "corpus" / "fuzz_selfcheck"
     corpus.mkdir(parents=True, exist_ok=True)
-    log = work.parent / "fuzz_selfcheck.log"
+    log = out / "fuzz_selfcheck.log"
     argv = ["cargo", *tc, "fuzz", "run", "fuzz_selfcheck", str(corpus), "--", f"-max_total_time={seconds}", "-timeout=10",
             f"-artifact_prefix={art}/"]
     t0 = time.monotonic()
     with open(log, "wb") as fh:
         p = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=str(HERE), preexec_fn=lambda: os.nice(10))
-    return {"log": log.name, "exit": p.returncode, "seconds": round(time.monotonic() - t0, 1),
-            "artifacts": sorted(f.name for f in art.iterdir())}
+    return {"argv": argv, "log": log.name, "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(), "exit": p.returncode,
+            "seconds": round(time.monotonic() - t0, 1), "artifacts": sorted(f.name for f in art.iterdir())}
 
 
 def main() -> int:
@@ -59,7 +62,8 @@ def main() -> int:
     ap.add_argument("--targets", default=",".join(TARGETS))
     ap.add_argument("--corpus", required=True, help="seed corpus directory (one sub-directory per target)")
     ap.add_argument("--toolchain", default="nightly")
-    ap.add_argument("--selfcheck-seconds", type=int, default=120)
+    ap.add_argument("--selfcheck-seconds", type=int, default=300,
+                    help="time limit of the planted-bug run; the bug was found after about 113 s, so 300 s is pre-registered headroom")
     ap.add_argument("--dict", default="", help="libFuzzer dictionary file passed to every target")
     ap.add_argument("--max-len", type=int, default=0, help="libFuzzer -max_len (0: libFuzzer default 4096 or the longest seed)")
     ap.add_argument("--work", default="", help="working corpus and artifacts directory (default <out>/work)")
@@ -74,10 +78,11 @@ def main() -> int:
                  "preflight": {"ok": code == 0 and "nightly" in rustc, "reason": "" if code == 0 and "nightly" in rustc else
                                f"cargo-fuzz or nightly rustc missing ({ver[:80]})"},
                  "versions": {"cargo_fuzz": ver, "rustc": rustc.splitlines()[0] if rustc else ""},
+                 "provenance": d8_prov.collect(HERE.parent),
                  "extra": {"seconds_requested": a.seconds, "platform_note": "libFuzzer + AddressSanitizer, x86_64 Linux"},
                  "targets": []}
     if doc["preflight"]["ok"]:
-        doc["selfcheck"] = run_selfcheck(work, tc, a.selfcheck_seconds)
+        doc["selfcheck"] = run_selfcheck(work, out, tc, a.selfcheck_seconds)
         print(f"[run_fuzz] selfcheck: {doc['selfcheck']}", flush=True)
         for t in [x for x in a.targets.split(",") if x]:
             corpus = work / "corpus" / t
@@ -100,7 +105,7 @@ def main() -> int:
                                    preexec_fn=lambda: os.nice(10))
             wall = time.monotonic() - t0
             arts = sorted(f.name for f in art.iterdir())
-            doc["targets"].append({"name": t, "argv": argv, "exit": p.returncode, "log": log.name, "wall_seconds": round(wall, 1),
+            doc["targets"].append({"name": t, "argv": argv, "exit": p.returncode, "log": log.name, "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(), "wall_seconds": round(wall, 1),
                                    "seed_files": len(seeds), "artifacts": arts, "corpus_files": len(list(corpus.glob("*")))})
             print(f"[run_fuzz] {t}: exit {p.returncode}, {wall:.0f} s, artifacts {arts}", flush=True)
             (out / "evidence.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="ascii")

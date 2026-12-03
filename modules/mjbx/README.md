@@ -363,13 +363,15 @@ a tool that did not see its deliberate bug is `NOTM` (exit 1), never `PASS`.
 # Windows: ASan and Miri (devTools env first); the profile guard judges the user profile before and after
 python -I tools/d8_san.py asan-win --out <ev>/asan-win
 python -I tools/d8_san.py miri     --out <ev>/miri
-# PyO3: build the wheel (maturin, see package D6), unpack it, point the gate at the unpacked directory
-python -I tools/pyo3_rss_gate.py --module-dir <unpacked wheel> --out <ev>/pyo3.json
-# Linux (the agent-owned VM; the shared rules are below)
+# PyO3: build the wheel (maturin, see package D6), stamp it with the commit, unpack it, point the gate at both
+python -I tools/d8_prov.py stamp-wheel --wheel <whl>
+python -I tools/pyo3_rss_gate.py --module-dir <unpacked wheel> --wheel <whl> --out <ev>/pyo3.json
+# Linux (the agent-owned VM; the shared rules are below). The copy has no .git: d8_prov.py describes the committed
+# tree before the copy (`write-source`) and the runners on the VM re-hash every file against it.
 python3 -I tools/d8_san.py asan-linux --out <ev>/asan-linux
 python3 -I tools/d8_san.py valgrind   --out <ev>/valgrind
 python3 fuzz/run_fuzz.py --out <ev>/fuzz --seconds 600 --corpus <seeds> --dict fuzz/dictionaries/edge_numbers.dict
-# the verdict
+# the verdict (--expect-head defaults to HEAD of the checkout; the evidence must have been produced at that commit)
 python -I tools/d8_gate_report.py --out gate.json --asan-win <ev>/asan-win --asan-linux <ev>/asan-linux     --valgrind <ev>/valgrind --miri <ev>/miri --pyo3 <ev>/pyo3.json --fuzz <ev>/fuzz
 ```
 
@@ -381,8 +383,21 @@ debug assertions and overflow checks on. `fuzz/examples/seed_gen.rs` and `fuzz/s
 from the real writers and the repository fixtures; `fuzz/examples/probe_overflow.rs` is the hand probe of the
 overflow and recursion candidates (see `crates/mjbx-io/tests/check_d8_hardening.rs` for what it found).
 
+Evidence is bound to what it measured. Every record carries the git head, the tree id of `modules/mjbx`, a dirty flag and
+a `verified` flag for a copy without `.git`; the check kind and platform; the tool versions; the exact argv and the
+relevant environment (`RUSTFLAGS`, the cargo runner, `ASAN_OPTIONS`, `MIRIFLAGS`) of every step; and the sha256 of every
+log. A PyO3 record also carries the sha256 of the wheel and of the head it was built from. `d8_gate_report.py` makes the
+gates NOTM for: another head or tree, a dirty or unverified tree, another platform or check kind, a command of the wrong
+shape (no `--workspace`, another crate under Miri, no `-dict`, `-timeout=0`, `-max_total_time` below 600, no sanitizer
+flag), a log that changed or lies outside its directory, and a wheel that is not the stamped one. A change to any file of
+`modules/mjbx` (this README included) changes the tree id, so the evidence must be collected again at the final commit.
+
 Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
-leak is not detectable by the PyO3 gate (its selfcheck injects 16 bytes per call); libFuzzer found none of the
+leak is not detectable by the PyO3 gate (its selfcheck injects 16 bytes per call); the `InternalError` path of
+`sample_json` has no shape of its own (no request panics the sampler today; `_selftest_panic` builds the same exception
+class); Valgrind does not follow child processes (`--trace-children` is off: the 32 summarised processes are test
+executables and the CLI tests' own children run outside memcheck, recorded as `valgrind_trace_children: false`); the fuzz
+selfcheck has a 300 s limit and found its planted bug after about 113 s; libFuzzer found none of the
 overflow and recursion bugs of the probe within minutes, so a clean fuzz run is evidence about the reached code, not a
 proof.
 

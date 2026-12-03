@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """pyo3_rss_gate.py: memory and reference-count growth of the PyO3 boundary of ``mjbx._native`` (package D8).
 
-    python -I pyo3_rss_gate.py --module-dir <dir that holds the mjbx package> --out <evidence.json>
-                               [--calls 100000] [--warmup 2000] [--shapes a,b,...]
+    python -I pyo3_rss_gate.py --module-dir <dir that holds the mjbx package> --wheel <the .whl it was unpacked from>
+                               --out <evidence.json> [--calls 100000] [--warmup 2000] [--shapes a,b,...]
+
+The wheel is bound to a commit by ``d8_prov.py stamp-wheel`` (run right after ``maturin build``): the evidence records the
+wheel sha256, the head it was built from, and whether the imported ``_native`` is byte-identical to the one in the wheel.
 
 For every CALL SHAPE of every exported function (the happy path, the error paths of each exception class, wrong
 argument types, large arguments) the gate runs ``--warmup`` calls, collects garbage, measures, runs ``--calls`` calls,
@@ -32,7 +35,13 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import d8_prov  # noqa: E402
 
 SCHEMA = "d8-evidence/1"
 SELFCHECK_LEAK_BYTES = 16
@@ -110,6 +119,12 @@ def build_shapes(native) -> list[Shape]:
     reversed_keys["key_t"] = reversed_keys["key_t"][::-1]
     reversed_text = json.dumps(reversed_keys)
     bad_big = "{" + '"k":"' + "x" * 8000 + '"'  # a 8 KB text that is not JSON
+    scratch = tempfile.mkdtemp(prefix="d8_pyo3_")  # a readable rig that is not a rig: exit 1 (rejected input)
+    bad_rig, bad_clip = os.path.join(scratch, "rig.json"), os.path.join(scratch, "clip.npz")
+    with open(bad_rig, "w") as fh:
+        fh.write("{}")
+    with open(bad_clip, "wb") as fh:
+        fh.write(b"not a zip")
     long_args = ["--help"] + ["x" * 120 for _ in range(40)]  # about 4.8 KB of arguments
     sj, br = native.sample_json, native.blender_run
     schema, sampler, internal = native.SchemaError, native.SamplerError, native.InternalError
@@ -158,6 +173,9 @@ def build_shapes(native) -> list[Shape]:
     s.append(Shape("blender_run.err_io_exit3", "blender_run", "error",
                    expect_result(br, is_tuple(3), ["plan", "--rig", "nowhere.json", "--clip", "nowhere.npz", "--out-dir", "o"]),
                    "exit code 3", 50))
+    s.append(Shape("blender_run.err_data_exit1", "blender_run", "error",
+                   expect_result(br, is_tuple(1), ["plan", "--rig", bad_rig, "--clip", bad_clip, "--out-dir", os.path.join(scratch, "o")]),
+                   "exit code 1", 100))
     s.append(Shape("blender_run.err_panic_exit4", "blender_run", "error", expect_result(br, is_tuple(4), ["selftest-panic"]),
                    "exit code 4 (panic caught)", 14, quiet_stderr=True))
     s.append(Shape("blender_run.err_str_instead_of_list", "blender_run", "error", expect_raises(br, TypeError, "--help"),
@@ -267,6 +285,25 @@ def child(a: argparse.Namespace) -> int:
     return 0
 
 
+def _wheel_block(a: argparse.Namespace, native_sha: str) -> dict:
+    """What binds the measured module to a wheel and the wheel to a commit (empty when no wheel was given)."""
+    if not a.wheel:
+        return {}
+    wheel = Path(a.wheel)
+    try:
+        data = wheel.read_bytes()
+        side = json.loads(Path(str(wheel) + ".d8-build.json").read_text(encoding="utf-8"))
+        with zipfile.ZipFile(wheel) as z:
+            members = [n for n in z.namelist() if n.rsplit("/", 1)[-1].startswith("_native.")]
+            inside = hashlib.sha256(z.read(members[0])).hexdigest() if len(members) == 1 else ""
+    except (OSError, ValueError, zipfile.BadZipFile, KeyError):
+        return {"name": wheel.name, "readable": False}
+    sha = hashlib.sha256(data).hexdigest()
+    return {"name": wheel.name, "readable": True, "sha256": sha, "sidecar_sha256": side.get("sha256"),
+            "git_head": side.get("git_head", ""), "tree": side.get("tree", ""), "dirty": side.get("dirty", True),
+            "verified": bool(side.get("verified")), "native_in_wheel_sha256": inside, "native_matches_wheel": bool(inside) and inside == native_sha}
+
+
 def parent(a: argparse.Namespace) -> int:
     mod, native = _import(a.module_dir)
     path = os.path.realpath(native.__file__)
@@ -285,7 +322,10 @@ def parent(a: argparse.Namespace) -> int:
                             "functions": sorted(n for n in dir(native) if not n.startswith("__") and callable(getattr(native, n))
                                                 and not isinstance(getattr(native, n), type))},
                  "params": {"calls": a.calls, "warmup": a.warmup, "selfcheck_leak_bytes_per_call": SELFCHECK_LEAK_BYTES},
+                 "provenance": d8_prov.collect(Path(__file__).resolve().parent.parent),
+                 "argv": sys.argv[1:],
                  "all_shapes": all_shapes, "shapes": [], "selfchecks": [], "errors": []}
+    doc["module"]["wheel"] = _wheel_block(a, sha)
     jobs = [(n, False) for n in chosen] + [("selfcheck.rss_leak", True), ("selfcheck.refcount_leak", True)]
     for name, is_self in jobs:
         argv = [sys.executable, "-I", os.path.abspath(__file__), "--child", "--shape", name, "--module-dir", a.module_dir,
@@ -310,6 +350,7 @@ def parent(a: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--module-dir", required=True)
+    ap.add_argument("--wheel", default="", help="the wheel the module dir was unpacked from (needs its .d8-build.json)")
     ap.add_argument("--out", default="")
     ap.add_argument("--calls", type=int, default=100_000)
     ap.add_argument("--warmup", type=int, default=2_000)

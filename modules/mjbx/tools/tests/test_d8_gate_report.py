@@ -4,6 +4,7 @@ The evidence directories are written here by hand, so each test states which fac
 A gate that cannot be measured must be NOTM and never PASS; a tool that does not see its selfcheck bug must be FAIL.
 """
 import copy
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,6 +25,13 @@ ASAN = {"heap_overflow": "==1==ERROR: AddressSanitizer: heap-buffer-overflow on 
 VG_READ = "==1== Invalid read of size 1\n==1==    at 0x1: asan_selfcheck::tests::heap_overflow (lib.rs:49)\n==1== ERROR SUMMARY: 1 errors from 1 contexts\n"
 VG_LEAK = "==1== 4,096 bytes in 1 blocks are definitely lost in loss record 1 of 1\n==1==    definitely lost: 4,096 bytes in 1 blocks\n==1== ERROR SUMMARY: 1 errors from 1 contexts\n"
 MIRI_UB = "error: Undefined Behavior: attempting a read access using <1> at alloc1[0x8], but that tag does not exist\n"
+
+
+HEAD, TREE = "a" * 40, "b" * 40
+EXPECT = R.Expect(HEAD, TREE)
+PROV = {"source": "git", "git_head": HEAD, "tree": TREE, "dirty": False, "verified": True, "problems": []}
+WHEEL = {"name": "mjbx.whl", "readable": True, "sha256": "c" * 64, "sidecar_sha256": "c" * 64, "git_head": HEAD, "tree": TREE,
+         "dirty": False, "verified": True, "native_in_wheel_sha256": "0" * 64, "native_matches_wheel": True}
 
 
 def ws_log(passed=431, ignored=3, failed=0, results=36, extra=""):
@@ -400,8 +408,9 @@ def shape(name, fn=None, **kw):
 
 def pyo3_doc():
     return {"schema": "d8-evidence/1", "check": "pyo3_rss", "host": {"system": "Windows", "python": "3.13"},
+            "provenance": dict(PROV), "argv": [],
             "module": {"file": "_native.pyd", "sha256": "0" * 64, "version": "0.1.0", "from_module_dir": True,
-                       "functions": ["_selftest_panic", "blender_run", "sample_json"]},
+                       "functions": ["_selftest_panic", "blender_run", "sample_json"], "wheel": dict(WHEEL)},
             "params": {"calls": 100_000, "warmup": 2000, "selfcheck_leak_bytes_per_call": 16},
             "all_shapes": list(R.REQUIRED_SHAPES), "shapes": [shape(n) for n in R.REQUIRED_SHAPES],
             "selfchecks": [shape("selfcheck.rss_leak", "(injected)", rss_delta=3_000_000, private_delta=3_000_000),
@@ -409,7 +418,7 @@ def pyo3_doc():
 
 
 def qa6(doc):
-    return R.qa06([doc], [])
+    return R.qa06([doc], [], EXPECT)
 
 
 def mod_shape(doc, name, **kw):
@@ -426,8 +435,8 @@ def test_qa06_passes(tmp_path):
 
 
 def test_qa06_no_input_is_notm():
-    assert status(R.qa06([], [])) == G.NOTM
-    assert status(R.qa06([], ["x.json: ValueError"])) == G.NOTM
+    assert status(R.qa06([], [], EXPECT)) == G.NOTM
+    assert status(R.qa06([], ["x.json: ValueError"], EXPECT)) == G.NOTM
 
 
 def test_qa06_threshold_boundary_is_one_mib_inclusive():
@@ -507,8 +516,8 @@ def test_qa06_measuring_a_foreign_module_is_notm():
 
 def test_qa06_two_platforms_all_must_pass():
     good, bad = pyo3_doc(), mod_shape(pyo3_doc(), "sample_json.ok_small", rss_delta=R.RSS_LIMIT + 1)
-    assert status(R.qa06([good, good], [])) == G.PASS
-    assert status(R.qa06([good, bad], [])) == G.FAIL
+    assert status(R.qa06([good, good], [], EXPECT)) == G.PASS
+    assert status(R.qa06([good, bad], [], EXPECT)) == G.FAIL
 
 
 def test_required_shapes_equal_the_shapes_the_gate_builds():
@@ -640,7 +649,7 @@ def test_qa08_missing_gate_is_notm():
 
 
 def test_no_input_at_all_is_a_valid_document_that_exits_1():
-    doc = R.build(None, None, None, None, [], None)
+    doc = R.build(None, None, None, None, [], None, EXPECT)
     G.validate(doc)
     assert [g["id"] for g in doc["gates"]] == [f"QA0{i}" for i in range(1, 9)]
     assert all(g["status"] == G.NOTM and g["value"] is None for g in doc["gates"])
@@ -648,31 +657,30 @@ def test_no_input_at_all_is_a_valid_document_that_exits_1():
 
 
 def test_full_good_input_exits_0(tmp_path):
-    (tmp_path / "p.json").write_text(json.dumps(pyo3_doc()))
-    doc = R.build(win(tmp_path), linux_asan(tmp_path), valgrind_ev(tmp_path), miri_ev(tmp_path), [tmp_path / "p.json"], fuzz_ev(tmp_path / "fz"))
+    doc = R.build(*bound_set(tmp_path), EXPECT)
     G.validate(doc)
     assert [g["status"] for g in doc["gates"]] == [G.PASS] * 8
     assert G.exit_code(doc) == 0
-    assert len(doc["inputs"]) == 6
+    assert doc["inputs"]["expect:head"] == HEAD and any(k.startswith("fuzz:log:") for k in doc["inputs"])
 
 
 def test_one_missing_input_makes_the_exit_code_1(tmp_path):
-    (tmp_path / "p.json").write_text(json.dumps(pyo3_doc()))
-    doc = R.build(win(tmp_path), linux_asan(tmp_path), None, miri_ev(tmp_path), [tmp_path / "p.json"], fuzz_ev(tmp_path / "fz"))
+    w, lx, _vg, mi, py, fz = bound_set(tmp_path)
+    doc = R.build(w, lx, None, mi, py, fz, EXPECT)
     st = {g["id"]: g["status"] for g in doc["gates"]}
     assert st["QA04"] == G.NOTM and st["QA08"] == G.NOTM and G.exit_code(doc) == 1
 
 
 def test_cli_writes_the_document_and_returns_1_without_evidence(tmp_path, capsys):
     out = tmp_path / "r.json"
-    assert R.main(["--out", str(out)]) == 1
+    assert R.main(["--out", str(out), "--expect-head", HEAD, "--expect-tree", TREE]) == 1
     assert G.read(out)["gates"][0]["id"] == "QA01"
 
 
 def test_cli_unreadable_pyo3_file_is_notm(tmp_path):
     bad = tmp_path / "p.json"
     bad.write_text("{nope")
-    doc = R.build(None, None, None, None, [bad], None)
+    doc = R.build(None, None, None, None, [bad], None, EXPECT)
     assert doc["gates"][5]["status"] == G.NOTM
 
 
@@ -681,7 +689,7 @@ def test_owner_fixed_numbers_are_literal():
     assert R.RSS_LIMIT == 1_048_576 and R.MIN_CALLS == 100_000
     assert 590 <= R.FUZZ_SECONDS <= 600 and len(R.REQUIRED_TARGETS) == 7
     assert R.MIRI_CRATES == ("mjbx-core",)
-    assert R.MIRI_MIN_TESTS >= 37 and R.WORKSPACE_MIN_TESTS >= 400 and R.SECOND_HALF_LIMIT <= 262_144
+    assert R.MIRI_MIN_TESTS >= 37 and 425 <= R.WORKSPACE_MIN_TESTS <= 435 and R.SECOND_HALF_LIMIT <= 262_144
 
 
 def test_literal_rss_boundaries():
@@ -696,7 +704,7 @@ def test_literal_fuzz_and_test_floors(tmp_path):
     assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "a", {"fuzz_npy": {"logkw": {"seconds": 594}}})))) == G.NOTM
     assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "b", {"fuzz_npy": {"logkw": {"seconds": 600}}})))) == G.PASS
     assert status(R.qa07(R.Evidence(fuzz_ev(tmp_path / "c", {"fuzz_npy": {"logkw": {"runs": 9_999}}})))) == G.NOTM
-    ev = R.Evidence(win(tmp_path / "d", steps_kw={"ws": ws_log(passed=399)}))
+    ev = R.Evidence(win(tmp_path / "d", steps_kw={"ws": ws_log(passed=R.WORKSPACE_MIN_TESTS - 1)}))
     assert status(R.qa02(ev, R.qa01(ev))) == G.NOTM
     ev = R.Evidence(miri_ev(tmp_path / "e", ws=ws_log(passed=36, ignored=0, results=4)))
     assert status(R.qa05(ev)) == G.NOTM
@@ -708,3 +716,417 @@ def test_gate_ids_match_the_contract_and_are_documented():
     for gid in R.NAMES:
         assert re.fullmatch(r"[A-Z]{1,3}[0-9]{2,3}", gid)
         assert f"`{gid}`" in docs or "`QA01`-`QA08`" in docs
+
+
+# ============================================================================================= binding of evidence
+# Evidence must be bound to the commit, the tree, the platform, the check kind and the command that produced it.
+# `harden` turns the hand-written fixtures above into evidence that a real runner would have written; every test below
+# changes ONE fact of it and expects NOTM (never PASS) for the gates that depend on it.
+
+WIN_T, LX_T = "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"
+MIRIFLAGS = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+SYSTEMS = {"asan-win": "Windows", "asan-linux": "Linux", "valgrind": "Linux", "miri": "Windows", "fuzz": "Linux"}
+VERSIONS = {"asan-win": {"rustc": "rustc nightly", "cargo": "cargo nightly"}, "asan-linux": {"rustc": "rustc nightly", "cargo": "cargo nightly"},
+            "valgrind": {"rustc": "rustc", "cargo": "cargo", "valgrind": "valgrind-3.2"},
+            "miri": {"rustc": "rustc nightly", "cargo": "cargo", "miri": "miri nightly"}, "fuzz": {"rustc": "rustc nightly", "cargo_fuzz": "cargo-fuzz 0.13"}}
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def step_cmd(kind: str, name: str, extra: dict) -> tuple[list, dict]:
+    ws = name == "workspace"
+    if kind in ("asan-win", "asan-linux"):
+        tgt = WIN_T if kind == "asan-win" else LX_T
+        argv = ["cargo", "+nightly", "test", "--manifest-path", "m/Cargo.toml", *(["--workspace"] if ws else []), "--target", tgt]
+        env = {"RUSTFLAGS": "-Zsanitizer=address", "ASAN_OPTIONS": "detect_leaks=" + ("0" if kind == "asan-win" else "1") + ":abort_on_error=0"}
+        if kind == "asan-win":
+            env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"] = "pwsh -NoProfile -File t/asan-run.ps1"
+        return argv, env
+    if kind == "valgrind":
+        flags = ["--error-exitcode=99", "--leak-check=full", "--show-leak-kinds=definite,indirect"]
+        if ws:
+            return (["cargo", "+stable", "test", "--manifest-path", "m/Cargo.toml", "--workspace", "--target", LX_T],
+                    {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": " ".join(["valgrind", *flags]), "RUSTFLAGS": ""})
+        return ["/usr/bin/valgrind", *flags, "/x/exe", "t"], {}
+    if kind == "miri":
+        argv = ["cargo", "miri", "test", "--manifest-path", "m/Cargo.toml"] + (["-p", extra.get("crate", "mjbx-core")] if ws else [])
+        return argv, {"MIRIFLAGS": MIRIFLAGS, "CARGO_TARGET_DIR": "t"}
+    raise AssertionError(kind)
+
+
+def fuzz_argv(name: str, seconds=600, timeout=10, dict_=True, rss=2048, extra=()) -> list:
+    argv = ["cargo", "+nightly", "fuzz", "run", name, "corp", "--", f"-max_total_time={seconds}", f"-rss_limit_mb={rss}",
+            f"-timeout={timeout}", "-print_final_stats=1", "-artifact_prefix=a/"]
+    if dict_:
+        argv.append("-dict=/d/edge.dict")
+    return argv + list(extra)
+
+
+def harden(d: Path, kind: str) -> Path:
+    doc = json.loads((d / "evidence.json").read_text())
+    doc["provenance"] = dict(PROV)
+    doc["host"]["system"] = SYSTEMS[kind]
+    doc["versions"] = dict(VERSIONS[kind])
+    for rec in doc.get("steps", []):
+        if "log" in rec:
+            rec["argv"], rec["env"] = step_cmd(kind, rec["name"], doc.get("extra", {}))
+            rec["log_sha256"] = _sha(d / rec["log"])
+    for t in doc.get("targets", []):
+        keep = [a for a in t.get("argv", []) if a == "-O"]
+        t["argv"] = fuzz_argv(t["name"], extra=keep)
+        t["log_sha256"] = _sha(d / t["log"])
+    if doc.get("selfcheck"):
+        sc = doc["selfcheck"]
+        sc["argv"] = fuzz_argv("fuzz_selfcheck", seconds=300, dict_=False)
+        if (d / sc["log"]).exists():
+            sc["log_sha256"] = _sha(d / sc["log"])
+    (d / "evidence.json").write_text(json.dumps(doc), encoding="utf-8")
+    return d
+
+
+def edit(d: Path, fn) -> Path:
+    doc = json.loads((d / "evidence.json").read_text())
+    fn(doc)
+    (d / "evidence.json").write_text(json.dumps(doc), encoding="utf-8")
+    return d
+
+
+def step_of(doc, name):
+    return next(s for s in doc["steps"] if s["name"] == name)
+
+
+def bound_set(tmp: Path):
+    """(asan-win, asan-linux, valgrind, miri, [pyo3 json], fuzz): good, bound evidence of every kind."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    py = tmp / "p.json"
+    py.write_text(json.dumps(pyo3_doc()))
+    return (harden(win(tmp), "asan-win"), harden(linux_asan(tmp), "asan-linux"), harden(valgrind_ev(tmp), "valgrind"),
+            harden(miri_ev(tmp), "miri"), [py], harden(fuzz_ev(tmp / "fz"), "fuzz"))
+
+
+def run(tmp: Path, mutate=None, expect=EXPECT):
+    """Build the document from the bound set after `mutate(dirs)`; returns {id: status}."""
+    w, lx, vg, mi, py, fz = bound_set(tmp)
+    if mutate:
+        mutate({"win": w, "lx": lx, "vg": vg, "mi": mi, "py": py[0], "fz": fz})
+    doc = R.build(w, lx, vg, mi, py, fz, expect)
+    G.validate(doc)
+    return {g["id"]: g["status"] for g in doc["gates"]}, doc
+
+
+def only_notm(st, *ids):
+    """Exactly `ids` (and the roll-up) are NOTM; nothing is PASS by accident."""
+    bad = {k for k, v in st.items() if v != G.PASS}
+    assert bad == set(ids) | {"QA08"}, st
+    assert all(st[i] == G.NOTM for i in bad)
+
+
+def test_bound_evidence_of_every_kind_passes(tmp_path):
+    st, doc = run(tmp_path)
+    assert set(st.values()) == {G.PASS} and G.exit_code(doc) == 0
+    assert doc["inputs"]["expect:tree"] == TREE
+
+
+# P1: evidence of an old commit, from a dirty tree
+def test_p1_old_head_and_dirty_tree_are_notm_not_pass(tmp_path):
+    def m(d):
+        for k, kind in (("win", "asan-win"), ("lx", "asan-linux"), ("vg", "valgrind"), ("mi", "miri"), ("fz", "fuzz")):
+            edit(d[k], lambda doc: doc["provenance"].update(git_head="fec0756" + "0" * 33, dirty=True))
+        j = json.loads(d["py"].read_text())
+        j["provenance"].update(git_head="fec0756" + "0" * 33, dirty=True)
+        d["py"].write_text(json.dumps(j))
+    st, doc = run(tmp_path, m)
+    assert set(st.values()) == {G.NOTM} and G.exit_code(doc) == 1
+
+
+@pytest.mark.parametrize("patch,gates", [
+    ({"git_head": "0" * 40}, ("QA03",)), ({"git_head": ""}, ("QA03",)), ({"tree": "9" * 40}, ("QA03",)),
+    ({"dirty": True}, ("QA03",)), ({"dirty": None}, ("QA03",)), ({"verified": False, "problems": ["changed x"]}, ("QA03",)),
+])
+def test_each_provenance_fact_is_checked_alone(tmp_path, patch, gates):
+    st, _ = run(tmp_path, lambda d: edit(d["lx"], lambda doc: doc["provenance"].update(patch)))
+    only_notm(st, *gates)
+
+
+def test_a_missing_provenance_block_is_notm(tmp_path):
+    st, _ = run(tmp_path, lambda d: edit(d["vg"], lambda doc: doc.pop("provenance")))
+    only_notm(st, "QA04")
+
+
+def test_an_unknown_expected_head_is_notm_everywhere(tmp_path):
+    st, _ = run(tmp_path, expect=R.Expect("", ""))
+    assert set(st.values()) == {G.NOTM}
+
+
+# P2: evidence of another platform or check kind
+def test_p2_linux_asan_evidence_offered_as_windows_is_notm(tmp_path):
+    w, lx, vg, mi, py, fz = bound_set(tmp_path)
+    doc = R.build(lx, lx, vg, mi, py, fz, EXPECT)
+    st = {g["id"]: g["status"] for g in doc["gates"]}
+    assert st["QA01"] == G.NOTM and st["QA02"] == G.NOTM and st["QA08"] == G.NOTM
+
+
+def test_right_check_on_the_wrong_platform_is_notm(tmp_path):
+    st, _ = run(tmp_path, lambda d: edit(d["win"], lambda doc: doc["host"].update(system="Linux")))
+    only_notm(st, "QA01", "QA02")
+    st, _ = run(tmp_path / "b", lambda d: edit(d["lx"], lambda doc: doc["host"].update(system="Windows")))
+    only_notm(st, "QA03")
+
+
+def test_a_missing_tool_version_is_notm(tmp_path):
+    st, _ = run(tmp_path, lambda d: edit(d["mi"], lambda doc: doc["versions"].pop("miri")))
+    only_notm(st, "QA05")
+    st, _ = run(tmp_path / "b", lambda d: edit(d["fz"], lambda doc: doc["versions"].update(cargo_fuzz="unavailable (x)")))
+    only_notm(st, "QA07")
+
+
+# P3: Miri of another crate
+@pytest.mark.parametrize("fn", [
+    lambda doc: step_of(doc, "workspace").update(argv=step_cmd("miri", "workspace", {"crate": "mjbx-sample"})[0]),
+    lambda doc: step_of(doc, "workspace").update(argv=["cargo", "miri", "test", "--manifest-path", "m"]),
+    lambda doc: step_of(doc, "workspace")["argv"].append("--workspace"),
+    lambda doc: step_of(doc, "workspace")["env"].update(MIRIFLAGS=""),
+    lambda doc: doc["extra"].update(crate="mjbx-sample"),
+])
+def test_p3_miri_command_must_match_the_crate_the_evidence_names(tmp_path, fn):
+    st, _ = run(tmp_path, lambda d: edit(d["mi"], fn))
+    only_notm(st, "QA05") if st["QA05"] == G.NOTM else pytest.fail(str(st))
+
+
+# P4: fuzz command lines
+@pytest.mark.parametrize("what", ["no_dict", "timeout0", "no_timeout", "short", "rss0", "wrong_target", "selfcheck_short"])
+def test_p4_fuzz_command_line_must_have_the_required_shape(tmp_path, what):
+    def fn(doc):
+        t = doc["targets"][0]
+        if what == "no_dict":
+            t["argv"] = fuzz_argv(t["name"], dict_=False)
+        elif what == "timeout0":
+            t["argv"] = fuzz_argv(t["name"], timeout=0)
+        elif what == "no_timeout":
+            t["argv"] = [a for a in t["argv"] if not a.startswith("-timeout")]
+        elif what == "short":
+            t["argv"] = fuzz_argv(t["name"], seconds=599)
+        elif what == "rss0":
+            t["argv"] = fuzz_argv(t["name"], rss=0)
+        elif what == "wrong_target":
+            t["argv"] = fuzz_argv("fuzz_npz_clip")
+        else:
+            doc["selfcheck"]["argv"] = fuzz_argv("fuzz_selfcheck", seconds=120, dict_=False)
+    st, _ = run(tmp_path, lambda d: edit(d["fz"], fn))
+    only_notm(st, "QA07")
+
+
+# P5: PyO3 numbers of another wheel
+@pytest.mark.parametrize("patch", [
+    {"git_head": "0" * 40}, {"tree": "9" * 40}, {"dirty": True}, {"sha256": "d" * 64}, {"native_matches_wheel": False},
+    {"readable": False}, {"verified": False}])
+def test_p5_the_wheel_must_be_the_one_built_at_the_expected_head(tmp_path, patch):
+    def m(d):
+        j = json.loads(d["py"].read_text())
+        j["module"]["wheel"].update(patch)
+        d["py"].write_text(json.dumps(j))
+    st, _ = run(tmp_path, m)
+    only_notm(st, "QA06")
+
+
+def test_p5_no_wheel_record_is_notm(tmp_path):
+    def m(d):
+        j = json.loads(d["py"].read_text())
+        j["module"].pop("wheel")
+        d["py"].write_text(json.dumps(j))
+    only_notm(run(tmp_path, m)[0], "QA06")
+
+
+def test_pyo3_harness_provenance_is_checked_too(tmp_path):
+    def m(d):
+        j = json.loads(d["py"].read_text())
+        j["provenance"]["dirty"] = True
+        d["py"].write_text(json.dumps(j))
+    only_notm(run(tmp_path, m)[0], "QA06")
+
+
+# P6: logs
+def test_p6_a_log_path_that_leaves_the_evidence_directory_is_notm(tmp_path):
+    def m(d):
+        (d["win"].parent / "outside.log").write_text(CLEAN)
+        edit(d["win"], lambda doc: step_of(doc, "selfcheck.clean").update(log="../outside.log", log_sha256=_sha(d["win"].parent / "outside.log")))
+    only_notm(run(tmp_path, m)[0], "QA01", "QA02")
+
+
+def test_a_log_that_changed_after_the_run_is_notm(tmp_path):
+    def m(d):
+        (d["vg"] / "workspace.log").write_text(vg_ws_log() + "\n")
+    only_notm(run(tmp_path, m)[0], "QA04")
+
+
+def test_a_log_without_a_recorded_hash_is_notm(tmp_path):
+    only_notm(run(tmp_path, lambda d: edit(d["lx"], lambda doc: step_of(doc, "workspace").pop("log_sha256")))[0], "QA03")
+
+
+def test_a_fuzz_target_log_that_changed_is_notm(tmp_path):
+    def m(d):
+        (d["fz"] / "fuzz_npy.log").write_text(fuzz_log(runs=999_999_999))
+    only_notm(run(tmp_path, m)[0], "QA07")
+
+
+# P7: empty and zero-test evidence stays NOTM
+def test_p7_empty_json_and_zero_tests_stay_notm(tmp_path):
+    (tmp_path / "e").mkdir()
+    (tmp_path / "e" / "evidence.json").write_text("{}")
+    assert status(R.qa01(R.Evidence(tmp_path / "e"))) == G.NOTM
+    def m(d):
+        (d["win"] / "workspace.log").write_text("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n")
+        edit(d["win"], lambda doc: step_of(doc, "workspace").update(log_sha256=_sha(d["win"] / "workspace.log")))
+    st, _ = run(tmp_path / "z", m)
+    assert st["QA02"] == G.NOTM
+
+
+# P8: a missing fuzz selfcheck log is a NOTM document, not a traceback
+def test_p8_a_missing_fuzz_selfcheck_log_is_notm(tmp_path):
+    ev = fuzz_ev(tmp_path / "f")
+    (ev / "fuzz_selfcheck.log").unlink()
+    g = R.qa07(R.Evidence(ev))
+    assert status(g) == G.NOTM and "selfcheck" in g["detail"]["reason"]
+    st, doc = run(tmp_path / "g", lambda d: (d["fz"] / "fuzz_selfcheck.log").unlink())
+    only_notm(st, "QA07")
+    G.validate(doc)
+
+
+# P9: the sanitizer workspace command
+@pytest.mark.parametrize("kind,key,fn", [
+    ("win", "asan-win", lambda doc: step_of(doc, "workspace").update(argv=["cargo", "test", "-p", "mjbx-core", "--target", WIN_T])),
+    ("lx", "asan-linux", lambda doc: step_of(doc, "workspace").update(argv=["cargo", "test", "-p", "mjbx-core", "--target", LX_T])),
+    ("vg", "valgrind", lambda doc: step_of(doc, "workspace").update(argv=["cargo", "test", "-p", "mjbx-core", "--target", LX_T])),
+    ("win", "asan-win", lambda doc: step_of(doc, "workspace")["env"].update(RUSTFLAGS="")),
+    ("win", "asan-win", lambda doc: step_of(doc, "workspace")["env"].pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER")),
+    ("lx", "asan-linux", lambda doc: step_of(doc, "workspace")["env"].update(ASAN_OPTIONS="detect_leaks=0")),
+    ("lx", "asan-linux", lambda doc: step_of(doc, "workspace").update(argv=["cargo", "test", "--workspace", "--target", WIN_T])),
+    ("vg", "valgrind", lambda doc: step_of(doc, "workspace")["env"].update(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind")),
+    ("vg", "valgrind", lambda doc: step_of(doc, "workspace")["env"].update(RUSTFLAGS="-Zsanitizer=address")),
+    ("vg", "valgrind", lambda doc: step_of(doc, "selfcheck.heap_overflow").update(argv=["/x/exe", "t"])),
+    ("win", "asan-win", lambda doc: step_of(doc, "selfcheck.heap_overflow")["env"].update(RUSTFLAGS="")),
+])
+def test_p9_the_workspace_and_selfcheck_commands_must_be_the_instrumented_ones(tmp_path, kind, key, fn):
+    st, _ = run(tmp_path, lambda d: edit(d[kind], fn))
+    ids = {"win": ("QA01", "QA02"), "lx": ("QA03",), "vg": ("QA04",)}[kind]
+    only_notm(st, *ids)
+
+
+# the tree id is read from git when it is not given
+def test_default_expect_reads_head_and_tree_of_this_checkout():
+    e = R.default_expect()
+    assert (not e.head) or (len(e.head) == 40 and len(e.tree) == 40)
+
+
+def test_d8_prov_collects_head_tree_and_dirty_flag_of_a_git_checkout(tmp_path):
+    import subprocess
+    import d8_prov
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t", *a], check=True,
+                       capture_output=True)
+    git("init", "-q")
+    (tmp_path / "a.txt").write_bytes(b"one\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "x")
+    p = d8_prov.collect(tmp_path)
+    assert p["source"] == "git" and len(p["git_head"]) == 40 and len(p["tree"]) == 40 and p["dirty"] is False and p["verified"]
+    (tmp_path / "a.txt").write_bytes(b"two\n")
+    assert d8_prov.collect(tmp_path)["dirty"] is True
+    git("checkout", "a.txt")
+    (tmp_path / "new.txt").write_text("untracked\n")
+    assert d8_prov.collect(tmp_path)["dirty"] is True
+
+
+def test_d8_prov_source_file_detects_a_stale_or_edited_copy(tmp_path):
+    import shutil
+    import subprocess
+    import d8_prov
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    def git(*a):
+        subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t", *a], check=True, capture_output=True)
+    git("init", "-q")
+    (src / "a.txt").write_bytes(b"one\n")
+    (src / "b.txt").write_bytes(b"two\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "x")
+    d8_prov.write_source(src, src / ".d8_source.json")
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git"))
+    p = d8_prov.collect(dst)
+    assert p["source"] == "source-file" and p["verified"] and not p["dirty"] and p["git_head"] == d8_prov.from_git(src)["git_head"]
+    (dst / "stale.rs").write_text("old\n")
+    assert d8_prov.collect(dst)["verified"] is False
+    (dst / "stale.rs").unlink()
+    (dst / "a.txt").write_bytes(b"edited\n")
+    p = d8_prov.collect(dst)
+    assert p["verified"] is False and "changed a.txt" in p["problems"]
+    (dst / "a.txt").write_bytes(b"one\r\n")  # line endings are normalised like git does
+    assert d8_prov.collect(dst)["verified"] is True
+
+
+# --------------------------------------------------------------------------------------------- remaining MINOR items
+
+def test_qa04_selfcheck_needs_exit_code_99_not_just_any_failure(tmp_path):
+    """A mutant that drops `exit == 99` survived the first audit: another failing exit with the right text is not a detection."""
+    for code in (1, 101, 23):
+        ev = valgrind_ev(tmp_path / str(code), override={"selfcheck.heap_overflow": (code, VG_READ), "selfcheck.use_after_free": (code, VG_READ),
+                                                        "selfcheck.memory_leak": (code, VG_LEAK)})
+        g = R.qa04(R.Evidence(ev))
+        assert status(g) == G.FAIL and len(g["detail"]["blind_to"]) == 3, code
+
+
+def test_workspace_floor_sits_close_to_the_real_count(tmp_path):
+    assert R.WORKSPACE_MIN_TESTS == 430
+    ev = R.Evidence(win(tmp_path / "a", steps_kw={"ws": ws_log(passed=429)}))
+    assert status(R.qa02(ev, R.qa01(ev))) == G.NOTM
+    ev = R.Evidence(win(tmp_path / "b", steps_kw={"ws": ws_log(passed=430)}))
+    assert status(R.qa02(ev, R.qa01(ev))) == G.PASS
+
+
+def test_qa07_states_what_the_fuzzing_cannot_reach(tmp_path):
+    g = R.qa07(R.Evidence(fuzz_ev(tmp_path)))
+    d = g["detail"]
+    assert status(g) == G.PASS and len(d["known_limits"]) >= 3 and d["max_len"]["fuzz_npy"] == 4096
+    assert d["seeds"]["fuzz_npy"] == 4
+    g = R.qa07(R.Evidence(fuzz_ev(tmp_path / "b", argv_extra=("-max_len=65536",))))
+    assert g["detail"]["max_len"]["fuzz_npy"] == 65536
+
+
+def test_required_shapes_include_the_exit_1_shape_and_the_internal_error():
+    assert "blender_run.err_data_exit1" in R.REQUIRED_SHAPES and "_selftest_panic.internal_error" in R.REQUIRED_SHAPES
+
+
+def test_a_document_of_another_check_kind_is_notm_even_when_everything_else_fits(tmp_path):
+    """Only the `check` field is wrong: platform, versions, commands and hashes all fit the kind that is asked for."""
+    st, _ = run(tmp_path, lambda d: edit(d["win"], lambda doc: doc.update(check="asan-linux")))
+    only_notm(st, "QA01", "QA02")
+    st, _ = run(tmp_path / "b", lambda d: edit(d["fz"], lambda doc: doc.update(check="valgrind")))
+    only_notm(st, "QA07")
+
+
+@pytest.mark.parametrize("patch", [{"check": "fuzz"}, {"schema": "d8-evidence/2"}, {"check": ""}])
+def test_a_pyo3_document_of_another_schema_or_check_is_notm(tmp_path, patch):
+    def m(d):
+        j = json.loads(d["py"].read_text())
+        j.update(patch)
+        d["py"].write_text(json.dumps(j))
+    only_notm(run(tmp_path, m)[0], "QA06")
+
+
+def test_empty_expected_and_recorded_heads_never_match(tmp_path):
+    """Both guards (`expect.head` and the recorded head) are needed in turn: no head on either side is NOTM."""
+    st, _ = run(tmp_path, lambda d: edit(d["lx"], lambda doc: doc["provenance"].update(git_head="")), expect=R.Expect("", ""))
+    assert set(st.values()) == {G.NOTM}
+
+
+def test_miri_of_another_listed_crate_than_the_evidence_names_is_notm(tmp_path, monkeypatch):
+    """With two crates on the pure-Rust list, `-p` must still name the crate the evidence claims (here: it does not)."""
+    monkeypatch.setattr(R, "MIRI_CRATES", ("mjbx-core", "mjbx-io"))
+    def m(d):
+        def fn(doc):
+            argv = step_of(doc, "workspace")["argv"]
+            argv[argv.index("-p") + 1] = "mjbx-io"
+        edit(d["mi"], fn)
+    only_notm(run(tmp_path, m)[0], "QA05")

@@ -21,6 +21,7 @@ Standard library only. Output: ``<out>/evidence.json`` (``d8-evidence/1``) and o
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -29,6 +30,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import d8_prov  # noqa: E402
 
 SCHEMA = "d8-evidence/1"
 HERE = Path(__file__).resolve().parent
@@ -55,7 +59,7 @@ class Evidence:
         self.doc: dict = {"schema": SCHEMA, "check": check, "host": {"system": platform.system(),
                           "machine": platform.machine(), "release": platform.release()},
                           "preflight": {"ok": False, "reason": "preflight not run"}, "versions": {}, "steps": [],
-                          "extra": {}}
+                          "extra": {}, "provenance": d8_prov.collect(MJBX)}
 
     def step(self, name: str, argv: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None,
              timeout: float = 3600.0) -> dict:
@@ -79,7 +83,8 @@ class Evidence:
         except OSError as exc:
             log.write_text(f"cannot start {argv[0]}: {exc}\n", encoding="utf-8")
             code = 127
-        rec = {"name": name, "argv": argv, "exit": code, "log": log.name, "seconds": round(time.monotonic() - t0, 2),
+        rec = {"name": name, "argv": argv, "env": dict(env or {}), "exit": code, "log": log.name,
+               "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(), "seconds": round(time.monotonic() - t0, 2),
                "timed_out": timed_out}
         self.doc["steps"].append(rec)
         print(f"[d8_san] {name}: exit {code} in {rec['seconds']} s", flush=True)
@@ -111,11 +116,6 @@ def _capture(argv: list[str], timeout: float = 60.0, env: dict[str, str] | None 
         return 127, f"{type(exc).__name__}: {exc}"
 
 
-def _git(args: list[str]) -> str:
-    code, text = _capture(["git", "-C", str(MJBX), *args])
-    return text if code == 0 else ""
-
-
 def _toolchain_args(tc: str) -> list[str]:
     return [f"+{tc}"] if tc else []
 
@@ -130,8 +130,6 @@ def _versions(ev: Evidence, tc: str, extra: dict[str, list[str]] | None = None) 
     for name, argv in (extra or {}).items():
         code, txt = _capture(argv)
         v[name] = txt.splitlines()[0] if code == 0 and txt else f"unavailable ({txt[:80]})"
-    ev.doc["extra"]["git_head"] = _git(["rev-parse", "HEAD"])
-    ev.doc["extra"]["git_dirty"] = bool(_git(["status", "--porcelain", "--", "."]))
 
 
 def _target_dir(label: str, arg: str) -> Path:
@@ -280,6 +278,7 @@ def run_valgrind(a: argparse.Namespace) -> int:
     else:
         code, txt = _capture([vg, "--error-exitcode=99", "/bin/true"], timeout=120)
         ev.doc["extra"]["valgrind_probe"] = {"exit": code, "text": txt[-300:]}
+        ev.doc["extra"]["valgrind_trace_children"] = False  # child processes of a test (the CLI tests) run outside memcheck
         ev.preflight(code == 0, "" if code == 0 else f"valgrind cannot run /bin/true (exit {code}; SIGILL needs qemu -cpu host): {txt[-160:]}")
     if not ev.doc["preflight"]["ok"]:
         _skip_all(ev, ["selfcheck.clean", *[f"selfcheck.{c}" for c in VALGRIND_CLASSES], "workspace"], "preflight failed")

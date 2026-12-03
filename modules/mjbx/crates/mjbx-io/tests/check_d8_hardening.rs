@@ -27,11 +27,13 @@ fn digest_shape_product_overflow_is_an_error() {
 }
 
 #[test]
-fn xml_nesting_is_capped() {
+fn xml_nesting_is_capped_exactly_at_max_depth() {
+    // `<mujoco>` plus `d` levels of `<a>` is `d + 1` open elements at the deepest point
     let nest = |d: usize| format!("<mujoco>{}{}</mujoco>", "<a>".repeat(d), "</a>".repeat(d));
-    assert!(parse_xml(&nest(MAX_DEPTH - 2)).is_ok());
-    let e = parse_xml(&nest(MAX_DEPTH + 1)).err().expect("too deep");
+    assert!(parse_xml(&nest(MAX_DEPTH - 1)).is_ok(), "exactly MAX_DEPTH open elements is accepted");
+    let e = parse_xml(&nest(MAX_DEPTH)).err().expect("one more is refused");
     assert!(e.contains("nested deeper"), "{e}");
+    assert!(parse_xml(&nest(MAX_DEPTH - 2)).is_ok() && parse_xml(&nest(MAX_DEPTH + 1)).is_err());
     // 200k levels used to abort the process with a stack overflow in the recursive drop of the tree
     let h = std::thread::Builder::new().stack_size(1 << 20).spawn(move || parse_xml(&nest(200_000)).is_err()).unwrap();
     assert!(h.join().expect("no stack overflow"));
@@ -39,11 +41,13 @@ fn xml_nesting_is_capped() {
 
 #[test]
 fn xml_declarations_scan_linearly() {
-    // `<!x>` repeated: each one used to rescan the whole rest of the document for a '['. A wall-clock bound would
-    // depend on the machine (and on Valgrind), so compare the growth: 4x the input must cost about 4x, not 16x.
+    // `<!x>` repeated: each one used to rescan the whole rest of the document for a '['. Wall-clock bounds depend on the
+    // machine (and on Valgrind), and a single ratio on a noisy one, so: 4x the declarations must cost about 4x, not 16x, in
+    // the best of 5 runs, and the whole measurement may be repeated up to 3 times (a quadratic scan fails every attempt:
+    // it measured 15.8x on the old code).
     let best = |n: usize| {
         let doc = format!("{}<mujoco/>", "<!x>".repeat(n));
-        (0..3)
+        (0..5)
             .map(|_| {
                 let t = Instant::now();
                 assert!(parse_xml(&doc).is_ok());
@@ -52,9 +56,16 @@ fn xml_declarations_scan_linearly() {
             .min()
             .unwrap()
     };
-    let (small, large) = (best(25_000), best(100_000));
-    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
-    assert!(ratio < 9.0, "4x the declarations cost {ratio:.1}x ({small:?} -> {large:?}): not linear");
+    let mut ratios = Vec::new();
+    for _ in 0..3 {
+        let (small, large) = (best(40_000), best(160_000));
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
+        ratios.push(ratio);
+        if ratio < 9.0 {
+            break;
+        }
+    }
+    assert!(ratios.last().is_some_and(|r| *r < 9.0), "4x the declarations cost {ratios:?}x: not linear");
     assert!(parse_xml("<!DOCTYPE a [<!ENTITY e \"x\">]><mujoco/>").is_err());
 }
 

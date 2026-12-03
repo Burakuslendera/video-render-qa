@@ -3,6 +3,7 @@
 
     python -I d8_gate_report.py --out report.json [--asan-win <dir>] [--asan-linux <dir>] [--valgrind <dir>]
                                 [--miri <dir>] [--pyo3 <evidence.json> ...] [--fuzz <dir>]
+                                [--expect-head <sha>] [--expect-tree <sha>]
 
 The evidence comes from ``d8_san.py`` (one directory per check), ``pyo3_rss_gate.py`` (one JSON per platform) and
 ``fuzz/run_fuzz.py`` (one directory). Every verdict of the package is made here and nowhere else.
@@ -16,6 +17,12 @@ Rules:
   selfcheck is NOTM unless the selfcheck gate is PASS.
 * A sanitizer, Valgrind, Miri or fuzz finding in the workspace run is FAIL.
 * ``null`` (not 0.0) is the value of a measurement that was not made.
+* Evidence is bound to what it measured. Every record carries a provenance block (git head, tree id, dirty flag), the
+  check kind and platform, tool versions, the exact argv and the relevant environment of every step, and the sha256 of
+  every log; a PyO3 record also carries the wheel sha256 and the head the wheel was built from. Evidence from another
+  commit, a dirty tree, an unverified copy, another platform or check, a command line of the wrong shape (no
+  ``--workspace``, another crate under Miri, no ``-dict``, ``-timeout=0``, a short run), a log that changed or lies outside
+  its directory, or another wheel is NOTM, never PASS. ``--expect-head`` defaults to the HEAD of this checkout.
 
 Exit code 0 only when the document verdict is PASS or WARN (``gates.exit_code``); NOTM exits 1.
 
@@ -25,9 +32,12 @@ QA04 Linux Valgrind, QA05 Miri on a pure-Rust crate, QA06 PyO3 boundary growth, 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +49,8 @@ TOOL = "d8_gate_report"
 TOOL_VERSION = "1"
 
 # ------------------------------------------------------------------------------------------------ thresholds
-WORKSPACE_MIN_TESTS = 400        # cargo test --workspace ran 431 on D6; fewer than this means tests did not run
+WORKSPACE_MIN_TESTS = 430        # cargo test --workspace runs 435 (Linux) / 436 (Windows) at D8; a margin of 5 for a test that is
+                                 # removed on purpose, so that a crate of ~35 tests cannot drop out silently
 VALGRIND_MIN_PROCESSES = 12      # test executables that valgrind summarised in the workspace run
 MIRI_MIN_TESTS = 37              # mjbx-core has 38 integration tests; Miri must run at least 37
 MIRI_CRATES = ("mjbx-core",)     # crates that are pure Rust and may be judged by Miri
@@ -51,13 +62,16 @@ MIN_WARMUP = 1_000
 FUZZ_SECONDS = 595               # libFuzzer reports whole seconds; 600 requested
 FUZZ_MIN_RUNS = 10_000
 FUZZ_MAX_RSS_MB = 2048
+FUZZ_REQUESTED_SECONDS = 600     # -max_total_time of every target
+FUZZ_SELFCHECK_SECONDS = 300     # -max_total_time of the planted-bug run: it was found after ~113 s, so 300 s is headroom
+FUZZ_DEFAULT_MAX_LEN = 4096      # libFuzzer's default when -max_len is not given (and no longer seed)
 REQUIRED_TARGETS = ("fuzz_npy", "fuzz_npz_clip", "fuzz_mjcf_xml", "fuzz_scene_digest", "fuzz_sample_request",
                     "fuzz_blender_schemas", "fuzz_core_primitives")
 REQUIRED_SHAPES = (
     "sample_json.ok_small", "sample_json.ok_large", "sample_json.err_not_json", "sample_json.err_not_json_8kb",
     "sample_json.err_unknown_field", "sample_json.err_sampler_refuses", "sample_json.err_wrong_type",
     "sample_json.err_surrogate", "sample_json.err_no_argument", "blender_run.ok_help", "blender_run.ok_large_args",
-    "blender_run.err_usage_exit2", "blender_run.err_io_exit3", "blender_run.err_panic_exit4",
+    "blender_run.err_usage_exit2", "blender_run.err_io_exit3", "blender_run.err_data_exit1", "blender_run.err_panic_exit4",
     "blender_run.err_str_instead_of_list", "blender_run.err_item_not_str", "blender_run.err_no_argument",
     "_selftest_panic.internal_error")
 SAN_CLASSES = {  # class -> (selfcheck test, marker that the tool must print)
@@ -114,9 +128,19 @@ class Evidence:
                 return s
         return None
 
+    def log_path(self, rel: Any) -> Path | None:
+        """The log file ``rel`` of this evidence, or None when it lies outside the evidence directory."""
+        try:
+            base = self.path.resolve()  # type: ignore[union-attr]
+            p = (base / rel).resolve()
+        except (OSError, TypeError, ValueError, AttributeError):
+            return None
+        return p if base in p.parents else None
+
     def text(self, rec: dict) -> str | None:
         try:
-            return (self.path / rec["log"]).read_text(encoding="utf-8", errors="replace")  # type: ignore[operator]
+            p = self.log_path(rec["log"])
+            return p.read_text(encoding="utf-8", errors="replace") if p else None
         except (OSError, KeyError, TypeError):
             return None
 
@@ -330,12 +354,34 @@ def qa05(ev: Evidence) -> dict:
 
 # ------------------------------------------------------------------------------------------------ PyO3 boundary
 
-def _pyo3_one(doc: dict) -> tuple[str, str, dict]:
+def _wheel_problem(doc: dict, expect: Expect) -> str | None:
+    w = doc.get("module", {}).get("wheel") or {}
+    if not w:
+        return "no wheel is recorded: the measured module is not bound to a build"
+    if not w.get("readable") or not w.get("sha256"):
+        return "the wheel or its build stamp could not be read"
+    if w["sha256"] != w.get("sidecar_sha256"):
+        return "the wheel is not the one that was stamped at build time"
+    why = prov_problem({"git_head": w.get("git_head"), "tree": w.get("tree"), "dirty": w.get("dirty"), "verified": w.get("verified")}, expect)
+    if why:
+        return f"wheel: {why}"
+    if not w.get("native_matches_wheel"):
+        return "the measured _native is not byte-identical to the one inside the wheel"
+    return None
+
+
+def _pyo3_one(doc: dict, expect: Expect) -> tuple[str, str, dict]:
     """(status, reason, detail) of one platform's measurement."""
     host = f"{doc.get('host', {}).get('system', '?')}"
     detail: dict[str, Any] = {"platform": host, "python": doc.get("host", {}).get("python"), "module": doc.get("module", {})}
     if doc.get("schema") != "d8-evidence/1" or doc.get("check") != "pyo3_rss":
         return G.NOTM, "not a pyo3_rss evidence document", detail
+    why = prov_problem(doc.get("provenance"), expect)
+    if why:
+        return G.NOTM, f"evidence is not bound to the expected commit: {why}", detail
+    why = _wheel_problem(doc, expect)
+    if why:
+        return G.NOTM, f"evidence is not bound to the expected commit: {why}", detail
     if doc.get("errors"):
         return G.NOTM, f"{len(doc['errors'])} shapes did not run: {[e.get('shape') for e in doc['errors']]}", detail
     if not doc.get("module", {}).get("from_module_dir"):
@@ -386,11 +432,11 @@ def _pyo3_one(doc: dict) -> tuple[str, str, dict]:
     return G.PASS, "", detail
 
 
-def qa06(docs: list[dict | None], errors: list[str]) -> dict:
+def qa06(docs: list[dict | None], errors: list[str], expect: Expect) -> dict:
     thr = f"every shape: rss growth <= {RSS_LIMIT} B over >= {MIN_CALLS} calls, refcount drift 0"
     if not docs:
         return _notm("QA06", "no measurement given", thr)
-    results = [_pyo3_one(d) for d in docs if d is not None]
+    results = [_pyo3_one(d, expect) for d in docs if d is not None]
     if errors or not results:
         return _notm("QA06", "; ".join(errors) or "no readable measurement", thr)
     runs = [{"status": st, "reason": why, **d} for st, why, d in results]
@@ -439,7 +485,9 @@ def qa07(ev: Evidence) -> dict:
     sc = ev.doc.get("selfcheck") or {}  # type: ignore[union-attr]
     if not sc:
         return _notm("QA07", "the harness selfcheck (a planted bug that libFuzzer must find) did not run", thr)
-    sc_text = (ev.path / sc["log"]).read_text(encoding="utf-8", errors="replace") if sc.get("log") else ""  # type: ignore[operator]
+    sc_text = ev.text(sc)
+    if sc_text is None:
+        return _notm("QA07", "the harness selfcheck log is missing or outside the evidence directory", thr, selfcheck=sc)
     if sc.get("exit") == 0 or not any(a.startswith("crash-") for a in sc.get("artifacts", [])) or "planted bug" not in sc_text:
         return _notm("QA07", "the harness selfcheck did not find its planted bug: a crash of a real target would not be reported", thr,
                      selfcheck=sc)
@@ -450,7 +498,20 @@ def qa07(ev: Evidence) -> dict:
     res = [fuzz_target_result(ev, ran[n]) for n in REQUIRED_TARGETS]
     findings = [r for r in res if r["exit"] != 0 or any(r["artifacts"][k] for k in ("crash", "oom", "timeout", "slow", "other"))
                 or r["error_lines"]]
-    detail = {"targets": res, "platform": ev.doc.get("host"), "tool": ev.doc.get("versions"), "selfcheck": sc}  # type: ignore[union-attr]
+    max_len = {}
+    for n in REQUIRED_TARGETS:
+        ml = _int_flag(ran[n].get("argv") or [], "max_len")
+        max_len[n] = ml if ml else FUZZ_DEFAULT_MAX_LEN
+    limits = [
+        "libFuzzer mutates bytes: the JSON and XML targets are not structure-aware, so deep or large structures are reached by luck",
+        f"inputs are at most max_len bytes ({sorted(set(max_len.values()))}): a 200000-level nesting needs about 600 KB and cannot be built",
+        "the seed corpus is small (seed files per target in `seed_files`); the edge-number dictionary is the only structural help",
+        "a clean 10-minute run shows no crash in the code that was reached; it is not a proof. The overflow and recursion "
+        "bugs of D8 were found by a hand probe (fuzz/examples/probe_overflow.rs), not by libFuzzer",
+    ]
+    detail = {"targets": res, "platform": ev.doc.get("host"), "tool": ev.doc.get("versions"), "selfcheck": sc,  # type: ignore[union-attr]
+              "known_limits": limits, "max_len": max_len, "seeds": {r["name"]: r["seed_files"] for r in res},
+              "source": {k: ev.doc.get("provenance", {}).get(k) for k in ("git_head", "tree", "dirty")}}  # type: ignore[union-attr]
     if findings:
         crashes = sum(sum(r["artifacts"].values()) for r in res)
         return _gate("QA07", G.FAIL, crashes, thr, {**detail, "reason": f"findings in {[r['name'] for r in findings]}"})
@@ -460,6 +521,194 @@ def qa07(ev: Evidence) -> dict:
     if short:
         return _notm("QA07", f"not measured as required for {short}", thr, **detail)
     return _gate("QA07", G.PASS, sum(r["runs"] for r in res), thr, detail)
+
+
+# ------------------------------------------------------------------------------------------------ binding of evidence
+
+@dataclass(frozen=True)
+class Expect:
+    """The commit the evidence must have measured."""
+    head: str = ""
+    tree: str = ""
+
+
+def default_expect() -> Expect:
+    """HEAD and the tree id of ``modules/mjbx`` of the checkout this tool lives in ('' when git cannot tell)."""
+    def git(*args: str) -> str:
+        try:
+            r = subprocess.run(["git", "-C", str(HERE), *args], capture_output=True, text=True, timeout=60)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    return Expect(git("rev-parse", "HEAD"), git("rev-parse", "HEAD:../"))
+
+
+def _tree_of(head: str) -> str:
+    try:
+        r = subprocess.run(["git", "-C", str(HERE), "rev-parse", f"{head}:../"], capture_output=True, text=True, timeout=60)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+SYSTEM_OF = {"asan-win": "Windows", "asan-linux": "Linux", "valgrind": "Linux", "fuzz": "Linux"}  # miri: either
+TARGET_OF = {"asan-win": "x86_64-pc-windows-msvc", "asan-linux": "x86_64-unknown-linux-gnu", "valgrind": "x86_64-unknown-linux-gnu"}
+RUNNER_KEY = {"asan-win": "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", "valgrind": "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"}
+VERSION_KEYS = {"asan-win": ("rustc", "cargo"), "asan-linux": ("rustc", "cargo"), "valgrind": ("rustc", "cargo", "valgrind"),
+                "miri": ("rustc", "cargo", "miri"), "fuzz": ("rustc", "cargo_fuzz")}
+
+
+def prov_problem(prov: Any, expect: Expect) -> str | None:
+    """Why a provenance block does not show the expected, committed, verified sources; None when it does."""
+    if not isinstance(prov, dict):
+        return "no provenance record"
+    head = prov.get("git_head")
+    if not expect.head or not head:  # an unknown head on either side proves nothing, even when both are empty
+        return "the expected head or the recorded head is unknown (pass --expect-head)"
+    if head != expect.head:
+        return f"evidence is from head {str(head)[:12]}, expected {expect.head[:12]}"
+    if expect.tree and prov.get("tree") != expect.tree:
+        return f"source tree {str(prov.get('tree'))[:12]} is not the expected {expect.tree[:12]}"
+    if prov.get("dirty") is not False:
+        return "the sources were not clean (uncommitted or untracked files)"
+    if prov.get("verified") is not True:
+        return f"the copy of the sources is not verified: {prov.get('problems')}"
+    return None
+
+
+def _after(argv: list, flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def _int_flag(argv: list, name: str) -> int | None:
+    for a in argv:
+        if isinstance(a, str) and a.startswith(f"-{name}="):
+            try:
+                return int(a.split("=", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _log_problem(ev: Evidence, rec: dict) -> str | None:
+    p = ev.log_path(rec.get("log"))
+    if p is None:
+        return f"log {rec.get('log')!r} is outside the evidence directory"
+    try:
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return f"log {rec.get('log')!r} is missing"
+    if not rec.get("log_sha256"):
+        return f"log {rec.get('log')!r} has no recorded hash"
+    if got != rec["log_sha256"]:
+        return f"log {rec.get('log')!r} changed after the run"
+    return None
+
+
+def _san_step_problem(kind: str, rec: dict, ev: Evidence) -> str | None:
+    """argv and environment of one selfcheck or workspace step must be those of the instrumented run."""
+    name, argv, env = rec["name"], rec.get("argv") or [], rec.get("env") or {}
+    ws = name == "workspace"
+    if kind in ("asan-win", "asan-linux"):
+        if "-Zsanitizer=address" not in str(env.get("RUSTFLAGS", "")):
+            return f"{name}: RUSTFLAGS has no -Zsanitizer=address"
+        if kind == "asan-win" and "asan-run.ps1" not in str(env.get(RUNNER_KEY[kind], "")):
+            return f"{name}: no ASan cargo runner"
+        if kind == "asan-linux" and "detect_leaks=1" not in str(env.get("ASAN_OPTIONS", "")):
+            return f"{name}: LeakSanitizer is off"
+        if _after(argv, "--target") != TARGET_OF[kind]:
+            return f"{name}: not built for {TARGET_OF[kind]}"
+    if kind == "valgrind":
+        if ws:
+            flags = str(env.get(RUNNER_KEY[kind], ""))
+            if "valgrind" not in flags or "sanitizer" in str(env.get("RUSTFLAGS", "")):
+                return f"{name}: the cargo runner is not valgrind, or the build is sanitized"
+            if _after(argv, "--target") != TARGET_OF[kind]:
+                return f"{name}: not built for {TARGET_OF[kind]}"
+        else:
+            flags = " ".join(map(str, argv))
+            if not argv or not Path(str(argv[0])).name.startswith("valgrind"):
+                return f"{name}: not run under valgrind"
+        if "--error-exitcode=99" not in flags or "--leak-check=full" not in flags:
+            return f"{name}: valgrind without --error-exitcode=99 and --leak-check=full"
+    if kind == "miri":
+        if "miri" not in argv or "test" not in argv:
+            return f"{name}: not a cargo miri test command"
+        if "-Zmiri-strict-provenance" not in str(env.get("MIRIFLAGS", "")):
+            return f"{name}: MIRIFLAGS has no strict provenance"
+    if ws and kind != "miri" and ("--workspace" not in argv or "test" not in argv):
+        return "workspace: the command is not `cargo test --workspace`"
+    if ws and kind == "miri":
+        crate = _after(argv, "-p")
+        if "--workspace" in argv or crate is None or crate != ev.doc.get("extra", {}).get("crate") or crate not in MIRI_CRATES:  # type: ignore[union-attr]
+            return f"workspace: Miri ran {crate!r}, not the crate the evidence names ({ev.doc.get('extra', {}).get('crate')!r})"  # type: ignore[union-attr]
+    return None
+
+
+def _fuzz_argv_problem(name: str, argv: list, want_seconds: int) -> str | None:
+    if not argv or "fuzz" not in argv or "run" not in argv or name not in argv:
+        return f"{name}: the command is not `cargo fuzz run {name}`"
+    secs, to, rss = _int_flag(argv, "max_total_time"), _int_flag(argv, "timeout"), _int_flag(argv, "rss_limit_mb")
+    if secs is None or secs < want_seconds:
+        return f"{name}: -max_total_time {secs} below {want_seconds}"
+    if to is None or to <= 0:
+        return f"{name}: -timeout={to} (a hang would not be reported)"
+    if rss is None or not 0 < rss <= FUZZ_MAX_RSS_MB:
+        return f"{name}: -rss_limit_mb={rss}"
+    return None
+
+
+def binding_problem(ev: Evidence, kind: str, expect: Expect) -> str | None:
+    """Why this evidence cannot be trusted to have measured the expected commit with the expected command; None if bound."""
+    if not ev.ok:
+        return None  # the gate is already NOTM with the reason
+    doc = ev.doc  # type: ignore[assignment]
+    if doc.get("check") != kind:
+        return f"the evidence is of check {doc.get('check')!r}, not {kind!r}"
+    system = doc.get("host", {}).get("system")
+    if kind in SYSTEM_OF and system != SYSTEM_OF[kind]:
+        return f"{kind} evidence was produced on {system}, expected {SYSTEM_OF[kind]}"
+    if kind == "miri" and system not in ("Windows", "Linux"):
+        return f"miri evidence from an unknown platform {system!r}"
+    why = prov_problem(doc.get("provenance"), expect)
+    if why:
+        return why
+    if doc.get("preflight", {}).get("ok"):
+        for k in VERSION_KEYS[kind]:
+            v = str(doc.get("versions", {}).get(k, ""))
+            if not v or v.startswith("unavailable"):
+                return f"tool version {k!r} not recorded"
+    recs = [r for r in doc.get("steps", []) if "log" in r]
+    if kind == "fuzz":
+        recs = [t for t in doc.get("targets", []) if "log" in t] + ([doc["selfcheck"]] if doc.get("selfcheck") else [])
+    for r in recs:
+        why = _log_problem(ev, r)
+        if why:
+            return why
+    if kind == "fuzz":
+        sc = doc.get("selfcheck") or {}
+        if sc:
+            why = _fuzz_argv_problem("fuzz_selfcheck", sc.get("argv") or [], FUZZ_SELFCHECK_SECONDS)
+            if why:
+                return why
+        for t in doc.get("targets", []):
+            why = _fuzz_argv_problem(str(t.get("name")), t.get("argv") or [], FUZZ_REQUESTED_SECONDS)
+            if why:
+                return why
+            if not any(str(a).startswith("-dict=") and len(str(a)) > 6 for a in t.get("argv") or []):
+                return f"{t.get('name')}: run without -dict (the edge-number dictionary)"
+        return None
+    for r in doc.get("steps", []):
+        if "exit" in r and (r["name"] == "workspace" or r["name"].startswith("selfcheck.")):
+            why = _san_step_problem(kind, r, ev)
+            if why:
+                return why
+    return None
+
+
+def _bound(gid: str, why: str) -> dict:
+    return _notm(gid, f"evidence is not bound to the expected commit and command: {why}",
+                 "evidence of the expected head, a clean verified tree, the right platform, check and command line")
 
 
 # ------------------------------------------------------------------------------------------------ whole document
@@ -479,7 +728,8 @@ def qa08(gates: list[dict]) -> dict:
 
 
 def build(asan_win: Path | None, asan_linux: Path | None, valgrind: Path | None, miri: Path | None, pyo3: list[Path],
-          fuzz: Path | None) -> dict:
+          fuzz: Path | None, expect: Expect | None = None) -> dict:
+    expect = expect if expect is not None else default_expect()
     ev = {"asan-win": Evidence(asan_win), "asan-linux": Evidence(asan_linux), "valgrind": Evidence(valgrind), "miri": Evidence(miri),
           "fuzz": Evidence(fuzz)}
     docs: list[dict | None] = []
@@ -491,11 +741,28 @@ def build(asan_win: Path | None, asan_linux: Path | None, valgrind: Path | None,
             inputs[f"pyo3:{p.name}"] = G.sha256_file(p)
         except (OSError, ValueError) as exc:
             errors.append(f"{p.name}: {type(exc).__name__}")
+    inputs["expect:head"] = expect.head or "unknown"
+    inputs["expect:tree"] = expect.tree or "unknown"
+    why: dict[str, str | None] = {}
     for k, e in ev.items():
         if e.ok:
             inputs[f"{k}:evidence.json"] = G.sha256_file(e.path / "evidence.json")  # type: ignore[operator]
-    g1 = qa01(ev["asan-win"])
-    out = [g1, qa02(ev["asan-win"], g1), qa03(ev["asan-linux"]), qa04(ev["valgrind"]), qa05(ev["miri"]), qa06(docs, errors), qa07(ev["fuzz"])]
+            for r in [*e.doc.get("steps", []), *e.doc.get("targets", []), *([e.doc["selfcheck"]] if e.doc.get("selfcheck") else [])]:  # type: ignore[union-attr]
+                if r.get("log_sha256"):
+                    inputs[f"{k}:log:{r['log']}"] = r["log_sha256"]
+        why[k] = binding_problem(e, k, expect)
+    if why["asan-win"]:
+        g1 = _bound("QA01", why["asan-win"])
+        g2 = _bound("QA02", why["asan-win"])
+    else:
+        g1 = qa01(ev["asan-win"])
+        g2 = qa02(ev["asan-win"], g1)
+    out = [g1, g2,
+           _bound("QA03", why["asan-linux"]) if why["asan-linux"] else qa03(ev["asan-linux"]),
+           _bound("QA04", why["valgrind"]) if why["valgrind"] else qa04(ev["valgrind"]),
+           _bound("QA05", why["miri"]) if why["miri"] else qa05(ev["miri"]),
+           qa06(docs, errors, expect),
+           _bound("QA07", why["fuzz"]) if why["fuzz"] else qa07(ev["fuzz"])]
     out.append(qa08(out))
     return G.make_result(TOOL, TOOL_VERSION, out, inputs)
 
@@ -505,10 +772,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     for n in ("asan-win", "asan-linux", "valgrind", "miri", "fuzz"):
         ap.add_argument(f"--{n}", default="", help=f"{n} evidence directory")
+    ap.add_argument("--expect-head", default="", help="commit the evidence must come from (default: HEAD of this checkout)")
+    ap.add_argument("--expect-tree", default="", help="tree id of modules/mjbx the evidence must come from (default: that of --expect-head)")
     ap.add_argument("--pyo3", action="append", default=[], help="pyo3_rss_gate evidence JSON (one per platform)")
     a = ap.parse_args(argv)
     p = lambda s: Path(s) if s else None  # noqa: E731
-    doc = build(p(a.asan_win), p(a.asan_linux), p(a.valgrind), p(a.miri), [Path(x) for x in a.pyo3], p(a.fuzz))
+    exp = default_expect()
+    if a.expect_head:
+        exp = Expect(a.expect_head, a.expect_tree or _tree_of(a.expect_head))
+    elif a.expect_tree:
+        exp = Expect(exp.head, a.expect_tree)
+    doc = build(p(a.asan_win), p(a.asan_linux), p(a.valgrind), p(a.miri), [Path(x) for x in a.pyo3], p(a.fuzz), exp)
     G.validate(doc)
     G.write(a.out, doc)
     for g in doc["gates"]:
