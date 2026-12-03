@@ -41,12 +41,19 @@ schema engine treats `$` as matching before a final newline, so use `fullmatch` 
 
 ### Non-finite measured values
 
-Strict JSON has no NaN or Infinity. One rule everywhere: the gate's `value` is `null` (its type does not change) and
-`detail.nonfinite` is an object that names each place and what it was, for example `{"value": "NaN"}`,
-`{"value[1]": "-Infinity"}` or `{"value.p95": "Infinity"}`. `gates.from_audit_row` writes this form; it used to write
-the strings `"NaN"`, `"Infinity"` and `"-Infinity"` into `value` (a type change). A consumer that wants the old text
-reads `detail.nonfinite`. The status is the producer's own: a non-finite value does not change it. The pipeline summary
-(`summarize_gates`) prints `value=NaN` for such a row.
+Strict JSON has no NaN or Infinity, and a value that could not be measured never passes. The rule has two parts.
+
+- **Status.** A non-finite measurement on a counted row is `NOTM`: `gates.from_audit_row` turns a `PASS` or `WARN` row with
+  a non-finite value into `NOTM` and keeps the producer's status in `detail.audit_status`. `FAIL`, `INFO`, `SKIP` and
+  `NOTM` rows keep their status. `overall` adds a defence: a `PASS` or `WARN` gate whose `detail` has a non-empty
+  `nonfinite` or `non_finite_value` counts as `NOTM`, whoever wrote it. The Rust writer (`mjbx-io`) follows the same
+  status rule.
+- **Representation (the two writers differ; both are valid).** The Python mapping writes `value: null` and
+  `detail.nonfinite`, an object that names each place and token (`{"value": "NaN"}`, `{"value[1]": "-Infinity"}`,
+  `{"value.p95": "Infinity"}`). It used to write the strings `"NaN"` / `"Infinity"` into `value` (a type change). The Rust
+  writer omits `value` and writes `detail.non_finite_value`. Unifying the key name is a follow-up; consumers read either.
+
+The pipeline summary (`summarize_gates`) prints `value=NaN` for such a row.
 
 ## Identifier namespaces
 
@@ -155,7 +162,7 @@ A dirty machine is never a FAIL and a crash is never a NOTM. `machine_load` hold
   report verdict wordings `NOT MEASURED` and `PASS (warnings)`. The table is `gates.LEGACY_STATUS`; the
   source and tests use unicode escapes so the files stay ASCII.
 - The status text is NFC-normalised before the lookup, so a decomposed (NFD) legacy word maps like the precomposed one.
-  Nothing else is folded: lower case, a cedilla letter with an ASCII-I ending (`GE\u00c7TI`), an ASCII C with a dotted I,
+  Only ASCII space, tab, CR and LF are stripped around the word; other padding (NBSP, U+3000, U+2028, U+0085, the C0 separators) raises. Nothing else is folded: lower case, a cedilla letter with an ASCII-I ending (`GE\u00c7TI`), an ASCII C with a dotted I,
   full-width letters and trailing junk all raise `GateError`. Guessing could turn a failure into a pass.
 
 ## Command line and schema
@@ -180,7 +187,7 @@ duplicate key, nested too deeply). `--strict` adds the opt-in rules above; `--le
 | `id` | `id` |
 | `check` | `name` |
 | `status` | `status` (legacy strings mapped) |
-| `value` | `value` (numpy values become plain numbers; NaN or Infinity become `null` plus `detail.nonfinite`, see above) |
+| `value` | `value` (numpy values become plain numbers; NaN or Infinity become `null` plus `detail.nonfinite` and a `PASS`/`WARN` row becomes `NOTM`, see above) |
 | `threshold` (the `threshold` argument of `Report.add`) | `threshold` as text |
 | `lesson` (the `lesson` argument, after the lesson-table lookup) | `lesson` as text |
 | `note` | `detail.note` when non-empty |
@@ -191,14 +198,14 @@ duplicate key, nested too deeply). `--strict` adds the opt-in rules above; `--le
 The studio audit tags rows that come from add-on modules (`C33`-`C36`) with `"addon": "<module>"`. In `report-only` mode
 (the default) such rows are shown but excluded from the audit verdict and exit code; `enforce` counts them. A gate result
 that listed them as ordinary gates would disagree with the audit exit code. `gates.from_audit_report` therefore reads the
-mode, in this order: its `addons_mode` argument, `audit.json["addons"]["mode"]`, `report.enforce_addons`.
+mode recorded in the audit: `audit.json["addons"]["mode"]` or `report.enforce_addons`. The `addons_mode` argument supplies it only when the input records none; an argument that disagrees with a recorded mode, and an `addons` block that is not an object, raise `GateError`.
 
 | Mode | Tagged add-on rows become |
 | --- | --- |
 | `enforce` | ordinary gates (counted) |
 | `report-only`, `off` | `INFO` gates with `detail.report_only_status` (the audit's own status), visible but never counted |
 | any other value | `GateError` |
-| unknown (a bare row list, or no `addons` block) | ordinary gates (counted): the stricter reading |
+| unknown (a bare row list without `addons_mode`, or no `addons` block) | ordinary gates (counted): the stricter reading |
 
 With a mode, `overall` of the result equals the audit exit code, except in the documented stricter case above (nothing
 that counts was measured). An unknown row status is a `GateError` in every mode. The audit itself is not changed by this

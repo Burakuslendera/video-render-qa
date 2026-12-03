@@ -374,14 +374,14 @@ def test_nonfinite_scalar_is_null_plus_detail(raw, token):
 
 
 def test_nonfinite_inside_a_list_or_dict_is_located():
-    g = gates.from_audit_row(dict(id="C13", check="r", status="WARN", value=[1.5, float("nan"), float("-inf")],
+    g = gates.from_audit_row(dict(id="C13", check="r", status="INFO", value=[1.5, float("nan"), float("-inf")],
                                   threshold="", lesson="", note="n"))
     assert g["value"] == [1.5, None, None]
     assert g["detail"] == {"note": "n", "nonfinite": {"value[1]": "NaN", "value[2]": "-Infinity"}}
-    g = gates.from_audit_row(dict(id="C13", check="r", status="WARN", value={"p95": float("inf"), "n": 3},
+    g = gates.from_audit_row(dict(id="C13", check="r", status="INFO", value={"p95": float("inf"), "n": 3},
                                   threshold="", lesson=""))
     assert g["value"] == {"p95": None, "n": 3} and g["detail"]["nonfinite"] == {"value.p95": "Infinity"}
-    g = gates.from_audit_row(dict(id="C13", check="r", status="WARN", value=np.array([[1.0, np.nan]]),
+    g = gates.from_audit_row(dict(id="C13", check="r", status="INFO", value=np.array([[1.0, np.nan]]),
                                   threshold="", lesson=""))
     assert g["detail"]["nonfinite"] == {"value[0][1]": "NaN"}
 
@@ -710,7 +710,9 @@ def test_without_a_mode_tagged_rows_count():
 def test_explicit_mode_argument_and_report_object():
     js = mk_audit("enforce", ["PASS"], ["FAIL"])
     assert gates.exit_code(gates.from_audit_report(js["checks"], addons_mode="report-only")) == 0
-    assert gates.exit_code(gates.from_audit_report(js, addons_mode="report-only")) == 0   # explicit wins over the dict
+    assert gates.exit_code(gates.from_audit_report(js, addons_mode="enforce")) == 1       # same as recorded: fine
+    with pytest.raises(gates.GateError):                                                  # a conflict never loosens
+        gates.from_audit_report(js, addons_mode="report-only")
 
     class Rep:
         def __init__(self, enforce):
@@ -756,3 +758,114 @@ def test_a_validated_document_never_contains_what_overall_would_reject():
         gates.validate(doc)
         assert gates._status_or_notm(s) == s
     assert copy.deepcopy(gates.STATUSES) == gates.STATUSES
+
+
+# ------------------------------------------------------------------ round 1 review (PR 106)
+
+@pytest.mark.parametrize("status", ["PASS", "WARN"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), [1.0, float("-inf")], {"p": float("nan")}])
+def test_counted_row_with_a_nonfinite_value_is_notm_never_pass(status, value):
+    row = dict(id="C13", check="x", status=status, value=value, threshold="<= 1", lesson="R1", note="")
+    doc = gates.from_audit_report([row], addons_mode="enforce")
+    g = doc["gates"][0]
+    assert g["status"] == "NOTM" and g["detail"]["audit_status"] == status and g["detail"]["nonfinite"]
+    assert gates.overall(doc) == "NOTM" and gates.exit_code(doc) == 1
+    assert summarize_gates(doc)["worst"], "the row must be listed in the pipeline summary"
+
+
+def test_nonfinite_does_not_change_fail_info_skip_or_report_only_rows():
+    for st in ("FAIL", "INFO", "SKIP", "NOTM"):
+        g = gates.from_audit_row(dict(id="C13", check="x", status=st, value=float("nan"), threshold="", lesson=""))
+        assert g["status"] == st and "audit_status" not in g["detail"]
+    g = gates.from_audit_row(dict(id="C33", check="x", status="PASS", value=float("nan"), threshold="", lesson="",
+                                  addon="flight"), report_only=True)
+    assert g["status"] == "INFO" and g["detail"]["report_only_status"] == "PASS"
+
+
+@pytest.mark.parametrize("key", ["nonfinite", "non_finite_value"])
+@pytest.mark.parametrize("status", ["PASS", "WARN"])
+def test_overall_counts_a_pass_with_a_nonfinite_record_as_notm(key, status):
+    d = {"gates": [{"id": "X01", "name": "n", "status": status, "detail": {key: {"value": "NaN"} if key == "nonfinite" else "NaN"}}]}
+    assert gates.overall(d) == "NOTM" and gates.exit_code(d) == 1
+    d["gates"][0]["detail"] = {key: {}} if key == "nonfinite" else {}
+    assert gates.overall(d) == status
+
+
+def test_addons_mode_argument_that_conflicts_with_the_recorded_mode_raises():
+    js = mk_audit("enforce", ["PASS"], ["FAIL"])
+    with pytest.raises(gates.GateError):
+        gates.from_audit_report(js, addons_mode="report-only")
+    with pytest.raises(gates.GateError):
+        gates.from_audit_report(mk_audit("report-only", ["PASS"], ["FAIL"]), addons_mode="enforce")
+    assert gates.exit_code(gates.from_audit_report(js, addons_mode="enforce")) == 1 == audit_exit_code(js)
+
+    class Rep:
+        rows, enforce_addons = js["checks"], True
+    with pytest.raises(gates.GateError):
+        gates.from_audit_report(Rep(), addons_mode="report-only")
+    del js["addons"]
+    assert gates.exit_code(gates.from_audit_report(js, addons_mode="report-only")) == 0     # no recorded mode: argument used
+
+
+@pytest.mark.parametrize("block", ["enforce", ["enforce"], 1, True])
+def test_non_object_addons_block_is_a_gate_error(block):
+    js = mk_audit("enforce", ["PASS"], ["FAIL"])
+    js["addons"] = block
+    with pytest.raises(gates.GateError):
+        gates.from_audit_report(js)
+
+
+@pytest.mark.parametrize("tag", ["", None, 0, False])
+def test_falsy_addon_tag_row_is_counted_like_the_audit_counts_it(tag):
+    js = mk_audit("report-only", ["PASS"], [])
+    js["checks"].append(dict(id="C40", check="x", status="FAIL", value=1.0, threshold="", lesson="", note="", addon=tag))
+    assert audit_exit_code(js) == 1
+    assert gates.exit_code(gates.from_audit_report(js)) == 1
+
+
+UNI_WS = ["\x1f", "\x1c", "\u00a0", "\u3000", "\u2028", "\u0085", "\u2003", "\x0b", "\x0c", "\ufeff", "\u200b"]
+
+
+@pytest.mark.parametrize("pad", UNI_WS)
+def test_unicode_padding_around_a_status_is_notm(pad):
+    for word in ("PASS", "WARN"):
+        for s in (pad + word, word + pad, pad + word + pad):
+            d = {"gates": [{"status": s}, {"status": "PASS"}]}
+            assert gates.overall(d) == "NOTM" and gates.exit_code(d) == 1, repr(s)
+            with pytest.raises(gates.GateError):
+                gates.normalize_status(s)
+            with pytest.raises(gates.GateError):
+                gates.loads(json.dumps(dict(good(), gates=[{"id": "C01", "name": "a", "status": s}])))
+
+
+def test_ascii_padding_around_a_status_is_still_read():
+    assert gates.normalize_status(" PASS\t\r\n") == "PASS"
+    assert gates.overall({"gates": [{"status": "\tPASS\n"}]}) == "PASS"
+
+
+@pytest.mark.parametrize("text", [
+    '{"schema": "gate-result/1", "tool": "t", "tool_version": "1", "inputs": {}, "gates": [], "gates": []}',
+    '{"schema": "gate-result/1", "tool": "t", "tool_version": "1", "inputs": {"a": "x", "a": "y"}, "gates": []}',
+    _doc_text_with_value('{"a": 1, "a": 2}'),
+    _doc_text_with_value("1").replace('"value": 1', '"value": 1, "value": 2'),
+    _doc_text_with_value("1").replace('"value": 1}', '"detail": {"k": 1, "k": 2}}'),
+    _doc_text_with_value("1").replace('"id": "X01"', '"id": "X01", "id": "X02"'),
+    _doc_text_with_value("1").replace('"name": "n"', '"name": "n", "name": "m"'),
+])
+def test_duplicate_keys_are_rejected_at_every_level(text):
+    with pytest.raises(gates.GateError) as e:
+        gates.loads(text)
+    assert "duplicate key" in str(e.value)
+
+
+def test_summarize_gates_survives_non_string_nonfinite_tokens():
+    for nf in ({"value": 5}, {"value": None}, {"value": {"a": 1}}, {"value[0]": 3.5}):
+        doc = {"gates": [{"id": "C01", "name": "n", "status": "FAIL", "value": None, "detail": {"nonfinite": nf}}]}
+        assert "C01 FAIL" in summarize_gates(doc)["worst"][0]
+
+
+def test_unknown_addons_mode_argument_without_a_recorded_mode_raises():
+    rows = mk_audit("enforce", ["PASS"], ["FAIL"])["checks"]
+    for bad in ("sometimes", "Enforce", "", "report_only"):
+        with pytest.raises(gates.GateError):
+            gates.from_audit_report(rows, addons_mode=bad)

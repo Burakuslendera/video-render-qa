@@ -89,6 +89,9 @@ class GateError(ValueError):
 
 # ---------------------------------------------------------------- status
 
+_ASCII_WS = " \t\r\n"   # the only padding a status may carry; NBSP, U+3000, U+2028, U+0085, C0 separators are not
+
+
 def normalize_status(value: Any) -> str:
     """Map a verdict string (English or legacy) to one of STATUSES. Raises GateError if unknown.
 
@@ -96,7 +99,7 @@ def normalize_status(value: Any) -> str:
     folded: lower case, the dotless-I upper-casing mixed with a cedilla letter, and compatibility forms are all
     rejected (a guess here could turn a failure into a pass)."""
     if isinstance(value, str):
-        v = unicodedata.normalize("NFC", value).strip()
+        v = unicodedata.normalize("NFC", value).strip(_ASCII_WS)
         if v in STATUSES:
             return v
         if v in LEGACY_STATUS:
@@ -141,6 +144,19 @@ def _status_or_notm(v: Any) -> str:
         return NOTM
 
 
+def _gate_status(g: Any) -> str:
+    """Status of one gate for ``overall``. A PASS or WARN that carries a non-finite measurement record
+    (``detail.nonfinite`` from the Python mapping, ``detail.non_finite_value`` from the Rust writer) is NOTM:
+    a value that could not be measured never passes."""
+    if not isinstance(g, Mapping):
+        return NOTM
+    st = _status_or_notm(g.get("status"))
+    det = g.get("detail")
+    if st in (PASS, WARN) and isinstance(det, Mapping) and (det.get("nonfinite") or det.get("non_finite_value")):
+        return NOTM
+    return st
+
+
 def overall(doc: Mapping[str, Any]) -> str:
     """FAIL > NOTM > WARN > PASS (INFO and SKIP do not count). An empty gate list is NOTM.
 
@@ -151,7 +167,7 @@ def overall(doc: Mapping[str, Any]) -> str:
     raw = doc.get("gates", [])
     if not isinstance(raw, (list, tuple)):
         return NOTM
-    st = [_status_or_notm(g.get("status")) if isinstance(g, Mapping) else NOTM for g in raw]
+    st = [_gate_status(g) for g in raw]
     if FAIL in st:
         return FAIL
     if not any(s in (PASS, WARN, NOTM) for s in st) or NOTM in st:
@@ -387,6 +403,9 @@ def from_audit_row(row: Mapping[str, Any], *, report_only: bool = False) -> dict
     value, nonfinite = _plain_value(row.get("value"))
     if nonfinite:
         detail["nonfinite"] = nonfinite
+        if status in (PASS, WARN) and not report_only:     # not measurable: never a pass (as the Rust writer)
+            detail["audit_status"] = status
+            status = NOTM
     if report_only:
         detail["report_only_status"] = status
         status = INFO
@@ -400,22 +419,30 @@ def from_audit_report(report: Any, *, tool: str = "audit", tool_version: str = "
     ``audit.json`` dict (rows under ``checks``).
 
     Add-on rows (tagged ``"addon": "<module>"``) count in the audit verdict only when the audit enforces add-ons.
-    The mode comes from, in order: the ``addons_mode`` argument, ``audit.json["addons"]["mode"]`` (dict input),
-    ``report.enforce_addons`` (an ``audit.Report``). Mode ``enforce`` counts the tagged rows; ``report-only`` and
+    The mode is the one recorded in the audit (``audit.json["addons"]["mode"]`` for dict input,
+    ``report.enforce_addons`` for an ``audit.Report``). ``addons_mode`` supplies it only when the input records none; an
+    argument that disagrees with a recorded mode is a GateError (it could hide an enforced add-on FAIL). Mode ``enforce`` counts the tagged rows; ``report-only`` and
     ``off`` keep them as ``INFO`` gates (see ``from_audit_row``); any other mode is a GateError. With no mode known
     at all (a bare row list, or an ``audit.json`` without an ``addons`` block) tagged rows count, which is the
     stricter reading. With a mode, ``overall`` of the result equals the audit's exit code whenever the audit
     measured at least one counted row.
     """
-    mode = addons_mode
+    stored = None
     rows = getattr(report, "rows", report)
-    if mode is None and hasattr(report, "enforce_addons"):
-        mode = "enforce" if report.enforce_addons else "report-only"
+    if hasattr(report, "enforce_addons"):
+        stored = "enforce" if report.enforce_addons else "report-only"
     if isinstance(rows, Mapping):  # an audit.json dict: rows live under "checks"
         block = rows.get("addons")
-        if mode is None and isinstance(block, Mapping) and block.get("mode") is not None:
-            mode = block["mode"]
+        if block is not None and not isinstance(block, Mapping):
+            raise GateError([f"audit.json 'addons' must be an object, got {type(block).__name__}"])
+        if block is not None and block.get("mode") is not None:
+            stored = block["mode"]
         rows = rows.get("checks")
+    if stored is not None and stored not in ADDON_MODES:
+        raise GateError([f"unknown add-on mode {stored!r} (expected {'|'.join(ADDON_MODES)})"])
+    if addons_mode is not None and stored is not None and addons_mode != stored:
+        raise GateError([f"addons_mode {addons_mode!r} conflicts with the mode recorded in the audit ({stored!r})"])
+    mode = addons_mode if addons_mode is not None else stored
     if mode is not None and mode not in ADDON_MODES:
         raise GateError([f"unknown add-on mode {mode!r} (expected {'|'.join(ADDON_MODES)})"])
     if not isinstance(rows, (list, tuple)):

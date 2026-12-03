@@ -218,3 +218,29 @@ def test_generator_rejects_a_flightless_base(model):
     with pytest.raises(ValueError, match="no flight"):
         G.FlightGenerator(model, reference(model, Q, flags), feet(), SolverConfig(feet=feet()),
                           crouch_dofs=("knee_r",), arm_dofs=("shoulder",))
+
+
+@pytest.mark.parametrize("bad", ["maybe", "KALDI", "fail", " FAIL", "pass", "", None, 5])
+def test_sweep_unreadable_status_is_never_a_survivor(tmp_path, bad):
+    """gates.json is external input: a status outside the six words is NOTM (a FAIL elsewhere still wins), not PASS."""
+    res = SW.run_sweep(_Stub({1: bad}), None, tmp_path, k=8, n_show=4)
+    row = {r["i"]: r for r in res["recipe"]["rows"]}[1]
+    assert row["verdict"] == "NOTM" and 1 not in res["survivors"] and 1 not in res["shown"]
+
+
+@pytest.mark.parametrize("text", ['{"gates": "PASS"}', '{"gates": [1]}', '{"gates": [{"id": "F01", "status": "PASS"}',
+                                  '{"gates": [{"id": "F01", "status": "FAIL", "status": "PASS"}]}',
+                                  '{"gates": [{"id": "F01", "status": "PASS", "value": NaN}]}', "[]", "null",
+                                  "[" * 5000 + "]" * 5000])
+def test_sweep_malformed_gate_file_is_notm(tmp_path, text):
+    assert SW._judge(None) == "NOTM"
+    p = tmp_path / "gates.json"
+    p.write_text(text)
+    assert SW._read_gate_doc(p) is None
+
+
+def test_sweep_judge_fail_beats_unreadable_and_keeps_known_verdicts():
+    doc = lambda *st: {"gates": [{"id": f"F0{i}", "status": s} for i, s in enumerate(st)]}
+    assert SW._judge(doc("maybe", "FAIL")) == "FAIL"
+    assert SW._judge(doc("PASS", "WARN")) == "WARN" and SW._judge(doc("PASS", "PASS")) == "PASS"
+    assert SW._judge(doc("PASS", "NOTM")) == "NOTM" and SW._judge(doc()) == "NOTM"
