@@ -55,10 +55,10 @@ BLENDER_CHILD = ("import time\n"
                  "time.sleep(0.3)\n")
 
 
-def test_sampler_phases_with_blender_53_output(tmp_path):
+def test_sampler_phases_with_blender_53_output(tmp_path, quiet_machine):
     out = tmp_path / "m"
     rc = resource_sampler.main(["-d", str(out), "--profile", "blender", "--interval", "0.1", "--no-gpu",
-                                "--no-machine", "--chart", "--", *_child(BLENDER_CHILD)])
+                                "--chart", "--", *_child(BLENDER_CHILD)])
     z = read_envelope(out / "measurement.json")
     d = z["data"]
     assert rc == 0 and z["result"] == "PASS", z["summary"]
@@ -73,7 +73,7 @@ def test_sampler_phases_with_blender_53_output(tmp_path):
 def test_frame_regex_workaround_still_works(tmp_path):
     out = tmp_path / "m"
     resource_sampler.main(["-d", str(out), "--frame-regex", "Saved: ", "--interval", "0.1", "--no-gpu",
-                           "--no-machine", "--", *_child(BLENDER_CHILD)])
+                           "--no-machine", "--allow-busy", "--", *_child(BLENDER_CHILD)])
     assert read_envelope(out / "measurement.json")["data"]["frame_count"] == 5
 
 
@@ -97,7 +97,7 @@ def test_lock_released_when_measured_process_is_killed(tmp_path):
 
     th = threading.Thread(target=killer)
     th.start()
-    rc = resource_sampler.main(["-d", str(out), "--gpu-lock", "--interval", "0.1", "--no-gpu", "--no-machine",
+    rc = resource_sampler.main(["-d", str(out), "--gpu-lock", "--interval", "0.1", "--no-gpu", "--no-machine", "--allow-busy",
                                 "--leftover-wait", "1", "--",
                                 *_child("import time  # sampler-victim-marker\ntime.sleep(60)")])
     th.join()
@@ -109,7 +109,7 @@ def test_lock_released_when_measured_process_is_killed(tmp_path):
 def _start_sampler(tmp_path, lock, child_code, extra=(), **popen):
     env = dict(os.environ, RENDER_QA_GPU_LOCK=str(lock), PYTHONUTF8="1")
     p = subprocess.Popen([sys.executable, "-m", "render_qa.resource_sampler", "-d", str(tmp_path / "m"),
-                          "--gpu-lock", "--no-gpu", "--no-machine", *extra, "--", sys.executable, "-c", child_code],
+                          "--gpu-lock", "--no-gpu", "--no-machine", "--allow-busy", *extra, "--", sys.executable, "-c", child_code],
                          env=env, cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **popen)
     deadline = time.time() + 30
     while time.time() < deadline:
@@ -186,7 +186,7 @@ def test_sampler_never_releases_a_lock_that_was_taken_over(tmp_path):
 
     th = threading.Thread(target=take_over)
     th.start()
-    resource_sampler.main(["-d", str(out), "--gpu-lock", "--interval", "0.1", "--no-gpu", "--no-machine",
+    resource_sampler.main(["-d", str(out), "--gpu-lock", "--interval", "0.1", "--no-gpu", "--no-machine", "--allow-busy",
                            "--", *_child("import time; time.sleep(1.5)")])
     th.join()
     assert swapped and read_envelope(out / "measurement.json")["data"]["exit_code"] == 0

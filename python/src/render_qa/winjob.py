@@ -35,6 +35,13 @@ class _EXTENDED(ctypes.Structure):
                 ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
 
+class _ACCOUNTING(ctypes.Structure):
+    _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+
 class KillOnCloseJob:
     def __init__(self):
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -54,6 +61,18 @@ class KillOnCloseJob:
             err = ctypes.get_last_error()
             self.close()
             raise OSError(err, "SetInformationJobObject failed")
+
+    def cpu_seconds(self) -> float | None:
+        """CPU time (user + kernel) of every process the job ever held, including the ones that already ended;
+        None when it cannot be read. This is what makes the tree's CPU measurable for the last interval."""
+        if not self.handle:
+            return None
+        info = _ACCOUNTING()
+        self._k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                        wintypes.DWORD, ctypes.c_void_p]
+        if not self._k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+        return (info.TotalUserTime + info.TotalKernelTime) / 1e7
 
     def assign(self, process_handle: int) -> None:
         if not self._k32.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(process_handle))):

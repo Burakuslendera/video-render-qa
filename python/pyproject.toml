@@ -34,6 +34,7 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["strict_coverage: keeps the real 0.9 watch-coverage floor (the default relaxes it so scheduling cannot flip other tests)"]
 
 [dependency-groups]
 dev = [

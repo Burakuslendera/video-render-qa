@@ -400,7 +400,7 @@ def test_resource_sampler_without_the_flag_measures_unlocked(unlocked, tmp_path)
     from render_qa import resource_sampler
     out = tmp_path / "m"
     child = [PY, "-c", "import time; print('Rendered 1/1'); time.sleep(0.3)"]
-    resource_sampler.main(["-d", str(out), "--interval", "0.1", "--no-gpu", "--no-machine", "--", *child])
+    resource_sampler.main(["-d", str(out), "--interval", "0.1", "--no-gpu", "--no-machine", "--allow-busy", "--", *child])
     assert (out / "measurement.json").exists() and not unlocked.exists()
 
 

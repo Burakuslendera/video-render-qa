@@ -40,6 +40,7 @@ typo cannot hide a field.
 | `V01`-`V10` | `mjbx verify` (clip file checks, package D2) |
 | `T01`-`T12` | `mjbx selftest` (the checker's own negative cases, package D2) |
 | `S01`-`S07` | `render_qa.screen_gates` |
+| `RS01`-`RS02` | `resource-sampler` (`gate-result.json` next to `measurement.json`; table below) |
 | `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
 | `P01`-`P06` | `render_qa.provenance` |
 | `F01`-`F07` | physanim feasibility (`modules/physanim`); `F07` is the WARN-only flagged-sole penetration gate (below) |
@@ -87,6 +88,32 @@ unless another gate is `FAIL` or `NOTM`), a `NOTM` makes it `NOTM`. The F01-F06 
 pass: this matches the studio audit, which exits 1 for a FAIL or a NOT MEASURED result. The other codes belong to each
 tool's own error handling.
 `gates.overall(doc)` gives one verdict: FAIL, else NOTM (any NOTM, or nothing measured), else WARN, else PASS.
+
+## resource-sampler gates (`RS01`, `RS02`)
+
+`resource-sampler` writes `gate-result.json` (gate-result/1) next to its backward compatible `measurement.json`
+(same verdict in `result`, the same record in `data.machine_load`). The document has closed keys, so the load
+record lives in **`RS01.detail.machine_load`**, never on the top level.
+
+| Gate | Meaning | Status |
+| --- | --- | --- |
+| `RS01` | the machine was clean before **and during** the run (`value` is the label `clean`, `noisy` or `unknown`) | `PASS` for `clean`; `NOTM` for `noisy` or `unknown`; `WARN` for the same two with `--allow-busy` |
+| `RS02` | the command exited 0 and a render phase was measured (2+ frame events) | `PASS`; `FAIL` (non-zero exit or no frame event); `NOTM` (ran, but phase split not measured, e.g. one frame event); `SKIP` (command not started) |
+
+| Situation | RS01 | RS02 | Verdict | Exit |
+| --- | --- | --- | --- | --- |
+| clean machine, command ok | PASS | PASS | PASS | 0 |
+| noisy or unknown before the run, no `--allow-busy` (command not started) | NOTM | SKIP | NOTM | 1 |
+| clean before, noisy or unwatched during the run, no `--allow-busy` | NOTM | PASS | NOTM | 1 |
+| noisy or unknown, `--allow-busy`, command ok | WARN | PASS | WARN | 0 (the exit code of WARN above) |
+| `--no-machine` | NOTM (WARN with `--allow-busy`) | | NOTM / WARN | 1 / 0 |
+| a single frame event (no render phase measured) | PASS | NOTM | NOTM | 1 |
+| the command crashed or no frame events, any machine state | any | FAIL | FAIL | 1 |
+
+A dirty machine is never a FAIL and a crash is never a NOTM. `machine_load` holds `label`, `allow_busy`, `reasons`
+(what was noisy), `telemetry_gaps` (what could not be observed), `gpu_watched`, the `thresholds` used, the
+`before` window and the `during` statistics (external CPU, external GPU, RAM). Details and the reasons for the limits:
+[CONFIG.md](CONFIG.md), section "Machine load".
 
 ## Reading and writing
 
