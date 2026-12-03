@@ -79,6 +79,7 @@ def test_choose_attacks_are_refused_with_exit_1_and_write_nothing(tmp_path, case
     at = quote[:16]
     r = env.run(*choose_args(quote, at, answer, n, basis=pvev["event_id"]))
     assert r.code == EXIT_FAIL, (case, r)
+    assert "log confirmation refused" in r.err, (case, r)                       # refused by the row check, before any write
     assert not events(env, "choice"), case
 
 
@@ -144,7 +145,7 @@ def test_retract_attacks_are_refused_and_the_select_stays(tmp_path):
     f.write_text(f.read_text(encoding="utf-8") + "\n".join(v[0] for v in cases.values()) + "\n", encoding="utf-8")
     for name, (_line, quote) in cases.items():
         r = env.run(*retract_args(sel, quote, quote[:16]))
-        assert r.code == EXIT_FAIL, (name, r)
+        assert r.code == EXIT_FAIL and "log confirmation refused" in r.err, (name, r)
     assert not events(env, "retract")
     assert sel["event_id"] in open_archive(env).fold().effective
 
@@ -224,7 +225,7 @@ def test_each_verb_has_its_own_row_and_a_row_of_another_verb_confirms_nothing():
 
 
 def test_every_decision_check_uses_whole_lines_even_for_old_quotes():
-    text = "2026-12-01 10:00 choose stop video vid slot slot1 ; fine\n"
+    text = "2026-12-01 10:00 choose stop basis bbbbbbbbbbbb video vid slot slot1 ; fine\n"
     assert human.verify_log_confirmation(text, {"event": "choice"}, _conf("2026-12-01 10:00 choose stop basis bbbbbbbbbbbb video vid slot slot1", "2026-12-01 10:00"))[0] is False
     assert human.verify_log_confirmation(text, {"event": "choice"}, _conf(text.strip(), "2026-12-01 10:00"))[0] is True
     assert human.verify_log_confirmation(text.replace("\n", "\r"), {"event": "retract"}, _conf(text.strip(), "2026-12-01 10:00"))[0]   # CR only
@@ -253,6 +254,7 @@ def test_a_select_row_must_name_the_motion_the_person_saw_drawn_in_the_cell(tmp_
     seen = human.motion_prefix(mids[1])
     cases = {
         "the_motion_of_another_cell": _swap_motion(good, mids, 2, 0),
+        "same_first_8_characters_other_last_4": good.replace(f"motion {seen}", f"motion {seen[:8]}{'0000' if seen[8:] != '0000' else 'ffff'}"),
         "no_motion_field": good.replace(f" motion {seen}", ""),
         "a_prefix_shorter_than_12": good.replace(f"motion {seen}", f"motion {seen[:8]}"),
         "not_hex": good.replace(f"motion {seen}", "motion zzzzzzzzzzzz"),
@@ -292,6 +294,23 @@ def test_a_preview_event_that_lists_the_candidates_in_another_order_cannot_take_
     r = env.run(*row_args(row, at, "--preview", p2["event_id"]))
     assert r.code == EXIT_FAIL and "another motion" in r.err, r
     assert not events(env, "select")
+
+
+def test_a_row_for_one_preview_cannot_select_on_another_preview_of_the_same_grid(tmp_path):
+    """Two preview events of the same candidates and grid differ only in their event id: the row names one of them."""
+    env, f, arc, mids, p1 = log_setup(tmp_path)
+    p2 = add_preview(arc, mids, "a")                                         # same candidates, same grid hash, new event
+    assert p2["event_id"] != p1["event_id"] and p2["grid_sha256"] == p1["grid_sha256"]
+    at = _ts(p2)
+    row = f"{at} " + human.select_row_template(2, p1["event_id"], p1["grid_sha256"], "vid", "slot1", mids[1])
+    f.write_text(row + "\n", encoding="utf-8")
+    r = env.run(*row_args(row, at, "--preview", p2["event_id"]))
+    assert r.code == EXIT_FAIL and "another preview" in r.err and not events(env, "select"), r
+    forge(env, "select", {"video": "vid", "slot": "slot1", "preview": p2["event_id"], "chosen": mids[1], "rejected": [],
+                          "confirmation": _conf(row, at)})                 # the same row on a forged select of the other event
+    assert not open_archive(env).fold().effective_events("select")
+    assert gate(verify_doc(env)[1], "AR33")["status"] == "FAIL"
+    assert env.run(*row_args(row, at, "--preview", p1["event_id"])).code == EXIT_OK
 
 
 def test_a_choose_row_names_the_event_it_relies_on(tmp_path):
