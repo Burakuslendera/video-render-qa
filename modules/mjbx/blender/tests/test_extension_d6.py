@@ -434,8 +434,14 @@ def test_extension_round_trip_in_a_normal_start_blender(installed_extension, tmp
                                        "native_file_under_resources": True})
     chk = ie["profile_check"]
     if chk:
+        # The guard watches four places. Blender can touch two of them (its own preferences and the Miri cache folder
+        # next to them); ~/.cargo and ~/.rustup change whenever any cargo runs on the machine, so a change there is
+        # reported in the measurement and is not a verdict on this test.
         c = chk()
-        assert c.returncode == 0, c.stdout + c.stderr
+        lines = {l.split()[1]: l.split()[0] for l in c.stdout.splitlines() if l.split()[:1] in (["unchanged"], ["CHANGED"])}
+        assert set(lines) == {"miri-cache", "blender-prefs", "dot-cargo", "dot-rustup"}, c.stdout + c.stderr
+        assert lines["blender-prefs"] == "unchanged" and lines["miri-cache"] == "unchanged", c.stdout
+        record("d6_profile_guard", lines)
 
 
 def test_a_broken_native_module_fails_the_extension_and_never_runs_the_executable(installed_extension, cli, tmp_path, monkeypatch):
