@@ -339,3 +339,57 @@ def test_generator_rule_matches_the_base_clip_not_a_constant(model):
     clean = mk(reference(model, *jump(model)))
     assert clean.pad_rule["pad_s"] == 0.0 and clean.cfg.pad_s == 0.05         # nothing sunk: the config stands
     assert not hasattr(G, "CANDIDATE_PAD_S")                                  # no hand-set constant is left
+
+
+# ------------------------------------------------------------------ package A2 (issue #100 items 3 and 4)
+
+def test_generator_f07_in_gates_json_is_judged_over_the_span_like_run_json(model, tmp_path):
+    """Item 3: with a span that cuts through a sunk episode (deep before it, shallow inside), the F07 row written by
+    the generator must equal the run.json number. A generator that called ``measure(..., span=None)`` would judge the
+    deep outside part and disagree."""
+    Q, flags = jump(model)
+    Q = Q.copy()
+    Q[240:300, 2] -= 0.012                                                    # sunk deeper, outside the span
+    Q[300:401, 2] -= 0.007                                                    # sunk inside the span
+    base = reference(model, Q, flags)
+    gen = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), max_iter=2, final_iter=2, cxy_rounds=1),
+                            crouch_dofs=("knee_r",), arm_dofs=("shoulder",), max_batch=1, span=(300, 400))
+    out = gen.run_batch([G.ParamSet(0, {"takeoff_shift": 4}, 0)], tmp_path)
+    d = out[0].run_json.parent
+    rec = json.loads(out[0].run_json.read_text())
+    assert "error" not in rec, rec.get("error")
+    pen = rec["stance_penetration"]["output"]
+    g = _st(json.loads((d / "gates.json").read_text()))["F07"]
+    assert g["value"] == pytest.approx(pen["max_m"], abs=1e-12)
+    assert 300 <= g["detail"]["sample"] <= 400 and g["detail"]["sample"] == pen["sample"]
+    # not vacuous: over the whole record the same output is deeper, so a span-less call gives another number
+    from physanim.reference import Reference600
+    whole = _st(ME.measure(model, Reference600.load(d / "ref600.npz"), feet()))["F07"]
+    assert whole["value"] > g["value"] + 1e-3, (whole["value"], g["value"])
+
+
+def two_flight_clip(first=(200, 259), last=(1500, 1559), sunk=(1560, 1600), n=2400, depth=-0.01):
+    flags = np.ones((n, 2), bool)
+    for a, b in (first, last):
+        flags[a:b + 1] = False
+    low = np.zeros((n, 2))
+    low[sunk[0]:sunk[1] + 1, 0] = depth
+    return low, flags
+
+
+def test_pad_rule_uses_the_last_window_end_when_the_windows_do_not_merge():
+    """Item 4: two flights far apart. The rule must read the end of the LAST window (``[-1]``); the end of the first
+    window (``[0]``) lies before ``S_end`` and would call the pad unsatisfiable or far too small."""
+    low, flags = two_flight_clip()
+    r = G.pad_rule(low, flags)
+    assert r["s_end"] == 1600 and r["satisfiable"] is True and r["pad_s"] > 0.0
+    from physanim.flight.phases import windows as win
+    fl = flights(flags, 6)
+    assert len(win(fl, len(low), r["pad_samples"], 3)) == 2                  # the windows really are separate
+    # the answer is that of the last flight alone: the first flight cannot change it
+    low1, flags1 = two_flight_clip(first=(1000, 1059))                        # (still two flights) ...
+    solo_flags = np.ones_like(flags)
+    solo_flags[1500:1560] = False
+    solo = G.pad_rule(low, solo_flags)
+    assert solo["pad_samples"] == r["pad_samples"] and solo["pad_s"] == r["pad_s"]
+    assert G.pad_rule(low1, flags1)["pad_samples"] == r["pad_samples"]       # windows 1000..1059 and 1500.. do not merge either

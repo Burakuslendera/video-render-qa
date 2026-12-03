@@ -19,6 +19,13 @@ def gates(w, **kw):
     return {g["id"]: g for g in G.check_walk(w["pos"], w["flags"], w["fps"], w["hinges"], w["root_pos"], w["root_yaw"], **kw)["gates"]}
 
 
+def _rot_about(xy, centre, angle):
+    """Rows of ``xy`` rotated by ``angle`` about ``centre`` (a clip whose heading differs at the two loop ends)."""
+    c, s = math.cos(angle), math.sin(angle)
+    v = xy - centre
+    return centre + np.stack([c * v[:, 0] - s * v[:, 1], s * v[:, 0] + c * v[:, 1]], axis=1)
+
+
 def loop_of(w, i0=0, k=1):
     return G.wk03_stride_loop(w["pos"], w["flags"], w["hinges"], w["root_pos"], w["root_yaw"], i0, i0 + k * w["stride_frames"])
 
@@ -130,7 +137,9 @@ def test_loop_pose_errors_fail_each_for_its_own_reason():
     v = copy.deepcopy(w); v["root_pos"][N, 0] += 5.0; v["pos"][N, :, 0] += 5.0   # forward travel (feet with the body) is not an error
     assert G.wk03_stride_loop(v["pos"], v["flags"], v["hinges"], v["root_pos"], v["root_yaw"], 0, N)["status"] == "PASS"
     v = copy.deepcopy(w); v["root_yaw"][0] = math.pi - 0.01; v["root_yaw"][N] = -math.pi + 0.01   # wrap-around
-    assert G.wk03_stride_loop(v["pos"], v["flags"], v["hinges"], v["root_pos"], v["root_yaw"], 0, N)["status"] == "PASS"
+    v["pos"][0, :, :2] = _rot_about(v["pos"][0, :, :2], v["root_pos"][0, :2], v["root_yaw"][0])    # feet follow the heading
+    v["pos"][N, :, :2] = _rot_about(v["pos"][N, :, :2], v["root_pos"][N, :2], v["root_yaw"][N])
+    assert G.wk03_stride_loop(v["pos"], v["flags"], v["hinges"], v["root_pos"], v["root_yaw"], 0, N, loop_placement="rigid")["status"] == "PASS"
 
 
 def test_loop_ends_in_different_contact_state_fails():
@@ -421,3 +430,159 @@ def test_observed_period_alone_rejects_a_window_off_by_three_frames():
     assert G.wk03_stride_loop(*a, 0, c["N"])["status"] == "PASS"
     assert G.wk03_stride_loop(*a, 0, c["N"] + 3, stride_frames=c["N"] + 3)["status"] == "FAIL"   # declared agrees, the clip does not
     assert G.wk03_stride_loop(*a, 0, c["N"] + 3)["status"] == "FAIL"
+
+
+# ---------------------------------------------------------------- package A2 (issue #103)
+
+def _yawed_end(w, N, dyaw):
+    """The clip's last loop sample rotated rigidly by ``dyaw`` about the root: the world-frame feet move, the
+    foot offsets in the root's heading frame do not (a real loop that the world-frame seam used to misjudge)."""
+    pos = w["pos"].copy(); yaw = w["root_yaw"].copy()
+    c, s = math.cos(dyaw), math.sin(dyaw)
+    r = w["root_pos"][N, :2]
+    for f in range(2):
+        v = pos[N, f, :2] - r
+        pos[N, f, :2] = r + np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
+    yaw[N] = yaw[0] + dyaw
+    return pos, yaw
+
+
+@pytest.mark.parametrize("dyaw", [0.05, 0.09, -0.09])
+def test_wk03_yaw_drift_inside_the_tolerance_is_not_a_seam_error_under_rigid_placement(dyaw):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos, yaw = _yawed_end(w, N, dyaw)
+    # the world-frame offset the old code used would have been large: it is the thing the fix must not read as a jump
+    world = max(np.linalg.norm((pos[N, f, :2] - w["pos"][0, f, :2]) - (w["root_pos"][N, :2] - w["root_pos"][0, :2]))
+                for f in range(2)) * 1000.0
+    assert world > 10.0, world
+    g = G.wk03_stride_loop(pos, w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N, loop_placement="rigid")
+    assert g["status"] == "PASS" and g["value"]["seam_mm"] == pytest.approx(0.0, abs=1e-6), g["value"]
+
+
+def test_wk03_a_real_seam_jump_is_still_found_under_a_yaw_drift():
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos, yaw = _yawed_end(w, N, 0.09)
+    pos[N, 0, 0] += 0.030
+    g = G.wk03_stride_loop(pos, w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N, loop_placement="rigid")
+    assert g["status"] == "FAIL" and g["value"]["seam_mm"] == pytest.approx(30.0, abs=1.0)
+
+
+@pytest.mark.parametrize("axes", [1, 0])
+def test_wk01_positions_with_fewer_than_two_horizontal_axes_are_notm(axes):
+    w = W.walk()
+    g = G.wk01_stance_slide(w["pos"][:, :, :axes], w["flags"], w["fps"])
+    assert g["status"] == "NOTM" and g["value"] is None and "positions need shape" in g["detail"]["not_measured"]
+
+
+@pytest.mark.parametrize("axes", [1, 0])
+def test_wk03_positions_with_fewer_than_two_horizontal_axes_are_notm(axes):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    g = G.wk03_stride_loop(w["pos"][:, :, :axes], w["flags"], w["hinges"], w["root_pos"], w["root_yaw"], 0, N, stride_frames=N)
+    assert g["status"] == "NOTM" and "positions need shape" in g["detail"]["not_measured"]
+
+
+@pytest.mark.parametrize("fps", [30.0, 60.0])
+def test_wk01_motion_inside_a_bridged_dropout_counts_toward_the_diameter(fps):
+    """The foot leaves its spot and comes back only while the flag is False for <= DROPOUT_S: the gap positions are
+    part of the run (a gate that measured only the flagged samples would see 0 mm and PASS)."""
+    w = W.walk(fps=fps, n_strides=2)
+    s, e = G.stance_runs(w["flags"][:, 0])[1]
+    gap = int(G.DROPOUT_S * fps + 1e-9)
+    a = s + 3
+    assert a + gap < e
+    pos = w["pos"].copy(); fl = w["flags"].copy()
+    fl[a:a + gap, 0] = False
+    pos[a + gap // 2, 0, 0] += 0.020                       # out and back inside the gap only
+    base = G.wk01_stance_slide(w["pos"], w["flags"], fps)
+    assert base["status"] == "PASS"
+    g = G.wk01_stance_slide(pos, fl, fps)
+    assert g["status"] == "FAIL" and g["value"] == pytest.approx(20.0) and g["detail"]["bridged_samples"] == gap
+
+
+# ---------------------------------------------------------------- round 1 audit of PR #105 (Amendment 3)
+
+@pytest.mark.parametrize("dyaw", [0.02, 0.05, 0.09])
+def test_wk03_world_fixed_feet_with_a_root_yaw_drift_pass_under_translation(dyaw):
+    """A planted foot that stays put in the world while the root turns is legitimate (translation-only loop)."""
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    yaw = w["root_yaw"].copy(); yaw[N] = dyaw
+    g = G.wk03_stride_loop(w["pos"], w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N,
+                           loop_placement="translation")
+    assert g["status"] == "PASS" and g["value"]["seam_mm"] == pytest.approx(0.0, abs=1e-6)
+    assert g["detail"]["seam_world_mm"] == pytest.approx(0.0, abs=1e-6) and g["detail"]["seam_heading_mm"] > 10.0
+
+
+@pytest.mark.parametrize("dyaw", [0.02, 0.09])
+@pytest.mark.parametrize("follow", [False, True])
+def test_wk03_a_30_mm_foot_jump_fails_under_a_yaw_drift_in_either_placement(dyaw, follow):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    if follow:
+        pos, yaw = _yawed_end(w, N, dyaw)
+    else:
+        pos, yaw = w["pos"].copy(), w["root_yaw"].copy(); yaw[N] = dyaw
+    pos[N, 0, 0] += 0.030
+    g = G.wk03_stride_loop(pos, w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N)
+    assert g["status"] == "FAIL" and 25.0 <= g["value"]["seam_mm"] <= 32.5
+
+
+# ---------------------------------------------------------------- round 2 audit of PR #105 (loop_placement)
+
+def _wk3(pos, yaw, w, N, **kw):
+    return G.wk03_stride_loop(pos, w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N, **kw)
+
+
+@pytest.mark.parametrize("dyaw", [0.05, 0.09])
+def test_wk03_rigidly_rotated_end_pose_depends_on_the_declared_placement(dyaw):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos, yaw = _yawed_end(w, N, dyaw)
+    t = _wk3(pos, yaw, w, N, loop_placement="translation")
+    r = _wk3(pos, yaw, w, N, loop_placement="rigid")
+    u = _wk3(pos, yaw, w, N)
+    assert t["status"] == "FAIL" and t["value"]["seam_mm"] > 20.0, t["value"]
+    assert r["status"] == "PASS" and r["value"]["seam_mm"] == pytest.approx(0.0, abs=1e-6)
+    assert u["status"] == "WARN", u["status"]                     # unknown placement is never a silent PASS
+    assert u["detail"]["seam_world_mm"] > 20.0 and "placement_unknown" in u["detail"]
+    assert "how the loop is repeated" in u["detail"]["placement_unknown"]
+
+
+def test_wk03_world_fixed_feet_with_a_yaw_drift_are_warn_when_the_placement_is_unknown():
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    yaw = w["root_yaw"].copy(); yaw[N] = 0.09
+    assert _wk3(w["pos"], yaw, w, N)["status"] == "WARN"
+    assert _wk3(w["pos"], yaw, w, N, loop_placement="rigid")["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("placement", [None, "translation", "rigid"])
+def test_wk03_one_foot_sliding_20_mm_is_not_a_pass_in_any_placement(placement):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos = w["pos"].copy(); pos[N, 0, 0] += 0.020
+    g = _wk3(pos, w["root_yaw"], w, N, loop_placement=placement)
+    assert g["status"] in ("WARN", "FAIL") and g["value"]["seam_mm"] == pytest.approx(20.0, abs=0.5)
+
+
+def test_wk03_feet_closing_in_different_frames_do_not_each_pick_their_own_frame():
+    """Foot 0 stays put in the world, foot 1 turns with the root. Judged per foot each looks seamless; as one
+    cycle the loop has a seam in whichever single frame it is repeated (the N12 mutant)."""
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos, yaw = _yawed_end(w, N, 0.09)
+    pos[N, 0, :2] = w["pos"][0, 0, :2] + (w["root_pos"][N, :2] - w["root_pos"][0, :2])   # foot 0: world-fixed
+    g = _wk3(pos, yaw, w, N)
+    assert g["detail"]["seam_world_mm"] > 20.0 and g["detail"]["seam_heading_mm"] > 20.0
+    assert g["status"] == "FAIL" and g["value"]["seam_mm"] > 20.0, g["value"]
+
+
+@pytest.mark.parametrize("bad", ["world", "", 1, True])
+def test_wk03_unknown_placement_values_are_notm(bad):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    g = _wk3(w["pos"], w["root_yaw"], w, N, loop_placement=bad)
+    assert g["status"] == "NOTM" and "loop_placement" in str(g["detail"])
+
+
+def test_check_walk_passes_the_placement_through():
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    pos, yaw = _yawed_end(w, N, 0.09)
+    def st(**kw):
+        d = G.check_walk(pos, w["flags"], w["fps"], hinges=w["hinges"], root_pos=w["root_pos"], root_yaw=yaw, loop=(0, N),
+                         stride_frames=N, **kw)
+        return [g for g in d["gates"] if g["id"] == "WK03"][0]["status"]
+    assert st() == "WARN" and st(loop_placement="translation") == "FAIL" and st(loop_placement="rigid") == "PASS"
