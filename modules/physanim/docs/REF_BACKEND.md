@@ -14,7 +14,9 @@ is `physics/ref_shadow.py` and the hook in `track.Reference.__init__` of channel
 
 Other variables: `PHYSANIM_REF_TANGENT` (required for `shadow` / `rust`: `bessel`, `pchip`, `akima`, `qvel`, a comma list or
 `all` = `bessel,pchip,akima`; every rule is reported separately), `MJBX_BIN` (the `mjbx` executable; no `PATH` search),
-`PHYSANIM_REF_SHADOW_OUT` (scratch folder; with `shadow` the engine hook also writes `shadow_ref_report_<clip>.json` there).
+`PHYSANIM_REF_SHADOW_OUT` (scratch folder; with `shadow` the engine hook also writes `shadow_ref_report_<clip>_<keys digest>.json` there, the clip name reduced to `[A-Za-z0-9_.-]`), `PHYSANIM_REF_TIMEOUT_S` (one `mjbx` call, default 10 s) and `PHYSANIM_REF_BUDGET_S` (all calls of one shadow run, default 30 s). Basis of the 10 s: a call took 74-190 ms on an idle machine, 1.2-1.6 s next to other heavy jobs and 5.5 s at worst; a timeout is `NOTM`, and shadow mode can never wait minutes.
+
+Shadow mode is diagnostic and never changes or stops the run: a malformed Rust result, an error inside the comparison, an unwritable report folder are rows or fields in the report (`SH01` FAIL, NOTM, `report_write_error`) and a line on stderr. Only a wrong `PHYSANIM_REF_*` setting raises (`ValueError`), and `rust` mode (scratch diagnosis) raises on errors.
 
 ## Gates (`SH01`-`SH11`)
 
@@ -25,12 +27,13 @@ continuity value that is `null` (no junction), a clip whose rigid spans were not
 | --- | --- | --- | --- |
 | SH01 | the sampler ran and the result is from `mjbx-sample` with `hermite_<rule>+kks` | `SampleError`, wrong `meta.source` / `meta.spline` | |
 | SH02 | valid `Reference600`: finite, unit quaternions (1e-6), hemisphere (consecutive dot >= 0), `validate()` | any violation | |
-| SH03 | key nodes reproduced (position, hinges, root rotation as geodesic angle) | > 1e-12 | |
+| SH03 | key nodes reproduced (position, hinges, root rotation as geodesic angle) | > 1e-12 | keys off the 600 Hz grid cannot be compared: coverage < 1 is `NOTM` (coverage is reported) |
 | SH04 | `c0` / `c1` jumps of the Rust curve from its own report | c0 > 1e-12, c1 > 1e-9 | `null` is NOTM |
 | SH05 | strict spans copied exactly | > 1e-12 | rigid spans present but not sent: NOTM |
-| SH06 | curve difference to the old code (root position mm, rotation deg, hinge q / v / a; clamped samples separate) | identical to the old code on a curved clip (self comparison) | root pos > 15 mm, rotation > 2 deg, hinge q > 3 deg |
+| SH06 | curve difference to the old code (root position mm, rotation deg, hinge q / v / a; clamped samples separate) | identical to the old code on a curved clip (self comparison) | root pos > 15 mm, rotation > 2 deg, hinge q > 3 deg; hinge v > 2 d/h, hinge a > 4 d/h^2, root v likewise (d = the position limit, h = key spacing: both curves match at the keys, so the difference vanishes at both ends of h; order-of-magnitude, fixed before measuring) |
 | SH07 | `zero_clamped`: Rust velocity and acceleration are 0 where clamped, root never clamped | violation | per-hinge clamp count differs from the old code |
-| SH08 | `com_accel_kink` (C35 metric) of Rust vs old code, needs a model | Rust `dv` / `spike` above the limit while the old code is below it | Rust above a limit |
+| SH08 | `com_accel_kink` (C35 metric) of Rust vs old code, needs a model; measured for only one of the two curves or non-finite is NOTM | Rust `dv` / `spike` above the limit while the old code is below it | Rust above a limit |
+| SH09 | `qvel` / `qacc` are the derivatives of the sampler's own `q` / `qvel`: central differences against them, tolerance = round-off floor + truncation error from the local size of the next derivative (see `_g_derivs`), all-zero or non-finite derivatives, too few samples = NOTM | beyond the tolerance, all-zero on a moving curve, non-finite | |
 | SH10 | wall time of the Rust call | | > 500 ms (one process start per clip) |
 | SH11 | the old code's arrays are byte-identical before and after (sha256) | any change | |
 
@@ -38,6 +41,12 @@ The two backends are not bit-equal by design (global C2 spline vs local C1 Hermi
 strict spans, `zero_clamped`); SH06 measures the difference, it does not expect zero. Thresholds marked provisional in the
 plan are observation limits, not calibrated acceptance values. A hinge without a range is sent with +-1e9 rad (JSON has no
 infinity) and listed in the report context; one such hinge never removes the other hinges' ranges.
+
+SH09 basis: the central difference `(f[i+1]-f[i-1])/(2 dt)` is the mean of `f'` over the stencil and differs from
+`f'(t_i)` by `dt^2/6 f'''` inside a piece; at a knot of the C1 curve it is off by `dt/4` times the jump of `q''` (found by
+measurement: without this term the tolerance was exceeded exactly at the key samples). The safety factors (4, 0.5, 2) are
+margins on these bounds, named in `ref_backend.py`; the real clips (keys46, P1 A/B, three rules) reach at most 0.71 of the
+tolerance, while zeroed or scaled derivatives, a one-sample sign flip or a one-sample spike fail.
 
 Not in M1-M2: switching the default (M3-M4), moving the old code to `_eski/`, the C33 flight metrics per rule, the PyO3
 wheel (package D6; `call_sample` is the one function it replaces), recorded key velocities for the `qvel` rule (a clip

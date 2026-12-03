@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import math
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -110,6 +111,7 @@ def test_non_finite_derivative_is_fail(clip, env):
     rep = run(env, doc, clip)
     g = gates(rep)
     assert g["SH09"]["status"] == "FAIL" and g["SH02"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+    assert any("non-finite" in v for v in g["SH09"]["detail"]["violations"])
     import json
     json.dumps(rep, allow_nan=False)                     # NaN never reaches the report as a number
 
@@ -193,9 +195,11 @@ def test_missing_key_in_the_result_is_a_fail_row_not_an_exception(clip, env, key
 
 
 @rust
-@pytest.mark.parametrize("edit", ["short_data", "string_cols", "result_is_list", "t0_string", "names_not_strings",
-                                  "events_not_objects", "report_not_object"])
-def test_malformed_result_shapes_are_fail_rows(clip, env, edit):
+@pytest.mark.parametrize("edit,token", [("short_data", "does not match"), ("string_cols", "matrix object"),
+                                        ("result_is_list", ""), ("t0_string", "'t0'"),
+                                        ("names_not_strings", "contact_names"), ("events_not_objects", "'events'"),
+                                        ("report_not_object", "'report'")])
+def test_malformed_result_shapes_are_fail_rows(clip, env, edit, token):
     req, doc, _ = sampled(clip)
     if edit == "short_data":
         doc["q"]["data"] = doc["q"]["data"][:-3]
@@ -212,7 +216,11 @@ def test_malformed_result_shapes_are_fail_rows(clip, env, edit):
     elif edit == "report_not_object":
         doc["report"] = []
     rep = run(env, doc, clip)
-    assert gates(rep)["SH01"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+    g = gates(rep)["SH01"]
+    assert g["status"] == "FAIL" and rep["overall"] == "FAIL"
+    # named by the shape check of the result, not by an accident further down (which the wrapper would also turn into FAIL)
+    reason = g["detail"].get("reason", "")
+    assert token in reason and "shadow comparison error" not in reason, g["detail"]
 
 
 @rust
@@ -531,3 +539,59 @@ def test_a_linear_clip_is_not_called_a_self_comparison(env):
     g = gates(rep)
     assert g["SH06"]["status"] == "PASS", g["SH06"]          # two methods agree on a straight line; not a false FAIL
     assert g["SH09"]["status"] == "PASS"
+
+
+# ------------------------------------------------------------------------------------------- real keys (a 2 s piece of a real clip)
+
+def _real():
+    z = np.load(Path(__file__).parent / "golden" / "d9_real_keys_60.npz")
+    tk, Q, fl = z["tk"], z["Q"], z["flags"]
+    nq = Q.shape[1]
+    d = resample_free_root(tk, Q, 1 / 600, list(range(7, nq)), list(range(6, nq - 1)), nq - 1, "not-a-knot", None)
+    leg = RB.Legacy(q=d.q, v=d.v, a=d.a, q_free=d.q, clamped=np.zeros(d.v.shape, bool))
+    kw = dict(legacy=leg, key_t=tk, key_q=Q, t0=float(z["t0"]), contact_flags=fl[:len(d.q)], contact_names=("right", "left"),
+              joint_names=[f"h{i}" for i in range(nq - 7)])
+    return kw, len(d.q)
+
+
+def _real_doc(rule):
+    kw, n = _real()
+    req = RB.build_request(key_t=kw["key_t"], key_q=kw["key_q"], t0=kw["t0"], n=n, tangent=rule,
+                           contact_flags=kw["contact_flags"], contact_names=kw["contact_names"], joint_names=kw["joint_names"])
+    doc, _ = RB.call_sample(req, environ={RB.ENV_BIN: EXE})
+    return doc, n
+
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "pchip", "akima"])
+def test_real_keys_pass_the_derivative_gate(rule):
+    """Real keys (60 keys of a 38-qpos clip, 31 hinges): at the key samples the C1 curve has a jump in q''; without
+    the knot term of the tolerance pchip and akima FAIL here (measured 1.03 / 1.13 of the tolerance)."""
+    doc, n = _real_doc(rule)
+    g = RB._g_derivs(RB.rust_arrays(doc), n)
+    assert g["status"] == "PASS" and g["value"] < 1.0, g
+
+
+@rust
+def test_the_derivative_gate_resolves_a_two_per_mille_velocity_error_and_a_two_percent_acceleration_error():
+    doc, n = _real_doc("akima")
+    R0 = RB.rust_arrays(doc)
+    R = dict(R0)
+    R["qvel"] = R0["qvel"].copy()
+    R["qvel"][:, 0] *= 1.002                                 # one root-position velocity, 0.2 % off
+    assert RB._g_derivs(R, n)["status"] == "FAIL"
+    R = dict(R0)
+    R["qacc"] = R0["qacc"].copy()
+    R["qacc"][:, 1] *= 1.02                                  # one root-position acceleration, 2 % off
+    assert RB._g_derivs(R, n)["status"] == "FAIL"
+    assert RB._g_derivs(R0, n)["status"] == "PASS"
+
+
+@rust
+def test_timeout_setting_errors_stop_the_check_early(monkeypatch):
+    check, m, c, cfg = _toy_check(monkeypatch)
+    monkeypatch.setenv(RB.ENV_BACKEND, "shadow")
+    monkeypatch.setenv(RB.ENV_TANGENT, "bessel")
+    monkeypatch.setenv(RB.ENV_TIMEOUT, "0")
+    with pytest.raises(ValueError, match="PHYSANIM_REF_TIMEOUT_S"):
+        check(m, c, cfg)
