@@ -1,2 +1,7 @@
 target/
 Cargo.lock.bak
+dist/
+blender/mjbx_blender/wheels/
+*.whl
+*.zip
+__pycache__/

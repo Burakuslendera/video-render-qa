@@ -23,8 +23,11 @@ import numpy as np
 
 import bpy
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge, transfer  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import bridge, transfer
+else:  # run as a script: blender -P export_clip.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import bridge, transfer  # noqa: E402
 
 
 def _find_rig(sc):
@@ -135,7 +138,7 @@ def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=Non
     for ext in (".npz", ".json"):
         os.replace(os.path.join(stage, name + ext), os.path.join(out_dir, name + ext))
     return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "transfer_source": sdoc, "out": out_npz,
-            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s}
+            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s, "backend": bridge.backend_record(exe)}
 
 
 def main(argv=None):

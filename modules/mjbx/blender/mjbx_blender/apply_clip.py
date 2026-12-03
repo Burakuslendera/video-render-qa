@@ -22,9 +22,13 @@ import numpy as np
 
 import bpy
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge, fcurves, transfer  # noqa: E402
-from mjbx_blender.rig import build_rig  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import bridge, fcurves, transfer
+    from .rig import build_rig
+else:  # run as a script: blender -P apply_clip.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import bridge, fcurves, transfer  # noqa: E402
+    from mjbx_blender.rig import build_rig  # noqa: E402
 
 
 ADAPTIVE_SCHEMA = "mjbx-blender-plan/2"
@@ -187,7 +191,7 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     return {"keys": n, "curves": len(head["curves"]), "write_seconds": write_s, "rig": info, "gates": doc,
             "transfer": tdoc, "transfer_seconds": transfer_s, "report": head["report"], "work": work,
             "armature": arm, "head": head, "mode_effective": "adaptive" if adaptive else "dense",
-            "fallback_to_dense": fallback}
+            "fallback_to_dense": fallback, "backend": bridge.backend_record(exe)}
 
 
 def _cli_motion_blur(opt):

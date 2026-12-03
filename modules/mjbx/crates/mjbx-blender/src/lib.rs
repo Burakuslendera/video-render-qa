@@ -18,6 +18,7 @@
 pub mod adaptive;
 pub mod atransfer;
 pub mod bake;
+pub mod cli;
 pub mod fk;
 pub mod gltf;
 pub mod plan;
