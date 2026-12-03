@@ -62,7 +62,11 @@ fn arr_of(key: &str, v: &Value, ints: bool) -> Result<Arr, String> {
             _ => Err(format!("{key}: not a number")),
         })
         .collect::<Result<_, _>>()?;
-    let want: usize = shape.iter().product();
+    // checked: a hostile shape such as [2^32, 2^32] must not wrap to 0 and match an empty data list
+    let want: usize = shape
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .ok_or_else(|| format!("{key}: shape {shape:?} overflows"))?;
     if want != data.len() {
         return Err(format!("{key}: shape {shape:?} needs {want} values, found {}", data.len()));
     }
