@@ -615,6 +615,29 @@ def _third_diff(x, dt):
     return np.concatenate([np.repeat(d3[:1], 2, axis=0), d3, np.repeat(d3[-1:], 2, axis=0)], axis=0)
 
 
+def _smooth_third(x, knots):
+    """Local max of ``|x-triple-prime|`` over ``i-2..i+2`` from five-point stencils that do not touch a knot (a jump
+    of the second derivative at a knot would otherwise swamp the estimate); where every stencil of the window
+    touches a knot the plain estimate is used."""
+    n = x.shape[0]
+    raw = np.abs(_third_diff(x, DT))
+    inside, on = _knot_flags(knots, n)
+    j = np.arange(n)
+
+    def at(f, k):
+        m = j + k
+        return np.where((m >= 0) & (m < n), f[np.clip(m, 0, n - 1)], False)
+
+    clean = (j >= 2) & (j <= n - 3)
+    for k in (-2, -1, 0, 1):
+        clean &= ~at(inside, k)
+    for k in (-1, 0, 1):
+        clean &= ~at(on, k)
+    smooth = _local_max(np.where(clean[:, None], raw, 0.0), 2)
+    any_clean = _local_max(clean.astype(float)[:, None], 2) > 0
+    return np.where(any_clean, smooth, _local_max(raw, 2))
+
+
 def knot_positions(R: dict, req: dict | None = None) -> np.ndarray | None:
     """Positions (in samples, fractional allowed) of every point where the sampler's ``qacc`` may jump.
 
@@ -792,7 +815,7 @@ def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
         floor = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(np.where(valid[:, :, None], est, 0.0)), axis=(0, 1)))
         trunc = np.zeros((n_r, nv))
         if nv >= 6:
-            trunc[:, 3:6] = DERIV_V_SAFETY * DT ** 2 * _local_max(np.abs(_third_diff(v[:, 3:6], DT)), 2)
+            trunc[:, 3:6] = DERIV_V_SAFETY * DT ** 2 * _smooth_third(v[:, 3:6], knots)
         ratio = np.full((3, n_r, nv), np.inf)
         for k, c in enumerate((1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0)):
             e_k = np.abs(a - est[k])

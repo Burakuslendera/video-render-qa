@@ -655,3 +655,51 @@ def test_real_keys_qacc_error_of_one_sample_at_a_non_knot_sample_fails():
     R["qacc"][k, 9] += 1.0
     g = RB._g_derivs(R, n)
     assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] == 1
+
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "akima"])
+@pytest.mark.parametrize("dof", [3, 4, 5])
+def test_real_keys_root_angular_acceleration_error_fails(rule, dof):
+    """The root angular dofs have a third-difference allowance instead of a round-off one. Where it is largest on
+    the real clip (a non-key sample, 0.05-0.3 rad/s^2) a 1 rad/s^2 error still fails; an allowance 1000 times larger
+    lets it pass (a mutant did)."""
+    doc, n = _real_doc(rule)
+    R = RB.rust_arrays(doc)
+    allow = 4.0 * RB.DT ** 2 * RB._smooth_third(R["qvel"][:, 3:6], RB.knot_positions(R, None))[:, dof - 3] / 3.0
+    k = int(np.argmax(np.where(R["key_mask"], 0.0, allow)))
+    assert 1e-2 < allow[k] < 0.5, allow[k]
+    R["qacc"] = R["qacc"].copy()
+    R["qacc"][k, dof] += 1.0
+    g = RB._g_derivs(R, n)
+    assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] == 1, g["detail"]
+
+
+@rust
+def test_the_shadow_run_hands_the_request_knots_to_the_derivative_gate(clip, env, monkeypatch):
+    """Wiring: _compare_rule passes the key times of the request (also off-grid ones), not only the result's mask."""
+    seen = []
+    real = RB._g_derivs
+    monkeypatch.setattr(RB, "_g_derivs", lambda R, n, knots=None: (seen.append(knots), real(R, n, knots))[1])
+    req, doc, _ = sampled(clip)
+    run(env, doc, clip)
+    assert seen and seen[0] is not None
+    want = np.asarray(clip.tk, float) * RB.RATE_HZ                 # t0 = 0 in the Clip fixture
+    assert np.all(np.isin(np.round(want, 6), np.round(seen[0], 6)))
+
+
+@rust
+@pytest.mark.parametrize("dof", [3, 4, 5])
+def test_real_keys_root_angular_acceleration_error_next_to_a_knot_fails(dof):
+    """Within two samples of a key the third difference of qvel is swamped by the jump of qacc; the allowance must be
+    taken from stencils that do not touch a knot, or a 1 rad/s^2 error next to every key passes."""
+    doc, n = _real_doc("akima")
+    R = RB.rust_arrays(doc)
+    keys = np.flatnonzero(R["key_mask"])
+    ks = sorted({int(k + o) for k in keys for o in (-2, -1, 1, 2) if 3 <= k + o < n - 3} - set(keys.tolist()))
+    allow = 4.0 * RB.DT ** 2 * RB._smooth_third(R["qvel"][:, 3:6], RB.knot_positions(R, None))[:, dof - 3] / 3.0
+    assert len(ks) > 200 and allow[ks].max() < 0.5
+    R["qacc"] = R["qacc"].copy()
+    R["qacc"][ks, dof] += 1.0
+    g = RB._g_derivs(R, n)
+    assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] == len(ks), g["detail"]
