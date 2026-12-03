@@ -1,7 +1,15 @@
-"""Calling the numeric half of the bridge, the ``mjbx-blender`` executable (crate ``mjbx-blender``).
+"""Calling the numeric half of the bridge: the ``mjbx-blender`` command line (crate ``mjbx-blender``).
 
-The executable is named with ``--bin`` or ``$MJBX_BLENDER_BIN``; there is no search of ``PATH`` and no
-built-in location, so a missing or wrong path is an error and never a different program.
+Two backends run the same code (``mjbx_blender::cli::run``):
+
+* ``cli``: the executable, named with ``--bin`` or ``$MJBX_BLENDER_BIN``; there is no search of ``PATH`` and no
+  built-in location, so a missing or wrong path is an error and never a different program.
+* ``native``: the extension module ``mjbx._native`` (the wheel of package D6), in process. It is used when no
+  executable is named.
+
+Neither is a fallback of the other: an executable that is named is the one that runs, and with none named the
+module is required, so a missing module is an error (``BridgeError``). ``$MJBX_BACKEND`` (``native`` or ``cli``)
+makes the choice strict: ``native`` ignores a named executable and refuses to run without the module.
 """
 import json
 import math
@@ -9,6 +17,10 @@ import os
 import subprocess
 
 ENV_VAR = "MJBX_BLENDER_BIN"
+BACKEND_ENV_VAR = "MJBX_BACKEND"
+# the version of mjbx._native this glue was written for; it equals the workspace version, the wheel version and the
+# version of blender_manifest.toml (blender/tests/test_extension_d6.py compares all four)
+EXPECTED_NATIVE_VERSION = "0.1.0"
 TRANSFER_GATE_IDS = ("DT01", "DT02", "DT03")
 ADAPTIVE_GATE_IDS = ("AT01", "AT02", "AT03", "MB01")
 
@@ -17,31 +29,83 @@ class BridgeError(RuntimeError):
     """The executable is missing or rejected its input."""
 
 
+class NativeBackend:
+    """Stands where the executable path stood: the bridge functions below run the command in process."""
+
+    def __init__(self, module):
+        self.module = module
+
+    def __str__(self):
+        return "<mjbx._native " + str(getattr(self.module, "__version__", "?")) + ">"
+
+    __repr__ = __str__
+
+
+def native_module():
+    """The ``mjbx._native`` extension module of the wheel, version checked; BridgeError when it cannot be had."""
+    try:
+        from mjbx import _native
+    except ImportError as e:
+        raise BridgeError(f"the mjbx._native module is not installed ({e})") from e
+    got = getattr(_native, "__version__", None)
+    if got != EXPECTED_NATIVE_VERSION:
+        raise BridgeError(f"mjbx._native is version {got!r}, this glue needs {EXPECTED_NATIVE_VERSION!r}")
+    return _native
+
+
 def find_bin(explicit=None):
+    """The backend to run: a ``NativeBackend`` or the path of the executable (see the module docstring)."""
+    if isinstance(explicit, NativeBackend):
+        return explicit
+    mode = os.environ.get(BACKEND_ENV_VAR)
+    if mode not in (None, "", "native", "cli"):
+        raise BridgeError(f"${BACKEND_ENV_VAR} is {mode!r}: expected native or cli")
     path = explicit or os.environ.get(ENV_VAR)
+    if mode == "native":
+        return NativeBackend(native_module())
+    if mode == "cli" and not path:
+        raise BridgeError(f"${BACKEND_ENV_VAR}=cli needs the executable: pass --bin or set ${ENV_VAR}")
     if not path:
-        raise BridgeError(f"mjbx-blender executable not given: pass --bin or set ${ENV_VAR}")
+        try:
+            return NativeBackend(native_module())
+        except BridgeError as e:
+            raise BridgeError(f"mjbx-blender executable not given (pass --bin or set ${ENV_VAR}) and {e}") from e
     if not os.path.isfile(path):
         raise BridgeError(f"mjbx-blender executable does not exist: {path}")
     return path
 
 
+def backend_name(exe):
+    """``native`` or ``cli``: which backend ``find_bin`` returned."""
+    return "native" if isinstance(exe, NativeBackend) else "cli"
+
+
+def invoke(exe, args):
+    """Run one command; returns ``(returncode, stdout, stderr)`` whichever backend runs it."""
+    argv = [str(a) for a in args]
+    if isinstance(exe, NativeBackend):
+        code, out, err = exe.module.blender_run(argv)
+        return code, out, err
+    r = subprocess.run([str(exe), *argv], capture_output=True, text=True, encoding="utf-8")
+    return r.returncode, r.stdout, r.stderr
+
+
 def run(exe, args, *, ok_codes=(0,)):
     """Run the executable; returns (returncode, parsed gate-result/1 document or None). A return code outside
     ``ok_codes`` raises BridgeError with the document's failing gates (or stderr)."""
-    r = subprocess.run([exe, *[str(a) for a in args]], capture_output=True, text=True, encoding="utf-8")
+    rc, stdout, stderr = invoke(exe, args)
     doc = None
     try:
-        doc = json.loads(r.stdout) if r.stdout.strip() else None
+        doc = json.loads(stdout) if stdout.strip() else None
     except ValueError:
         doc = None
-    if r.returncode not in ok_codes:
+    if rc not in ok_codes:
         bad = []
         if isinstance(doc, dict):
             bad = [f"{g['id']} {g['name']} [{g['status']}]" for g in doc.get("gates", [])
                    if g.get("status") in ("FAIL", "NOTM")]
-        raise BridgeError(f"mjbx-blender {args[0]} exited {r.returncode}: " + ("; ".join(bad) or r.stderr.strip()[:2000]))
-    return r.returncode, doc
+        raise BridgeError(f"mjbx-blender {args[0]} exited {rc}: " + ("; ".join(bad) or stderr.strip()[:2000]))
+    return rc, doc
 
 
 def mark_stale(paths):
@@ -89,7 +153,6 @@ def check_transfer(exe, blender_npz, truth_npz, *, stride, out=None, overwrite=F
     JSON object.
     """
     cmd = [
-        str(exe),
         "check-transfer",
         "--blender", str(blender_npz),
         "--truth", str(truth_npz),
@@ -100,14 +163,14 @@ def check_transfer(exe, blender_npz, truth_npz, *, stride, out=None, overwrite=F
         cmd += ["--out", str(out)]
     if overwrite:
         cmd.append("--overwrite")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    rc, r_stdout, r_stderr = invoke(exe, cmd)
     doc = None
-    if r.stdout.strip():
+    if r_stdout.strip():
         try:
-            doc = json.loads(r.stdout)
+            doc = json.loads(r_stdout)
         except ValueError:
             doc = None
-    if r.returncode not in ok_codes:
+    if rc not in ok_codes:
         bad = []
         if isinstance(doc, dict):
             bad = [f"{g.get('id')} {g.get('name')} [{g.get('status')}]" for g in doc.get("gates", [])
@@ -115,18 +178,18 @@ def check_transfer(exe, blender_npz, truth_npz, *, stride, out=None, overwrite=F
         parts = []
         if bad:
             parts.append("; ".join(bad))
-        if r.stderr.strip():
-            parts.append(f"stderr={r.stderr.strip()[:2000]}")
-        if r.stdout.strip():
-            parts.append(f"stdout={r.stdout.strip()[:2000]}")
+        if r_stderr.strip():
+            parts.append(f"stderr={r_stderr.strip()[:2000]}")
+        if r_stdout.strip():
+            parts.append(f"stdout={r_stdout.strip()[:2000]}")
         detail = " | ".join(parts) or "no output"
-        raise BridgeError(f"mjbx-blender check-transfer exited {r.returncode}: {detail}")
+        raise BridgeError(f"mjbx-blender check-transfer exited {rc}: {detail}")
     if not isinstance(doc, dict):
         raise BridgeError(
-            f"mjbx-blender check-transfer returned non-JSON stdout (exit {r.returncode}): "
-            f"stderr={r.stderr.strip()[:1000]!r} stdout={r.stdout.strip()[:1000]!r}"
+            f"mjbx-blender check-transfer returned non-JSON stdout (exit {rc}): "
+            f"stderr={r_stderr.strip()[:1000]!r} stdout={r_stdout.strip()[:1000]!r}"
         )
-    return r.returncode, doc
+    return rc, doc
 
 
 def _is_finite_number(value):
@@ -177,7 +240,7 @@ def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, clip=None, 
 
     The verdict is in the document: ``require_measured_adaptive`` (``transfer.py``) turns a FAIL or a NOTM into an error.
     """
-    cmd = [str(exe), "check-adaptive", "--plan-dir", str(plan_dir), "--blender", str(blender_npz), "--truth",
+    cmd = ["check-adaptive", "--plan-dir", str(plan_dir), "--blender", str(blender_npz), "--truth",
            str(truth_npz)]
     cmd += ["--no-frame-slices"] if stride is None else ["--stride", str(int(stride))]
     if clip is not None:
@@ -192,16 +255,16 @@ def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, clip=None, 
         cmd += ["--out", str(out)]
     if overwrite:
         cmd.append("--overwrite")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    rc, r_stdout, r_stderr = invoke(exe, cmd)
     doc = None
-    if r.stdout.strip():
+    if r_stdout.strip():
         try:
-            doc = json.loads(r.stdout)
+            doc = json.loads(r_stdout)
         except ValueError:
             doc = None
-    if r.returncode not in (0, 1) or not isinstance(doc, dict):
-        raise BridgeError(f"mjbx-blender check-adaptive exited {r.returncode}: stderr={r.stderr.strip()[:2000]!r} "
-                          f"stdout={r.stdout.strip()[:1000]!r}")
+    if rc not in (0, 1) or not isinstance(doc, dict):
+        raise BridgeError(f"mjbx-blender check-adaptive exited {rc}: stderr={r_stderr.strip()[:2000]!r} "
+                          f"stdout={r_stdout.strip()[:1000]!r}")
     return doc
 
 

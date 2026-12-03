@@ -23,8 +23,11 @@ import numpy as np
 
 import bpy
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge, transfer  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import bridge, transfer
+else:  # run as a script: blender -P export_clip.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import bridge, transfer  # noqa: E402
 
 
 def _find_rig(sc):

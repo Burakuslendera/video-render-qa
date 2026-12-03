@@ -19,11 +19,15 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
 import bpy  # noqa: E402
 
-from mjbx_blender import apply_clip as ac  # noqa: E402
-from mjbx_blender import transfer  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import apply_clip as ac
+    from . import transfer
+else:  # run as a script: blender -P decimate_bench.py
+    sys.path.insert(0, os.path.dirname(HERE))
+    from mjbx_blender import apply_clip as ac  # noqa: E402
+    from mjbx_blender import transfer  # noqa: E402
 
 
 def _graph_override():

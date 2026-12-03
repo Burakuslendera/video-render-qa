@@ -19,8 +19,11 @@ import numpy as np
 
 import bpy
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mjbx_blender import bridge  # noqa: E402
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import bridge
+else:  # run as a script: blender -P gltf_import_check.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import bridge  # noqa: E402
 
 
 def measure(glb, expected_npz):

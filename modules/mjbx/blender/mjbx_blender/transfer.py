@@ -19,7 +19,7 @@ import os
 
 import numpy as np
 
-from mjbx_blender import bridge
+from . import bridge
 
 # ticks per scene frame must be a whole number for the half-frame and on-frame slices to exist
 _INT_TOL = 1e-9
