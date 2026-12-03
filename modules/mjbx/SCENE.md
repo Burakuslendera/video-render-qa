@@ -26,7 +26,9 @@ marked optional may be absent or `null`; the gate that needs it then reports NOT
     "frame_current": 1,
     "frame_map_old": 100, "frame_map_new": 100,       render.frame_map_old / _new; both or neither
     "flags": {"foot_contact_left": [true, ...],       stance flags per exported frame, equal lengths
-              "foot_contact_right": [false, ...]}
+              "foot_contact_right": [false, ...],
+              "origin": "stored_runs"}                  optional: where the flags come from ("stored_runs" or
+                                                       "independent"); see X04 in CHECK.md
   },
   "markers": [{"name": "m", "frame": 1}],          *
   "armatures": [                                   *
@@ -111,7 +113,10 @@ more fields that Blender can provide:
    whose `lock_rotation` entry is false); `null` when the bone has no such constraint.
 3. `scene.flags` (`foot_contact_left`, `foot_contact_right`: one boolean per frame from `frame_start` to
    `frame_end`). The stance flags of the scene; omit it (or `null`) when the rig does not carry them, then X04
-   reports the flag comparison as not measured.
+   reports the flag comparison as not measured. `scene.flags.origin` (optional) says where they come from:
+   `stored_runs` (what `scene_probe` writes: the stance runs the importer stored on the rig, the same data the
+   exporter reads) or `independent`. On a clip made by `mjbx-blender finish` (sidecar `exporter` =
+   `mjbx-blender`) X04 treats only `independent` flags as a check; see CHECK.md.
 
 Everything else stays as it is. `data_path` must remain `fcurve.data_path` unmodified, and the writer must not
 add keys that are not in this document without a change to `scene.rs` first.

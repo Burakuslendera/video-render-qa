@@ -518,6 +518,15 @@ fn x04(c: &Ctx) -> Tally {
         t.gap(2 * m, "the stance flags cannot be placed on clip frames: the scene frame count is not known");
         return t;
     }
+    // A clip made by the Blender exporter (`mjbx-blender finish`) takes its flags from the stance runs stored on the
+    // rig, and the scene reader reads the same runs back: two readers of the same stored runs. A difference is still
+    // a FAIL (one of the readers is wrong), but agreement only shows that the readers agree, so it is not measured
+    // evidence (NOTM), never a PASS.
+    let exported = c.sidecar.get("exporter").and_then(Value::as_str) == Some("mjbx-blender");
+    let self_compare = exported && f.origin.as_deref() != Some("independent");
+    if self_compare {
+        t.note("flags_origin", json!(f.origin));
+    }
     for (name, scene_f, clip_all) in [
         ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),
         ("foot_contact_right", &f.foot_contact_right, &c.cf.clip.foot_contact_right),
@@ -533,7 +542,14 @@ fn x04(c: &Ctx) -> Tally {
             continue;
         }
         let diff = scene_f.iter().zip(clip_f).filter(|(a, b)| a != b).count();
-        if diff == 0 {
+        if diff == 0 && self_compare {
+            t.gap(
+                m,
+                format!(
+                    "{name}: the clip is a Blender export and the scene flags are the stance runs the exporter read:                      agreement of two readers of the same stored runs is not an independent check"
+                ),
+            );
+        } else if diff == 0 {
             t.ok(m);
         } else {
             let shift = (-3i64..=3).filter(|s| *s != 0).find(|s| shifted_equal(scene_f, clip_f, *s));

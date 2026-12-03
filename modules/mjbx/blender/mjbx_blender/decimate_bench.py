@@ -1,6 +1,6 @@
 """Compare adaptive key reduction (R11) with Blender's own Graph Editor Decimate on one clip (package D7).
 
-    blender -b --factory-startup -P decimate_bench.py -- <rig.json> <clip.npz> <work_dir> <out.json>
+    blender -b --factory-startup --python-exit-code 1 -P decimate_bench.py -- <rig.json> <clip.npz> <work_dir> <out.json>
         [--ratios 0.1,0.2] [--margins 0.0001,0.0005] [--eps-mm 1.0] [--pin-tick N] [--allow-unknown-contacts]
 
 Steps, all in one Blender process: key the dense clip once (one key per tick, saved to ``dense.blend``); key the clip

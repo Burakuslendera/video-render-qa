@@ -14,7 +14,7 @@ Rig rules (a Blender pose maps 1:1 to MuJoCo joint angles):
   the last bone of their body, coloured by the geom's rgba.
 * one empty ``<site>_site`` per MuJoCo site, custom property ``mujoco_site`` = the site name.
 
-Usage: blender -b -P build_rig.py -- <rig.json> [<out.blend>]   (the physanim wrapper calls main())
+Usage: blender -b --python-exit-code 1 -P build_rig.py -- <rig.json> [<out.blend>]   (the physanim wrapper calls main())
    or: from mjbx_blender.rig import build_rig; build_rig(desc) from another Blender script.
 
 This module is the single source of the rig builder; ``physanim/blender/build_rig.py`` only delegates here.

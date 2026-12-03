@@ -23,69 +23,7 @@ from physanim.verify import verify  # noqa: E402
 WRAP = REPO / "modules" / "physanim" / "blender"
 
 
-# --- R1 / issue 43: one source -----------------------------------------------------------------------------
-
-def _py_files(*roots):
-    for r in roots:
-        yield from (p for p in Path(r).rglob("*.py") if "__pycache__" not in p.parts)
-
-
-R1_DEF = {name: re.compile(rf"^def\s+{name}\s*\(", re.M) for name in ("apply_clip", "export_clip")}
-R1_ALIAS = re.compile(r"^\s*(apply|export)_clip\s*=", re.M)
-R1_LEGACY = re.compile(r"action\.fcurves|channelbags\[[^\]]*\]")
-R1_CREATE = re.compile(r"\.fcurves\.new\(|\.fcurves\.ensure\(|\.foreach_set\(|keyframe_insert\w*\(|"
-                       r"keyframe_points\.(insert|add)\(|fcurve_ensure\w*\(|=\s*[\w.]*\.fcurves\s*$|"
-                       r"getattr\([^)]*['\"](fcurves|keyframe_points)['\"]", re.M)
-
-
-def r1_hits(text):
-    """What the one-source gate finds in one file: definitions, aliases, legacy API, F-curve creation."""
-    return {"defs": [n for n, rx in R1_DEF.items() if rx.search(text)], "alias": bool(R1_ALIAS.search(text)),
-            "legacy": bool(R1_LEGACY.search(text)), "create": bool(R1_CREATE.search(text))}
-
-
-def test_the_one_source_gate_catches_the_known_bypasses():
-    """The gate itself is tested: each bypass the audit found must be seen, and clean code must not be."""
-    assert r1_hits("def apply_clip(a):\n  pass\n")["defs"] == ["apply_clip"]
-    assert r1_hits("apply_clip = apply_clip_v2\n")["alias"]
-    assert r1_hits("  export_clip = other\n")["alias"]
-    for bad in ("obj.keyframe_insert('location')", "x.fcurves.ensure('a')", "k.keyframe_points.insert(1, 2)",
-                "k.keyframe_points.add(3)", "bag.fcurves.new('a')", "fc.keyframe_points.foreach_set('co', v)"):
-        assert r1_hits(bad)["create"], bad
-    for bad in ("obj.animation_data.action.fcurves", "ly.channelbags[0]", "ly.channelbags[1]", "ly.channelbags[i]"):
-        assert r1_hits(bad)["legacy"], bad
-    # the bypasses of the round-2 audit
-    for bad in ("fcs = bag.fcurves" + chr(10) + "fcs.new('a')", "act.fcurve_ensure_for_datablock(x)",
-                "bpy.ops.anim.keyframe_insert_by_name(a)",
-                "getattr(fc,'keyframe_points').insert(1, 2)", "getattr(bag,'fcurves').new('a')"):
-        assert r1_hits(bad)["create"], bad
-    assert r1_hits("def apply_clip (a):" + chr(10) + "  pass" + chr(10))["defs"] == ["apply_clip"]
-    clean = r1_hits("from mjbx_blender import apply_clip\nx = apply_clip.main()\n")
-    assert clean == {"defs": [], "alias": False, "legacy": False, "create": False}
-
-
-def test_one_source_of_apply_and_export_and_no_legacy_fcurves_api():
-    sources = [p for p in _py_files(REPO / "modules", REPO / "python")
-               if "tests" not in p.parts and "regress" not in p.parts]
-    defs = {"apply_clip": [], "export_clip": []}
-    legacy, direct_new, alias = [], [], []
-    for p in sources:
-        h = r1_hits(p.read_text(encoding="utf-8"))
-        rel = str(p.relative_to(REPO))
-        for name in h["defs"]:
-            defs[name].append(rel)
-        if h["legacy"]:
-            legacy.append(rel)
-        if h["create"] and p.name != "fcurves.py":
-            direct_new.append(rel)
-        if h["alias"]:
-            alias.append(rel)
-    record("r1_grep_gate", {"scanned_files": len(sources), "defs": defs, "legacy_api_hits": legacy,
-                            "fcurve_creation_outside_fcurves_py": direct_new, "aliases": alias})
-    assert [len(v) for v in defs.values()] == [1, 1], defs
-    assert legacy == [], legacy
-    assert direct_new == [], direct_new
-    assert alias == [], alias
+# --- R1 / issue 43: one source: see test_r1_gate.py (an ast scan) ----------------------------------------------
 
 
 def test_wrappers_hold_no_definitions():
@@ -326,21 +264,41 @@ def test_scene_probe_carries_qpos0_range_rad_and_flags(bl, tmp_path, apply_scrip
                                       "range_rad_shoulder": bones["shoulder"]["range_rad"], "flags_frames": n})
 
 
-def test_mjbx_check_measures_the_gates_that_the_probe_feeds(bl, tmp_path, apply_script, export_script):
-    """The probe dump goes straight into ``mjbx check --scene``: X01, X04 (flags), X05, X06, X07, X09 measured."""
+def _check(tmp_path, clip, scene, checks, name):
     import subprocess
+    out = tmp_path / name
+    r = subprocess.run([_mjbx_exe(), "check", str(clip), "--scene", str(scene), "--model", str(tmp_path / "model.xml"),
+                        "--checks", checks, "--out", str(out)], capture_output=True, text=True)
+    return r, {g["id"]: g for g in json.loads(out.read_text(encoding="utf-8"))["gates"]}
+
+
+def test_mjbx_check_measures_the_gates_that_the_probe_feeds(bl, tmp_path, apply_script, export_script):
+    """The probe dump goes straight into ``mjbx check --scene``. On the exported clip X01, X05, X06, X07, X09 are
+    measured and X04 is NOTM: the export and the probe read the same stored stance runs (B6, issue 71 item 3)."""
     _, _, _, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
-    out = tmp_path / "check.json"
-    r = subprocess.run([_mjbx_exe(), "check", str(tmp_path / "out" / "probe.npz"), "--scene", str(scene), "--model",
-                        str(tmp_path / "model.xml"), "--checks", "X01,X04,X05,X06,X07,X09", "--out", str(out)],
-                       capture_output=True, text=True)
-    doc = json.loads(out.read_text(encoding="utf-8"))
-    st = {g["id"]: g for g in doc["gates"]}
+    r, st = _check(tmp_path, tmp_path / "out" / "probe.npz", scene, "X01,X04,X05,X06,X07,X09", "check.json")
     record("mjbx_check_on_probe_toy", {k: v["status"] for k, v in st.items()})
-    assert r.returncode == 0, (r.stderr, {k: (v["status"], v.get("detail")) for k, v in st.items()})
-    assert {k: v["status"] for k, v in st.items()} == {k: "PASS" for k in ("X01", "X04", "X05", "X06", "X07", "X09")}
+    assert {k: v["status"] for k, v in st.items()} == {**{k: "PASS" for k in ("X01", "X05", "X06", "X07", "X09")},
+                                                      "X04": "NOTM"}, {k: (v["status"], v.get("detail")) for k, v in st.items()}
+    assert r.returncode == 1                                    # a NOTM is never a pass
+    assert "not an independent check" in json.dumps(st["X04"]["detail"]["not_measured"])
+    assert st["X04"]["detail"]["flags_origin"] == "stored_runs"
     cov = st["X04"]["detail"]["coverage"]
-    assert cov["compared"] > 2 and cov["compared"] == cov["total"], cov      # the flags were compared, frame by frame
+    assert cov["compared"] == 2 and cov["total"] == 2 + 2 * 24, cov      # frame count and start measured; the 48 flags are not
+
+
+def test_x04_compares_the_applied_scene_with_the_original_source_clip(bl, tmp_path, apply_script, export_script):
+    """The independent form: the flags of the scene (importer's stored runs) against the flags of the SOURCE clip the
+    importer was given, not against an export of the same runs. That clip is not an export, so the flags are compared."""
+    _, left, _, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    _, st = _check(tmp_path, tmp_path / "in" / "probe.npz", scene, "X04", "check_src.json")
+    d = st["X04"]
+    assert "not an independent check" not in json.dumps(d["detail"]), d
+    # the only thing missing is the sidecar's scene_frame_start (the source clip has none), never the flags
+    assert d["status"] == "NOTM" and "scene_frame_start" in json.dumps(d["detail"]["not_measured"])
+    cov = d["detail"]["coverage"]
+    assert cov["compared"] == cov["total"] - 1, cov
+    record("x04_against_source_clip_toy", cov)
 
 
 # --- gate id namespaces (docs/GATE_RESULT.md) ----------------------------------------------------------------

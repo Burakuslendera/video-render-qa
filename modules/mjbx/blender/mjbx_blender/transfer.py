@@ -243,36 +243,61 @@ def _fcurve_lookup(arm):
     return found
 
 
+def expected_channels(joint_order):
+    """``[(bone, property, index)]`` the rig description expects to be animated: the root position (3), the root
+    quaternion (4) and the Euler x of every hinge. This is the set ``mjbx-blender plan`` keys on import (one F-curve
+    per entry) and the only channels the exporter reads."""
+    return ([("root", "location", i) for i in range(3)] + [("root", "rotation_quaternion", i) for i in range(4)]
+            + [(j, "rotation_euler", 0) for j in joint_order])
+
+
+def missing_channels(arm, joint_order):
+    """The expected channels (``expected_channels``) with no F-curve, or an F-curve with no keys, in the action keyed
+    on ``arm``: ``[(bone, property, index, reason)]``, empty when every one is animated."""
+    curves = _fcurve_lookup(arm)
+    out = []
+    for bone, prop, i in expected_channels(joint_order):
+        fc = curves.get((f'pose.bones["{bone}"].{prop}', i))
+        if fc is None:
+            out.append((bone, prop, i, "no F-curve"))
+        elif len(fc.keyframe_points) == 0:
+            out.append((bone, prop, i, "F-curve has no keys"))
+    return out
+
+
 def fcurve_pose(arm, desc, frames, joint_order):
     """The pose of the keyed action at ``frames``, from ``fcurve.evaluate`` only (no ``frame_set``, no depsgraph).
 
     Returns ``(root_pos, root_quat, hinge)`` in the form ``fk_truth`` takes: a hinge value is the keyed Euler x
-    plus the hinge rest (``qpos0``), clamped to the joint range as the import and the export do. A channel with no
-    F-curve keeps the value the pose bone holds. This is what the exporter is measured against: it does not depend on
-    when the exporter read the pose, so a mistimed read shows.
+    plus the hinge rest (``qpos0``), clamped to the joint range as the import and the export do. This is what the
+    exporter is measured against: it does not depend on when the exporter read the pose, so a mistimed read shows.
+
+    A channel the rig description expects to be animated (``expected_channels``) that has no F-curve, or an F-curve
+    with no keys, raises ``BridgeError`` naming every such channel and their count: the pose bone's current value
+    would otherwise feed the clip and the source truth alike, and the check could not see it. (Euler y and z of a
+    hinge are never read, so a missing curve there is not a channel.)
     """
+    missing = missing_channels(arm, joint_order)
+    if missing:
+        shown = ", ".join(f"{b}.{p}[{i}] ({why})" for b, p, i, why in missing[:8])
+        more = f" and {len(missing) - 8} more" if len(missing) > 8 else ""
+        raise bridge.BridgeError(
+            f"source pose: {len(missing)} of {len(expected_channels(joint_order))} channels the rig expects to be "
+            f"animated have no usable F-curve: {shown}{more}")
     curves = _fcurve_lookup(arm)
     frames = np.asarray(frames, float)
-    bones = arm.pose.bones
 
-    def channel(bone, prop, size, idx_attr=None):
-        out = np.empty((len(frames), size))
-        for i in range(size):
-            fc = curves.get((f'pose.bones["{bone}"].{prop}', i))
-            if fc is None:
-                out[:, i] = float(getattr(bones[bone], prop)[i])
-            else:
-                out[:, i] = [fc.evaluate(float(f)) for f in frames]
-        return out
+    def values(bone, prop, index):
+        fc = curves[(f'pose.bones["{bone}"].{prop}', index)]
+        return np.array([fc.evaluate(float(f)) for f in frames])
     joints = {j["name"]: j for j in desc["joints"]}
-    root_pos = channel("root", "location", 3)
-    root_quat = channel("root", "rotation_quaternion", 4)
+    root_pos = np.stack([values("root", "location", i) for i in range(3)], axis=1)
+    root_quat = np.stack([values("root", "rotation_quaternion", i) for i in range(4)], axis=1)
     hinge = {}
     for name in joint_order:
         j = joints[name]
         q0 = float(j.get("qpos0") or 0.0)
-        v = channel(name, "rotation_euler", 3)[:, 0] + q0
-        hinge[name] = np.clip(v, j["range"][0], j["range"][1])
+        hinge[name] = np.clip(values(name, "rotation_euler", 0) + q0, j["range"][0], j["range"][1])
     return root_pos, root_quat, hinge
 
 

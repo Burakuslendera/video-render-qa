@@ -213,6 +213,11 @@ pub struct SceneFlags {
     pub foot_contact_left: Vec<bool>,
     /// Right foot.
     pub foot_contact_right: Vec<bool>,
+    /// Where the flags come from: `"stored_runs"` (the stance runs the importer stored on the rig, which is also what
+    /// the exporter reads: the same data), `"independent"` (a source that is not the exporter's input). Absent: not
+    /// stated, which is treated as not independent.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// Scene settings.

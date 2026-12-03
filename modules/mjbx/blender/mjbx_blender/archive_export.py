@@ -2,7 +2,7 @@
 
 Usage (normally through ``render_qa.blender_run`` with the GPU lock, if one is configured, held by the caller)::
 
-    blender -b --factory-startup -P archive_export.py -- <request.json> <measurements.json>
+    blender -b --factory-startup --python-exit-code 1 -P archive_export.py -- <request.json> <measurements.json>
 
 For every character of the request, in this one process: start from an empty file, build the texture-free rig
 (``rig.build(..., materials="none")``), key the clip (``apply_clip.apply_clip``, the single source of the importer),
@@ -317,6 +317,7 @@ def run(req):
     return out
 
 
+@bridge.exit_nonzero_on_error
 def main(argv=None):
     a = bridge.script_args(argv or sys.argv)
     if len(a) != 2:

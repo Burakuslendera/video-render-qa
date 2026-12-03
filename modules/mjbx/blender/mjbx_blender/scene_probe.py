@@ -76,7 +76,7 @@ def _bones(arm_obj):
 def _flags(scene):
     """``{"foot_contact_left": [bool, ...], "foot_contact_right": [...]}``, one value per frame from frame_start
     to frame_end, from the stance runs the importer stored on the rig (``mjbx_props``); ``None`` when the rig
-    carries no stance runs. Frames outside the stored span have no flag and are False, as the exporter pads."""
+    carries no stance runs; ``origin`` says where they come from. Frames outside the stored span have no flag and are False, as the exporter pads."""
     for o in scene.objects:
         if o.type != "ARMATURE" or "mjbx_props" not in o:
             continue
@@ -92,7 +92,9 @@ def _flags(scene):
         def track(runs):
             return [bool(span[0] - _FRAME_TOL <= f < span[1] - _FRAME_TOL
                          and any(r[0] - _FRAME_TOL <= f < r[1] - _FRAME_TOL for r in runs)) for f in frames]
-        return {"foot_contact_left": track(left), "foot_contact_right": track(right)}
+        # "stored_runs": these are the runs the exporter reads too, so `mjbx check` X04 cannot count the agreement of an
+        # export with them as independent evidence (it is NOTM there)
+        return {"foot_contact_left": track(left), "foot_contact_right": track(right), "origin": "stored_runs"}
     return None
 
 

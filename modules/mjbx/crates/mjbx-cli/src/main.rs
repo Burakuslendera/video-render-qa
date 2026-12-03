@@ -522,7 +522,7 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
         ),
         None => None,
     };
-    let (cf, rep) = import_rec(
+    let (mut cf, rep) = import_rec(
         &bytes,
         &RecOptions {
             label,
@@ -542,7 +542,14 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
     if let Some(m) = a.opt.get("model") {
         inputs.push(Path::new(m));
     }
+    // the sidecar states the hash of the .npz it describes (gate X02 of `mjbx check` measures it); the .npz does not
+    // depend on the sidecar, so the second write must give the same bytes
+    let (npz0, _) = write_clip(&cf)?;
+    cf.meta_extra.insert("clip_npz_sha256".to_string(), json!(sha256_hex(&npz0)));
     let (n, s) = save_clip(&cf, out, a.flags.iter().any(|f| f == "overwrite"), &inputs)?;
+    if n != sha256_hex(&npz0) {
+        return Err(Fail::Io(IoError::data(Stage::Write, "the clip arrays changed when the sidecar hash was added")));
+    }
     let doc = json!({"command": "import-rec", "label": label, "rec_frames": rep.rec_frames, "clip_frames": rep.clip_frames,
                      "dropped_tail": rep.dropped_tail, "quat_flips": rep.quat_flips, "qvel_imported": rep.qvel_imported,
                      "rec_sha256": rep.rec_sha256, "events": if events_text.is_some() { "imported" } else { "none" },

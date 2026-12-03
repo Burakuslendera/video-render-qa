@@ -135,6 +135,29 @@ def mark_stale(paths):
     return moved
 
 
+def exit_nonzero_on_error(main):
+    """Make a script ``main`` fail the process: a failure prints its traceback and ends with ``SystemExit(1)``.
+
+    ``blender -b -P script.py`` exits 0 when the script raises, unless ``--python-exit-code 1`` is given (measured:
+    plain run 0, with the flag 1, ``sys.exit(3)`` 3). A caller that checks only the exit code must not be able to
+    miss a FAIL whichever command line it used, so the entry points of the bridge end the process themselves.
+    ``SystemExit`` (usage errors, an explicit exit) passes through unchanged.
+    """
+    import functools
+    import traceback
+
+    @functools.wraps(main)
+    def wrapper(*args, **kwargs):
+        try:
+            return main(*args, **kwargs)
+        except SystemExit:
+            raise
+        except BaseException:
+            traceback.print_exc()
+            raise SystemExit(1) from None
+    return wrapper
+
+
 def script_args(argv):
     return argv[argv.index("--") + 1:] if "--" in argv else []
 

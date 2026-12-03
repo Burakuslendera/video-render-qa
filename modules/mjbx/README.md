@@ -159,6 +159,14 @@ Running the bridge tests and regressions: `bridge.py` resolves the binary strict
 `render_qa.blender_run` (`blender -b --factory-startup`) using `RENDER_QA_BLENDER`. Without
 `RENDER_QA_BLENDER`, Blender tests skip; with Blender configured but `MJBX_BLENDER_BIN` missing, they fail.
 
+Exit codes: a plain `blender -b <file> -P script.py` **exits 0 when the script raises** (measured on Blender 5.3: plain
+run 0, with `--python-exit-code 1` it is 1, `sys.exit(3)` gives 3). Run the scripts through `blender-run`
+(`render_qa.blender_run`), which passes `-b --factory-startup -noaudio --python-exit-code 1`, or give
+`--python-exit-code 1` yourself; every usage line in the module docstrings does. Independently of that, the entry
+points `apply_clip.py`, `export_clip.py` and `archive_export.py` end the process with exit code 1 on any failure
+themselves (`bridge.exit_nonzero_on_error`), so a caller that checks only the exit code of the documented command
+cannot miss a FAIL (tested: `blender/tests/test_b6_deferred.py`).
+
 ```
 cargo build -p mjbx-blender
 # Set MJBX_BLENDER_BIN to the built mjbx-blender binary and RENDER_QA_BLENDER to Blender 5.x:
@@ -194,22 +202,26 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   "the slice does not exist", not "measured fine".
 - Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `IP03`), so `DT` measures
   the transfer and not the declared clamp.
-- Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused (owner decision: they
-  stay refused until the sparse-mode analysis is done). No low-rate preview path is recommended: a lower-rate clip
-  is measured against its own ticks, not against the 600 Hz source, so it would only move the unmeasured error
-  somewhere else. Such a path may be offered only once it is measured against the 600 Hz source.
+- Dense-mode sparse keys (`apply_clip --stride k`, `k > 1`, no `--mode adaptive`) on a moving clip fail `DT01` and
+  are refused: dense mode has no WARN band and its gate is every tick. The sparse mode the owner allowed on 2 December
+  (every render frame within 1 mm against the 600 Hz source, no permanent WARN) is `apply_clip --mode adaptive`
+  (package D7, below): it is measured against the 600 Hz source by `AT01`. A plain low-rate clip is not a preview path:
+  it is measured against its own ticks, not against the 600 Hz source.
 - `export_clip` is measured twice: the exported clip against Blender's world positions (`DT01`-`DT03`, as for an
   import) and against the keyed source pose, which comes from `fcurve.evaluate` at the planned frames and not from
   the same `frame_set` the exporter read (`transfer-source ...` line, `<work>/source_check/`). The second one is
-  what catches a mistimed read, which the first cannot see. Per run on the P2 clip (7,501 ticks): about 0.25 s for
-  the F-curve pose and about 0.9 s for both measurements together, on top of the `frame_set` sampling.
-- `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`),
-  so a PASS there shows they agree with each other, not that the runs equal an independent source.
+  what catches a mistimed read, which the first cannot see. A channel the rig expects to be animated (root position
+  and quaternion, the Euler x of every hinge) that has no F-curve, or one with no keys, stops the run and is named
+  with the count (`transfer.missing_channels`); the pose bone's current value is never used as the source truth. Per
+  run on the P2 clip (7,501 ticks) the cost is in the B6 measurement table below, on top of the `frame_set` sampling.
+- `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`):
+  agreement is `NOTM` there (never `PASS`), a difference is a `FAIL`; only flags the scene states as `independent`
+  count as a check (CHECK.md). `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
 - Every rig geom and site must be in the scene: a missing one stops the run and is named.
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
 - An export keeps the source clip's `import` block (`rec_sha256`, ...) and writes `clip_npz_sha256`, so `mjbx check`
-  `X02` can measure. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
+  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
   "no contact": the sidecar says `foot_contact_known: false`, `E05` is WARN and `scene_probe` emits no `flags`.
 
 Notes on the numbers (P2 clip, Blender 5.3.0):
@@ -231,6 +243,25 @@ Transfer mode policy:
   all ticks on the same P2 clip) is **not a pipeline mode**: those numbers come from the real-data test, and
   `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Refused until the sparse-mode analysis
   (owner decision); error-bounded sparse key reduction is the opt-in adaptive mode of package D7 (below).
+
+Export cost on the P2 clip (7,501 ticks, 22 objects, Blender 5.3.0 on Windows; package B6, issue 71 items 5 and 9;
+one machine under memory pressure, so read the spread, not a single value):
+
+| phase | cold (first call in a fresh Blender process, 3 processes) | warm (same process, repeated) |
+| --- | --- | --- |
+| `fcurve_pose` (`source_pose_seconds`) | 0.24, 0.26, 0.27 s (first export: 0.24, 0.25, 0.29 s) | 0.26 to 0.55 s over 5 calls |
+| `frame_set` sampling of the exporter (pose and world positions) | 2.58, 2.63, 2.71 s | 2.56, 2.67 s |
+| both transfer measurements (`transfer_seconds`) | 1.27, 1.33, 1.50 s | 1.22 s (4.5 to 11.5 s in two later repeats under load) |
+| whole `export_clip` | 5.5 to 5.9 s | 5.6 s (16 and 43 s in two later repeats under load) |
+
+The 2.49 s `source_pose_s` seen once in the clean-clone check is not a cold-start cost: the same call took 2.53 s
+once in a third repeat of the same process while the machine was swapping, and 0.24 to 0.29 s in all three cold
+processes. The cheaper variant (F-curve pose everywhere, `frame_set` on about 10 percent of the ticks) saves about
+2.3 s of 5.6 s, and its pose is numerically the same as `frame_set` (F-curve forward kinematics against `frame_set`
+world positions: max 0.0102 mm over all 7,501 ticks), but it is **not adopted**: a fault on one tick is seen with
+probability 0.10 by every 10th tick, on 3 consecutive ticks 0.30, on 5 ticks 0.50, on 9 ticks 0.90 (full coverage:
+1.0 each), and a sub-frame mistimed read measures 324.8 mm on all ticks, 179.9 mm on every 10th tick and 0.0088 mm
+(not seen at all) on every 20th tick. Full `frame_set` coverage stays.
 
 ### Adaptive key reduction and the glTF preview (package D7)
 
