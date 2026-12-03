@@ -321,6 +321,7 @@ def test_backend_strictness_each_refusal(native, cli, monkeypatch, tmp_path):
     decoy.mkdir()
     for n in ("mjbx-blender", "mjbx-blender.exe", "mjbx-blender.cmd"):
         (decoy / n).write_text("echo decoy" + chr(10))
+        (decoy / n).chmod(0o755)                                                     # shutil.which needs the exec bit on Linux
     monkeypatch.setenv("PATH", str(decoy) + os.pathsep + os.environ.get("PATH", ""))
     assert shutil.which("mjbx-blender")                                              # the decoy is findable
     with pytest.raises(bridge.BridgeError, match="not installed|not given"):
@@ -569,7 +570,7 @@ def test_extension_round_trip_in_a_normal_start_blender(installed_extension, tmp
 
 @pytest.mark.parametrize("kind", ["corrupt", "delete"])
 def test_a_broken_or_missing_native_module_is_an_error_unless_an_executable_is_named(installed_extension, cli, tmp_path, kind):
-    """The compiled module in the wheel of a copy of the installed profile is truncated (``corrupt``) or removed (``delete``).
+    """The compiled module in the wheel of a copy of the installed profile is overwritten with garbage of the same length (``corrupt``) or removed (``delete``).
     With no executable named every entry point raises ``BridgeError`` and no subprocess starts; a named executable is
     the user's explicit choice, it runs and the result records it (path and sha256); ``MJBX_BACKEND=native`` ignores
     the named executable and raises. Blender starts with ``MJBX_BLENDER_BIN`` and ``MJBX_BACKEND`` unset."""
@@ -589,7 +590,7 @@ def test_a_broken_or_missing_native_module_is_an_error_unless_an_executable_is_n
                 hits += 1
                 if kind == "delete":
                     continue
-                data = data[:4096]
+                data = (b"this is not a native module " * (len(data) // 27 + 1))[:len(data)]     # same length: a file cut short can SIGBUS the loader
             z.writestr(info, data)
     assert hits == 1
     shutil.rmtree(res / "extensions" / ".local")

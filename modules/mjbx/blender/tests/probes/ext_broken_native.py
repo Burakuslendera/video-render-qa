@@ -2,7 +2,7 @@
 
     blender -b -P ext_broken_native.py -- <rig.json> <clip.npz> <work-dir> <result.json> <resources> <repo> <exe> <kind>
 
-``<kind>`` is ``corrupt`` (the compiled file inside the wheel of the install is truncated) or ``delete`` (it is not in the wheel). The test that
+``<kind>`` is ``corrupt`` (the compiled file inside the wheel of the install is overwritten with garbage of the same length) or ``delete`` (it is not in the wheel). The test that
 launches this probe has already damaged the module in ``<resources>`` (a copy of the profile of the other tests) and
 starts Blender with ``MJBX_BLENDER_BIN`` and ``MJBX_BACKEND`` unset. ``<exe>`` is a working ``mjbx-blender``; it is
 passed as an argument and put in the environment only where a scenario says so. Nothing here asserts that the
