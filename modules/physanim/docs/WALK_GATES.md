@@ -114,3 +114,23 @@ measured afterwards.
 7. **Tolerances.** The WK03 tolerance constants are pinned equal to `motion_archive.reuse` by a test (physanim
    does not import motion_archive).
 8. fps may be any real number type (numpy scalars included), not a bool.
+
+## Amendment 3 (3 Dec 2026, audit round 1 of PR #105; item 5 of Amendment 2 is kept above, not deleted)
+
+Item 5 gave the seam as `|(p_f(i1) - p_f(i0)) - (root(i1) - root(i0))|`, a world-frame offset. Issue #103 noted that
+a yaw drift inside the 0.1 rad tolerance rotates that offset (a foot 0.83 m from the root moves 74 mm for 0.09 rad)
+and raised a false WARN/FAIL when the feet turn with the root. PR #105 first moved the seam to the root's heading
+frame only; the audit showed that this turned a world-fixed foot with the same yaw drift into a FAIL (16.5 / 41.3 /
+74.3 mm for 0.02 / 0.05 / 0.09 rad on the synthetic walk, before: 0 mm PASS). Which one is right depends on how the
+cycle is repeated, and the yaw tolerance allows a heading step at the seam in both cases:
+
+- translation only: the foot offset in the world frame must close (a world-fixed foot is seamless);
+- the rigid motion that takes the root pose at i0 to the one at i1: the foot offset in the root's heading frame must
+  close (a foot that turns with the root is seamless).
+
+Final rule: `seam_mm = min(max over planted feet of world seam, max over planted feet of heading seam)`. A foot jump is
+flagged only when it is a jump under both placements; `detail.seam_world_mm` and `detail.seam_heading_mm` report both.
+Measured (walk_synth, N = stride): world-fixed feet, yaw 0.02/0.05/0.09 rad: seam 0 mm PASS; feet turning with the
+root: 0 mm PASS; a 30 mm jump of one foot under either: 30 mm FAIL (>= 28 mm). Cost: with a yaw step s the other
+placement would show up to about s * (foot distance) (74 mm at 0.09 rad and 0.83 m) and is accepted; the yaw
+tolerance itself already accepts that heading step.

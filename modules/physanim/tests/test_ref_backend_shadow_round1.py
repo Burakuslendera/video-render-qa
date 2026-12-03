@@ -124,7 +124,7 @@ def _arrays(n=30, nq=9):
 
 
 def test_a_static_curve_with_zero_derivatives_is_consistent():
-    assert RB._g_derivs(_arrays(), 30)["status"] == "PASS"
+    assert RB._g_derivs(_arrays(), 30, np.array([]))["status"] == "PASS"
 
 
 def test_derivative_gate_is_notm_when_it_cannot_compare():
@@ -137,25 +137,25 @@ def test_derivative_gate_is_notm_when_it_cannot_compare():
     c["clamped"][:] = True                                # nothing but the root dofs left, and they are not clamped:
     c["clamped"][:, :6] = False
     c["q"][:, 7:] = 0.3
-    out = RB._g_derivs(c, 30)
+    out = RB._g_derivs(c, 30, np.array([]))
     assert out["status"] in ("PASS", "NOTM")              # root dofs are still evaluated
     d = _arrays()
     d["q"] = d["q"][:, :7]                                # no hinge at all: shapes inconsistent -> NOTM, not PASS
     d["qvel"], d["qacc"], d["clamped"] = d["qvel"][:, :6], d["qacc"][:, :6], d["clamped"][:, :6]
-    assert RB._g_derivs(d, 30)["status"] in ("NOTM", "PASS")
+    assert RB._g_derivs(d, 30, np.array([]))["status"] in ("NOTM", "PASS")
 
 
 def test_a_moving_curve_with_zero_velocity_is_fail_without_the_sampler():
     a = _arrays()
     a["q"][:, 0] = np.linspace(0.0, 1.0, 30)              # position moves, qvel stays 0
-    g = RB._g_derivs(a, 30)
+    g = RB._g_derivs(a, 30, np.array([]))
     assert g["status"] == "FAIL" and any("qvel is all zero" in v for v in g["detail"]["violations"])
 
 
 def test_derivative_gate_fails_on_non_finite_arrays():
     a = _arrays()
     a["qacc"][10, 2] = np.inf
-    assert RB._g_derivs(a, 30)["status"] == "FAIL"
+    assert RB._g_derivs(a, 30, np.array([]))["status"] == "FAIL"
 
 
 @rust
@@ -676,16 +676,35 @@ def test_real_keys_root_angular_acceleration_error_fails(rule, dof):
 
 
 @rust
-def test_the_shadow_run_hands_the_request_knots_to_the_derivative_gate(clip, env, monkeypatch):
-    """Wiring: _compare_rule passes the key times of the request (also off-grid ones), not only the result's mask."""
+def test_the_shadow_run_hands_the_request_to_the_derivative_gate(clip, env, monkeypatch):
+    """Wiring: _compare_rule gives the REQUEST to the gate (its key times and spans decide the knots and the exact /
+    coarse split), not only the result's own masks."""
     seen = []
     real = RB._g_derivs
-    monkeypatch.setattr(RB, "_g_derivs", lambda R, n, knots=None: (seen.append(knots), real(R, n, knots))[1])
+    monkeypatch.setattr(RB, "_g_derivs", lambda R, n, knots=None, req=None: (seen.append(req), real(R, n, knots, req))[1])
     req, doc, _ = sampled(clip)
     run(env, doc, clip)
     assert seen and seen[0] is not None
-    want = np.asarray(clip.tk, float) * RB.RATE_HZ                 # t0 = 0 in the Clip fixture
-    assert np.all(np.isin(np.round(want, 6), np.round(seen[0], 6)))
+    assert np.allclose(seen[0]["key_t"], np.asarray(clip.tk, float))
+
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "akima"])
+@pytest.mark.parametrize("forge", ["key_mask", "strict_mask"])
+def test_real_keys_forged_result_masks_do_not_hide_a_shifted_qacc(rule, forge):
+    """Audit of PR #105: an all-True key_mask or strict_mask in the result moved every sample to the coarse rule and
+    shift +1 / +2 and the +-2 average passed SH09. The request decides now: FAIL."""
+    kw, n = _real()
+    req = RB.build_request(key_t=kw["key_t"], key_q=kw["key_q"], t0=kw["t0"], n=n, tangent=rule,
+                           contact_flags=kw["contact_flags"], contact_names=kw["contact_names"], joint_names=kw["joint_names"])
+    doc, _ = RB.call_sample(req, environ={RB.ENV_BIN: EXE})
+    R0 = RB.rust_arrays(doc)
+    clean = RB._g_derivs(R0, n, None, req)
+    assert clean["status"] == "PASS" and clean["detail"]["acceleration_coarse"] == 0
+    for R in (_shift_qacc(R0, 1), _shift_qacc(R0, 2), _avg_qacc(R0, 2)):
+        R[forge] = np.ones(n, bool)
+        g = RB._g_derivs(R, n, None, req)
+        assert g["status"] == "FAIL" and any("mask" in v for v in g["detail"]["violations"]), g["detail"]["violations"]
 
 
 @rust

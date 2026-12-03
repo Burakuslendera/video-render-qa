@@ -497,3 +497,28 @@ def test_wk01_motion_inside_a_bridged_dropout_counts_toward_the_diameter(fps):
     assert base["status"] == "PASS"
     g = G.wk01_stance_slide(pos, fl, fps)
     assert g["status"] == "FAIL" and g["value"] == pytest.approx(20.0) and g["detail"]["bridged_samples"] == gap
+
+
+# ---------------------------------------------------------------- round 1 audit of PR #105 (Amendment 3)
+
+@pytest.mark.parametrize("dyaw", [0.02, 0.05, 0.09])
+def test_wk03_world_fixed_feet_with_a_root_yaw_drift_pass(dyaw):
+    """A planted foot that stays put in the world while the root turns is legitimate (translation-only loop)."""
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    yaw = w["root_yaw"].copy(); yaw[N] = dyaw
+    g = G.wk03_stride_loop(w["pos"], w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N)
+    assert g["status"] == "PASS" and g["value"]["seam_mm"] == pytest.approx(0.0, abs=1e-6)
+    assert g["detail"]["seam_world_mm"] == pytest.approx(0.0, abs=1e-6) and g["detail"]["seam_heading_mm"] > 10.0
+
+
+@pytest.mark.parametrize("dyaw", [0.02, 0.09])
+@pytest.mark.parametrize("follow", [False, True])
+def test_wk03_a_30_mm_foot_jump_fails_under_a_yaw_drift_in_either_placement(dyaw, follow):
+    w = W.walk(n_strides=1); N = w["stride_frames"]
+    if follow:
+        pos, yaw = _yawed_end(w, N, dyaw)
+    else:
+        pos, yaw = w["pos"].copy(), w["root_yaw"].copy(); yaw[N] = dyaw
+    pos[N, 0, 0] += 0.030
+    g = G.wk03_stride_loop(pos, w["flags"], w["hinges"], w["root_pos"], yaw, 0, N, stride_frames=N)
+    assert g["status"] == "FAIL" and 25.0 <= g["value"]["seam_mm"] <= 32.5

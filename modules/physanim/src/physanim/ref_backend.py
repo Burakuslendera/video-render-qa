@@ -638,6 +638,46 @@ def _smooth_third(x, knots):
     return np.where(any_clean, smooth, _local_max(raw, 2))
 
 
+def _request_knots(R: dict, req: dict, n: int):
+    """``(knots, span_rows, problems)`` from the REQUEST, and the result's masks checked against it.
+
+    The knot list is the request's key times (also off-grid ones), its strict-span edges and the phase knots. The
+    result's ``key_mask`` must contain every on-grid key of the request and may add at most one entry per contact-flag
+    change (the phase knots); its ``strict_mask`` must equal the request's span rows. A result that claims more knots
+    or spans than the request allows (which would move samples from the exact to the coarse rule) is a problem."""
+    t0 = float(req["t0"])
+    keys = np.asarray([(float(t) - t0) * RATE_HZ for t in req["key_t"]], float)
+    spans = req.get("strict_spans") or []
+    exp_span = np.zeros(n, bool)
+    edges: list[float] = []
+    for sp in spans:
+        k0, rows = int(sp["k0"]), int(sp["q"]["rows"])
+        exp_span[max(k0, 0):min(k0 + rows, n)] = True
+        edges += [float(k0), float(k0 + rows - 1)]
+    problems: list[str] = []
+    km = np.asarray(R["key_mask"], bool) if R.get("key_mask") is not None else np.zeros(n, bool)
+    on_grid = keys[(np.abs(keys - np.round(keys)) <= 1e-6) & (keys > -0.5) & (keys < n - 0.5)]
+    need = np.unique(np.round(on_grid).astype(int))
+    missing = [int(k) for k in need if not km[k]]
+    if missing:
+        problems.append(f"key_mask misses {len(missing)} key samples of the request (first {missing[0]})")
+    fl = req.get("contact_flags") or {}
+    changes = 0
+    if fl.get("rows"):
+        m = np.asarray(fl["data"], bool).reshape(int(fl["rows"]), int(fl["cols"]))
+        changes = int((m[1:] != m[:-1]).sum())
+    extra = km.copy()
+    extra[need] = False
+    if int(extra.sum()) > changes:
+        problems.append(f"key_mask has {int(extra.sum())} entries beyond the request's keys, the request has "
+                        f"{changes} contact changes (phase knots)")
+    sm = np.asarray(R["strict_mask"], bool) if R.get("strict_mask") is not None else np.zeros(n, bool)
+    if sm.shape != exp_span.shape or not np.array_equal(sm, exp_span):
+        problems.append("strict_mask differs from the strict-span rows of the request")
+    pos = keys.tolist() + edges + np.flatnonzero(extra).astype(float).tolist()
+    return np.asarray(pos, float), exp_span, problems
+
+
 def knot_positions(R: dict, req: dict | None = None) -> np.ndarray | None:
     """Positions (in samples, fractional allowed) of every point where the sampler's ``qacc`` may jump.
 
@@ -703,7 +743,7 @@ def _accel_candidates(v, knots, n: int):
     return np.stack([C, B, F]), np.stack([vC, vB, vF])
 
 
-def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
+def _g_derivs(R: dict, n_r: int, knots=None, req: dict | None = None) -> dict:
     """SH09: the sampler's ``qvel`` / ``qacc`` must be the derivatives of its own ``q`` / ``qvel``.
 
     Method (independent of the sampler's own report). The central difference ``(f[i+1]-f[i-1])/(2 dt)`` equals the
@@ -734,8 +774,10 @@ def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
     estimate. Non-finite values, an all-zero ``qvel`` on a moving ``q`` and an all-zero ``qacc`` on a changing
     ``qvel`` are FAIL. Too few samples or nothing evaluable is NOTM."""
     name = "qvel / qacc are the derivatives of the sampler's own q / qvel (finite-difference consistency)"
-    thr = (f"|q-triple-prime| + {DERIV_KNOT_FACTOR:g} dt R(q-second); "
-           f"|qacc - dqvel/dt| <= {DERIV_FLOOR:g}(1+max) + {DERIV_A_SAFETY:g} local range; all-zero/non-finite FAIL")
+    thr = (f"qvel: |q-triple-prime| + {DERIV_KNOT_FACTOR:g} dt R(q-second); qacc: exact estimate within round-off "
+           f"({DERIV_FLOOR:g} relative) of one valid central / one-sided difference, root angular dofs with a "
+           f"third-difference allowance, coarse rule ({DERIV_A_SAFETY:g} local range) only without a valid estimate; "
+           "all-zero/non-finite FAIL; forged masks FAIL; coarse samples outside strict spans WARN")
     q, v, a, cl = R["q"], R["qvel"], R["qacc"], R["clamped"]
     if (q.ndim != 2 or v.ndim != 2 or q.shape[0] != n_r or v.shape[0] != n_r or v.shape != a.shape
             or v.shape[1] != q.shape[1] - 1 or cl.shape != v.shape):
@@ -805,28 +847,36 @@ def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
     okcl = np.stack([~near_clamp(d) if d >= 6 else np.ones(n_r, bool) for d in range(nv)], axis=1)
     maska = inner[:, None] & okcl
     n_exact = 0
-    if knots is None:
-        knots = knot_positions(R)
-    if knots is not None:
-        est, valid = _accel_candidates(v, knots, n_r)
+    span_rows = np.zeros(n_r, bool)                           # strict-span rows (finite differences there)
+    if req is not None:                                       # the request, not the result's own masks, decides
+        knots, span_rows, forged = _request_knots(R, req, n_r)
+        bad += forged
+    else:
+        if knots is None:
+            knots = knot_positions(R)
         sm = R.get("strict_mask")
-        if sm is not None:                                    # span rows: qvel / qacc there are finite differences
-            valid = valid & ~(_local_max(np.asarray(sm, float)[:, None], 2)[:, 0] > 0)[None, :]
-        floor = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(np.where(valid[:, :, None], est, 0.0)), axis=(0, 1)))
-        trunc = np.zeros((n_r, nv))
-        if nv >= 6:
-            trunc[:, 3:6] = DERIV_V_SAFETY * DT ** 2 * _smooth_third(v[:, 3:6], knots)
-        ratio = np.full((3, n_r, nv), np.inf)
-        for k, c in enumerate((1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0)):
-            e_k = np.abs(a - est[k])
-            ok = valid[k][:, None] & np.isfinite(e_k)
-            ratio[k] = np.where(ok, e_k / np.maximum(floor[None, :] + c * trunc, 1e-300), np.inf)
-        rb = ratio.min(axis=0)
-        use = valid.any(axis=0)[:, None] & okcl
-        erra = np.where(use, np.where(np.isfinite(rb), rb, np.inf), erra)
-        tola = np.where(use, 1.0, tola)
-        maska = maska | use
-        n_exact = int(use.sum())
+        if sm is not None:
+            span_rows = np.asarray(sm, bool)
+    if knots is None:
+        return gate("SH09", name, NOTM, None, thr, detail={
+            "reason": "no knot list (neither a request nor a key_mask): the acceleration cannot be judged exactly"})
+    est, valid = _accel_candidates(v, knots, n_r)
+    valid = valid & ~(_local_max(span_rows.astype(float)[:, None], 2)[:, 0] > 0)[None, :]
+    floor = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(np.where(valid[:, :, None], est, 0.0)), axis=(0, 1)))
+    trunc = np.zeros((n_r, nv))
+    if nv >= 6:
+        trunc[:, 3:6] = DERIV_V_SAFETY * DT ** 2 * _smooth_third(v[:, 3:6], knots)
+    ratio = np.full((3, n_r, nv), np.inf)
+    for k, c in enumerate((1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0)):
+        e_k = np.abs(a - est[k])
+        ok = valid[k][:, None] & np.isfinite(e_k)
+        ratio[k] = np.where(ok, e_k / np.maximum(floor[None, :] + c * trunc, 1e-300), np.inf)
+    rb = ratio.min(axis=0)
+    use = valid.any(axis=0)[:, None] & okcl
+    erra = np.where(use, np.where(np.isfinite(rb), rb, np.inf), erra)
+    tola = np.where(use, 1.0, tola)
+    maska = maska | use
+    n_exact = int(use.sum())
     if maska.any():
         check("acceleration", erra, tola, maska)
     if not n_eval:
@@ -836,11 +886,18 @@ def _g_derivs(R: dict, n_r: int, knots=None) -> dict:
         bad.append("qvel is all zero on a moving q")
     if bool(np.ptp(v, axis=0).max() > 1e-9) and not a.any():
         bad.append("qacc is all zero on a changing qvel")
+    coarse = maska & ~use
+    near_span = _local_max(span_rows.astype(float)[:, None], 2)[:, 0] > 0
+    coarse_outside = int((coarse & ~near_span[:, None]).sum())
     detail = {"violations": bad, "table": rows, "evaluated": n_eval,
-              "acceleration_exact": n_exact, "acceleration_coarse": int(maska.sum()) - n_exact,
+              "acceleration_exact": n_exact, "acceleration_coarse": int(coarse.sum()),
+              "acceleration_coarse_outside_strict_spans": coarse_outside,
               "not_evaluated": "samples within 2 of a clamped sample of the same dof; the first/last 3 samples "
                                "unless a valid exact acceleration estimate reaches them"}
-    return gate("SH09", name, FAIL if bad else PASS, worst[0], thr, detail=detail)
+    if coarse_outside and not bad:
+        detail["warning"] = (f"{coarse_outside} acceleration samples outside the strict spans have no exact estimate "
+                             "(knots within two samples on both sides) and were judged by the coarse rule")
+    return gate("SH09", name, FAIL if bad else (WARN if coarse_outside else PASS), worst[0], thr, detail=detail)
 
 
 def _g_clamp(R: dict, legacy: Legacy, req: dict, n_r: int) -> dict:
@@ -971,7 +1028,7 @@ def _compare_rule(*, rule: str, req: dict, doc: dict | None, error: Exception | 
         return _doc(gates, rule)
     gates.append(_g_keys(R, req, n_r))
     gates.append(_g_continuity(doc))
-    gates.append(_g_derivs(R, n_r, knot_positions(R, req)))
+    gates.append(_g_derivs(R, n_r, None, req))
     gates.append(_g_spans(R, req, doc, rigid_spans_present))
     gates.append(_g_curves(R, legacy, req, n_r))
     gates.append(_g_clamp(R, legacy, req, n_r))

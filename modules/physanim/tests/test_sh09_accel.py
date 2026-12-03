@@ -104,14 +104,13 @@ def test_a_moving_average_of_qacc_fails(w):
     assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] > 0
 
 
-def test_the_old_tolerance_would_have_passed_these_attacks():
-    """No knot list: the coarse rule of the first version (twice the local range of the central difference)."""
+def test_without_any_knot_list_sh09_is_notm_not_pass():
+    """Before the audit of PR #105 these attacks passed on the coarse rule when no knot list was known."""
     R = arrays()
     R.pop("key_mask")
-    for bad in (shifted(R, 1), shifted(R, 2), averaged(R, 2)):
+    for bad in (R, shifted(R, 1), shifted(R, 2), averaged(R, 2)):
         g = RB._g_derivs(bad, N, None)
-        assert g["detail"]["acceleration_exact"] == 0
-        assert g["status"] == "PASS"                      # documents the hole that the knot list closes
+        assert g["status"] == "NOTM" and "no knot list" in g["detail"]["reason"]
 
 
 def test_one_sample_error_far_from_any_knot_fails_at_a_tiny_size():
@@ -138,12 +137,6 @@ def test_a_knot_missing_from_the_list_is_not_a_false_fail():
     R = arrays()
     wrong = np.array([k for k in KNOTS if k not in (47.0, 71.8)])
     assert gate(R, wrong)["status"] == "PASS"
-
-
-def test_without_a_knot_list_or_key_mask_everything_is_judged_coarsely_and_reported():
-    R = arrays(); R.pop("key_mask")
-    g = RB._g_derivs(R, N, None)
-    assert g["status"] == "PASS" and g["detail"]["acceleration_exact"] == 0 and g["detail"]["acceleration_coarse"] > 0
 
 
 def test_knots_come_from_the_request_and_the_result():
@@ -187,3 +180,77 @@ def test_the_clamp_window_is_per_dof():
     R = _clamped(20, 25, dof=7)
     R["qacc"][27, 8] += 5.0                                # another dof next to the clamped one is still judged
     assert gate(R)["status"] == "FAIL"
+
+
+# ------------------------------------------------------------------ audit round 1 of PR #105: forged masks
+
+def request(knots=KNOTS, spans=None, flags_changes=0, n=N):
+    flags = np.ones((n, 2), bool)
+    for c in range(flags_changes):
+        flags[20 + 30 * c:] ^= True
+    out = {"t0": 0.0, "n": n, "key_t": [float(k) * DT for k in knots],
+           "contact_flags": {"rows": n, "cols": 2, "data": [bool(x) for x in flags.ravel()]}}
+    if spans:
+        out["strict_spans"] = [{"k0": k0, "q": {"rows": rows}} for k0, rows in spans]
+    return out
+
+
+def with_masks(R, key_mask=None, strict_mask=None):
+    out = dict(R)
+    if key_mask is not None:
+        out["key_mask"] = key_mask
+    if strict_mask is not None:
+        out["strict_mask"] = strict_mask
+    return out
+
+
+def test_with_the_request_the_clean_result_passes_exactly():
+    g = RB._g_derivs(arrays(), N, None, request())
+    assert g["status"] == "PASS" and g["detail"]["acceleration_coarse"] == 0
+
+
+@pytest.mark.parametrize("attack", ["shift1", "shift2", "avg2"])
+@pytest.mark.parametrize("forge", ["key_mask_all_true", "strict_mask_all_true", "both"])
+def test_forged_result_masks_cannot_turn_the_attacks_into_a_pass(attack, forge):
+    R = arrays()
+    R = {"shift1": shifted(R, 1), "shift2": shifted(R, 2), "avg2": averaged(R, 2)}[attack]
+    full = np.ones(N, bool)
+    R = with_masks(R, full if forge in ("key_mask_all_true", "both") else None,
+                   full if forge in ("strict_mask_all_true", "both") else None)
+    g = RB._g_derivs(R, N, None, request())
+    assert g["status"] == "FAIL" and any("mask" in v for v in g["detail"]["violations"]), g["detail"]["violations"]
+
+
+def test_masks_that_match_the_request_are_accepted_phase_knots_included():
+    R = arrays()
+    km = R["key_mask"].copy(); km[33] = True            # a phase knot: the request has flag changes
+    R = with_masks(R, km)
+    assert RB._g_derivs(R, N, None, request(flags_changes=2))["status"] == "PASS"
+    assert RB._g_derivs(R, N, None, request(flags_changes=0))["status"] == "FAIL"
+    km2 = R["key_mask"].copy(); km2[47] = False         # a request key the result does not claim
+    assert RB._g_derivs(with_masks(arrays(), km2), N, None, request(flags_changes=2))["status"] == "FAIL"
+
+
+def test_a_strict_span_of_the_request_keeps_its_rows_coarse_without_a_warning():
+    R = arrays(); sm = R["strict_mask"].copy(); sm[60:80] = True
+    g = RB._g_derivs(with_masks(R, None, sm), N, None, request(spans=[(60, 20)]))
+    assert g["status"] == "PASS" and g["detail"]["acceleration_coarse"] > 0
+    assert g["detail"]["acceleration_coarse_outside_strict_spans"] == 0
+    assert RB._g_derivs(R, N, None, request(spans=[(60, 20)]))["status"] == "FAIL"     # result forgot the span
+
+
+def test_samples_with_no_exact_estimate_outside_the_spans_are_never_a_pass():
+    knots = np.array([0.0, 20.0, 40.0, 41.0, 42.0, 100.0, 159.0])
+    R = arrays(knots)
+    g = RB._g_derivs(R, N, None, request(knots))
+    assert g["detail"]["acceleration_coarse_outside_strict_spans"] > 0 and g["status"] in ("WARN", "FAIL")
+
+
+def test_coarse_samples_outside_the_spans_make_a_clean_curve_a_warn():
+    """Extra (phase) knots three in a row leave samples without an exact estimate; the curve itself is smooth there,
+    so the coarse rule accepts it, but the status must show the lost coverage."""
+    R = arrays()
+    km = R["key_mask"].copy(); km[[40, 41, 42]] = True
+    R = with_masks(R, km)
+    g = RB._g_derivs(R, N, None, request(flags_changes=3))
+    assert g["status"] == "WARN" and g["detail"]["acceleration_coarse_outside_strict_spans"] > 0 and "warning" in g["detail"]

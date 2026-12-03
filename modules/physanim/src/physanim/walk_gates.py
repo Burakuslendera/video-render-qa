@@ -248,7 +248,7 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
     vertical = abs(float(root_pos[i1, 2] - root_pos[i0, 2]))
     yaw = abs((float(root_yaw[i1] - root_yaw[i0]) + math.pi) % (2 * math.pi) - math.pi)
     hinge = float(np.abs(hinges[i1] - hinges[i0]).max())
-    seam = []
+    seam, seam_world, seam_head = [], [], []
     gaps = []
     for f in range(2):
         if flags[i0, f] and flags[i1, f]:
@@ -256,12 +256,16 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
             if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
                 gaps.append(f"foot {f}: non-finite position at a loop end")
                 continue
-            # Looping repeats the clip under the rigid motion that takes the root pose at i0 to the one at i1, so a
-            # planted foot must keep its offset from the root *in the root's heading frame*: a yaw drift inside the
-            # tolerance rotates the world-frame offset and must not read as a foot jump.
+            # Two ways to repeat the cycle, and the producer's yaw tolerance allows a heading step at the seam in
+            # both: translation only (world offset, a world-fixed foot is seamless) or the rigid motion that takes
+            # the root pose at i0 to the one at i1 (offset in the root's heading frame, a foot that turns with the
+            # root is seamless). A foot jump is flagged only when it is a jump under BOTH (Amendment 3).
+            seam_world.append(float(np.linalg.norm((b - a) - d)))
             oa = _to_heading_frame(a - root_pos[i0, :2], float(root_yaw[i0]))
             ob = _to_heading_frame(b - root_pos[i1, :2], float(root_yaw[i1]))
-            seam.append(round(float(np.linalg.norm(ob - oa)) * 1000.0, 9))
+            seam_head.append(float(np.linalg.norm(ob - oa)))
+    if seam_world:
+        seam = [round(min(max(seam_world), max(seam_head)) * 1000.0, 9)]
     if not seam and not gaps:
         gaps.append("no foot is planted at both loop ends: the seam cannot be measured")
     broken = []
@@ -285,6 +289,8 @@ def wk03_stride_loop(pos, flags, hinges, root_pos, root_yaw, i0, i1, stride_fram
     val = {"touchdowns": td, "lateral_m": lateral, "vertical_m": vertical, "yaw_rad": yaw, "hinge_rad": hinge,
            "seam_mm": seam_max}
     detail = {"i0": int(i0), "i1": int(i1), "same_contact_state": same_state, "broken": broken,
+              "seam_world_mm": round(max(seam_world) * 1000.0, 9) if seam_world else None,
+              "seam_heading_mm": round(max(seam_head) * 1000.0, 9) if seam_head else None,
               "stride_frames": None if stride_frames is None else int(stride_frames), "observed_period": obs,
               "tolerances": {"pos_m": pos_tol_m, "rot_rad": rot_tol_rad, "hinge_rad": hinge_tol_rad,
                              "seam_warn_mm": seam_warn_mm, "seam_fail_mm": seam_fail_mm}}

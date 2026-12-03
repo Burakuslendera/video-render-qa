@@ -6,6 +6,7 @@ joints (welded) are fine. Ball and slide joints are rejected (clip rev 1 has no 
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -286,13 +287,20 @@ def digest_to_json(dg: dict) -> str:
         raise ModelError(f"digest has a non-finite value, which is not valid JSON: {e}") from e
 
 
+def _finite_float(tok):
+    v = float(tok)
+    if not math.isfinite(v):
+        raise ModelError(f"digest JSON number {tok} is not finite")
+    return v
+
+
 def _reject_constant(tok):
     raise ModelError(f"digest JSON contains {tok}, which is not valid JSON")
 
 
 def digest_from_json(text_or_obj) -> dict:
     """Digest dict from ``digest_to_json`` text (or the parsed object). Arrays come back as numpy arrays."""
-    o = json.loads(text_or_obj, parse_constant=_reject_constant) if isinstance(text_or_obj, (str, bytes)) else text_or_obj
+    o = json.loads(text_or_obj, parse_constant=_reject_constant, parse_float=_finite_float) if isinstance(text_or_obj, (str, bytes)) else text_or_obj
     if not isinstance(o, dict) or o.get("format") != DIGEST_FORMAT:
         raise ModelError(f"not a {DIGEST_FORMAT} document")
     return dict(format=o["format"], rev=o.get("rev"), mujoco=o.get("mujoco", ""),

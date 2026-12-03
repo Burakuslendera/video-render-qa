@@ -323,3 +323,17 @@ def test_non_finite_values_fail(bad):
     assert not r["ok"]
     with pytest.raises(ModelError, match="non-finite"):  # NaN/inf tokens are not JSON: never written
         digest_to_json(other)
+
+
+@pytest.mark.parametrize("tok", ["Infinity", "-Infinity", "NaN"])
+def test_digest_from_json_rejects_every_non_finite_token(tok):
+    text = digest_to_json(model_digest(mujoco.MjModel.from_xml_string(_BASE))).replace('"data": [0.002]', f'"data": [{tok}]')
+    assert tok in text
+    with pytest.raises(ModelError):
+        digest_from_json(text)
+
+
+def test_digest_from_json_rejects_an_overflowing_literal():
+    text = digest_to_json(model_digest(mujoco.MjModel.from_xml_string(_BASE))).replace('"data": [0.002]', '"data": [1e999]')
+    with pytest.raises(ModelError, match="not finite"):
+        digest_from_json(text)
