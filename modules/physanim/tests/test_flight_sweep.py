@@ -145,14 +145,13 @@ def test_run_batch_failures_are_reported_not_dropped(model, tmp_path):
 def test_run_batch_records_what_was_applied_and_refuses_what_cannot_be_warped(model, tmp_path, monkeypatch):
     """run.json carries the applied perturbation (warp kind and join errors, clamp counts, crouch weight); a
     candidate whose C2 warp does not exist is an error with a reason, never a weaker warp that gets solved.
-    The 420-sample toy has room for every corner at the default generator pad (0.23 s), so the refusal is exercised
-    with the narrower 0.2 s pad (the test is about the refusal path, not about the pad value)."""
+    The toy base has no sunk sole, so the pad rule adds nothing and the pad is the config's: the refusal is
+    exercised with the 0.2 s pad (the test is about the refusal path, not about the pad value)."""
     import json
-    monkeypatch.setattr(G, "CANDIDATE_PAD_S", 0.2)
     from physanim.flight import SolverConfig
     Q, flags = jump(model)
     base = reference(model, Q, flags)
-    gen = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), max_iter=1, final_iter=1, cxy_rounds=1),
+    gen = G.FlightGenerator(model, base, feet(), SolverConfig(feet=feet(), pad_s=0.2, max_iter=1, final_iter=1, cxy_rounds=1),
                             crouch_dofs=("knee_r",), arm_dofs=("shoulder",), max_batch=2)
     ps = [G.ParamSet(0, {"takeoff_shift": 12, "flight_scale": "0.9", "crouch": "1.1", "arm_phase": 10}, 0),
           G.ParamSet(1, {"takeoff_shift": 40, "flight_scale": "0.5", "crouch": "1.1", "arm_phase": -40}, 0)]
