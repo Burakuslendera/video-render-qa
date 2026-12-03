@@ -13,9 +13,11 @@ The two position tables go to ``mjbx-blender check-transfer`` which owns the thr
 0.02 mm) and prints the numeric value of every applicable gate. A transfer that cannot be measured is an error here,
 never a pass.
 """
+import ast
 import json
 import math
 import os
+import re
 
 import numpy as np
 
@@ -225,22 +227,53 @@ def measure_apply(exe, work, scene, desc, clip_npz, head):
     return doc
 
 
-def _fcurve_lookup(arm):
-    """``{(data_path, index): fcurve}`` of the action keyed on ``arm`` (layered action, its slot's channelbags)."""
+_POSE_PATH = re.compile(r"""^pose\.bones\[(?P<q>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\]\.(?P<prop>\w+)$""")
+
+
+def pose_path(bone, prop):
+    """The ``data_path`` Blender animates for a pose-bone property: double quotes, a quote or backslash in the name
+    escaped."""
+    q = bone.replace("\\", "\\\\").replace('"', '\\"')
+    return f'pose.bones["{q}"].{prop}'
+
+
+def canonical_path(path):
+    """``path`` with a pose-bone path respelled with double quotes; any other path is returned unchanged. Used only to
+    *name* a mis-spelt curve: measured on Blender 5.3, a curve whose path is ``pose.bones['root'].location`` (single
+    quotes) is not evaluated at all, so it is not an animated channel and the lookup stays an exact text match."""
+    m = _POSE_PATH.match(path)
+    if m is None:
+        return path
+    try:
+        bone = ast.literal_eval(m.group("q"))
+    except (ValueError, SyntaxError):
+        return path
+    return pose_path(bone, m.group("prop"))
+
+
+def _bags(arm):
     ad = arm.animation_data
     if ad is None or ad.action is None or ad.action_slot is None:
         raise bridge.BridgeError("transfer check: the rig has no keyed action to take the source pose from")
-    found = {}
     for layer in ad.action.layers:
         for strip in layer.strips:
             if strip.type != "KEYFRAME":
                 continue
             bag = strip.channelbag(ad.action_slot)
-            if bag is None:
-                continue
-            for fc in bag.fcurves:
-                found[(fc.data_path, int(fc.array_index))] = fc
-    return found
+            if bag is not None:
+                yield bag
+
+
+def _fcurve_lookup(arm):
+    """``{(data_path, index): fcurve}`` of the action keyed on ``arm`` (layered action, its slot's channelbags), by the
+    exact path text Blender evaluates."""
+    return {(fc.data_path, int(fc.array_index)): fc for bag in _bags(arm) for fc in bag.fcurves}
+
+
+def _misspelt(arm):
+    """``{(double-quoted path, index)}`` of the curves whose path text is another spelling of a pose-bone path."""
+    return {(canonical_path(fc.data_path), int(fc.array_index)) for bag in _bags(arm) for fc in bag.fcurves
+            if canonical_path(fc.data_path) != fc.data_path}
 
 
 def expected_channels(joint_order):
@@ -255,10 +288,14 @@ def missing_channels(arm, joint_order):
     """The expected channels (``expected_channels``) with no F-curve, or an F-curve with no keys, in the action keyed
     on ``arm``: ``[(bone, property, index, reason)]``, empty when every one is animated."""
     curves = _fcurve_lookup(arm)
+    misspelt = _misspelt(arm)
     out = []
     for bone, prop, i in expected_channels(joint_order):
-        fc = curves.get((f'pose.bones["{bone}"].{prop}', i))
-        if fc is None:
+        fc = curves.get((pose_path(bone, prop), i))
+        if fc is None and (pose_path(bone, prop), i) in misspelt:
+            out.append((bone, prop, i, "no F-curve; one exists with a single-quoted data path, which Blender does not "
+                                       "evaluate"))
+        elif fc is None:
             out.append((bone, prop, i, "no F-curve"))
         elif len(fc.keyframe_points) == 0:
             out.append((bone, prop, i, "F-curve has no keys"))
@@ -288,7 +325,7 @@ def fcurve_pose(arm, desc, frames, joint_order):
     frames = np.asarray(frames, float)
 
     def values(bone, prop, index):
-        fc = curves[(f'pose.bones["{bone}"].{prop}', index)]
+        fc = curves[(pose_path(bone, prop), index)]
         return np.array([fc.evaluate(float(f)) for f in frames])
     joints = {j["name"]: j for j in desc["joints"]}
     root_pos = np.stack([values("root", "location", i) for i in range(3)], axis=1)

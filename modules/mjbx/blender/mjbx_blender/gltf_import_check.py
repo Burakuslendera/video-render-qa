@@ -60,6 +60,7 @@ def measure(glb, expected_npz):
     return found, blender, truth[:, idx, :], missing
 
 
+@bridge.exit_nonzero_on_error
 def main(argv=None):
     pos, opt, _ = bridge.split_options(bridge.script_args(argv or sys.argv), {"bin"})
     if len(pos) != 3:

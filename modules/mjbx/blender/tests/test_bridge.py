@@ -287,17 +287,19 @@ def test_mjbx_check_measures_the_gates_that_the_probe_feeds(bl, tmp_path, apply_
     assert cov["compared"] == 2 and cov["total"] == 2 + 2 * 24, cov      # frame count and start measured; the 48 flags are not
 
 
-def test_x04_compares_the_applied_scene_with_the_original_source_clip(bl, tmp_path, apply_script, export_script):
-    """The independent form: the flags of the scene (importer's stored runs) against the flags of the SOURCE clip the
-    importer was given, not against an export of the same runs. That clip is not an export, so the flags are compared."""
+def test_x04_on_the_source_clip_is_still_not_measured_while_the_flags_are_the_rigs_stored_runs(
+        bl, tmp_path, apply_script, export_script):
+    """Fail safe (audit round 1): the probe writes ``origin: stored_runs``, so even the original source clip (not an
+    export, no exporter key) is NOT a PASS: only a scene whose flags say ``independent`` and carry the hash of the given
+    source may pass (``check_x04_origin.rs``). Agreeing flags are reported, as a gap, never as a measurement."""
     _, left, _, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
     _, st = _check(tmp_path, tmp_path / "in" / "probe.npz", scene, "X04", "check_src.json")
     d = st["X04"]
-    assert "not an independent check" not in json.dumps(d["detail"]), d
-    # the only thing missing is the sidecar's scene_frame_start (the source clip has none), never the flags
-    assert d["status"] == "NOTM" and "scene_frame_start" in json.dumps(d["detail"]["not_measured"])
+    assert d["status"] == "NOTM", d
+    assert "not an independent check" in json.dumps(d["detail"]["not_measured"]), d
+    assert d["detail"]["flags_origin"] == "stored_runs"
     cov = d["detail"]["coverage"]
-    assert cov["compared"] == cov["total"] - 1, cov
+    assert cov["compared"] < cov["total"], cov
     record("x04_against_source_clip_toy", cov)
 
 

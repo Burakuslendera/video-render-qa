@@ -522,8 +522,18 @@ fn x04(c: &Ctx) -> Tally {
     // rig, and the scene reader reads the same runs back: two readers of the same stored runs. A difference is still
     // a FAIL (one of the readers is wrong), but agreement only shows that the readers agree, so it is not measured
     // evidence (NOTM), never a PASS.
-    let exported = c.sidecar.get("exporter").and_then(Value::as_str) == Some("mjbx-blender");
-    let self_compare = exported && f.origin.as_deref() != Some("independent");
+    // Fail safe: the flags count as a check only on positive evidence of independence. Anything that says "export"
+    // (an `exporter` key of any value or type, or the `scene_frame_start` / `scene_density` keys only the exporter
+    // writes) or that the scene's flags are the rig's stored runs makes the agreement NOTM; removing or respelling
+    // one statement in an unhashed sidecar must not turn NOTM into PASS. `independent` is trusted only with the hash
+    // of the independent source (`flags.source_sha256`) equal to the hash of the given `--source`.
+    let exported = c.sidecar.contains_key("exporter")
+        || c.sidecar.contains_key("scene_frame_start")
+        || c.sidecar.contains_key("scene_density");
+    let stored = f.origin.as_deref() == Some("stored_runs");
+    let independent =
+        f.origin.as_deref() == Some("independent") && f.source_sha256.is_some() && f.source_sha256 == c.source_sha;
+    let self_compare = !independent && (exported || stored);
     if self_compare {
         t.note("flags_origin", json!(f.origin));
     }
@@ -546,7 +556,12 @@ fn x04(c: &Ctx) -> Tally {
             t.gap(
                 m,
                 format!(
-                    "{name}: the clip is a Blender export and the scene flags are the stance runs the exporter read:                      agreement of two readers of the same stored runs is not an independent check"
+                    "{name}: {}",
+                    concat!(
+                        "the scene flags are the stance runs the exporter read (or are not stated to come from an ",
+                        "independent source with its hash): agreement of two readers of the same stored runs is not ",
+                        "an independent check"
+                    )
                 ),
             );
         } else if diff == 0 {

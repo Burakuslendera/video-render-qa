@@ -111,3 +111,96 @@ def test_a_usage_error_still_exits_nonzero_and_apply_clip_too(bl, tmp_path, appl
     r = _raw_blender(["-P", apply_script, "--", tmp_path / "nope.json", tmp_path / "nope.npz", tmp_path / "o.blend"],
                      tmp_path)
     assert r.returncode != 0, (r.stdout + r.stderr)[-800:]
+
+
+# --- the wrapper itself (audit round 1: MW1, a wrapper that caught only Exception survived) --------------------------
+
+def _bridge_module():
+    import sys
+    sys.path.insert(0, str(BRIDGE))
+    from mjbx_blender import bridge
+    return bridge
+
+
+@pytest.mark.parametrize("raised,code", [(RuntimeError("x"), 1), (KeyboardInterrupt(), 1), (GeneratorExit(), 1),
+                                         (SystemExit(0), 0), (SystemExit(2), 2), (SystemExit("usage"), "usage")])
+def test_the_exit_wrapper_ends_every_failure_with_code_1_and_lets_an_explicit_exit_through(raised, code, capsys):
+    bridge = _bridge_module()
+
+    @bridge.exit_nonzero_on_error
+    def main():
+        raise raised
+
+    with pytest.raises(SystemExit) as e:
+        main()
+    assert e.value.code == code
+    if code == 1 and not isinstance(raised, SystemExit):
+        assert type(raised).__name__ in capsys.readouterr().err        # the traceback is printed, not swallowed
+
+
+def test_the_exit_wrapper_returns_what_main_returns_and_keeps_the_name():
+    bridge = _bridge_module()
+
+    @bridge.exit_nonzero_on_error
+    def main(a, b=2):
+        return a + b
+
+    assert main(1, b=5) == 6 and main.__name__ == "main"
+
+
+def test_every_entry_point_of_the_bridge_is_wrapped():
+    """Every script with a ``__main__`` guard decorates the function the guard calls."""
+    import ast
+    for name in ("apply_clip", "export_clip", "archive_export", "rig", "decimate_bench", "gltf_import_check"):
+        tree = ast.parse((BRIDGE / "mjbx_blender" / f"{name}.py").read_text(encoding="utf-8"))
+        mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"]
+        assert len(mains) == 1, name
+        assert any(ast.unparse(d) == "bridge.exit_nonzero_on_error" for d in mains[0].decorator_list), name
+
+
+@pytest.mark.parametrize("name,args", [("rig", ["--", "no-such-description.json"]), ("decimate_bench", ["--"]),
+                                       ("gltf_import_check", ["--", "no.glb", "no.npz"])])
+def test_the_other_entry_points_exit_nonzero_on_a_failure_through_the_plain_command(bl, tmp_path, name, args):
+    """rig.py, decimate_bench.py and gltf_import_check.py: a raising script ends the process non-zero without the flag."""
+    r = _raw_blender(["-P", BRIDGE / "mjbx_blender" / f"{name}.py", *args], tmp_path)
+    assert r.returncode != 0, (r.stdout + r.stderr)[-800:]
+    record(f"b6_plain_exit_{name}", {"returncode": r.returncode})
+
+
+# --- data path quoting (audit round 1) ----------------------------------------------------------------------------------
+
+def test_canonical_path_respells_only_pose_bone_paths():
+    _bridge_module()                                             # puts the package on the path
+    from mjbx_blender import transfer
+    assert transfer.canonical_path("pose.bones['root'].location") == 'pose.bones["root"].location'
+    assert transfer.canonical_path('pose.bones["root"].location') == 'pose.bones["root"].location'
+    assert transfer.canonical_path("pose.bones['a\"b'].rotation_euler") == 'pose.bones["a\\"b"].rotation_euler'
+    assert transfer.pose_path('a"b', "rotation_euler") == 'pose.bones["a\\"b"].rotation_euler'
+    for other in ("location", "pose.bones[0].location", "pose.bones['x'].a.b", 'modifiers["m"].x', "pose.bones['x"):
+        assert transfer.canonical_path(other) == other
+
+
+def test_a_single_quoted_data_path_is_not_an_animated_channel_and_is_named_as_such(bl, tmp_path, apply_script,
+                                                                                    export_script):
+    """The auditor's ``dup-quote`` probe, measured: a curve with the path ``pose.bones['root'].location`` (single
+    quotes) is NOT evaluated by Blender 5.3 (the pose stays at its frame-1 value while ``fcurve.evaluate`` moves), so the
+    channel is missing, not merely spelt differently. The export is refused, and the message says why."""
+    blend = _damaged(bl, tmp_path, apply_script, "single-quote-root-x")
+    out = tmp_path / "out"
+    r = bl("-P", export_script, "--", str(out), "probe", "--density", "4", blend=blend, check=False)
+    text = r.stdout + r.stderr
+    assert r.exit_code != 0 and CHANNEL_MSG in text, text[-1500:]
+    assert "root.location[0] (no F-curve; one exists with a single-quoted data path" in text, text[-1500:]
+    assert not (out / "probe.npz").exists()
+
+
+def test_blender_does_not_evaluate_a_single_quoted_data_path(bl, tmp_path, apply_script):
+    """The premise of the test above, measured: the single-quoted curve moves under ``evaluate`` and the pose does not."""
+    blend = _damaged(bl, tmp_path, apply_script, "single-quote-root-x")
+    res = tmp_path / "q.json"
+    bl("-P", str(PROBES / "quote_probe.py"), "--", str(res), blend=blend)
+    d = json.loads(res.read_text(encoding="utf-8"))
+    assert abs(d["curve_at_10"] - d["pose_x"]["10"]) > 0.05, d              # the curve says it moved
+    assert d["pose_x"]["1"] == d["pose_x"]["10"] == d["pose_x"]["20"], d    # the pose did not
+    assert d["pose_z"]["1"] != d["pose_z"]["10"], d                          # the normal curves are evaluated
+    record("b6_single_quote_path_not_evaluated", d)
