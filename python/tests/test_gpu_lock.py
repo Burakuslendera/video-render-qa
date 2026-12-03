@@ -610,3 +610,32 @@ def test_unknown_identity_never_takes_an_empty_directory(monkeypatch):
         with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
             pytest.fail("a lock whose directory identity is unknown must not be taken")
     assert not (gl.gpu_lock_dir() / gl.OWNER_FILE).exists()
+
+
+def test_a_foreign_owner_file_in_our_fresh_directory_is_never_overwritten(monkeypatch):
+    """Same directory identity, but someone wrote an owner.json into it while we stalled: not ours to write."""
+    lock = gl.gpu_lock_dir()
+    real_pr = gl.process_record
+    state = {"done": False}
+
+    def foreign_owner_process_record(pid=None):
+        if not state["done"]:
+            state["done"] = True
+            (lock / gl.OWNER_FILE).write_text(json.dumps({"token": "foreign", "owner": "other", **real_pr(), "tree": []}),
+                                              encoding="utf-8")
+        return real_pr(pid)
+
+    monkeypatch.setattr(gl, "process_record", foreign_owner_process_record)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.6):
+            pytest.fail("a foreign owner file means the lock is not ours")
+    assert _token(lock) == "foreign"
+
+
+def test_unreadable_identity_says_so_instead_of_claiming_a_replacement(monkeypatch, capsys):
+    monkeypatch.setattr(gl, "_created_identity", lambda _l: None)
+    with pytest.raises(SystemExit):
+        with gl.gpu_lock("us", wait_s=0.05, max_s=0.4):
+            pass
+    err = capsys.readouterr().err
+    assert "could not read the identity" in err and "replaced" not in err

@@ -68,7 +68,7 @@ Build it from the lock files, so it cannot drift from what the projects were
 tested with. The interpreter and the venv location are examples; use a path
 without spaces or non-ASCII characters. `$VENV` is the venv folder, `$TMP` any scratch folder.
 
-Windows (Git Bash or PowerShell with the same commands; the interpreter lives in
+Windows (Git Bash; the loop is a POSIX shell loop and does not run in PowerShell. The interpreter lives in
 `Scripts/`):
 
 ```sh
@@ -93,8 +93,9 @@ uv pip sync -p "$VENV/bin/python" "$TMP/req-python.txt" "$TMP/req-physanim.txt"
 ( cd python && "$VENV/bin/python" -I -m pytest -q -rs ) && ( cd modules/physanim && "$VENV/bin/python" -I -m pytest -q -rs )
 ```
 
-`uv pip sync` installs exactly the pinned versions and removes anything else, so
-the result is the lock files' union (render-qa, physanim and their dev groups;
+`uv pip sync` installs exactly the pinned versions and **removes anything else**: always run
+it into a new `$VENV`, never over an existing shared venv that holds extra wheels (for example a
+locally built `mjbx`); install such wheels afterwards, on purpose. The result is the lock files' union (render-qa, physanim and their dev groups;
 motion-archive needs nothing beyond that). Check it: `uv pip freeze -p
 "$VENV/Scripts/python"` must list exactly the `==` pins of the two exports
 (numpy, scipy, pillow, psutil, mujoco, pytest, hypothesis and their

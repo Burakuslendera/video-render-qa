@@ -44,10 +44,16 @@ class ConfigError(LockSetupError):
 
 
 def guard(main):
-    """Decorator for a tool's `main`: a ConfigError that nothing caught inside becomes one line on stderr and exit 3."""
+    """Decorator for a tool's `main`. The config file is read (and so checked) before anything else runs, for every
+    tool, whether or not a setting from it is used: a file that is not valid TOML is one line on stderr and exit 3
+    (nothing run), never skipped. A ConfigError that surfaces later has the same result."""
     @functools.wraps(main)
     def wrapper(*a, **k):
         try:
+            try:
+                load_file()
+            except SystemExit:
+                pass          # a missing RENDER_QA_CONFIG file: each tool reports that itself, as before
             return main(*a, **k)
         except ConfigError as e:
             print(f"render-qa: {e.message}", file=sys.stderr, flush=True)

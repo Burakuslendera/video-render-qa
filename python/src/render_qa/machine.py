@@ -14,6 +14,7 @@ import psutil
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, envelope, gpu_lock_dir, lock_is_stale, read_lock_owner,
                      utf8_stdout, write_json)
 from .gpu_lock import RC_LOCK_SETUP, UNREADABLE, LockSetupError
+from .config import ConfigError
 from .config import guard as _config_guard
 
 
@@ -520,16 +521,17 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
             else:
                 why = next((g["error"] for g in gpu_reads if "error" in g), "no reading")
                 unknown.append(f"GPU telemetry unreadable ({why})")
-    lock_config_error = None
+    lock_config_error = lock_error_obj = None
     try:
         lock = gpu_lock_dir()
     except LockSetupError as e:       # a malformed paths.gpu_lock: record it, never a traceback in every tool
-        lock, lock_config_error = None, e.message
+        lock, lock_config_error, lock_error_obj = None, e.message, e
     owner = read_lock_owner(lock) if lock is not None else None
     lock_state = None
     blockers = []
     if lock_config_error is not None:
-        blockers.append(f"GPU lock setting is invalid: {lock_config_error}")
+        blockers.append(f"GPU lock setting is invalid: {lock_config_error}" if not isinstance(lock_error_obj, ConfigError)
+                        else f"config file is invalid: {lock_config_error}")
     if owner is not None:
         stale, why = lock_is_stale(lock)
         shown = {"unreadable": True} if owner is UNREADABLE else owner

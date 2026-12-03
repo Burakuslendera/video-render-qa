@@ -113,10 +113,34 @@ def test_tools_report_a_broken_config_as_one_line_and_exit_3(broken, tool):
     assert len(lines) == 1 and "not valid TOML" in lines[0], r.stderr
 
 
-def test_resource_sampler_with_a_broken_config_is_not_measured_never_pass(broken):
+def test_resource_sampler_with_a_broken_config_measures_nothing_and_is_never_pass(broken):
     r = _run(["render_qa.resource_sampler", "-d", str(broken / "out"), "--", PY, "-c", "pass"])
     out = r.stdout + r.stderr
-    assert r.returncode == 1, out[-500:]                       # NOTM: the command was not started, never 0
-    assert "Traceback" not in out and "NOT MEASURED" in out and "not valid TOML" in out
-    gr = json.loads((broken / "out" / "measurement.json").read_text(encoding="utf-8"))
-    assert gr["result"] == "NOTM"                               # precedence: never PASS when unmeasurable
+    assert r.returncode == 3, out[-500:]                       # not measured (exit 3), never 0
+    assert "Traceback" not in out and "not valid TOML" in out
+    assert not (broken / "out" / "measurement.json").exists()  # no result file that could read as a pass
+
+
+def _scripts():
+    import tomllib
+    from pathlib import Path
+    data = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    return sorted((name, target.split(":")[0]) for name, target in data["project"]["scripts"].items())
+
+
+@pytest.mark.parametrize("name,module", _scripts())
+def test_every_console_script_main_is_guarded(name, module):
+    import importlib
+    main = importlib.import_module(module).main
+    assert hasattr(main, "__wrapped__"), f"{name}: main is not wrapped in config.guard"
+
+
+@pytest.mark.parametrize("name,module", _scripts())
+def test_every_console_script_exits_3_on_a_broken_config_even_with_the_lock_variable_set(broken, name, module):
+    """The file is read for every tool, also when a setting that would come from it is overridden elsewhere."""
+    env = dict(_env(), RENDER_QA_GPU_LOCK=str(broken / "lock"))
+    r = subprocess.run([PY, "-m", module], capture_output=True, encoding="utf-8", errors="replace", env=env,
+                       timeout=120, stdin=subprocess.DEVNULL)
+    assert r.returncode == 3, (name, r.returncode, r.stderr[-300:])
+    lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
+    assert len(lines) == 1 and "not valid TOML" in lines[0], r.stderr
