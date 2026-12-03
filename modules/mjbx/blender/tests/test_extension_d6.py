@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -356,7 +357,7 @@ def installed_extension(wheels, tmp_path_factory):
     r = _run_blender(blender, ["--command", "extension", "install-file", "-r", "user_default", "-e", zips[plat][0]], resources)
     assert r.returncode == 0 and 'Installed "mjbx"' in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
     return {"blender": blender, "resources": resources, "zips": facts, "problems": problems, "names": names,
-            "platform": plat, "profile_check": check}
+            "platform": plat, "profile_check": check, "zip_paths": {p: z[0] for p, z in zips.items()}}
 
 
 def test_split_platforms_zips_hold_exactly_their_own_wheel(installed_extension):
@@ -366,7 +367,18 @@ def test_split_platforms_zips_hold_exactly_their_own_wheel(installed_extension):
     assert len(ie["names"]) == len(plats), ie["names"]
     for f in ie["zips"]:
         assert len(f["wheels"]) == 1 and f["manifest"]["blender_version_min"] == "5.3.0"
-    record("d6_split_platforms", {"zips": ie["zips"]})
+    foreign = {}
+    for p, z in ie["zip_paths"].items():
+        if p == ie["platform"]:
+            continue
+        # Blender itself refuses the zip of another platform: the split is what the installer reads, not only what we read
+        res = Path(tempfile.mkdtemp(prefix="mjbx-foreign-"))
+        r = _run_blender(ie["blender"], ["--command", "extension", "install-file", "-r", "user_default", "-e", z], res)
+        out = r.stdout + r.stderr
+        assert "isn't one of" in out and 'Installed "mjbx"' not in out, out[-1500:]
+        assert not (res / "extensions" / "user_default" / "mjbx").exists()
+        foreign[p] = "refused"
+    record("d6_split_platforms", {"zips": ie["zips"], "foreign_platform_install": foreign})
     if len(plats) < 2:
         need(False, "only one platform wheel at hand: the split of two platforms was not measured here")
 
@@ -468,13 +480,18 @@ def test_headless_bpy_round_trip(wheels, tmp_path):
 
 # --- the checker of the zips and the install gate catch what they are there for -------------------------------------
 
-def _good_zip(tmp_path, wheel_names):
-    """A zip as ``verify_zip`` expects it for windows-x64, built by hand so single faults can be injected."""
+def _good_zip(tmp_path, wheel_names, platforms=("windows-x64",)):
+    """A manifest as ``--split-platforms`` leaves it in the zip of one platform: the source lists stay at the top and the
+    ``[build.generated]`` table at the end carries the lists of that platform."""
     man = (BRIDGE / "mjbx_blender" / "blender_manifest.toml").read_text(encoding="utf-8")
-    man = re.sub(r"(?ms)^platforms\s*=\s*\[.*?\]\s*$", 'platforms = ["windows-x64"]', man, count=1)
-    wl = "wheels = [\n" + "".join(f'  "./wheels/{n}",\n' for n in wheel_names) + "]"
-    man = re.sub(r"(?ms)^wheels\s*=\s*\[.*?^\]\s*$", wl, man, count=1)
-    return man
+    gen = ("
+
+[build.generated]
+platforms = [" + ", ".join(f'"{p}"' for p in platforms) + "]
+wheels = ["
+           + ", ".join(f'"./wheels/{n}"' for n in wheel_names) + "]
+")
+    return man + gen
 
 
 def _write_zip(path, manifest, extra=(), wheels=("mjbx-0.1.0-cp311-abi3-win_amd64.whl",), drop=()):
@@ -503,9 +520,13 @@ def test_zip_verifier_accepts_the_good_zip_and_rejects_each_fault(tmp_path):
         "only the manylinux wheel is in the windows zip": dict(manifest=_good_zip(tmp_path, [lin]), wheels=(lin,)),
         "no wheel at all": dict(manifest=_good_zip(tmp_path, []), wheels=()),
         "blender_version_max missing": dict(manifest=re.sub(r"(?m)^blender_version_max.*$", "", man)),
+        "the generated table lists both platforms": dict(manifest=_good_zip(tmp_path, [win], ("windows-x64", "linux-x64"))),
+        "the generated table names the other platform": dict(manifest=_good_zip(tmp_path, [win], ("linux-x64",))),
         "blender_version_max is 6.0.0": dict(manifest=man.replace('"5.4.0"', '"6.0.0"')),
         "blender_version_min is 4.2.0": dict(manifest=man.replace('"5.3.0"', '"4.2.0"')),
         "the manifest lists a wheel the zip does not hold": dict(manifest=_good_zip(tmp_path, [win, lin])),
+        "a zip without the generated table keeps both platforms": dict(
+            manifest=(BRIDGE / "mjbx_blender" / "blender_manifest.toml").read_text(encoding="utf-8")),
         "a tests folder ships": dict(manifest=man, extra=("tests/test_x.py",)),
         "a __pycache__ ships": dict(manifest=man, extra=("__pycache__/bridge.cpython-313.pyc",)),
         "a module is missing": dict(manifest=man, drop=("transfer.py",)),

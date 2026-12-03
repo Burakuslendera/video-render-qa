@@ -58,12 +58,19 @@ def stage(wheels, work):
     return src
 
 
+def effective_manifest(man):
+    """The manifest as Blender reads a split build: ``--split-platforms`` appends a ``[build.generated]`` table with the
+    ``platforms`` and ``wheels`` of that one platform, and these replace the top-level lists."""
+    gen = (man.get("build") or {}).get("generated") or {}
+    return {**man, **{k: gen[k] for k in ("platforms", "wheels") if k in gen}}
+
+
 def verify_zip(path, want_platform, want_version=None):
     """Read a built zip back; returns the facts and a list of problems (empty when it is right)."""
     problems = []
     z = zipfile.ZipFile(path)
     names = z.namelist()
-    man = tomllib.loads(z.read("blender_manifest.toml").decode("utf-8"))
+    man = effective_manifest(tomllib.loads(z.read("blender_manifest.toml").decode("utf-8")))
     wheels = [n for n in names if n.endswith(".whl")]
     if man.get("id") != "mjbx":
         problems.append(f"id is {man.get('id')!r}")

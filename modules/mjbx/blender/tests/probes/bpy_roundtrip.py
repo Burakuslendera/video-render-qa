@@ -46,7 +46,7 @@ def gates(doc):
 out = {"bpy": bpy.app.version_string, "python": sys.version.split()[0], "backend": "native", "frame_start": 2, "density": 4,
        "native_version": native.__version__, "native_file_kind": os.path.basename(nf),
        "apply_transfer": gates(a["transfer"]), "export_transfer": gates(e["transfer"]), "export1_transfer": gates(e1["transfer"]),
-       "export_transfer_source": gates(e["transfer_source"]), "clip": e["out"]}
+       "export_transfer_source": gates(e["transfer_source"]), "export_samples": e["samples"], "apply_keys": a["keys"], "clip": e["out"]}
 with open(result_json, "w", encoding="utf-8") as f:
     json.dump(out, f, indent=1, sort_keys=True)
 print("bpy_roundtrip OK", json.dumps({"native": nf}))
