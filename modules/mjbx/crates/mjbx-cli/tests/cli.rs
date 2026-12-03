@@ -218,6 +218,66 @@ fn import_rec_needs_the_foot_flag_decision_and_writes_a_verifiable_clip() {
     );
     assert_eq!(code(&o), 1);
     assert!(!d.join("x.npz").exists());
+    // --events: this player's hits become events of the clip; the sidecar and the report say whether they came
+    fs::write(
+        d.join("events.json"),
+        r#"[{"tur": "kontakt", "oyuncu": "A", "t_sim": 0.05}, {"tur": "kontakt", "oyuncu": "B", "t_sim": 0.06}]"#,
+    )
+    .unwrap();
+    args.extend(["--events", "events.json", "--overwrite"]);
+    let o = run(&args, &d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = json_of(&o);
+    assert_eq!(
+        (doc["events"].as_str(), doc["events_kept"].as_u64(), doc["events_other_player"].as_u64()),
+        (Some("imported"), Some(1), Some(1))
+    );
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(side["import"]["events"], "imported");
+    assert_eq!(side["events"][0]["kind"], "kontakt");
+    assert_eq!(code(&run(&["verify", "clip.npz"], &d)), 0, "a clip with events verifies");
+    // the events file is an input: it is never overwritten by --out, and a missing one is an error without output
+    let o = run(
+        &[
+            "import-rec",
+            "--rec",
+            "rec.npz",
+            "--label",
+            "A",
+            "--joints",
+            "knee,ankle",
+            "--foot-flags",
+            "none",
+            "--events",
+            "missing.json",
+            "--out",
+            "y.npz",
+        ],
+        &d,
+    );
+    assert_ne!(code(&o), 0);
+    assert!(!d.join("y.npz").exists());
+    let o = run(
+        &[
+            "import-rec",
+            "--rec",
+            "rec.npz",
+            "--label",
+            "A",
+            "--joints",
+            "knee,ankle",
+            "--foot-flags",
+            "none",
+            "--events",
+            "events.json",
+            "--out",
+            "events.json",
+            "--overwrite",
+        ],
+        &d,
+    );
+    assert_ne!(code(&o), 0, "the output may not be the events file");
+    assert!(fs::read_to_string(d.join("events.json")).unwrap().contains("kontakt"));
 }
 
 #[test]

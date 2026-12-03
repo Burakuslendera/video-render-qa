@@ -230,7 +230,57 @@ Transfer mode policy:
 - **Sparse mode** (on-frame keys only; measured up to **15.19 mm** at half-frames and **23.31 mm** across
   all ticks on the same P2 clip) is **not a pipeline mode**: those numbers come from the real-data test, and
   `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Refused until the sparse-mode analysis
-  (owner decision); error-bounded sparse key reduction is tracked as a separate follow-up task outside D5.
+  (owner decision); error-bounded sparse key reduction is the opt-in adaptive mode of package D7 (below).
+
+### Adaptive key reduction and the glTF preview (package D7)
+
+Dense stays the default. `mjbx-blender plan --mode adaptive` writes an opt-in plan (`mjbx-blender-plan/2`) with a
+per-channel sparse set of Bezier keys (rule R11: Schneider split with a fixed-x cubic, windowed dynamic programming,
+then a global forward-kinematics check with causal knot insertion). Handles are written as `FREE` so Blender's
+`fc.update()` cannot move them. Options: `--eps-mm` (default 1.0), `--alpha`, `--dp-window`, `--r-floor-m`,
+`--no-dense-fallback`. The reducer targets `eps_safe = max(0.5 eps, eps - 0.025)` mm; if it does not converge the plan
+falls back to dense with a `WARN` on `RD01`, or with `--no-dense-fallback` fails and writes nothing.
+
+Adaptive mode has no permanent WARN band. On every **render frame** the forward-kinematics error is `PASS` at or
+below 1 mm and `FAIL` above (`AT01`). `AT01` is `NOTM` unless the readback matches the plan: same tick count, the
+stride equals the plan's ticks per frame, the scene frame range matches, and (when recorded) the scene frame of every
+tick equals the plan's frame. All-tick error is `INFO` (`AT03`).
+
+Every hit and contact tick is pinned (`AT02`). `mjbx import-rec --events <events.json>` imports the clip player's
+`kontakt`, `sendeleme_bas`, `toparlandi` and `itme` (push) events (and the foot-flag edges) as pinned ticks. An event
+belongs to the player in its `oyuncu` field, or, when that is missing, to the player in its id (`P1.A.itme`); ball events
+(`S0`, `S1` ... ids) are not a player's. An event whose player can be read from neither is counted
+(`events_unattributed`) and makes the clip's hits unknown (`AT02` NOTM). The sidecar records `events: imported|none`. `AT02` checks every event tick against the keys and is `FAIL` if one is missing, `NOTM` when
+the events are unknown (the clip was imported without `--events`), and `SKIP` only when the events are known and empty.
+`--allow-unknown-contacts` keeps the run going but stays honest: the hits are NOT pinned, `AT02` is `WARN`, never
+`PASS` or `SKIP`.
+
+The reducer bounds the error between ticks as well, always: `--blur-subsamples m` (CLI default 4, `apply_clip` passes 4
+whatever the blur statement says) adds `m` probe points per tick interval, and a failing probe inserts a key. The plan
+records the blur it assumed (`plan --blur-declared on|off`, `apply_clip` sets it from the blur statement) and the clip it
+was made from (`report.identity`: sha256 of the clip and its sidecar); `check-adaptive --clip` refuses a clip or sidecar
+that is not that one. `MB01` is `NOTM` when the scene has blur but the plan declared none or was reduced with
+`--blur-subsamples 0`; with blur off it is `SKIP`, and the reason says it is the caller's statement. With motion blur on, `MB01`
+measures the error at the shutter samples; it needs one sample every half tick at least (`min_shutter_steps`), so
+fewer samples is `NOTM`. The blur state of the render scene is stated explicitly (`apply_clip --motion-blur off|on
+--motion-blur-shutter S --motion-blur-position P`); the adaptive mode no longer reads it from the factory scene and an
+unknown state is `NOTM`. A `NaN` in a readback is `FAIL`/`NOTM` (`non_finite_readback`), never `PASS`, in dense mode
+too. Not measured is never a pass.
+
+| Command | What it does |
+| --- | --- |
+| `mjbx-blender plan --mode adaptive` | reduce, write the v2 plan and the `RD01`-`RD03` gates |
+| `mjbx-blender verify-apply` | routes on the plan schema; adaptive plans add `W11`-`W13` |
+| `mjbx-blender check-adaptive` | `AT01`-`AT03`, `MB01` from a Blender readback (`--clip`, `--sidecar` for the events) |
+| `mjbx-blender shutter-plan` | the shutter sample times (`SP02`) |
+| `mjbx-blender export-gltf` | a `.glb` with LINEAR samplers at render frames (`GT01`-`GT03`) |
+| `mjbx-blender check-gltf` | re-read a `.glb` with an independent reader (`GT01`, `GT02`) |
+| `mjbx-blender check-gltf-import` | compare Blender's own glTF importer with the expected poses (`GT04`) |
+
+`apply_clip --mode adaptive` runs the whole chain in Blender. The glTF round trip tolerance is 1e-5 m. Known limits:
+only positions are measured (not geom orientation); the blur reference between ticks is the dense clip interpolated
+linearly (a design choice); the glTF preview needs a whole number of ticks per render frame; the lever-arm floor
+(0.0448 m) is tuned on the P2 rig. Blender's `Decimate` is compared in `blender/mjbx_blender/decimate_bench.py`.
 
 ### Why not `mcp-for-blender` as a server
 

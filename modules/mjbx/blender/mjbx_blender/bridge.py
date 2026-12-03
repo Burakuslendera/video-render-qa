@@ -10,6 +10,7 @@ import subprocess
 
 ENV_VAR = "MJBX_BLENDER_BIN"
 TRANSFER_GATE_IDS = ("DT01", "DT02", "DT03")
+ADAPTIVE_GATE_IDS = ("AT01", "AT02", "AT03", "MB01")
 
 
 class BridgeError(RuntimeError):
@@ -167,3 +168,65 @@ def format_transfer_summary(doc):
     if not (_is_finite_number(warn) and _is_finite_number(fail)):
         raise ValueError("DT01 detail lacks the numeric warn_mm / fail_mm thresholds")
     return " ".join(parts) + f" [warn>{warn}mm fail>{fail}mm]"
+
+
+def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, clip=None, motion_blur=None,
+                   blender_shutter=None, truth_shutter=None, allow_unknown_contacts=False, out=None,
+                   overwrite=False):
+    """Run ``mjbx-blender check-adaptive``; returns the ``gate-result/1`` document (exit 0 or 1 accepted).
+
+    The verdict is in the document: ``require_measured_adaptive`` (``transfer.py``) turns a FAIL or a NOTM into an error.
+    """
+    cmd = [str(exe), "check-adaptive", "--plan-dir", str(plan_dir), "--blender", str(blender_npz), "--truth",
+           str(truth_npz)]
+    cmd += ["--no-frame-slices"] if stride is None else ["--stride", str(int(stride))]
+    if clip is not None:
+        cmd += ["--clip", str(clip)]
+    if motion_blur is not None:
+        cmd += ["--motion-blur", str(motion_blur)]
+    if blender_shutter is not None:
+        cmd += ["--blender-shutter", str(blender_shutter), "--truth-shutter", str(truth_shutter)]
+    if allow_unknown_contacts:
+        cmd.append("--allow-unknown-contacts")
+    if out is not None:
+        cmd += ["--out", str(out)]
+    if overwrite:
+        cmd.append("--overwrite")
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    doc = None
+    if r.stdout.strip():
+        try:
+            doc = json.loads(r.stdout)
+        except ValueError:
+            doc = None
+    if r.returncode not in (0, 1) or not isinstance(doc, dict):
+        raise BridgeError(f"mjbx-blender check-adaptive exited {r.returncode}: stderr={r.stderr.strip()[:2000]!r} "
+                          f"stdout={r.stdout.strip()[:1000]!r}")
+    return doc
+
+
+def format_adaptive_summary(doc):
+    """AT01/AT02/AT03/MB01 of a ``check-adaptive`` document as one ASCII line with numeric mm values.
+
+    Raises ValueError when a gate is missing or a PASS/FAIL/INFO gate has no finite numeric value.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get("gates"), list):
+        raise ValueError("adaptive gate document must be a dict with a 'gates' list")
+    by_id = {g["id"]: g for g in doc["gates"] if isinstance(g, dict) and isinstance(g.get("id"), str)}
+    parts = []
+    for gid in ADAPTIVE_GATE_IDS:
+        g = by_id.get(gid)
+        if g is None:
+            raise ValueError(f"missing adaptive gate {gid}")
+        status, val = g.get("status"), g.get("value")
+        if status in ("PASS", "FAIL", "INFO"):
+            if not _is_finite_number(val):
+                raise ValueError(f"{gid}: {status} gate requires a finite numeric value, got {val!r}")
+            parts.append(f"{gid}={status}({float(val):.4f}mm)")
+        elif val is None:
+            parts.append(f"{gid}={status}(n/a)")
+        elif _is_finite_number(val):
+            parts.append(f"{gid}={status}({float(val):.4f}mm)")
+        else:
+            raise ValueError(f"{gid}: {status} gate has non-numeric value {val!r}")
+    return " ".join(parts) + " [fail>1.0mm, no warn band]"

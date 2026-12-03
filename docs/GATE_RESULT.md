@@ -43,10 +43,15 @@ typo cannot hide a field.
 | `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
 | `P01`-`P06` | `render_qa.provenance` |
 | `F01`-`F06` | physanim feasibility (`modules/physanim`) |
-| `W01`-`W10` | `mjbx-blender verify-apply` (what Blender holds after the write, package D5) |
+| `W01`-`W13` | `mjbx-blender verify-apply` (what Blender holds after the write; `W01`-`W10` package D5, `W11`-`W13` adaptive plan, package D7) |
 | `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
 | `DT01`-`DT03` | `mjbx-blender check-transfer` and every `apply_clip` / `export_clip` run (dense transfer tolerance, package D5) |
+| `RD01`-`RD03` | `mjbx-blender plan --mode adaptive` (reduction converged, keys vs dense, pinned ticks; package D7) |
+| `AT01`-`AT03` | `mjbx-blender check-adaptive` (render-frame error, verified against the plan's tick count, stride and frame set, else NOTM; pinned-tick error incl. every clip event, FAIL if an event tick is not a key, NOTM or (with `--allow-unknown-contacts`) WARN when the events are unknown; all-tick error; package D7) |
+| `MB01` | `mjbx-blender check-adaptive` (explicit motion blur state and shutter-sample error; fewer samples than one per half tick is NOTM; package D7) |
+| `SP02` | `mjbx-blender shutter-plan` (shutter sample times; package D7) |
+| `GT01`-`GT04` | `mjbx-blender export-gltf` / `check-gltf` / `check-gltf-import` (glTF LINEAR preview round trip; package D7) |
 | `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |
 | `AD01`-`AD08` | `motion-archive doctor` |
 | `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |

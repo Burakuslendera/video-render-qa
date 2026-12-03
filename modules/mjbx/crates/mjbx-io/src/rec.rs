@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use mjbx_core::clipdata::{Clip, Matrix, REV_2};
+use mjbx_core::clipdata::{Clip, Event, Matrix, REV_2};
 use mjbx_core::quat::{self, Quat};
 use mjbx_core::time::Fps;
 use serde_json::json;
@@ -35,6 +35,10 @@ pub struct RecOptions<'a> {
     pub name: &'a str,
     /// The caller confirmed that foot contact flags are written as all false.
     pub foot_flags_none: bool,
+    /// Text of the record's `events.json` (a list of objects with `tur`, `t_sim` and `oyuncu`), or `None` when the
+    /// import was made without it. Without it the clip has no events and the sidecar says `events: "none"`: a
+    /// consumer must not read "no events" as "no hits".
+    pub events_json: Option<&'a str>,
 }
 
 /// What the import did.
@@ -52,6 +56,84 @@ pub struct RecReport {
     pub qvel_imported: bool,
     /// sha256 of the record file.
     pub rec_sha256: String,
+    /// Events kept for this player.
+    pub events_kept: usize,
+    /// Events of the other players or without a player, left out.
+    pub events_other: usize,
+    /// Events of this player whose time lies outside the clip, left out.
+    pub events_outside: usize,
+    /// Events whose player could be read from neither the `oyuncu` field nor the id: they may be hits of this
+    /// player, so a consumer must not read the clip's events as complete.
+    pub events_unattributed: usize,
+}
+
+/// Kinds that are footsteps, not hits: the foot flags own them.
+const STEP_KINDS: [&str; 1] = ["adim_inis"];
+
+/// The player an event belongs to: its `oyuncu` field, else the second part of its id (`P1.A.itme` -> `A`).
+/// An id whose second part is a ball segment (`S0`, `S12`: serve, bounces) names no player. `None`: neither
+/// the field nor the id says.
+fn event_player(o: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if let Some(p) = o.get("oyuncu").and_then(serde_json::Value::as_str) {
+        return Some(p.to_string());
+    }
+    let id = o.get("id").and_then(serde_json::Value::as_str)?;
+    let mut parts = id.split('.');
+    let (_, who, _) = (parts.next()?, parts.next()?, parts.next()?);
+    let ball_segment = who.strip_prefix('S').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    // a ball segment is an event of the ball: reported as "other", never as this player's hit
+    Some(if ball_segment { String::new() } else { who.to_string() })
+}
+
+/// The events of `label` from an `events.json` text: `(kept, other, outside_clip, unattributed)`.
+///
+/// `t_sim` is on the simulation axis; the clip axis starts at `t0` seconds. An event of this player is a record
+/// of the match: kept as `kind = tur`, sorted by time. A malformed entry is an error, not a skipped event.
+fn read_events(text: &str, label: &str, t0: f64, n: usize, fps: f64) -> Result<(Vec<Event>, usize, usize, usize)> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| bad(format!("events.json is not valid JSON: {e}")))?;
+    let list = v.as_array().ok_or_else(|| bad("events.json is not a list"))?;
+    let (mut keep, mut other, mut outside, mut unattributed) = (Vec::new(), 0usize, 0usize, 0usize);
+    for (i, e) in list.iter().enumerate() {
+        let o = e.as_object().ok_or_else(|| bad(format!("events.json entry {i} is not an object")))?;
+        let tur = o
+            .get("tur")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| bad(format!("events.json entry {i} has no 'tur'")))?;
+        if STEP_KINDS.contains(&tur) {
+            continue;
+        }
+        match event_player(o) {
+            Some(p) if p == label => {}
+            Some(_) => {
+                other += 1;
+                continue;
+            }
+            None => {
+                unattributed += 1;
+                continue;
+            }
+        }
+        let ts = o
+            .get("t_sim")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| bad(format!("events.json entry {i} ({tur}) has no finite 't_sim'")))?;
+        let t = ts - t0;
+        let tick = (t * fps + 1e-6).floor();
+        if tick < 0.0 || tick >= n as f64 {
+            outside += 1;
+            continue;
+        }
+        let kind = tur.to_string();
+        if !mjbx_core::clipdata::is_event_kind(&kind) {
+            return Err(bad(format!("events.json entry {i}: kind {kind:?} is not an event kind")));
+        }
+        let frame_sub = mjbx_core::time::frame_sub_of(t, 0.0).map_err(|e| IoError::core(Stage::Structure, e))?;
+        keep.push(Event { kind, t_sim: t, frame_sub });
+    }
+    keep.sort_by(|a, b| (a.t_sim, a.kind.as_str()).partial_cmp(&(b.t_sim, b.kind.as_str())).expect("finite"));
+    Ok((keep, other, outside, unattributed))
 }
 
 fn bad(msg: impl Into<String>) -> IoError {
@@ -150,6 +232,11 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         let nv = nq - 1;
         Matrix { rows: n, cols: nv, data: idx.iter().flat_map(|&r| v[r * nv..(r + 1) * nv].iter().copied()).collect() }
     });
+    let (events, events_other, events_outside, events_unattributed) = match opt.events_json {
+        Some(text) => read_events(text, opt.label, t0_step as f64 / 600.0, n, fps_stored)?,
+        None => (Vec::new(), 0, 0, 0),
+    };
+    let events_kept = events.len();
     let clip = Clip {
         rev: REV_2,
         fps_stored,
@@ -166,7 +253,7 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         qvel,
         contact_flags: None,
         contact_names: vec![],
-        events: vec![],
+        events,
         model_digest: None,
         synthetic: false,
         sim_time_of_clip_zero_s: Some(t0_step as f64 / 600.0),
@@ -177,6 +264,10 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         "import".to_string(),
         json!({"source": "match-rec", "label": opt.label, "rec_sha256": rec_sha256, "rec_frames": rows, "stride": opt.stride,
                "foot_contact_flags": "none", "joint_names_source": opt.joint_source,
+               "events": if opt.events_json.is_some() { "imported" } else { "none" },
+               "events_kept": events_kept, "events_outside_clip": events_outside,
+               "events_unattributed": events_unattributed,
+               "events_sha256": opt.events_json.map(|t| sha256_hex(t.as_bytes())),
                "qvel_dtype": arrays.get(&qvel_key).map(|a| a.descr.clone()), "qpos_dtype": a.descr}),
     );
     let mut arrays_extra = BTreeMap::new();
@@ -198,6 +289,10 @@ pub fn import_rec(rec_npz: &[u8], opt: &RecOptions<'_>, limits: &Limits) -> Resu
         quat_flips,
         qvel_imported: cf.clip.qvel.is_some(),
         rec_sha256,
+        events_kept,
+        events_other,
+        events_outside,
+        events_unattributed,
     };
     Ok((cf, report))
 }
