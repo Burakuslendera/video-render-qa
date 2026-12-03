@@ -38,6 +38,12 @@ def _exe():
 
 
 EXE = _exe()
+# Strict mode: PHYSANIM_TEST_STRICT=1 turns "no mjbx executable" into an error (not 23 silent skips). Use it for every
+# real run of this file; without it the tests marked `rust` are skipped with a message.
+STRICT = os.environ.get("PHYSANIM_TEST_STRICT", "") not in ("", "0")
+if STRICT and EXE is None:
+    raise RuntimeError("PHYSANIM_TEST_STRICT is set but there is no mjbx executable (MJBX_BIN or "
+                       "cargo build --release -p mjbx-cli): the rust-marked tests would be skipped")
 rust = pytest.mark.skipif(EXE is None, reason="no mjbx executable (set MJBX_BIN or cargo build --release -p mjbx-cli)")
 
 
@@ -371,7 +377,7 @@ def test_qvel_without_recorded_velocities_is_notm(clip, env):
 def test_missing_binary_is_notm_for_every_gate(clip):
     rep = RB.shadow_run(environ={RB.ENV_BACKEND: "shadow", RB.ENV_TANGENT: "bessel"}, **clip.kwargs())
     assert rep["overall"] == "NOTM"
-    assert [g["status"] for g in rep["rules"]["bessel"]["gates"]] == ["NOTM"] * 9
+    assert [g["status"] for g in rep["rules"]["bessel"]["gates"]] == ["NOTM"] * 10
 
 
 def test_dt_that_is_not_600_hz_is_notm_and_the_sampler_is_not_called(clip):

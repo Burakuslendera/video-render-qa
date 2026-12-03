@@ -205,16 +205,34 @@ def penetration_pairs(m, cfg: CheckConfig, root_body: int):
 
 def _shadow_ref(m, lay, tk, Qk, dt, dense, contact, ranges, spline_end, clip) -> dict:
     """Package D9 shadow mode (``PHYSANIM_REF_BACKEND`` = shadow / rust): the Rust sampler on copies of this check's
-    inputs, compared with ``dense`` (which is not touched). Returns the ``shadow-ref/1`` report; see ref_backend.py."""
-    import time
+    inputs, compared with ``dense`` (which is not touched). Returns the ``shadow-ref/1`` report; see ref_backend.py.
 
+    A wrong ``PHYSANIM_REF_*`` setting is a ``ValueError`` (the contract). Anything else that goes wrong while measuring
+    is, in shadow mode, a NOTM report that names the error: shadow mode is diagnostic and never stops the check or
+    changes its result. (``rust`` mode is a scratch diagnosis and raises.)"""
     from . import ref_backend as RB
     mode = RB.backend_mode()
     rules = RB.tangent_rules(None, mode)
-    hq, hd = [lay.qposadr[n] for n in lay.hinges], [lay.dofadr[n] for n in lay.hinges]
+    out = RB.scratch_out(None, required=(mode == "rust"))
+    RB.sample_timeout(), RB.sample_budget()      # a bad setting is a ValueError now, not a swallowed NOTM later
     meta = clip.get("_meta", {}) or {}
-    name = meta.get("name") or Path(str(clip.get("_path", "clip"))).stem
+    name = str(meta.get("name") or Path(str(clip.get("_path", "clip"))).stem)
     ctx = {"entry": "physanim.feasibility.check", "clip": name, "spline_end": spline_end}
+    try:
+        rep = _shadow_measure(RB, mode, rules, name, ctx, m, lay, tk, Qk, dt, dense, contact, ranges, spline_end)
+    except Exception as e:                       # noqa: BLE001 - diagnostic only, see the docstring
+        if mode == "rust":
+            raise
+        rep = RB.not_measured_report(mode, rules, f"shadow measurement failed: {type(e).__name__}: {e}", ctx)
+    if out is not None:
+        RB.write_report_checked(rep, out / RB.report_filename(name, tk, Qk), mode)
+    return rep
+
+
+def _shadow_measure(RB, mode, rules, name, ctx, m, lay, tk, Qk, dt, dense, contact, ranges, spline_end) -> dict:
+    import time
+
+    hq, hd = [lay.qposadr[n] for n in lay.hinges], [lay.dofadr[n] for n in lay.hinges]
     if not RB.standard_layout(hq, hd):
         return RB.not_measured_report(mode, rules, "hinges are not at qpos 7.. / dof 6.. in order", ctx)
     t = time.perf_counter()
@@ -226,13 +244,9 @@ def _shadow_ref(m, lay, tk, Qk, dt, dense, contact, ranges, spline_end, clip) ->
     clamped = np.zeros(dense.v.shape, bool)
     clamped[:, 6:] = (free.q[:, 7:] < lo) | (free.q[:, 7:] > hi)
     legacy = RB.Legacy(q=dense.q, v=dense.v, a=dense.a, q_free=free.q, clamped=clamped)
-    rep = RB.shadow_run(mode=mode, rules=rules, legacy=legacy, key_t=tk, key_q=Qk, t0=float(tk[0]),
-                        contact_flags=contact, contact_names=("right", "left"), joint_names=lay.hinges,
-                        joint_range=jr, dt=dt, model=m, py_wall_s=py_wall, clip=name, context=ctx)
-    out = RB.scratch_out(None, required=(mode == "rust"))
-    if out is not None:
-        RB.write_report(rep, out / f"shadow_ref_report_{name}.json")
-    return rep
+    return RB.shadow_run(mode=mode, rules=rules, legacy=legacy, key_t=tk, key_q=Qk, t0=float(tk[0]),
+                         contact_flags=contact, contact_names=("right", "left"), joint_names=lay.hinges,
+                         joint_range=jr, dt=dt, model=m, py_wall_s=py_wall, clip=name, context=ctx)
 
 
 def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=None) -> dict:

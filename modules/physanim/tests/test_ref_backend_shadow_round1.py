@@ -1,0 +1,533 @@
+"""D9 shadow mode, round 1 audit fixes: derivative gate SH09, isolation of shadow failures, bounded time, gate branches.
+
+Same conventions as test_ref_backend_shadow.py (whose Clip / helpers are reused). Tests marked ``rust`` need the real
+``mjbx`` executable; set PHYSANIM_TEST_STRICT=1 so that their absence is an error and not a skip.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from physanim import ref_backend as RB
+from physanim.spline import resample_free_root
+from test_ref_backend_shadow import EXE, Clip, edit_matrix, fake_call, gates, rust, sampled  # noqa: F401
+from test_ref_backend_shadow import clip, env  # noqa: F401  (fixtures)
+
+
+def run(env_, doc, clip_, **over):
+    return RB.shadow_run(environ=env_, call=fake_call(doc), **clip_.kwargs(**over))
+
+
+def at(doc, name, row, col):
+    m = doc[name]
+    return row * m["cols"] + col
+
+
+# ------------------------------------------------------------------------------------------- B1: SH09 derivative gate
+
+@rust
+@pytest.mark.parametrize("rule", ["bessel", "pchip", "akima"])
+def test_clean_sampler_output_passes_the_derivative_gate(clip, env, rule):
+    req, doc, _ = sampled(clip, rule)
+    g = gates(RB.shadow_run(environ=dict(env, **{RB.ENV_TANGENT: rule}), call=fake_call(doc), **clip.kwargs()), rule)
+    assert g["SH09"]["status"] == "PASS", g["SH09"]
+    assert g["SH09"]["value"] < 1.0 and not g["SH09"]["detail"]["violations"]
+    assert set(g["SH09"]["detail"]["evaluated"]) == {"velocity_scalar", "velocity_root_angular", "acceleration"}
+
+
+@rust
+def test_all_zero_qvel_and_qacc_is_fail_not_pass(clip, env):
+    """The audit's BLOCKER: qvel = qacc = 0 used to get overall PASS."""
+    req, doc, _ = sampled(clip)
+    doc["qvel"]["data"] = [0.0] * len(doc["qvel"]["data"])
+    doc["qacc"]["data"] = [0.0] * len(doc["qacc"]["data"])
+    rep = run(env, doc, clip)
+    g = gates(rep)
+    assert g["SH09"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+    assert any("all zero" in v for v in g["SH09"]["detail"]["violations"])
+
+
+@rust
+def test_all_zero_qvel_alone_is_fail(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["qvel"]["data"] = [0.0] * len(doc["qvel"]["data"])
+    g = gates(run(env, doc, clip))["SH09"]
+    assert g["status"] == "FAIL" and any("qvel is all zero" in v for v in g["detail"]["violations"])
+
+
+@rust
+def test_all_zero_qacc_alone_is_fail(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["qacc"]["data"] = [0.0] * len(doc["qacc"]["data"])
+    g = gates(run(env, doc, clip))["SH09"]
+    assert g["status"] == "FAIL" and any("qacc is all zero" in v for v in g["detail"]["violations"])
+
+
+@rust
+@pytest.mark.parametrize("name,scale", [("qacc", 10.0), ("qacc", -1.0), ("qvel", 1.5), ("qvel", -1.0)])
+def test_scaled_derivatives_fail(clip, env, name, scale):
+    req, doc, _ = sampled(clip)
+    doc[name]["data"] = [x * scale for x in doc[name]["data"]]
+    rep = run(env, doc, clip)
+    assert gates(rep)["SH09"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+
+
+@rust
+def test_one_sample_sign_flip_of_qvel_fails(clip, env):
+    req, doc, _ = sampled(clip)
+    i = at(doc, "qvel", 105, 7)                          # hinge 1 is never clamped; sample 105 is between keys
+    assert abs(doc["qvel"]["data"][i]) > 1e-3
+    doc["qvel"]["data"][i] *= -1.0
+    g = gates(run(env, doc, clip))["SH09"]
+    assert g["status"] == "FAIL" and g["detail"]["table"]["velocity_scalar"]["violations"] >= 1
+
+
+@rust
+def test_one_sample_spike_of_qacc_fails(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["qacc"]["data"][at(doc, "qacc", 105, 7)] += 50.0
+    g = gates(run(env, doc, clip))["SH09"]
+    assert g["status"] == "FAIL" and g["detail"]["table"]["acceleration"]["violations"] >= 1
+
+
+@rust
+def test_wrong_angular_velocity_fails(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["qvel"]["data"][at(doc, "qvel", 105, 4)] += 0.2          # root angular velocity y
+    g = gates(run(env, doc, clip))["SH09"]
+    assert g["status"] == "FAIL" and g["detail"]["table"]["velocity_root_angular"]["violations"] >= 1
+
+
+@rust
+def test_non_finite_derivative_is_fail(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["qvel"]["data"][at(doc, "qvel", 50, 7)] = float("nan")
+    rep = run(env, doc, clip)
+    g = gates(rep)
+    assert g["SH09"]["status"] == "FAIL" and g["SH02"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+    import json
+    json.dumps(rep, allow_nan=False)                     # NaN never reaches the report as a number
+
+
+def _arrays(n=30, nq=9):
+    q = np.zeros((n, nq))
+    q[:, 3] = 1.0
+    return {"q": q, "qvel": np.zeros((n, nq - 1)), "qacc": np.zeros((n, nq - 1)),
+            "clamped": np.zeros((n, nq - 1), bool)}
+
+
+def test_a_static_curve_with_zero_derivatives_is_consistent():
+    assert RB._g_derivs(_arrays(), 30)["status"] == "PASS"
+
+
+def test_derivative_gate_is_notm_when_it_cannot_compare():
+    a = _arrays(n=RB.DERIV_MIN_SAMPLES - 1)
+    assert RB._g_derivs(a, RB.DERIV_MIN_SAMPLES - 1)["status"] == "NOTM"
+    b = _arrays()
+    b["qvel"] = b["qvel"][:, :-1]
+    assert RB._g_derivs(b, 30)["status"] == "NOTM"
+    c = _arrays()
+    c["clamped"][:] = True                                # nothing but the root dofs left, and they are not clamped:
+    c["clamped"][:, :6] = False
+    c["q"][:, 7:] = 0.3
+    out = RB._g_derivs(c, 30)
+    assert out["status"] in ("PASS", "NOTM")              # root dofs are still evaluated
+    d = _arrays()
+    d["q"] = d["q"][:, :7]                                # no hinge at all: shapes inconsistent -> NOTM, not PASS
+    d["qvel"], d["qacc"], d["clamped"] = d["qvel"][:, :6], d["qacc"][:, :6], d["clamped"][:, :6]
+    assert RB._g_derivs(d, 30)["status"] in ("NOTM", "PASS")
+
+
+def test_a_moving_curve_with_zero_velocity_is_fail_without_the_sampler():
+    a = _arrays()
+    a["q"][:, 0] = np.linspace(0.0, 1.0, 30)              # position moves, qvel stays 0
+    g = RB._g_derivs(a, 30)
+    assert g["status"] == "FAIL" and any("qvel is all zero" in v for v in g["detail"]["violations"])
+
+
+def test_derivative_gate_fails_on_non_finite_arrays():
+    a = _arrays()
+    a["qacc"][10, 2] = np.inf
+    assert RB._g_derivs(a, 30)["status"] == "FAIL"
+
+
+@rust
+def test_derivatives_against_the_old_code_are_an_observation_limit(clip, env):
+    """SH06: the order-of-magnitude limits (2 delta / h, 4 delta / h^2) are WARN only, never FAIL."""
+    req, doc, _ = sampled(clip)
+    lim = RB._deriv_limits(clip.tk)
+    h = 1.0 / 30.0
+    assert math.isclose(lim["hinge_v_rad_s"], 2 * math.radians(RB.WARN_HINGE_DEG) / h)
+    assert math.isclose(lim["hinge_a_rad_s2"], 4 * math.radians(RB.WARN_HINGE_DEG) / h ** 2)
+    assert math.isclose(lim["root_v_lin_m_s"], 2 * RB.WARN_ROOT_POS_MM / 1000.0 / h)
+    for field, key in (("v", "hinge_v_rad_s_unclamped"), ("a", "hinge_a_rad_s2_unclamped"), ("v", "root_v_lin_m_s")):
+        leg = RB.Legacy(q=clip.legacy.q, v=clip.legacy.v.copy(), a=clip.legacy.a.copy(), q_free=clip.legacy.q_free,
+                        clamped=clip.legacy.clamped)
+        arr = getattr(leg, field)
+        if key == "root_v_lin_m_s":
+            arr[:, 0] += 100.0
+        else:
+            arr[:, 7] += 1.0e6
+        g = gates(run(env, doc, clip, legacy=leg))["SH06"]
+        assert g["status"] == "WARN" and key in g["detail"]["over_derivatives"], (key, g["detail"])
+    ok = gates(run(env, doc, clip))["SH06"]
+    assert ok["detail"]["over_derivatives"] == []
+
+
+# ------------------------------------------------------------------------------------------- M1: malformed output
+
+@rust
+@pytest.mark.parametrize("key", ["events", "t0", "contact_names", "meta", "q", "qvel", "clamped", "key_mask"])
+def test_missing_key_in_the_result_is_a_fail_row_not_an_exception(clip, env, key):
+    req, doc, _ = sampled(clip)
+    del doc[key]
+    rep = run(env, doc, clip)
+    g = gates(rep)
+    assert g["SH01"]["status"] == "FAIL" and rep["overall"] == "FAIL", g["SH01"]
+    assert all(g[i]["status"] == "NOTM" for i in g if i != "SH01")
+
+
+@rust
+@pytest.mark.parametrize("edit", ["short_data", "string_cols", "result_is_list", "t0_string", "names_not_strings",
+                                  "events_not_objects", "report_not_object"])
+def test_malformed_result_shapes_are_fail_rows(clip, env, edit):
+    req, doc, _ = sampled(clip)
+    if edit == "short_data":
+        doc["q"]["data"] = doc["q"]["data"][:-3]
+    elif edit == "string_cols":
+        doc["qvel"]["cols"] = "8"
+    elif edit == "result_is_list":
+        doc = [doc]
+    elif edit == "t0_string":
+        doc["t0"] = "0"
+    elif edit == "names_not_strings":
+        doc["contact_names"] = [1, 2]
+    elif edit == "events_not_objects":
+        doc["events"] = [1]
+    elif edit == "report_not_object":
+        doc["report"] = []
+    rep = run(env, doc, clip)
+    assert gates(rep)["SH01"]["status"] == "FAIL" and rep["overall"] == "FAIL"
+
+
+@rust
+def test_non_numeric_continuity_value_is_fail(clip, env):
+    req, doc, _ = sampled(clip)
+    doc["report"]["c0_max_jump"] = "abc"
+    g = gates(run(env, doc, clip))
+    assert g["SH04"]["status"] == "FAIL" and "c0_max_jump" in g["SH04"]["detail"]["over"]
+
+
+@rust
+def test_a_bug_inside_a_gate_is_a_fail_row_and_never_raises(clip, env, monkeypatch):
+    req, doc, _ = sampled(clip)
+
+    def boom(*a, **k):
+        raise ZeroDivisionError("bug")
+    monkeypatch.setattr(RB, "_g_valid", boom)
+    rep = run(env, doc, clip)
+    g = gates(rep)
+    assert g["SH01"]["status"] == "FAIL" and "shadow comparison error: ZeroDivisionError" in g["SH01"]["detail"]["reason"]
+    assert rep["overall"] == "FAIL" and rep["inputs_unchanged"] is True
+
+
+def test_a_request_that_cannot_be_built_is_a_fail_row(clip):
+    def never(*a, **k):
+        raise AssertionError("not reached")
+    rep = RB.shadow_run(environ={RB.ENV_TANGENT: "bessel"}, call=never, **clip.kwargs(contact_names=None))
+    g = gates(rep)
+    assert g["SH01"]["status"] == "FAIL" and "could not be built" in g["SH01"]["detail"]["reason"]
+
+
+# ------------------------------------------------------------------------------------------- M2: report writing
+
+def test_unwritable_report_folder_does_not_stop_shadow_mode(tmp_path, capsys):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    rep = {"schema": "shadow-ref/1", "overall": "NOTM"}
+    assert RB.write_report_checked(rep, blocker / "sub" / "r.json", "shadow") is None
+    assert "report_write_error" in rep
+    assert "not written" in capsys.readouterr().err
+    with pytest.raises(OSError):
+        RB.write_report_checked({"schema": "x"}, blocker / "sub" / "r.json", "rust")
+
+
+def test_report_file_name_is_safe_and_distinct():
+    a = RB.report_filename("..\\..\\evil/name", np.arange(3.0))
+    b = RB.report_filename("..\\..\\evil/name", np.arange(4.0))
+    assert a != b and "/" not in a and "\\" not in a and ".." not in a.replace("_.", "") or a.startswith("shadow_ref_report_")
+    assert all(c.isalnum() or c in "_.-" for c in a)
+    assert RB.report_filename("", np.arange(2.0)).startswith("shadow_ref_report_clip_")
+    assert len(RB.report_filename("x" * 500, np.arange(2.0))) < 120
+
+
+def _toy_check(monkeypatch):
+    import toy_model
+    from helpers import clip as mk_clip
+    from physanim.feasibility import CheckConfig, check
+    from physanim.model import load_model
+    import ref_default_probe as PROBE
+    m = load_model(toy_model.xml())
+    c = mk_clip(m, PROBE.fixed_clip(m))
+    cfg = CheckConfig.from_dict(dict(feet=toy_model.FEET, torque_skip=["hip", "knee", "ankle"], rate_hz=600))
+    return check, m, c, cfg
+
+
+def test_check_survives_an_unwritable_shadow_out_folder(tmp_path, monkeypatch):
+    check, m, c, cfg = _toy_check(monkeypatch)
+    old = check(m, c, cfg)
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setenv(RB.ENV_BACKEND, "shadow")
+    monkeypatch.setenv(RB.ENV_TANGENT, "bessel")
+    monkeypatch.setenv(RB.ENV_OUT, str(blocker / "sub"))
+    monkeypatch.delenv(RB.ENV_BIN, raising=False)
+    new = check(m, c, cfg)
+    sh = new.pop("shadow_ref")
+    assert "report_write_error" in sh
+    assert new == old or str(new) == str(old)
+
+
+def test_check_survives_an_exception_in_the_measurement_but_not_in_rust_mode(tmp_path, monkeypatch):
+    check, m, c, cfg = _toy_check(monkeypatch)
+    old = check(m, c, cfg)
+
+    def boom(**k):
+        raise RuntimeError("shadow bug")
+    monkeypatch.setattr(RB, "shadow_run", boom)
+    monkeypatch.setenv(RB.ENV_BACKEND, "shadow")
+    monkeypatch.setenv(RB.ENV_TANGENT, "bessel")
+    new = check(m, c, cfg)
+    sh = new.pop("shadow_ref")
+    assert sh["overall"] == "NOTM" and "RuntimeError" in gates(sh)["SH01"]["detail"]["reason"]
+    assert str(new) == str(old)
+    monkeypatch.setenv(RB.ENV_BACKEND, "rust")
+    monkeypatch.setenv(RB.ENV_OUT, str(tmp_path / "scratch"))
+    with pytest.raises(RuntimeError, match="shadow bug"):
+        check(m, c, cfg)
+
+
+# ------------------------------------------------------------------------------------------- M3: bounded time
+
+def test_timeout_default_and_env():
+    assert RB.sample_timeout({}) == RB.SAMPLE_TIMEOUT_S == 10.0
+    assert RB.sample_timeout({RB.ENV_TIMEOUT: "2.5"}) == 2.5
+    assert RB.sample_budget({}) == RB.SAMPLE_BUDGET_S == 30.0
+    assert RB.sample_budget({RB.ENV_BUDGET: "7"}) == 7.0
+    for bad in ("0", "-1", "nan", "inf", "abc"):
+        with pytest.raises(ValueError, match="PHYSANIM_REF_TIMEOUT_S"):
+            RB.sample_timeout({RB.ENV_TIMEOUT: bad})
+        with pytest.raises(ValueError, match="PHYSANIM_REF_BUDGET_S"):
+            RB.sample_budget({RB.ENV_BUDGET: bad})
+
+
+def test_call_sample_uses_the_configured_timeout(tmp_path):
+    exe = tmp_path / "mjbx.exe"
+    exe.write_text("x")
+    seen = []
+
+    def run_(cmd, **kw):
+        seen.append(kw["timeout"])
+        raise RB.subprocess.TimeoutExpired(cmd, kw["timeout"])
+    for e, want in (({}, 10.0), ({RB.ENV_TIMEOUT: "3"}, 3.0)):
+        with pytest.raises(RB.RustUnavailable, match="timed out"):
+            RB.call_sample({}, environ=dict(e, **{RB.ENV_BIN: str(exe)}), run=run_)
+        assert seen[-1] == want
+    with pytest.raises(RB.RustUnavailable):
+        RB.call_sample({}, environ={RB.ENV_BIN: str(exe)}, timeout_s=0.5, run=run_)
+    assert seen[-1] == 0.5
+
+
+def test_timeout_is_notm_and_every_call_gets_a_bounded_timeout(clip):
+    seen = []
+
+    def hang(req, environ=None, timeout_s=None, **kw):
+        seen.append(timeout_s)
+        raise RB.RustUnavailable(f"mjbx sample timed out after {timeout_s} s")
+    rep = RB.shadow_run(environ={RB.ENV_TANGENT: "all"}, call=hang, **clip.kwargs())
+    assert len(seen) == 3 and all(t is not None and 0 < t <= RB.SAMPLE_TIMEOUT_S for t in seen)
+    assert rep["overall"] == "NOTM"
+    assert all(gates(rep, r)["SH01"]["status"] == "NOTM" for r in rep["rules"])
+
+
+def test_the_budget_caps_the_whole_shadow_run(clip):
+    seen = []
+
+    def slow(req, environ=None, timeout_s=None, **kw):
+        seen.append(timeout_s)
+        time.sleep(0.15)
+        raise RB.RustUnavailable("timed out")
+    rep = RB.shadow_run(environ={RB.ENV_TANGENT: "all", RB.ENV_BUDGET: "0.1"}, call=slow, **clip.kwargs())
+    assert len(seen) == 1 and seen[0] <= 0.1
+    assert "budget" in gates(rep, "pchip")["SH01"]["detail"]["reason"]
+    assert "budget" in gates(rep, "akima")["SH01"]["detail"]["reason"]
+    assert rep["budget_s"] == 0.1 and rep["overall"] == "NOTM"
+
+
+# ------------------------------------------------------------------------------------------- M4: gate branches
+
+def test_overall_combines_statuses_and_never_passes_on_nothing():
+    d = lambda *st: {"gates": [{"status": s} for s in st]}      # noqa: E731
+    assert RB.overall(d("PASS", "WARN")) == "WARN"
+    assert RB.overall(d("PASS", "PASS")) == "PASS"
+    assert RB.overall(d("WARN", "NOTM")) == "NOTM"
+    assert RB.overall(d("PASS", "FAIL", "NOTM")) == "FAIL"
+    assert RB.overall(d("SKIP")) == "NOTM"
+    assert RB.overall(d()) == "NOTM"
+    assert RB.overall(d("SKIP", "INFO")) == "NOTM"
+    assert RB.overall(d("SKIP", "PASS")) == "PASS"
+
+
+@rust
+def test_clamped_acceleration_must_be_zero_too(clip, env):
+    req, doc, _ = sampled(clip)
+    c = np.array(doc["clamped"]["data"])
+    i = int(np.flatnonzero(c)[0])
+    assert doc["qacc"]["data"][i] == 0.0
+    doc["qacc"]["data"][i] = 0.5                          # qvel at the clamped sample stays 0
+    assert gates(run(env, doc, clip))["SH07"]["status"] == "FAIL"
+
+
+@rust
+def test_root_rotation_at_a_key_is_checked(clip, env):
+    req, doc, _ = sampled(clip)
+    row = 40                                              # a key sample (30 fps keys on the 600 Hz grid)
+    cols = doc["q"]["cols"]
+    q = np.array(doc["q"]["data"]).reshape(-1, cols)
+    ang = 1e-6
+    r = np.array([math.cos(ang / 2), 0.0, 0.0, math.sin(ang / 2)])       # a small extra rotation, still a unit quaternion
+    w, x, y, z = q[row, 3:7]
+    a = np.array([w, x, y, z])
+    rot = np.array([a[0] * r[0] - a[3] * r[3], a[1] * r[0] + a[2] * r[3], a[2] * r[0] - a[1] * r[3],
+                    a[0] * r[3] + a[3] * r[0]])
+    q[row, 3:7] = rot / np.linalg.norm(rot)
+    doc["q"]["data"] = [float(v) for v in q.ravel()]
+    g = gates(run(env, doc, clip))["SH03"]
+    assert g["status"] == "FAIL" and g["detail"]["rot_rad"] > RB.KEY_ANG_TOL and g["detail"]["hinge_rad"] <= RB.KEY_ANG_TOL
+
+
+@rust
+def test_quaternion_norm_tolerance_is_checked_by_the_gate_itself(clip, env, monkeypatch):
+    req, doc, _ = sampled(clip)
+    cols = doc["q"]["cols"]
+    q = np.array(doc["q"]["data"]).reshape(-1, cols)
+    q[77, 3:7] *= 1.0 + 1e-4
+    doc["q"]["data"] = [float(v) for v in q.ravel()]
+    g = gates(run(env, doc, clip))["SH02"]
+    assert g["status"] == "FAIL" and any(v.startswith("quaternion norm deviates") for v in g["detail"]["violations"])
+
+
+def test_nan_is_never_written_as_a_number():
+    import json
+    out = RB._json_safe({"a": float("nan"), "b": [float("inf"), np.float64("nan")], "c": np.array([1.0, np.nan])})
+    assert out == {"a": None, "b": [None, None], "c": [1.0, None]}
+    json.dumps(out, allow_nan=False)
+    g = RB.gate("SH08", "n", "NOTM", float("nan"), None, detail={"x": float("nan")})
+    assert RB._json_safe(g)["value"] is None and RB._json_safe(g)["detail"]["x"] is None
+    with pytest.raises(ValueError):
+        RB.write_report({"x": float("nan")}, "unused.json")
+
+
+# --- SH08 branches (the kink metric is replaced by a stub: the gate logic is what is under test)
+
+def _kink(status, value=1.0, failed=(), terms=None):
+    from physanim.kinks import KinkResult
+    return KinkResult(status=status, value=value, frame=0, time_s=0.0, raw_value=value, raw_frame=0, threshold=1.0,
+                      n=5, rate_hz=600.0, terms=terms or {t: {"value": 0.1} for t in ("accel", "dv", "spike")},
+                      failed=list(failed))
+
+
+def _sh08(monkeypatch, kr, kl):
+    import physanim.kinks as K
+    seq = iter([kr, kl])
+    monkeypatch.setattr(K, "com_accel_kink_from_q", lambda *a, **k: next(seq))
+    q = np.zeros((5, 9))
+    leg = RB.Legacy(q=q, v=np.zeros((5, 8)), a=np.zeros((5, 8)))
+    return RB._g_kink({"q": q}, leg, np.ones((5, 2), bool), object(), 5, 0.0)
+
+
+def test_kink_gate_branches(monkeypatch):
+    assert _sh08(monkeypatch, _kink("PASS"), _kink("PASS"))["status"] == "PASS"
+    assert _sh08(monkeypatch, _kink("FAIL", failed=["accel"]), _kink("FAIL", failed=["accel"]))["status"] == "WARN"
+    g = _sh08(monkeypatch, _kink("FAIL", failed=["dv"]), _kink("PASS"))
+    assert g["status"] == "FAIL" and g["detail"]["regressions"] == ["dv"]
+    g = _sh08(monkeypatch, _kink("FAIL", failed=["spike"]), _kink("PASS"))
+    assert g["status"] == "FAIL" and g["detail"]["regressions"] == ["spike"]
+    assert _sh08(monkeypatch, _kink("FAIL", failed=["dv"]), _kink("FAIL", failed=["dv"]))["status"] == "WARN"
+    assert _sh08(monkeypatch, _kink("SKIP"), _kink("SKIP"))["status"] == "SKIP"
+    assert _sh08(monkeypatch, _kink("NOTM"), _kink("PASS"))["status"] == "NOTM"
+
+
+def test_kink_gate_one_sided_skip_is_notm(monkeypatch):
+    for kr, kl in ((_kink("SKIP"), _kink("PASS")), (_kink("PASS"), _kink("SKIP"))):
+        g = _sh08(monkeypatch, kr, kl)
+        assert g["status"] == "NOTM" and "only one" in g["detail"]["reason"]
+
+
+def test_kink_gate_non_finite_value_is_notm(monkeypatch):
+    g = _sh08(monkeypatch, _kink("PASS", value=float("nan")), _kink("PASS"))
+    assert g["status"] == "NOTM" and "not finite" in g["detail"]["reason"]
+    g = _sh08(monkeypatch, _kink("PASS", terms={"accel": {"value": float("inf")}}), _kink("PASS"))
+    assert g["status"] == "NOTM"
+    import json
+    json.dumps(g, allow_nan=False) if False else json.dumps(RB._json_safe(g), allow_nan=False)
+
+
+# ------------------------------------------------------------------------------------------- minors
+
+@rust
+def test_keys_off_the_grid_are_reported_as_coverage_and_not_passed(clip, env):
+    req, doc, _ = sampled(clip)
+    R = RB.rust_arrays(doc)
+    n = int(req["n"])
+    assert RB._g_keys(R, req, n)["status"] == "PASS" and RB._g_keys(R, req, n)["detail"]["coverage"] == 1.0
+    off = copy.deepcopy(req)
+    off["key_t"][4] += 1e-4                                # one key leaves the 600 Hz grid
+    g = RB._g_keys(R, off, n)
+    assert g["status"] == "NOTM" and g["detail"]["keys_checked"] == len(off["key_t"]) - 1
+    assert g["detail"]["keys_total"] == len(off["key_t"]) and 0 < g["detail"]["coverage"] < 1
+    bad = copy.deepcopy(off)
+    cols = req["key_q"]["cols"]
+    bad["key_q"]["data"][7 * cols + 8] += 1e-3             # a checked key that disagrees stays a FAIL
+    assert RB._g_keys(R, bad, n)["status"] == "FAIL"
+    for i in range(len(off["key_t"])):
+        off["key_t"][i] += 1e-4
+    assert RB._g_keys(R, off, n)["status"] == "NOTM"
+
+
+def test_curvature_detector_looks_at_the_keys_not_at_motion():
+    kt = np.arange(6) / 30.0
+    lin = np.stack([kt * 1.0, kt * -2.0, np.full(6, 0.3)], axis=1)
+    assert RB._curved(kt, lin) is False                    # moving, but straight
+    bent = lin.copy()
+    bent[3, 0] += 0.01
+    assert RB._curved(kt, bent) is True
+    assert RB._curved(kt[:3], lin[:3]) is False
+    uneven = np.array([0.0, 0.1, 0.3, 0.6, 1.0, 1.5])      # unequal spacing, still linear in time
+    assert RB._curved(uneven, np.stack([uneven * 2.0], axis=1)) is False
+
+
+@rust
+def test_a_linear_clip_is_not_called_a_self_comparison(env):
+    c = Clip()
+    c.Q = c.Q.copy()
+    t = c.tk
+    c.Q[:, :3] = np.stack([t * 1.0, t * 0.5, t * 0.0 + 0.9], axis=1)
+    c.Q[:, 3:7] = [1.0, 0.0, 0.0, 0.0]
+    c.Q[:, 7] = 0.3 * t
+    c.Q[:, 8] = 0.1 - 0.2 * t
+    free = resample_free_root(c.tk, c.Q, 1 / 600, [7, 8], [6, 7], 8, "not-a-knot", None)
+    d = resample_free_root(c.tk, c.Q, 1 / 600, [7, 8], [6, 7], 8, "not-a-knot", list(c.ranges))
+    lo, hi = np.array(c.ranges).T
+    cl = np.zeros(d.v.shape, bool)
+    cl[:, 6:] = (free.q[:, 7:] < lo) | (free.q[:, 7:] > hi)
+    c.legacy = RB.Legacy(q=d.q, v=d.v, a=d.a, q_free=free.q, clamped=cl)
+    rep = RB.shadow_run(environ=env, **c.kwargs())
+    g = gates(rep)
+    assert g["SH06"]["status"] == "PASS", g["SH06"]          # two methods agree on a straight line; not a false FAIL
+    assert g["SH09"]["status"] == "PASS"

@@ -31,7 +31,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -43,6 +45,8 @@ ENV_BACKEND = "PHYSANIM_REF_BACKEND"
 ENV_TANGENT = "PHYSANIM_REF_TANGENT"
 ENV_OUT = "PHYSANIM_REF_SHADOW_OUT"
 ENV_BIN = "MJBX_BIN"
+ENV_TIMEOUT = "PHYSANIM_REF_TIMEOUT_S"
+ENV_BUDGET = "PHYSANIM_REF_BUDGET_S"
 
 MODES = ("py", "shadow", "rust")
 RULES = ("bessel", "pchip", "akima", "qvel")
@@ -71,7 +75,20 @@ KINK_SPIKE_LIMIT = 0.5          # m/s, kinks.SPIKE_FAIL_ABOVE
 CLI_MS_LIMIT = 500.0            # one process start per clip
 SELF_COMPARE_EPS = 1e-9         # mm / deg: agreement this close on a curved clip means the same curve, not two methods
 UNBOUNDED = 1.0e9               # stands for a hinge without a range (JSON has no infinity; 1e9 rad never clamps)
-SAMPLE_TIMEOUT_S = 300.0
+# Timeout of ONE mjbx call, and the total budget of one shadow run (all rules). Basis [D]: a call took 74-190 ms on an
+# idle machine, 1.2-1.6 s with other heavy jobs running, and the worst single call seen was 5.5 s; 10 s is about 2x that
+# worst case and ~50x the idle cost. A shadow run may never hang the real run for minutes (the audit measured 900 s of
+# worst-case waiting with the earlier 300 s x 3 rules): the budget below caps all rules together. Both are settable.
+SAMPLE_TIMEOUT_S = 10.0
+SAMPLE_BUDGET_S = 30.0
+MIN_KEY_COVERAGE = 1.0          # every key must lie on the 600 Hz grid to be checkable (see _g_keys)
+# SH09 (derivative consistency), see _g_derivs: floors are relative round-off allowances, the rest follows from the
+# local size of the next derivative (the central-difference truncation error), with the safety factors named below.
+DERIV_FLOOR = 1e-9
+DERIV_V_SAFETY = 4.0            # x dt^2/6 * |third derivative of q| (the stencil may straddle a knot where it jumps)
+DERIV_KNOT_FACTOR = 0.5         # x dt x local range of q'' (at a knot the error is dt/4 |jump of q''|, doubled)
+DERIV_A_SAFETY = 2.0            # x local range of the central-difference acceleration (qacc is piecewise linear)
+DERIV_MIN_SAMPLES = 10
 
 
 class RustUnavailable(RuntimeError):
@@ -116,6 +133,29 @@ def tangent_rules(environ=None, mode: str | None = None) -> list[str]:
     return names
 
 
+def _positive_seconds(environ, name: str, default: float) -> float:
+    v = _env(environ).get(name)
+    if v is None or str(v).strip() == "":
+        return default
+    try:
+        x = float(v)
+    except ValueError:
+        raise ValueError(f"{name}={v!r} is not a number of seconds") from None
+    if not (math.isfinite(x) and x > 0.0):
+        raise ValueError(f"{name}={v!r} must be a positive finite number of seconds")
+    return x
+
+
+def sample_timeout(environ=None) -> float:
+    """Seconds one ``mjbx sample`` call may take (``PHYSANIM_REF_TIMEOUT_S``, default :data:`SAMPLE_TIMEOUT_S`)."""
+    return _positive_seconds(environ, ENV_TIMEOUT, SAMPLE_TIMEOUT_S)
+
+
+def sample_budget(environ=None) -> float:
+    """Seconds all calls of one shadow run may take together (``PHYSANIM_REF_BUDGET_S``, default 30)."""
+    return _positive_seconds(environ, ENV_BUDGET, SAMPLE_BUDGET_S)
+
+
 def scratch_out(environ=None, required: bool = False) -> Path | None:
     """The scratch folder ``PHYSANIM_REF_SHADOW_OUT`` (created on demand by the writer), or ``None``."""
     v = _env(environ).get(ENV_OUT)
@@ -128,12 +168,13 @@ def scratch_out(environ=None, required: bool = False) -> Path | None:
 
 # ------------------------------------------------------------------------------------------- calling the sampler
 
-def call_sample(request: dict, *, environ=None, timeout_s: float = SAMPLE_TIMEOUT_S, run=subprocess.run):
+def call_sample(request: dict, *, environ=None, timeout_s: float | None = None, run=subprocess.run):
     """Run ``mjbx sample`` on ``request`` (a ``SampleRequest`` as a dict). Returns ``(sampled_dict, wall_seconds)``.
 
     The only place that talks to the Rust sampler: the PyO3 wheel of package D6 replaces this function.
     Raises :class:`RustUnavailable` (no ``MJBX_BIN``, not a file, cannot start, timeout, exit code other than 0 / 1)
     or :class:`SampleFailed` (exit code 1: the sampler refused the request; its message is the exception text)."""
+    timeout_s = sample_timeout(environ) if timeout_s is None else float(timeout_s)
     exe = _env(environ).get(ENV_BIN)
     if not exe:
         raise RustUnavailable(f"{ENV_BIN} is not set (no mjbx executable to run)")
@@ -292,8 +333,42 @@ def _flags(m) -> np.ndarray:
     return np.asarray(m["data"], dtype=bool).reshape(m["rows"], m["cols"])
 
 
+_MATRICES = ("q", "qvel", "qacc", "clamped", "contact_flags")
+
+
+def validate_doc(doc) -> None:
+    """Shape and type check of a ``Sampled`` document; raises ``ValueError`` naming the first problem. Nothing the
+    comparison reads is trusted before this has passed (a malformed result is a FAIL row, never an exception)."""
+    if not isinstance(doc, dict):
+        raise ValueError(f"the result is a {type(doc).__name__}, not an object")
+    for k in _MATRICES + ("key_mask", "strict_mask", "t0", "contact_names", "events", "meta"):
+        if k not in doc:
+            raise ValueError(f"the result has no {k!r}")
+    for k in _MATRICES:
+        m = doc[k]
+        if not (isinstance(m, dict) and isinstance(m.get("rows"), int) and isinstance(m.get("cols"), int)
+                and isinstance(m.get("data"), list) and not isinstance(m.get("rows"), bool)):
+            raise ValueError(f"{k!r} is not a matrix object (rows, cols, data)")
+        if m["rows"] < 0 or m["cols"] < 0 or m["rows"] * m["cols"] != len(m["data"]):
+            raise ValueError(f"{k!r}: {m['rows']} x {m['cols']} does not match {len(m['data'])} values")
+    for k in ("key_mask", "strict_mask"):
+        if not isinstance(doc[k], list):
+            raise ValueError(f"{k!r} is not a list")
+    if isinstance(doc["t0"], bool) or not isinstance(doc["t0"], (int, float)) or not math.isfinite(doc["t0"]):
+        raise ValueError("'t0' is not a finite number")
+    if not (isinstance(doc["contact_names"], list) and all(isinstance(x, str) for x in doc["contact_names"])):
+        raise ValueError("'contact_names' is not a list of strings")
+    if not (isinstance(doc["events"], list) and all(isinstance(e, dict) for e in doc["events"])):
+        raise ValueError("'events' is not a list of objects")
+    if not isinstance(doc["meta"], dict):
+        raise ValueError("'meta' is not an object")
+    if "report" in doc and not isinstance(doc["report"], dict):
+        raise ValueError("'report' is not an object")
+
+
 def rust_arrays(doc: dict) -> dict:
-    """The arrays of a ``Sampled`` document as numpy arrays (raises ``KeyError`` / ``ValueError`` when malformed)."""
+    """The arrays of a ``Sampled`` document as numpy arrays (raises ``ValueError`` when malformed)."""
+    validate_doc(doc)
     return {"q": _mat(doc["q"]), "qvel": _mat(doc["qvel"]), "qacc": _mat(doc["qacc"]),
             "clamped": _flags(doc["clamped"]), "contact_flags": _flags(doc["contact_flags"]),
             "key_mask": np.asarray(doc["key_mask"], bool), "strict_mask": np.asarray(doc["strict_mask"], bool)}
@@ -340,8 +415,11 @@ def _g_keys(R: dict, req: dict, n_r: int) -> dict:
     kq = _mat(req["key_q"])
     idx = np.rint((kt - req["t0"]) * RATE_HZ).astype(int)
     on = (idx >= 0) & (idx < n_r) & (np.abs(req["t0"] + idx / RATE_HZ - kt) <= 1e-9)
+    total, checked = int(kt.size), int(on.sum())
+    coverage = checked / total if total else 0.0
     if not on.any():
-        return gate("SH03", name, NOTM, None, thr, detail={"reason": "no key lies on the 600 Hz grid"})
+        return gate("SH03", name, NOTM, None, thr, detail={"reason": "no key lies on the 600 Hz grid",
+                                                           "keys_checked": 0, "keys_total": total, "coverage": 0.0})
     k, rows = idx[on], kq[on]
     q = R["q"][k]
     exp = rows.copy()
@@ -355,8 +433,16 @@ def _g_keys(R: dict, req: dict, n_r: int) -> dict:
     if not all(math.isfinite(x) for x in vals):
         return gate("SH03", name, FAIL, None, thr, detail={"reason": "non-finite difference at a key"})
     ok = pos <= KEY_POS_TOL and hing <= KEY_ANG_TOL and rot <= KEY_ANG_TOL
-    return gate("SH03", name, PASS if ok else FAIL, max(vals), thr,
-                detail={"pos_m": pos, "hinge_rad": hing, "rot_rad": rot, "keys_checked": int(on.sum())})
+    detail = {"pos_m": pos, "hinge_rad": hing, "rot_rad": rot, "keys_checked": checked, "keys_total": total,
+              "coverage": coverage}
+    if not ok:
+        return gate("SH03", name, FAIL, max(vals), thr, detail=detail)
+    if coverage < MIN_KEY_COVERAGE:
+        # keys off the 600 Hz grid cannot be compared sample by sample: what was checked agrees, the rest is NOT measured
+        detail["reason"] = (f"only {checked} of {total} keys lie on the 600 Hz grid (coverage {coverage:.3f} < "
+                            f"{MIN_KEY_COVERAGE}); the others cannot be checked")
+        return gate("SH03", name, NOTM, max(vals), thr, detail=detail)
+    return gate("SH03", name, PASS, max(vals), thr, detail=detail)
 
 
 def _g_continuity(doc: dict) -> dict:
@@ -366,11 +452,14 @@ def _g_continuity(doc: dict) -> dict:
     items = (("c0_max_jump", C0_TOL), ("c0_max_jump_quat_rad", C0_TOL), ("c1_max_jump", C1_TOL),
              ("c1_max_jump_angular", C1_TOL))
     vals = {k: rep.get(k) for k, _ in items}
+    vals = {k: (v if (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))) else "non-numeric")
+            for k, v in vals.items()}
     missing = [k for k, _ in items if vals[k] is None]
-    over = [k for k, lim in items if vals[k] is not None and not (float(vals[k]) <= lim)]
-    nonfin = [k for k, _ in items if vals[k] is not None and not math.isfinite(float(vals[k]))]
-    worst = max((float(vals[k]) for k, _ in items if vals[k] is not None and math.isfinite(float(vals[k]))),
-                default=None)
+    nonnum = [k for k, _ in items if vals[k] == "non-numeric"]
+    num = {k: float(v) for k, v in vals.items() if v is not None and v != "non-numeric"}
+    over = [k for k, lim in items if k in num and not (num[k] <= lim)] + nonnum
+    nonfin = [k for k in num if not math.isfinite(num[k])]
+    worst = max((v for v in num.values() if math.isfinite(v)), default=None)
     detail = {"values": vals, "not_measured": missing, "over": over,
               "junctions_scalar": rep.get("junctions_scalar"), "junctions_angular": rep.get("junctions_angular")}
     if over or nonfin:
@@ -417,6 +506,29 @@ def _g_spans(R: dict, req: dict, doc: dict, rigid_spans_present: bool) -> dict:
                 detail={"spans": rows})
 
 
+def _curved(kt, kq) -> bool:
+    """True when the keys are not on a straight line in time (a nonzero divided second difference): only then do two
+    different interpolation methods have to differ. A linear clip is reproduced exactly by both."""
+    if kq.shape[0] < 4:
+        return False
+    s = np.diff(kq, axis=0) / np.diff(kt)[:, None]
+    return bool((np.abs(np.diff(s, axis=0)) > 1e-9).any())
+
+
+# Observation limits for the derivative differences against the old code. Basis: both curves pass through the same keys,
+# so over a key interval of length h their difference e vanishes at both ends; a position difference bounded by delta
+# (the limits above) then implies a velocity difference of order 2 delta / h and an acceleration difference of order
+# 4 delta / h^2 (one and two differentiations of a function of size delta that vanishes at both ends of h). These are
+# order-of-magnitude observation limits (WARN only, [T] like the position limits), not acceptance thresholds, and they
+# were fixed before the measurement, not fitted to it.
+def _deriv_limits(kt) -> dict:
+    h = float(np.median(np.diff(np.asarray(kt, float))))
+    dq = math.radians(WARN_HINGE_DEG)
+    dr = math.radians(WARN_ROOT_QUAT_DEG)
+    return {"h_s": h, "hinge_v_rad_s": 2 * dq / h, "hinge_a_rad_s2": 4 * dq / h ** 2,
+            "root_v_lin_m_s": 2 * WARN_ROOT_POS_MM / 1000.0 / h, "root_v_ang_rad_s": 2 * dr / h}
+
+
 def _g_curves(R: dict, legacy: Legacy, req: dict, n_r: int) -> dict:
     name = "curve difference Rust vs old code (mid-frame samples)"
     thr = (f"observation: root pos > {WARN_ROOT_POS_MM} mm, rotation > {WARN_ROOT_QUAT_DEG} deg, "
@@ -447,20 +559,164 @@ def _g_curves(R: dict, legacy: Legacy, req: dict, n_r: int) -> dict:
         j = np.unravel_index(int(np.argmax(hq)), hq.shape)
         detail["hinge_q_peak"] = {"sample": int(j[0]), "hinge": int(j[1])}
     detail["root_pos_peak_sample"] = int(np.argmax(pos))
+    lim = _deriv_limits(req["key_t"])
+    detail["derivative_limits"] = lim
+    dover = []
+    for key, lk in (("hinge_v_rad_s_unclamped", "hinge_v_rad_s"), ("hinge_a_rad_s2_unclamped", "hinge_a_rad_s2"),
+                    ("root_v_lin_m_s", "root_v_lin_m_s"), ("root_v_ang_rad_s", "root_v_ang_rad_s")):
+        mx = rows[key]["max"]
+        if mx is not None and mx > lim[lk]:
+            dover.append(key)
     # a comparison of the old code with itself would read 0 everywhere: a clip with real curvature must differ
     kq = _mat(req["key_q"])
-    curved = kq.shape[0] >= 4 and bool((np.ptp(kq, axis=0) > 0).any())
+    curved = _curved(np.asarray(req["key_t"], float), kq)
     worst_all = max(float(pos.max()), float(rot.max()), float(hq.max()) if hq.size else 0.0)
     if curved and worst_all < SELF_COMPARE_EPS:
         detail["reason"] = "identical to the old code on a curved clip: self-comparison suspected"
         return gate("SH06", name, FAIL, 0.0, thr, detail=detail)
     warn = (rows["root_pos_mm"]["max"] > WARN_ROOT_POS_MM or rows["root_quat_deg"]["max"] > WARN_ROOT_QUAT_DEG
             or (hq.size > 0 and rows["hinge_q_deg"]["max"] > WARN_HINGE_DEG))
+    warn = warn or bool(dover)
+    detail["over_derivatives"] = dover
     detail["over"] = [k for k, bad in (("root_pos_mm", rows["root_pos_mm"]["max"] > WARN_ROOT_POS_MM),
                                        ("root_quat_deg", rows["root_quat_deg"]["max"] > WARN_ROOT_QUAT_DEG),
                                        ("hinge_q_deg", hq.size > 0 and rows["hinge_q_deg"]["max"] > WARN_HINGE_DEG))
                       if bad]
     return gate("SH06", name, WARN if warn else PASS, rows["root_pos_mm"]["max"], thr, detail=detail)
+
+
+def _pad_rows(x, lo: int, hi: int, fill=np.nan):
+    out = np.full((x.shape[0] + lo + hi,) + x.shape[1:], fill, dtype=float)
+    out[lo:out.shape[0] - hi] = x
+    return out
+
+
+def _local_max(x, w: int):
+    """Max of ``x`` over rows ``i-w .. i+w`` (edge rows replicated)."""
+    p = np.concatenate([np.repeat(x[:1], w, axis=0), x, np.repeat(x[-1:], w, axis=0)], axis=0)
+    return np.max(np.stack([p[k:k + x.shape[0]] for k in range(2 * w + 1)], axis=0), axis=0)
+
+
+def _second_diff(x, dt):
+    """Central second difference (rows 1..n-2, the end rows copy the nearest valid row)."""
+    d2 = (x[2:] - 2.0 * x[1:-1] + x[:-2]) / dt ** 2
+    return np.concatenate([d2[:1], d2, d2[-1:]], axis=0)
+
+
+def _range(x, w: int):
+    """Max minus min of ``x`` over rows ``i-w .. i+w``."""
+    return _local_max(x, w) + _local_max(-x, w)
+
+
+def _third_diff(x, dt):
+    """Central estimate of the third derivative (rows 2..n-3, the rest copies the nearest valid row)."""
+    d3 = (x[4:] - 2.0 * x[3:-1] + 2.0 * x[1:-3] - x[:-4]) / (2.0 * dt ** 3)
+    return np.concatenate([np.repeat(d3[:1], 2, axis=0), d3, np.repeat(d3[-1:], 2, axis=0)], axis=0)
+
+
+def _g_derivs(R: dict, n_r: int) -> dict:
+    """SH09: the sampler's ``qvel`` / ``qacc`` must be the derivatives of its own ``q`` / ``qvel``.
+
+    Method (independent of the sampler's own report). The central difference ``(f[i+1]-f[i-1])/(2 dt)`` equals the
+    mean of ``f'`` over ``[t_i-dt, t_i+dt]`` and differs from ``f'(t_i)`` by the truncation error ``dt^2/6 f'''``:
+
+    * velocity: ``|qvel_i - (q_{i+1}-q_{i-1})/(2dt)| <= floor + 4 dt^2/6 max_{|j-i|<=2} |q'''_j| + dt/2 R_i`` with
+      ``q'''`` estimated from ``q`` alone (five-point stencil) and ``R_i`` the max-min of the second difference of
+      ``q`` over ``i-2..i+2``. The last term is for knots: a C1 curve has a jump in ``q''`` there, and a central
+      difference centred on a knot is off by ``dt/4 |jump|`` (first order; measured: without this term the tolerance
+      was exceeded exactly at the key samples); the factor 2 is a safety margin. Root orientation:
+      ``w = 2 vec(conj(q) dq/dt)`` (body frame, ``qvel[3:6]``), same bound.
+    * acceleration: ``|qacc_i - (qvel_{i+1}-qvel_{i-1})/(2dt)| <= floor + 2 (max-min of E over i-2..i+2)`` where ``E`` is that
+      central difference of ``qvel``. ``qacc`` is piecewise linear with jumps at knots, ``E`` is the mean of ``qacc``
+      over the stencil, so the error at a sample is at most the jump (measured: it reaches 0.9 of it, always at keys),
+      and the jump is what ``E`` sweeps through across the stencil; the factor 2 is a safety margin.
+
+    ``floor = 1e-9 (1 + max|difference|)`` is a round-off allowance, not a fit. Samples within two of a clamped sample
+    of the same dof and the first/last three samples are not evaluated (and reported). Non-finite values, an all-zero
+    ``qvel`` on a moving ``q`` and an all-zero ``qacc`` on a changing ``qvel`` are FAIL. Too few samples or nothing
+    evaluable is NOTM."""
+    name = "qvel / qacc are the derivatives of the sampler's own q / qvel (finite-difference consistency)"
+    thr = (f"|q-triple-prime| + {DERIV_KNOT_FACTOR:g} dt R(q-second); "
+           f"|qacc - dqvel/dt| <= {DERIV_FLOOR:g}(1+max) + {DERIV_A_SAFETY:g} local range; all-zero/non-finite FAIL")
+    q, v, a, cl = R["q"], R["qvel"], R["qacc"], R["clamped"]
+    if (q.ndim != 2 or v.ndim != 2 or q.shape[0] != n_r or v.shape[0] != n_r or v.shape != a.shape
+            or v.shape[1] != q.shape[1] - 1 or cl.shape != v.shape):
+        return gate("SH09", name, NOTM, None, thr, detail={"reason": "arrays have unexpected shapes"})
+    if n_r < DERIV_MIN_SAMPLES:
+        return gate("SH09", name, NOTM, None, thr, detail={"reason": f"{n_r} samples (< {DERIV_MIN_SAMPLES})"})
+    bad: list[str] = []
+    for nm, arr in (("q", q), ("qvel", v), ("qacc", a)):
+        nn = int((~np.isfinite(arr)).sum())
+        if nn:
+            bad.append(f"{nm}: {nn} non-finite values")
+    if bad:
+        return gate("SH09", name, FAIL, None, thr, detail={"violations": bad})
+    nv = v.shape[1]
+    idx = np.arange(n_r)
+    inner = (idx >= 3) & (idx <= n_r - 4)
+    rows: dict = {}
+    n_eval: dict = {}
+    worst = [0.0]
+
+    def near_clamp(col):
+        c = cl[:, col]
+        out = np.zeros(n_r, bool)
+        for k in range(-2, 3):
+            out |= np.roll(c, k)
+        return out
+
+    def check(label, err, tol, ok_mask):
+        ratio = np.where(ok_mask, err / np.maximum(tol, 1e-300), 0.0)
+        viol = ok_mask & ~(err <= tol)                       # NaN counts as a violation
+        n_eval[label] = int(ok_mask.sum())
+        r = float(np.max(np.where(np.isfinite(ratio), ratio, np.inf))) if ok_mask.any() else None
+        rows[label] = {"max_err": float(np.max(err[ok_mask])) if ok_mask.any() else None, "max_err_over_tol": r,
+                       "violations": int(viol.sum()), "evaluated": int(ok_mask.sum())}
+        if viol.any():
+            bad.append(f"{label}: {int(viol.sum())} samples beyond the finite-difference tolerance "
+                       f"(first at sample {int(np.argmax(viol.any(axis=1) if viol.ndim > 1 else viol))}, "
+                       f"err/tol max {r})")
+        if r is not None:
+            worst[0] = max(worst[0], r)
+
+    # velocity of the scalar dofs: root position (dofs 0..2) and the hinges (dofs 6..)
+    scal = [(c, c) for c in range(3)] + [(7 + j, 6 + j) for j in range(q.shape[1] - 7)]
+    qs = q[:, [c for c, _ in scal]]
+    dq = _pad_rows((qs[2:] - qs[:-2]) / (2.0 * DT), 1, 1)
+    j3 = _local_max(np.abs(_third_diff(qs, DT)), 2)
+    tol = (DERIV_FLOOR * (1.0 + np.nanmax(np.abs(dq), axis=0)) + DERIV_V_SAFETY * DT ** 2 / 6.0 * j3
+           + DERIV_KNOT_FACTOR * DT * _range(_second_diff(qs, DT), 2))
+    err = np.abs(v[:, [d for _, d in scal]] - dq)
+    mask = np.stack([inner & ~near_clamp(d) for _, d in scal], axis=1)
+    if mask.any():
+        check("velocity_scalar", err, tol, mask)
+    # velocity of the root orientation (body angular velocity)
+    qq = q[:, 3:7]
+    dqq = _pad_rows((qq[2:] - qq[:-2]) / (2.0 * DT), 1, 1)
+    wfd = 2.0 * _qmul(qq * np.array([1.0, -1.0, -1.0, -1.0]), np.nan_to_num(dqq))[:, 1:]
+    jq = _local_max(np.linalg.norm(_third_diff(qq, DT), axis=1, keepdims=True), 2)[:, 0]
+    rq = np.linalg.norm(_range(_second_diff(qq, DT), 2), axis=1)
+    tolw = (DERIV_FLOOR * (1.0 + np.max(np.linalg.norm(wfd[inner], axis=1)))
+            + 2.0 * (DERIV_V_SAFETY * DT ** 2 / 6.0 * jq + DERIV_KNOT_FACTOR * DT * rq))
+    errw = np.linalg.norm(v[:, 3:6] - wfd, axis=1)
+    check("velocity_root_angular", errw, tolw, inner)
+    # acceleration of every dof
+    E = _pad_rows((v[2:] - v[:-2]) / (2.0 * DT), 1, 1)
+    tola = DERIV_FLOOR * (1.0 + np.nanmax(np.abs(E), axis=0)) + DERIV_A_SAFETY * _range(np.nan_to_num(E, nan=0.0), 2)
+    erra = np.abs(a - E)
+    maska = np.stack([(inner & ~near_clamp(d)) if d >= 6 else inner for d in range(nv)], axis=1)
+    if maska.any():
+        check("acceleration", erra, tola, maska)
+    if not n_eval:
+        return gate("SH09", name, NOTM, None, thr, detail={"reason": "no sample could be evaluated (all clamped?)"})
+    moving = bool(np.ptp(np.concatenate([qs, qq], axis=1), axis=0).max() > 1e-9)
+    if moving and not v.any():
+        bad.append("qvel is all zero on a moving q")
+    if bool(np.ptp(v, axis=0).max() > 1e-9) and not a.any():
+        bad.append("qacc is all zero on a changing qvel")
+    detail = {"violations": bad, "table": rows, "evaluated": n_eval,
+              "not_evaluated": "first/last 3 samples and samples within 2 of a clamped sample of the same dof"}
+    return gate("SH09", name, FAIL if bad else PASS, worst[0], thr, detail=detail)
 
 
 def _g_clamp(R: dict, legacy: Legacy, req: dict, n_r: int) -> dict:
@@ -509,6 +765,13 @@ def _g_kink(R: dict, legacy: Legacy, flags, model, n_r: int, t0: float) -> dict:
         return gate("SH08", name, NOTM, kr.value, thr, detail=detail)
     if kr.status == "SKIP" and kl.status == "SKIP":
         return gate("SH08", name, SKIP, None, thr, detail=detail)
+    if kr.status == "SKIP" or kl.status == "SKIP":      # one side measured, the other not: no comparison was made
+        detail["reason"] = "the metric was skipped for only one of the two curves"
+        return gate("SH08", name, NOTM, None, thr, detail=detail)
+    nums = [kr.value, kl.value] + [x for t in (detail["rust"]["terms"], detail["legacy"]["terms"]) for x in t.values()]
+    if any(x is not None and not (isinstance(x, (int, float)) and math.isfinite(x)) for x in nums):
+        detail["reason"] = "a kink value is not finite"
+        return gate("SH08", name, NOTM, None, thr, detail=detail)
     regress = [t for t in ("dv", "spike") if t in kr.failed and t not in kl.failed]
     detail["regressions"] = regress
     if regress:
@@ -527,14 +790,28 @@ def _g_time(py_wall_s, rust_wall_s) -> dict:
 
 
 def _all_notm(reason: str, ids=None) -> list[dict]:
-    ids = ids or ("SH02", "SH03", "SH04", "SH05", "SH06", "SH07", "SH08", "SH10")
+    ids = ids or ("SH02", "SH03", "SH04", "SH05", "SH06", "SH07", "SH08", "SH09", "SH10")
     return [gate(i, f"not measured ({i})", NOTM, None, None, detail={"reason": reason}) for i in ids]
 
 
 def compare_rule(*, rule: str, req: dict, doc: dict | None, error: Exception | None, legacy: Legacy, flags,
                  model=None, wall_s=None, py_wall_s=None, rigid_spans_present: bool = False) -> dict:
     """The ``gate-result/1`` document of one tangent rule. ``doc`` is the Rust ``Sampled`` dict, or ``None`` with the
-    exception that stopped the call (``RustUnavailable`` gives NOTM rows, ``SampleFailed`` and anything else FAIL)."""
+    exception that stopped the call (``RustUnavailable`` gives NOTM rows, ``SampleFailed`` and anything else FAIL).
+
+    Never raises: whatever the comparison trips over (a malformed result, odd arrays, a bug here) is an explicit
+    SH01 FAIL row naming it, with every other gate NOTM. Shadow mode is diagnostic and must not stop the real run."""
+    try:
+        return _compare_rule(rule=rule, req=req, doc=doc, error=error, legacy=legacy, flags=flags, model=model,
+                             wall_s=wall_s, py_wall_s=py_wall_s, rigid_spans_present=rigid_spans_present)
+    except Exception as e:                      # noqa: BLE001 - see the docstring
+        reason = f"shadow comparison error: {type(e).__name__}: {e}"
+        return _doc([gate("SH01", f"Rust sampler ran and is not the old code (rule {rule})", FAIL, None,
+                          "the comparison itself must run", detail={"reason": reason})] + _all_notm(reason), rule)
+
+
+def _compare_rule(*, rule: str, req: dict, doc: dict | None, error: Exception | None, legacy: Legacy, flags,
+                  model=None, wall_s=None, py_wall_s=None, rigid_spans_present: bool = False) -> dict:
     name = f"Rust sampler ran and is not the old code (rule {rule})"
     nq = len(req["key_q"]["data"]) // req["key_q"]["rows"]
     n_r = int(req["n"])
@@ -565,11 +842,12 @@ def compare_rule(*, rule: str, req: dict, doc: dict | None, error: Exception | N
                       detail={"source": meta["source"], "spline": meta["spline"]}))
     gates.append(_g_valid(R, doc, n_r, nq))
     if gates[-1]["status"] == FAIL and R["q"].shape != (n_r, nq):
-        gates += _all_notm("the Rust arrays have the wrong shape", ("SH03", "SH04", "SH05", "SH06", "SH07", "SH08"))
+        gates += _all_notm("the Rust arrays have the wrong shape", ("SH03", "SH04", "SH05", "SH06", "SH07", "SH08", "SH09"))
         gates.append(_g_time(py_wall_s, wall_s))
         return _doc(gates, rule)
     gates.append(_g_keys(R, req, n_r))
     gates.append(_g_continuity(doc))
+    gates.append(_g_derivs(R, n_r))
     gates.append(_g_spans(R, req, doc, rigid_spans_present))
     gates.append(_g_curves(R, legacy, req, n_r))
     gates.append(_g_clamp(R, legacy, req, n_r))
@@ -606,7 +884,8 @@ def shadow_run(*, mode: str = "shadow", rules=None, environ=None, legacy: Legacy
                contact_flags, contact_names, joint_names, joint_range=None, legs: str = "unknown",
                ranges: str = "unknown", pad_s=(0.0, 0.0), sim_time_of_clip_zero_s: float = 0.0, dt: float = DT,
                model=None, rigid_spans_present: bool = False, py_wall_s=None, clip: str | None = None,
-               key_v=None, strict_spans=None, call=call_sample, context: dict | None = None) -> dict:
+               key_v=None, strict_spans=None, call=call_sample, context: dict | None = None,
+               keep_docs: dict | None = None) -> dict:
     """Run the Rust sampler on copies of the old code's inputs and compare. Returns the ``shadow-ref/1`` report.
 
     The old code's arrays (``legacy`` and the inputs) are digested before and after; any change is gate ``SH11``
@@ -617,6 +896,9 @@ def shadow_run(*, mode: str = "shadow", rules=None, environ=None, legacy: Legacy
     rules = tangent_rules(environ, mode) if rules is None else list(rules)
     if not rules or any(r not in RULES for r in rules):
         raise ValueError(f"unknown tangent rules {rules!r} (known: {', '.join(RULES)})")
+    timeout = sample_timeout(environ)
+    budget = sample_budget(environ)
+    t_start = time.perf_counter()
     watched = (legacy.q, legacy.v, legacy.a, legacy.q_free, legacy.clamped, key_t, key_q, contact_flags, key_v)
     d_before = digest(*watched)
     key_t_c, key_q_c = copy.deepcopy(np.asarray(key_t, float)), copy.deepcopy(np.asarray(key_q, float))
@@ -624,7 +906,8 @@ def shadow_run(*, mode: str = "shadow", rules=None, environ=None, legacy: Legacy
     kv_c = None if key_v is None else copy.deepcopy(np.asarray(key_v, float))
     report: dict = {"schema": REPORT_SCHEMA, "tool": TOOL, "tool_version": TOOL_VERSION, "mode": mode,
                     "default_output": "old Python code (unchanged)", "tangent_rules": list(rules),
-                    "dt": float(dt), "context": dict(context or {}), "rules": {}}
+                    "dt": float(dt), "timeout_s": timeout, "budget_s": budget, "context": dict(context or {}),
+                    "rules": {}}
     notm_reason = None
     if abs(float(dt) - DT) > DT_TOL:
         notm_reason = f"dt {dt!r} is not 1/600 s: the Rust sampler is 600 Hz only"
@@ -646,18 +929,29 @@ def shadow_run(*, mode: str = "shadow", rules=None, environ=None, legacy: Legacy
             report["rules"][rule] = _doc([gate("SH01", "Rust sampler ran", NOTM, None, None, detail={"reason": msg})]
                                          + _all_notm(msg), rule)
             continue
-        req = build_request(key_t=key_t_c, key_q=key_q_c, t0=t0, n=n_r, tangent=rule, contact_flags=flags_c[:n_r],
-                            contact_names=contact_names, joint_names=joint_names, joint_range=joint_range, legs=legs,
-                            ranges=ranges, pad_pre=pad_s[0], pad_post=pad_s[1],
-                            sim_time_of_clip_zero_s=sim_time_of_clip_zero_s, clip=clip, key_v=kv_c,
-                            qvel_fc_limit=False, strict_spans=strict_spans)
-        doc = err = wall = None
+        remaining = budget - (time.perf_counter() - t_start)
+        if remaining <= 0.0:
+            msg = f"the time budget of the shadow run ({budget:g} s) is used up"
+            report["rules"][rule] = _doc([gate("SH01", "Rust sampler ran", NOTM, None, None, detail={"reason": msg})]
+                                         + _all_notm(msg), rule)
+            continue
+        req = doc = err = wall = None
         try:
-            doc, wall = call(req, environ=environ)
-        except (RustUnavailable, SampleFailed) as e:
+            req = build_request(key_t=key_t_c, key_q=key_q_c, t0=t0, n=n_r, tangent=rule, contact_flags=flags_c[:n_r],
+                                contact_names=contact_names, joint_names=joint_names, joint_range=joint_range,
+                                legs=legs, ranges=ranges, pad_pre=pad_s[0], pad_post=pad_s[1],
+                                sim_time_of_clip_zero_s=sim_time_of_clip_zero_s, clip=clip, key_v=kv_c,
+                                qvel_fc_limit=False, strict_spans=strict_spans)
+            doc, wall = call(req, environ=environ, timeout_s=min(timeout, remaining))
+        except Exception as e:                           # RustUnavailable / SampleFailed / anything else: a row, not a raise
             err = e
-        except Exception as e:                           # anything else is not a pass either
-            err = e
+        if req is None:
+            msg = f"the request could not be built: {type(err).__name__}: {err}"
+            report["rules"][rule] = _doc([gate("SH01", "Rust sampler ran", FAIL, None, None, detail={"reason": msg})]
+                                         + _all_notm(msg), rule)
+            continue
+        if keep_docs is not None and doc is not None:
+            keep_docs[rule] = doc
         report["rules"][rule] = compare_rule(rule=rule, req=req, doc=doc, error=err, legacy=legacy, flags=flags_c,
                                              model=model, wall_s=wall, py_wall_s=py_wall_s,
                                              rigid_spans_present=rigid_spans_present)
@@ -680,6 +974,26 @@ def not_measured_report(mode: str, rules, reason: str, context: dict | None = No
                        "context": dict(context or {}), "overall": NOTM, "inputs_unchanged": True,
                        "rules": {r: _doc([gate("SH01", "Rust sampler ran", NOTM, None, None, detail={"reason": reason})]
                                          + _all_notm(reason), r) for r in rules}})
+
+
+def report_filename(clip_name, *arrays, prefix: str = "shadow_ref_report") -> str:
+    """A file name that is safe on every platform and does not collide for clips with the same name: the clip name
+    reduced to ``[A-Za-z0-9_.-]`` plus the first 8 hex digits of the digest of ``arrays`` (the keys)."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(clip_name)).strip("._")[:60] or "clip"
+    return f"{prefix}_{safe}_{digest(*arrays)[:8]}.json"
+
+
+def write_report_checked(report: dict, path, mode: str) -> Path | None:
+    """Write the report. In ``shadow`` mode a write error never stops the run: it is logged to stderr and recorded in
+    ``report["report_write_error"]``. In ``rust`` mode (scratch diagnosis, the report is the point) it is raised."""
+    try:
+        return write_report(report, path)
+    except (OSError, ValueError, TypeError) as e:
+        if mode == "rust":
+            raise
+        report["report_write_error"] = f"{type(e).__name__}: {e}"
+        print(f"physanim.ref_backend: shadow report not written ({type(e).__name__}: {e})", file=sys.stderr)
+        return None
 
 
 def write_report(report: dict, path) -> Path:
