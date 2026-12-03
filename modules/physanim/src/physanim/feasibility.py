@@ -25,6 +25,7 @@ metric could be measured.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -202,6 +203,38 @@ def penetration_pairs(m, cfg: CheckConfig, root_body: int):
     return out
 
 
+def _shadow_ref(m, lay, tk, Qk, dt, dense, contact, ranges, spline_end, clip) -> dict:
+    """Package D9 shadow mode (``PHYSANIM_REF_BACKEND`` = shadow / rust): the Rust sampler on copies of this check's
+    inputs, compared with ``dense`` (which is not touched). Returns the ``shadow-ref/1`` report; see ref_backend.py."""
+    import time
+
+    from . import ref_backend as RB
+    mode = RB.backend_mode()
+    rules = RB.tangent_rules(None, mode)
+    hq, hd = [lay.qposadr[n] for n in lay.hinges], [lay.dofadr[n] for n in lay.hinges]
+    meta = clip.get("_meta", {}) or {}
+    name = meta.get("name") or Path(str(clip.get("_path", "clip"))).stem
+    ctx = {"entry": "physanim.feasibility.check", "clip": name, "spline_end": spline_end}
+    if not RB.standard_layout(hq, hd):
+        return RB.not_measured_report(mode, rules, "hinges are not at qpos 7.. / dof 6.. in order", ctx)
+    t = time.perf_counter()
+    free = resample_free_root(tk, Qk, dt, hq, hd, m.nv, spline_end, None)       # old code without the clamp (a copy)
+    py_wall = time.perf_counter() - t
+    jr, unbounded = RB.finite_joint_range(ranges)
+    ctx["unbounded_hinges"] = [lay.hinges[i] for i in unbounded]
+    lo, hi = np.array(jr)[:, 0], np.array(jr)[:, 1]
+    clamped = np.zeros(dense.v.shape, bool)
+    clamped[:, 6:] = (free.q[:, 7:] < lo) | (free.q[:, 7:] > hi)
+    legacy = RB.Legacy(q=dense.q, v=dense.v, a=dense.a, q_free=free.q, clamped=clamped)
+    rep = RB.shadow_run(mode=mode, rules=rules, legacy=legacy, key_t=tk, key_q=Qk, t0=float(tk[0]),
+                        contact_flags=contact, contact_names=("right", "left"), joint_names=lay.hinges,
+                        joint_range=jr, dt=dt, model=m, py_wall_s=py_wall, clip=name, context=ctx)
+    out = RB.scratch_out(None, required=(mode == "rust"))
+    if out is not None:
+        RB.write_report(rep, out / f"shadow_ref_report_{name}.json")
+    return rep
+
+
 def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=None) -> dict:
     cfg = cfg or CheckConfig()
     lay = layout(m)
@@ -218,6 +251,9 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
     contact = np.zeros((n, 2), bool)
     for i, s in enumerate(("right", "left")):
         contact[:, i] = flags_k[s][dense.key_index]
+    shadow = None
+    if os.environ.get("PHYSANIM_REF_BACKEND", "") not in ("", "py"):       # D9 shadow mode; the default does nothing here
+        shadow = _shadow_ref(m, lay, tk, Qk, dt, dense, contact, ranges, cfg.spline_end, clip)
     d = mujoco.MjData(m)
     saved_flags = m.opt.disableflags
     m.opt.disableflags = saved_flags | int(mujoco.mjtDisableBit.mjDSBL_CONTACT) | int(mujoco.mjtDisableBit.mjDSBL_LIMIT)
@@ -325,6 +361,8 @@ def check(m: mujoco.MjModel, clip, cfg: CheckConfig | None = None, q_default=Non
                flag_floating=floating, flag_floating_count=len(floating) if sides else None,
                penetration_mm=dict(sorted(pens.items(), key=lambda kv: -kv[1][0])[:8]),
                penetration_mm_max=round(pen_max, 1))
+    if shadow is not None:
+        rep["shadow_ref"] = shadow
     rep["checks"] = judge(rep, cfg.limits)
     failed = [k for k, v in rep["checks"].items() if v["pass"] is False]
     measured = [v for v in rep["checks"].values() if v["pass"] is not None]
