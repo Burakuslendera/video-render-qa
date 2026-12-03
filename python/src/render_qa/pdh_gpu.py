@@ -14,6 +14,11 @@ from ctypes import wintypes
 PDH_FMT_DOUBLE = 0x00000200
 PDH_FMT_NOCAP100 = 0x00008000
 PDH_MORE_DATA = 0x800007D2
+PDH_NO_DATA = 0x800007D5
+
+
+class PdhError(OSError):
+    """A PDH read failed. Callers must treat this as 'not observed', never as an empty or 0% reading."""
 _pdh = ctypes.WinDLL("pdh.dll") if hasattr(ctypes, "WinDLL") else None
 if _pdh is not None:
     for _f in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData", "PdhGetFormattedCounterArrayW",
@@ -30,6 +35,7 @@ class _ITEM(ctypes.Structure):
 
 
 _RX = re.compile(r"pid_(\d+)_luid_(0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)")
+_ET = re.compile(r"engtype_(\w+)")
 
 
 class PdhGpu:
@@ -54,21 +60,26 @@ class PdhGpu:
         count = wintypes.DWORD(0)
         r = _pdh.PdhGetFormattedCounterArrayW(h, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, ctypes.byref(size),
                                               ctypes.byref(count), None)
+        if r == PDH_NO_DATA:
+            return []                       # the counter has no instances right now: a real "nothing"
         if r != PDH_MORE_DATA or size.value == 0:
-            return []
+            raise PdhError(f"PdhGetFormattedCounterArray size query failed: 0x{r:08X}")
         buf = (ctypes.c_byte * size.value)()
         r = _pdh.PdhGetFormattedCounterArrayW(h, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, ctypes.byref(size),
                                               ctypes.byref(count), buf)
         if r != 0:
-            return []
+            raise PdhError(f"PdhGetFormattedCounterArray failed: 0x{r:08X}")
         arr = ctypes.cast(buf, ctypes.POINTER(_ITEM))
         return [(arr[i].szName, arr[i].FmtValue.doubleValue) for i in range(count.value)
                 if arr[i].FmtValue.CStatus in (0, 1)]
 
     def collect(self) -> dict:
-        """{'memory': {(pid, luid): (dedicated_bytes, shared_bytes)}, 'engine': {(pid, luid): pct_sum}}"""
-        if _pdh.PdhCollectQueryData(self.q) != 0:
-            return {"memory": {}, "engine": {}}
+        """{'memory': {(pid, luid): (dedicated_bytes, shared_bytes)}, 'engine': {(pid, luid): pct_sum},
+        'engine_by_type': {(pid, luid, engine_type): pct_sum}}.
+        Raises PdhError when the counters cannot be read (never an empty dict standing in for 0%)."""
+        r = _pdh.PdhCollectQueryData(self.q)
+        if r != 0:
+            raise PdhError(f"PdhCollectQueryData failed: 0x{r:08X}")
         memory: dict = {}
         for name in ("dedicated", "shared"):
             for inst, value in self._array(self.counters[name]):
@@ -79,12 +90,16 @@ class PdhGpu:
                 d, s = memory.get(k, (0.0, 0.0))
                 memory[k] = (d + value, s) if name == "dedicated" else (d, s + value)
         engine: dict = {}
+        by_type: dict = {}
         for inst, value in self._array(self.counters["engine"]):
             m = _RX.search(inst)
             if m:
                 k = (int(m.group(1)), m.group(2).lower())
                 engine[k] = engine.get(k, 0.0) + value
-        return {"memory": memory, "engine": engine}
+                t = _ET.search(inst)
+                kt = k + ((t.group(1) if t else "?"),)
+                by_type[kt] = by_type.get(kt, 0.0) + value
+        return {"memory": memory, "engine": engine, "engine_by_type": by_type}
 
     def close(self):
         try:

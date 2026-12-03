@@ -51,8 +51,9 @@ A blank value (empty or only spaces) counts as not set. A `paths.gpu_lock` that 
 (exit 3), never silently "no lock". The first hit wins. Relative paths: see above.
 
 **Tools that take a flag.** `blender-run --gpu-lock` and `resource-sampler --gpu-lock` mean "I want the lock": they
-need a folder from (2) or (3) and exit 3 without one (Blender / the measured command did not run, a FAIL
-envelope is written); without the flag they run unlocked. `seek-parity` and `pipeline-run` (`lock = "gpu"` stages)
+need a folder from (2) or (3) and exit 3 without one (nothing runs). `blender-run` writes a FAIL envelope
+for that case when given `-o`; `resource-sampler` writes no `measurement.json` (and no `gate-result.json`) at all,
+it only prints the reason on stderr. Without the flag they run unlocked. `seek-parity` and `pipeline-run` (`lock = "gpu"` stages)
 take the lock only when a folder is set; `seek-parity --no-lock` switches it off even then. `gpu-run` with no folder
 runs its commands unlocked and prints one calm line saying so; exit codes, 127 and the tracked process tree are
 the same as with the lock.
@@ -78,11 +79,45 @@ a recorded warning (for scenes that print no adapter); it never excuses software
 `data.adapters` (per call) and `data.gl_check`. A scene that is not channel-studio must print the line itself, for example
 `console.log('GL_ADAPTER ' + <unmasked renderer>)` once per canvas.
 
+**Machine load (resource-sampler).** A noisy machine never passes silently.
+
+| Situation | Result | Exit | Command started |
+| --- | --- | --- | --- |
+| clean before and during the run | `PASS` | 0 | yes |
+| noisy or unknown before the run, no `--allow-busy` | `NOTM` | 1 | **no** |
+| clean before, noisy or unwatched during the run, no `--allow-busy` | `NOTM` | 1 | yes (result is NOTM) |
+| noisy or unknown, with `--allow-busy` | `WARN` | 0 (gate-result/1: WARN is exit 0) | yes |
+| `--no-machine` (label `unknown`) | `NOTM`, with `--allow-busy` `WARN` | 1 / 0 | no / yes |
+| command exits non-zero or yields no frame events | `FAIL` (whatever the machine did) | 1 | yes |
+
+`summary --strict` follows the same convention: `WARN` passes (and is named on stderr), `FAIL`, `NOTM` and
+"not measured" do not. The record is `data.machine_load` in `measurement.json` and `RS01.detail.machine_load` in
+`gate-result.json` (see [GATE_RESULT.md](GATE_RESULT.md)); `samples.csv` has `cpu_external_pct`,
+`ext_gpu_engine_pct`, `ext_gpu_vram_mb`, `ram_used_pct`, `ram_available_mb`, `ram_external_mb` per sample. Label
+`noisy` beats `unknown` (a known-busy machine is busy whatever else is missing).
+
+The limits were written down before any run was looked at ("pre-registered") and are the `LOAD_*` / `PRE_*`
+constants of `render_qa.machine`; the record's `thresholds` repeats them:
+
+| Limit | Value | Reason |
+| --- | --- | --- |
+| external CPU, % of all cores | > 20 | unchanged from `machine-idle`; not loosened. The before-check reads a 2 x 1 s window and the **worst** reading counts, so it is never looser than the old single reading |
+| external GPU engine use, % | > 20 | unchanged; busiest adapter, sum over the engines of processes outside the measured tree, capped at 100 |
+| RAM | > 90% used or < 2048 MB available | paging distorts timings; system wide, because pressure from any source (also the measured tree) does |
+| during the run | mean over the run above the limit, or above it for 2 s in a row (and 2+ samples) | one spike (an antivirus scan tick) is recorded but does not decide; a sustained load does |
+| unknown | GPU unreadable, PDH failed or missing while the GPU is watched, no sample taken, `--no-machine`, machine check raised | an unreadable value is never read as 0% |
+
+Reference: a quiet RTX class desktop idles at about 0% GPU and a few hundred MB of VRAM; VRAM and the list of compute processes are recorded but are not limits, because an idle desktop lists
+many graphics processes there. `--no-gpu` takes the GPU out of the check (before and during), on purpose, for
+machines without a GPU; the record says `gpu_watched: false`. On Linux the per-process split of GPU load is not
+available (no PDH): with the GPU watched the label is `unknown` there unless `--allow-busy` is given or `--no-gpu`.
+
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under
 concurrent load: the JSON of `blender-run` and `seek-parity` records `gpu_lock_mode` (`held`, `inherited` or `off`),
 the machine record has `gpu_lock_folder` (null = no lock opted in) and the GPU utilisation before the run
-(`resource-sampler` also flags `[machine was NOT idle]`), and a `pipeline-run` stage that ran unlocked carries a
+(`resource-sampler` also watches the CPU, GPU and RAM load of other processes during the run and records it as
+`machine_load`, see "Machine load" below), and a `pipeline-run` stage that ran unlocked carries a
 note. Absence of the lock is not evidence of a quiet machine: when timing matters, opt in to the lock or check
 that nothing else runs.
 

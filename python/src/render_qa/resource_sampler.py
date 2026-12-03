@@ -17,6 +17,12 @@ handed to another job while that tree still runs. Release paths:
     runs. On Windows the measured tree lives in a kill-on-close job object, so the kernel terminates it with
     the sampler; the lock is then reclaimed by the next holder. On POSIX the lock stays held until the
     recorded tree processes have exited.
+Machine load (a busy machine never passes silently): the machine is checked before the run (--no-machine skips
+that check, which makes the load "unknown") and the CPU, GPU and RAM load of OTHER processes is sampled during the
+run (samples.csv, `machine_load` in measurement.json and in gate-result.json). Label clean -> PASS. Label noisy or
+unknown -> without --allow-busy the result is NOTM, exit 1, and when the problem was known before the run the
+command is not started; with --allow-busy the command runs and the result is WARN (exit 0, the gate-result
+convention), never PASS. A command that fails or yields no frame events is FAIL whatever the machine did.
 When the sampler exits, processes of the measured tree still running after --leftover-wait are terminated
 with the job on Windows (reported as `leftover_terminated`); use --no-job to keep them running.
 """
@@ -36,7 +42,8 @@ from pathlib import Path
 
 import psutil
 
-from .common import RESULT_FAIL, RESULT_PASS, envelope, font, gpu_lock, utf8_stdout, write_json
+from . import __version__, gates, machine
+from .common import RESULT_FAIL, RESULT_NOTM, RESULT_PASS, RESULT_WARN, envelope, font, gpu_lock, utf8_stdout, write_json
 from .gpu_lock import RC_LOCK_SETUP, LockSetupError
 from .proctree import identity
 from .winjob import popen_in_job
@@ -73,6 +80,7 @@ class GpuReader(threading.Thread):
         self.last = (None, None)
         self.p = None
         self.interval_ms = interval_ms
+        self.error: str | None = None     # set when nvidia-smi could not be started or gave no reading
 
     def run(self):
         try:
@@ -85,8 +93,10 @@ class GpuReader(threading.Thread):
                     self.last = (m, u)
                 except ValueError:
                     pass
-        except Exception:
-            pass
+        except Exception as e:
+            self.error = f"{type(e).__name__}: {e}"
+        if self.last == (None, None) and self.error is None:
+            self.error = "nvidia-smi produced no reading"
 
     def stop(self):
         if self.p and self.p.poll() is None:
@@ -303,8 +313,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--label", default="", help="chart title / report label")
     ap.add_argument("--chart", action="store_true", help="draw memory.png time series")
     ap.add_argument("--echo", action="store_true", help="also echo child output to stderr")
-    ap.add_argument("--no-machine", action="store_true")
-    ap.add_argument("--no-gpu", action="store_true", help="skip nvidia-smi and PDH GPU sampling")
+    ap.add_argument("--no-machine", action="store_true",
+                    help="do not check the machine before the run. The machine load is then 'unknown': NOTM "
+                         "(command not run) without --allow-busy, WARN with it; never PASS")
+    ap.add_argument("--allow-busy", action="store_true",
+                    help="measure even when the machine is noisy or its load is unknown (checked before, or "
+                         "watched during the run): the command runs and the result is WARN (exit 0), never PASS; "
+                         "machine_load says why. Without it a noisy or unknown machine is NOTM (exit 1)")
+    ap.add_argument("--no-gpu", action="store_true",
+                    help="skip nvidia-smi and PDH GPU sampling (the GPU is then not part of the load check either)")
     ap.add_argument("--leftover-wait", type=float, default=10.0,
                     help="after the root exits, wait at most this long (s) for children to exit")
     ap.add_argument("--no-job", action="store_true",
@@ -350,10 +367,19 @@ _identity = identity
 def _measure(a, cmd, lock=None):
     out_dir = Path(a.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    watch_gpu = not a.no_gpu
     machine_before = None
+    before_error = None
     if not a.no_machine:
-        from .machine import machine_state
-        machine_before = machine_state(1.0)
+        try:
+            machine_before = machine.machine_state(machine.PRE_INTERVAL_S, samples=machine.PRE_SAMPLES,
+                                                   read_gpu=watch_gpu)
+        except Exception as e:      # a machine check that cannot run is "unknown", never "clean"
+            before_error = f"{type(e).__name__}: {e}"
+    pre = machine.machine_load(machine_before, None, allow_busy=a.allow_busy, no_machine=a.no_machine,
+                               gpu_watched=watch_gpu, before_error=before_error)
+    if pre["label"] != "clean" and not a.allow_busy:
+        return _not_measured(a, cmd, out_dir, machine_before, pre)    # the command is NOT started
     prof = PROFILES[a.profile]
     regex = a.frame_regex or prof["frame_regex"]
     total_group = _frame_total_group(regex, prof, bool(a.frame_regex))
@@ -362,6 +388,7 @@ def _measure(a, cmd, lock=None):
     gpu_base = None
     pdh = None
     adapters: dict[str, str] = {}
+    pdh_init_error = None
     if not a.no_gpu:
         gpu = GpuReader(int(a.interval * 1000))
         gpu.start()
@@ -372,7 +399,8 @@ def _measure(a, cmd, lock=None):
             from .pdh_gpu import PdhGpu, adapter_names
             pdh = PdhGpu()
             adapters = adapter_names()
-        except Exception as e:  # no PDH: nvidia-smi only
+        except Exception as e:  # no PDH: nvidia-smi only; the load of other processes' GPU use is then not observed
+            pdh_init_error = f"PDH unavailable: {e}"
             print(f"[sampler] PDH GPU counters unavailable: {e}", file=sys.stderr)
 
     def short(luid: str) -> str:
@@ -392,14 +420,64 @@ def _measure(a, cmd, lock=None):
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     try:
         return _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, machine_before,
-                       gpu, gpu_base, pdh, adapters, short, ncpu)
+                       gpu, gpu_base, pdh, adapters, short, ncpu, before_error, pdh_init_error)
     finally:
         if job is not None:
             job.close()  # terminates whatever is left of the measured tree
 
 
+def _not_measured(a, cmd, out_dir, machine_before, load) -> int:
+    """The machine is noisy or unverifiable and --allow-busy was not given: write NOTM, run nothing, exit 1."""
+    why = "; ".join(load["reasons"] + load["telemetry_gaps"]) or load["label"]
+    doc = _gate_doc(load, command_ran=False, cmd_ok=False, inputs={})
+    gates.write(out_dir / "gate-result.json", doc)
+    data = {"command": " ".join(cmd), "command_run": False, "exit_code": None, "sample_count": 0,
+            "machine_load": load, "gate_result": "gate-result.json", "files": {}}
+    text = (f"{a.label + ': ' if a.label else ''}NOT MEASURED, the command was not started: machine load is "
+            f"{load['label']} ({why}); use --allow-busy to measure anyway (the result is then WARN)")
+    z = envelope("resource-sampler", groups=a.group, result=RESULT_NOTM, summary=text,
+                 criterion=_CRITERION, machine=_machine_field(machine_before, load), data=data)
+    write_json(z, out_dir / "measurement.json")
+    print(text)
+    return gates.exit_code(doc)
+
+
+_CRITERION = ("clean machine (external CPU/GPU <= 20%, RAM not tight, GPU readable) before and during the run -> "
+              "PASS; noisy or unknown -> NOTM (exit 1, WARN with --allow-busy); command failed or no frame events -> "
+              "FAIL (no target values for the numbers)")
+
+
+def _machine_field(machine_before, load) -> dict:
+    """The envelope's `machine` record: the before-check, with `idle` meaning clean before AND during."""
+    if machine_before is None:
+        return {"skipped": True, "load_label": load["label"]}
+    return dict(machine_before, idle_before=machine_before.get("idle"), idle=load["label"] == "clean",
+                load_label=load["label"])
+
+
+def _gate_doc(load, *, command_ran: bool, cmd_ok: bool, inputs: dict, cmd_note: str = "") -> dict:
+    """gate-result/1 document: RS01 machine load (detail.machine_load), RS02 command ran and phases captured."""
+    label = load["label"]
+    if label == "clean":
+        s1 = gates.PASS
+    else:
+        s1 = gates.WARN if load["allow_busy"] else gates.NOTM
+    if not command_ran:
+        s2 = gates.SKIP
+    else:
+        s2 = gates.PASS if cmd_ok else gates.FAIL
+    thr = (f"label clean: external CPU/GPU <= {machine.LOAD_CPU_PCT:.0f}%, RAM used <= {machine.LOAD_RAM_USED_PCT:.0f}% "
+           f"and >= {machine.LOAD_RAM_FREE_MB:.0f} MB free, telemetry readable, before and during the run")
+    g1 = gates.make_gate("RS01", "machine was clean before and during the measurement", s1, label, thr, None,
+                         {"machine_load": load})
+    g2 = gates.make_gate("RS02", "measured command completed and phase split captured", s2,
+                         None if not command_ran else bool(cmd_ok), "exit 0 and frame events found", None,
+                         {"note": cmd_note} if cmd_note else None)
+    return gates.make_result("resource-sampler", __version__, [g1, g2], inputs)
+
+
 def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, machine_before,
-            gpu, gpu_base, pdh, adapters, short, ncpu):
+            gpu, gpu_base, pdh, adapters, short, ncpu, before_error=None, pdh_init_error=None):
     reader = OutputReader(p.stdout, out_dir / "log.txt", t0, regex, total_group, a.echo)
     reader.start()
     watcher = None
@@ -419,6 +497,8 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
             watcher.start()
 
         cache: dict[int, psutil.Process] = {}
+        own_pid = os.getpid()
+        pdh_error: str | None = pdh_init_error
         next_t = t0
         while True:
             exit_code = p.poll()
@@ -454,23 +534,42 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
             g_m, g_u = gpu.last if gpu else (None, None)
             tree_gpu: dict[str, float] = {}
             tree_engine: dict[str, float] = {}
+            ext_gpu_pct = None       # None = not observed (never 0%): --no-gpu, no PDH, or a PDH read that failed
+            ext_gpu_vram = None
             if pdh is not None and exit_code is None:
                 pids = {sp.pid for sp in procs}
-                data = pdh.collect()
-                for (pid, luid), (ded, sh) in data["memory"].items():
-                    if pid in pids and ded + sh < 64 * 2**30:
-                        k = short(luid)
-                        tree_gpu[k] = tree_gpu.get(k, 0.0) + (ded + sh) / 2**20
-                for (pid, luid), pct in data["engine"].items():
-                    if pid in pids:
-                        k = short(luid)
-                        tree_engine[k] = tree_engine.get(k, 0.0) + pct
+                try:
+                    data = pdh.collect()
+                except Exception as e:
+                    pdh_error = f"PDH read failed: {e}"
+                    data = None
+                if data is not None:
+                    ext_vram = 0.0
+                    for (pid, luid), (ded, sh) in data["memory"].items():
+                        if pid in pids and ded + sh < 64 * 2**30:
+                            k = short(luid)
+                            tree_gpu[k] = tree_gpu.get(k, 0.0) + (ded + sh) / 2**20
+                        elif pid not in pids and pid != own_pid:
+                            ext_vram += ded / 2**20
+                    for (pid, luid), pct in data["engine"].items():
+                        if pid in pids:
+                            k = short(luid)
+                            tree_engine[k] = tree_engine.get(k, 0.0) + pct
+                    ext_gpu_pct = machine.external_gpu_pct(data, pids | {own_pid})
+                    if ext_gpu_pct is None:   # an empty engine table is "no data", not an idle GPU
+                        pdh_error = "PDH engine table was empty"
+                    else:
+                        ext_gpu_vram = round(ext_vram, 1)
             if exit_code is not None:
                 break
+            vm = psutil.virtual_memory()
             row = {"t_s": round(t, 3), "ws_mb": round(ws, 1), "private_mb": round(priv, 1), "processes": alive,
                    "cpu_tree_pct": round(cpu_tree / ncpu, 1), "cpu_system_pct": round(sys_cpu, 1),
                    "cpu_external_pct": round(max(0.0, sys_cpu - cpu_tree / ncpu), 1),
                    "gpu_memory_mb": g_m, "gpu_util_pct": g_u}
+            row |= {"ext_gpu_engine_pct": ext_gpu_pct, "ext_gpu_vram_mb": ext_gpu_vram,
+                    "ram_used_pct": round(float(vm.percent), 1), "ram_available_mb": round(vm.available / 2**20),
+                    "ram_external_mb": round(max(0.0, (vm.total - vm.available) / 2**20 - ws), 1)}
             row |= {f"ws_{g}_mb": round(v, 1) for g, v in gws.items()}
             for k in ("nvidia", "igpu"):
                 row[f"tree_gpu_{k}_mb"] = round(tree_gpu.get(k, 0.0), 1)
@@ -588,20 +687,39 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
         g = dict(summary, _t_first=t_first, _t_last=t_last, _t_exit=t_exit)
         draw_chart(rows, g, out_dir / "memory.png", a.label or "resource-sampler")
         summary["files"]["chart"] = str(out_dir / "memory.png")
-    clean = machine_before is None or machine_before.get("idle")
-    valid = p.returncode == 0 and render is not None and clean
-    z = envelope("resource-sampler", groups=a.group, result=RESULT_PASS if valid else RESULT_FAIL,
+    watch_gpu = not a.no_gpu
+    during = machine.assess_during(rows, a.interval, gpu_watched=watch_gpu,
+                                   gpu_error=pdh_error if watch_gpu else None)
+    load = machine.machine_load(machine_before, during, allow_busy=a.allow_busy, no_machine=a.no_machine,
+                                gpu_watched=watch_gpu, before_error=before_error)
+    summary["machine_load"] = load
+    summary["command_run"] = True
+    summary["gpu_sampler_error"] = gpu.error if gpu else None
+    summary["gate_result"] = "gate-result.json"
+    cmd_ok = p.returncode == 0 and render is not None
+    note = "" if cmd_ok else (f"exit code {p.returncode}" if p.returncode != 0 else "no frame events found")
+    inputs = {"samples.csv": gates.sha256_file(out_dir / "samples.csv")}
+    if (out_dir / "log.txt").is_file():
+        inputs["log.txt"] = gates.sha256_file(out_dir / "log.txt")
+    doc = _gate_doc(load, command_ran=True, cmd_ok=cmd_ok, inputs=inputs, cmd_note=note)
+    result = gates.overall(doc)       # FAIL > NOTM > WARN > PASS: a crash is FAIL, a dirty machine is not
+    if result not in (RESULT_PASS, RESULT_FAIL, RESULT_NOTM, RESULT_WARN):
+        result = RESULT_FAIL
+    tag = ""
+    if load["label"] != "clean":
+        why = "; ".join(load["reasons"] + load["telemetry_gaps"])
+        tag = f" [machine load {load['label']}: {why}" + ("; --allow-busy" if a.allow_busy else "") + "]"
+    z = envelope("resource-sampler", groups=a.group, result=result,
                  summary=(f"{a.label + ': ' if a.label else ''}total {summary['total_s']} s (startup "
                           f"{summary['startup_s']}, render {summary['render_s']}, shutdown {summary['shutdown_s']}), "
                           f"{summary['ms_per_frame']} ms/frame, peak WS {summary['peak_ws_mb']} MB, "
                           f"GPU(nvidia-smi) +{summary['gpu_peak_delta_mb']} MB, tree GPU {summary['tree_gpu_peak_mb']}"
-                          + ("" if clean else " [machine was NOT idle]")
-                          + ("" if p.returncode == 0 else f" [exit code {p.returncode}]")),
-                 criterion="measurement taken (exit 0, startup/render/shutdown split) and the machine was idle "
-                           "before it (no target values for the numbers)", machine=machine_before, data=summary)
+                          + tag + ("" if p.returncode == 0 else f" [exit code {p.returncode}]")),
+                 criterion=_CRITERION, machine=_machine_field(machine_before, load), data=summary)
+    gates.write(out_dir / "gate-result.json", doc)
     write_json(z, out_dir / "measurement.json")
     print(z["summary"])
-    return 0 if valid else 1
+    return gates.exit_code(doc)
 
 
 if __name__ == "__main__":

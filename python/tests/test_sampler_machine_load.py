@@ -1,0 +1,629 @@
+"""resource-sampler and a busy machine: a noisy or unverifiable machine is NOTM (never PASS), --allow-busy gives WARN,
+a crash stays FAIL. Load is simulated with fakes (deterministic) plus one short real CPU-burn test."""
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from conftest import CLEAN_STATE, FakeVm, read_envelope
+from render_qa import gates, machine, pdh_gpu, resource_sampler, summary
+
+# the child writes a marker file (so a test can tell whether the command was started), prints two frame events
+CHILD = ("import sys, time\n"
+         "open(sys.argv[1], 'w').write('ran')\n"
+         "print('Saved: a', flush=True)\n"
+         "time.sleep(0.7)\n"
+         "print('Saved: b', flush=True)\n"
+         "time.sleep(0.2)\n"
+         "sys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)\n")
+
+
+def _run(tmp_path, *flags, exit_code=0):
+    out = tmp_path / "m"
+    marker = tmp_path / "marker.txt"
+    argv = ["-d", str(out), "--interval", "0.1", "--frame-regex", "Saved: ", *flags, "--",
+            sys.executable, "-c", CHILD, str(marker), str(exit_code)]
+    rc = resource_sampler.main(argv)
+    z = read_envelope(out / "measurement.json")
+    doc = gates.read(out / "gate-result.json")          # gates.validate runs inside: strict gate-result/1
+    return rc, z, doc, marker, out
+
+
+def _gate(doc, gid):
+    return next(g for g in doc["gates"] if g["id"] == gid)
+
+
+class StubGpuReader:
+    def __init__(self, interval_ms):
+        self.last, self.error = (300.0, 0.0), None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class FakePdh:
+    """Scripted PDH: every collect() is one external process with `ext_pct` engine use on one adapter."""
+
+    def __init__(self, ext_pct=0.0, raises=False):
+        self.ext_pct, self.raises = ext_pct, raises
+
+    def collect(self):
+        if self.raises:
+            raise pdh_gpu.PdhError("scripted failure")
+        return {"memory": {(999999, "0x1_0x2"): (200 * 2**20, 0.0)}, "engine": {(999999, "0x1_0x2"): self.ext_pct}}
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def gpu_watch(monkeypatch):
+    """GPU watched (no --no-gpu) without a real nvidia-smi / PDH: the stub reader and a scripted PDH."""
+    box = type("Box", (), {})()
+    box.pdh = FakePdh()
+    box.init_error = None
+
+    def factory():
+        if box.init_error:
+            raise OSError(box.init_error)
+        return box.pdh
+    monkeypatch.setattr(resource_sampler, "GpuReader", StubGpuReader)
+    monkeypatch.setattr(pdh_gpu, "PdhGpu", factory)
+    monkeypatch.setattr(pdh_gpu, "adapter_names", lambda: {})
+    return box
+
+
+# ---------------------------------------------------------------- the clean path
+
+def test_clean_machine_is_pass_with_a_valid_gate_result(tmp_path, quiet_machine):
+    rc, z, doc, marker, out = _run(tmp_path, "--no-gpu")
+    assert rc == 0 and z["result"] == "PASS" and marker.exists()
+    assert gates.overall(doc) == "PASS" and gates.exit_code(doc) == 0
+    rs01, rs02 = _gate(doc, "RS01"), _gate(doc, "RS02")
+    assert (rs01["status"], rs02["status"]) == ("PASS", "PASS")
+    load = rs01["detail"]["machine_load"]
+    assert load["label"] == "clean" and load["allow_busy"] is False and load["reasons"] == []
+    assert z["data"]["machine_load"] == load                      # same record in both files
+    assert set(doc) == {"schema", "tool", "tool_version", "inputs", "gates"}   # closed keys: nothing on top level
+    assert {"samples.csv", "log.txt"} <= set(doc["inputs"])
+    header = (out / "samples.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert header.startswith("t_s,ws_mb,private_mb,processes")
+    assert {"cpu_external_pct", "ext_gpu_engine_pct", "ram_used_pct", "ram_external_mb"} <= set(header.split(","))
+    assert z["machine"]["idle"] is True and z["machine"]["load_label"] == "clean"
+
+
+def test_before_check_is_a_window_and_follows_no_gpu(tmp_path, quiet_machine):
+    _run(tmp_path, "--no-gpu")
+    assert quiet_machine.calls[0] == {"interval": machine.PRE_INTERVAL_S, "samples": machine.PRE_SAMPLES,
+                                      "read_gpu": False}
+    assert machine.PRE_SAMPLES >= 2
+
+
+# ---------------------------------------------------------------- busy or unknown before the run
+
+BUSY_BEFORE = [
+    ["CPU 55% (>20)"],
+    ["GPU 41% (>20)"],
+    ["RAM 95% used (>90)"],
+    ["2 render process(es) running"],
+    ["application/game is loading the machine: x.exe 9.0%"],
+]
+
+
+@pytest.mark.parametrize("blockers", BUSY_BEFORE)
+def test_busy_before_is_notm_and_the_command_is_not_started(tmp_path, quiet_machine, blockers):
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="noisy", blockers=blockers)
+    rc, z, doc, marker, out = _run(tmp_path, "--no-gpu")
+    assert rc == 1 and z["result"] == "NOTM"
+    assert not marker.exists(), "the command must not run on a busy machine"
+    assert not (out / "samples.csv").exists() and not (out / "log.txt").exists()
+    assert _gate(doc, "RS01")["status"] == "NOTM" and _gate(doc, "RS02")["status"] == "SKIP"
+    assert gates.overall(doc) == "NOTM" and gates.exit_code(doc) == 1
+    load = z["data"]["machine_load"]
+    assert load["label"] == "noisy" and any(blockers[0] in r for r in load["reasons"])
+    assert z["data"]["command_run"] is False and "NOT MEASURED" in z["summary"]
+
+
+def test_unknown_gpu_before_is_notm_not_zero(tmp_path, quiet_machine):
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="unknown", gpu_readable=False,
+                               gpu_utilization_peak_pct=None, unknown=["GPU telemetry unreadable (nvidia-smi gone)"])
+    rc, z, doc, marker, _ = _run(tmp_path)
+    assert rc == 1 and z["result"] == "NOTM" and not marker.exists()
+    load = z["data"]["machine_load"]
+    assert load["label"] == "unknown" and "unreadable" in load["telemetry_gaps"][0]
+
+
+def test_machine_check_that_raises_is_unknown_not_clean(tmp_path, quiet_machine, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("psutil exploded")
+    monkeypatch.setattr(machine, "machine_state", boom)
+    rc, z, doc, marker, _ = _run(tmp_path, "--no-gpu")
+    assert rc == 1 and z["result"] == "NOTM" and not marker.exists()
+    assert z["data"]["machine_load"]["label"] == "unknown"
+
+
+# ---------------------------------------------------------------- --no-machine
+
+def test_no_machine_is_notm_without_allow_busy(tmp_path, quiet_machine):
+    rc, z, doc, marker, _ = _run(tmp_path, "--no-gpu", "--no-machine")
+    assert rc == 1 and z["result"] == "NOTM" and not marker.exists()
+    assert z["data"]["machine_load"]["label"] == "unknown"
+    assert quiet_machine.calls == [], "--no-machine must not read the machine"
+
+
+def test_no_machine_with_allow_busy_is_warn_never_pass(tmp_path, quiet_machine):
+    rc, z, doc, marker, _ = _run(tmp_path, "--no-gpu", "--no-machine", "--allow-busy")
+    assert rc == 0 and z["result"] == "WARN" and marker.exists()
+    assert _gate(doc, "RS01")["status"] == "WARN" and gates.overall(doc) == "WARN"
+    load = z["data"]["machine_load"]
+    assert load["label"] == "unknown" and load["allow_busy"] is True
+    assert "[machine load unknown" in z["summary"]
+
+
+# ---------------------------------------------------------------- --allow-busy
+
+def test_allow_busy_runs_and_marks_noisy_as_warn(tmp_path, quiet_machine):
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="noisy", blockers=["CPU 70% (>20)"])
+    rc, z, doc, marker, out = _run(tmp_path, "--no-gpu", "--allow-busy")
+    assert marker.exists() and (out / "samples.csv").exists()
+    assert rc == 0 and z["result"] == "WARN"                        # the gate-result convention: WARN is exit 0
+    assert (_gate(doc, "RS01")["status"], _gate(doc, "RS02")["status"]) == ("WARN", "PASS")
+    load = z["data"]["machine_load"]
+    assert load["label"] == "noisy" and load["allow_busy"] is True
+    assert z["machine"]["idle"] is False and z["machine"]["idle_before"] is False
+    assert "--allow-busy" in z["summary"]
+
+
+def test_allow_busy_on_a_clean_machine_is_still_pass(tmp_path, quiet_machine):
+    rc, z, doc, marker, _ = _run(tmp_path, "--no-gpu", "--allow-busy")
+    assert rc == 0 and z["result"] == "PASS" and z["data"]["machine_load"]["label"] == "clean"
+
+
+# ---------------------------------------------------------------- busy during the run (clean before)
+
+def test_busy_during_the_run_is_notm_even_after_a_clean_check(tmp_path, quiet_machine):
+    quiet_machine.cpu = lambda: 70.0            # other processes take the CPU once the command runs
+    rc, z, doc, marker, out = _run(tmp_path, "--no-gpu")
+    assert marker.exists(), "the before-check was clean, so the command ran"
+    assert rc == 1 and z["result"] == "NOTM"
+    assert (_gate(doc, "RS01")["status"], _gate(doc, "RS02")["status"]) == ("NOTM", "PASS")
+    load = z["data"]["machine_load"]
+    assert load["label"] == "noisy" and any(r.startswith("during: external CPU") for r in load["reasons"])
+    assert load["during"]["ext_cpu"]["mean"] > machine.LOAD_CPU_PCT
+    csv_text = (out / "samples.csv").read_text(encoding="utf-8")
+    assert csv_text.count("\n") >= 3 and "cpu_external_pct" in csv_text
+
+
+def test_busy_during_with_allow_busy_is_warn(tmp_path, quiet_machine):
+    quiet_machine.cpu = lambda: 70.0
+    rc, z, doc, _, _ = _run(tmp_path, "--no-gpu", "--allow-busy")
+    assert rc == 0 and z["result"] == "WARN" and _gate(doc, "RS01")["status"] == "WARN"
+
+
+def test_one_short_spike_during_the_run_does_not_make_it_noisy(tmp_path, quiet_machine):
+    calls = {"n": 0}
+
+    def cpu():
+        calls["n"] += 1
+        return 45.0 if calls["n"] == 3 else 1.0
+    quiet_machine.cpu = cpu
+    rc, z, _, _, _ = _run(tmp_path, "--no-gpu")
+    assert rc == 0 and z["result"] == "PASS", z["summary"]
+
+
+def test_ram_pressure_during_the_run_is_noisy(tmp_path, quiet_machine):
+    quiet_machine.vm = FakeVm(total_gb=32.0, available_gb=0.5, percent=98.0)
+    rc, z, _, _, _ = _run(tmp_path, "--no-gpu")
+    assert rc == 1 and z["result"] == "NOTM"
+    assert any("RAM pressure" in r for r in z["data"]["machine_load"]["reasons"])
+
+
+# ---------------------------------------------------------------- GPU of other processes, during the run
+
+def test_external_gpu_load_during_the_run_is_noisy(tmp_path, quiet_machine, gpu_watch):
+    gpu_watch.pdh = FakePdh(ext_pct=80.0)
+    rc, z, doc, marker, out = _run(tmp_path)
+    assert marker.exists() and rc == 1 and z["result"] == "NOTM"
+    load = z["data"]["machine_load"]
+    assert load["label"] == "noisy" and load["during"]["ext_gpu"]["mean"] == 80.0
+    assert "ext_gpu_engine_pct" in (out / "samples.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert quiet_machine.calls[0]["read_gpu"] is True
+
+
+def test_quiet_external_gpu_is_pass(tmp_path, quiet_machine, gpu_watch):
+    gpu_watch.pdh = FakePdh(ext_pct=3.0)
+    rc, z, _, _, _ = _run(tmp_path)
+    assert rc == 0 and z["result"] == "PASS", z["summary"]
+    assert z["data"]["machine_load"]["during"]["ext_gpu"]["observed_samples"] >= 2
+
+
+def test_pdh_read_failure_is_unknown_never_zero(tmp_path, quiet_machine, gpu_watch):
+    gpu_watch.pdh = FakePdh(raises=True)
+    rc, z, doc, _, out = _run(tmp_path)
+    assert rc == 1 and z["result"] == "NOTM"
+    load = z["data"]["machine_load"]
+    assert load["label"] == "unknown" and load["during"]["ext_gpu"] is None
+    assert any("could not be observed" in g and "PDH read failed" in g for g in load["telemetry_gaps"])
+    first = (out / "samples.csv").read_text(encoding="utf-8").splitlines()
+    idx = first[0].split(",").index("ext_gpu_engine_pct")
+    assert all(line.split(",")[idx] == "" for line in first[1:]), "an unreadable GPU must be empty, not 0.0"
+
+
+def test_pdh_unavailable_is_unknown_and_allow_busy_makes_it_warn(tmp_path, quiet_machine, gpu_watch):
+    gpu_watch.init_error = "no pdh.dll here"
+    rc, z, _, _, _ = _run(tmp_path)
+    assert rc == 1 and z["result"] == "NOTM" and z["data"]["machine_load"]["label"] == "unknown"
+    again = tmp_path / "again"
+    again.mkdir()
+    rc2, z2, _, _, _ = _run(again, "--allow-busy")
+    assert rc2 == 0 and z2["result"] == "WARN"
+
+
+def test_no_gpu_means_the_gpu_is_not_part_of_the_load_check(tmp_path, quiet_machine):
+    rc, z, _, _, _ = _run(tmp_path, "--no-gpu")
+    load = z["data"]["machine_load"]
+    assert rc == 0 and load["gpu_watched"] is False and load["during"]["ext_gpu"] is None
+    assert load["telemetry_gaps"] == []
+
+
+# ---------------------------------------------------------------- a crash is FAIL, a dirty machine is not
+
+def test_crash_on_a_busy_machine_is_fail(tmp_path, quiet_machine):
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="noisy", blockers=["CPU 70% (>20)"])
+    rc, z, doc, marker, _ = _run(tmp_path, "--no-gpu", "--allow-busy", exit_code=3)
+    assert marker.exists() and rc == 1 and z["result"] == "FAIL"
+    assert (_gate(doc, "RS01")["status"], _gate(doc, "RS02")["status"]) == ("WARN", "FAIL")
+    assert gates.overall(doc) == "FAIL"
+    assert "[exit code 3]" in z["summary"]
+
+
+def test_crash_on_a_clean_machine_is_fail(tmp_path, quiet_machine):
+    rc, z, doc, _, _ = _run(tmp_path, "--no-gpu", exit_code=2)
+    assert rc == 1 and z["result"] == "FAIL" and _gate(doc, "RS01")["status"] == "PASS"
+
+
+def test_crash_while_busy_during_the_run_is_fail_not_notm(tmp_path, quiet_machine):
+    quiet_machine.cpu = lambda: 80.0
+    rc, z, doc, _, _ = _run(tmp_path, "--no-gpu", exit_code=5)
+    assert z["result"] == "FAIL" and _gate(doc, "RS01")["status"] == "NOTM" and rc == 1
+
+
+# ---------------------------------------------------------------- machine_state with scripted readings
+
+def _fake_psutil(monkeypatch, cpus, vm=None):
+    it = iter(cpus)
+    monkeypatch.setattr(psutil, "cpu_percent", lambda *a, **k: next(it))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: vm or FakeVm())
+
+
+def _gpu_ok(util=0.0):
+    return {"name": "GPU", "utilization_pct": util, "memory_mb": 300.0, "memory_total_mb": 8000.0}
+
+
+def test_machine_state_uses_the_worst_reading_of_the_window(monkeypatch):
+    _fake_psutil(monkeypatch, [5.0, 31.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: _gpu_ok(0.0))
+    d = machine.machine_state(0.0, samples=2)
+    assert d["cpu_pct"] == 31.0 and d["cpu_mean_pct"] == 18.0 and d["sample_count"] == 2
+    assert any(b.startswith("CPU 31%") for b in d["blockers"]) and d["load_label"] == "noisy"
+
+
+def test_machine_state_single_reading_rule_is_not_loosened(monkeypatch):
+    _fake_psutil(monkeypatch, [21.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: _gpu_ok(0.0))
+    assert any(b.startswith("CPU 21%") for b in machine.machine_state(0.0)["blockers"])
+
+
+@pytest.mark.parametrize("util,blocked", [(21.0, True), (20.0, False), (5.0, False)])
+def test_machine_state_gpu_limit(monkeypatch, util, blocked):
+    _fake_psutil(monkeypatch, [1.0, 1.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: _gpu_ok(util))
+    d = machine.machine_state(0.0, samples=2)
+    assert any(b.startswith("GPU ") for b in d["blockers"]) is blocked
+    assert d["gpu_readable"] is True and d["gpu_utilization_peak_pct"] == util
+
+
+def test_unreadable_gpu_is_unknown_never_zero(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0, 1.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "FileNotFoundError: nvidia-smi"})
+    monkeypatch.setattr(machine, "_open_pdh", lambda: None)
+    d = machine.machine_state(0.0, samples=2)
+    assert d["gpu_readable"] is False and d["gpu_utilization_peak_pct"] is None
+    assert d["idle"] is False and d["load_label"] in ("unknown", "noisy")
+    assert d["unknown"] and "unreadable" in d["unknown"][0]
+
+
+def test_a_gpu_read_that_fails_midway_is_unknown(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0, 1.0])
+    reads = iter([_gpu_ok(0.0), _gpu_ok(0.0), {"error": "timeout"}])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: next(reads))
+    monkeypatch.setattr(machine, "_open_pdh", lambda: None)
+    assert machine.machine_state(0.0, samples=2)["gpu_readable"] is False
+
+
+def test_pdh_rescues_a_missing_nvidia_smi(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0, 1.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "no nvidia-smi"})
+
+    class P:
+        def collect(self):
+            return {"memory": {}, "engine": {(1, "0xa_0xb"): 7.0, (2, "0xa_0xb"): 8.0}}
+
+        def close(self):
+            pass
+    monkeypatch.setattr(machine, "_open_pdh", lambda: P())
+    d = machine.machine_state(0.0, samples=2)
+    assert d["gpu_readable"] is True and d["gpu_utilization_peak_pct"] == 15.0
+
+
+def test_pdh_that_raises_does_not_become_zero(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0, 1.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "no nvidia-smi"})
+
+    class P:
+        def collect(self):
+            raise pdh_gpu.PdhError("broken")
+
+        def close(self):
+            pass
+    monkeypatch.setattr(machine, "_open_pdh", lambda: P())
+    d = machine.machine_state(0.0, samples=2)
+    assert d["gpu_readable"] is False and d["gpu_utilization_peak_pct"] is None
+
+
+def test_no_gpu_reads_nothing_and_asks_nothing(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0])
+
+    def boom():
+        raise AssertionError("GPU must not be read with read_gpu=False")
+    monkeypatch.setattr(machine, "_gpu_query", boom)
+    d = machine.machine_state(0.0, read_gpu=False)
+    assert d["gpu_readable"] is None and d["unknown"] == [] and d["gpu_processes"] == []
+
+
+@pytest.mark.parametrize("vm,blocked", [(FakeVm(32, 20, 95.0), True), (FakeVm(32, 1.0, 80.0), True),
+                                        (FakeVm(32, 10, 90.0), False), (FakeVm(32, 2.0, 70.0), False)])
+def test_machine_state_ram_pressure(monkeypatch, vm, blocked):
+    _fake_psutil(monkeypatch, [1.0], vm)
+    monkeypatch.setattr(machine, "_gpu_query", lambda: _gpu_ok(0.0))
+    d = machine.machine_state(0.0)
+    assert any(b.startswith("RAM ") for b in d["blockers"]) is blocked
+
+
+def test_idle_is_false_when_anything_is_unknown_even_without_blockers(monkeypatch):
+    _fake_psutil(monkeypatch, [1.0])
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "x"})
+    monkeypatch.setattr(machine, "_open_pdh", lambda: None)
+    d = machine.machine_state(0.0)
+    assert d["idle"] is False and d["unknown"]
+
+
+# ---------------------------------------------------------------- assess_during / machine_load (pure)
+
+def _rows(cpu, gpu=0.0, used=40.0, avail=20000.0, n=None):
+    n = n or len(cpu)
+    return [{"cpu_external_pct": cpu[i], "ext_gpu_engine_pct": gpu if not isinstance(gpu, list) else gpu[i],
+             "ram_used_pct": used, "ram_available_mb": avail, "ram_external_mb": 5000.0} for i in range(n)]
+
+
+def test_assess_during_flags_a_sustained_run_but_not_a_spike():
+    quiet_with_spike = machine.assess_during(_rows([1, 1, 90, 1, 1, 1, 1, 1, 1, 1]), 1.0, gpu_watched=False)
+    assert quiet_with_spike["noisy_reasons"] == [] and quiet_with_spike["ext_cpu"]["max"] == 90
+    sustained = machine.assess_during(_rows([1, 1, 30, 30, 30, 1, 1, 1, 1, 1, 1, 1]), 1.0, gpu_watched=False)
+    assert sustained["ext_cpu"]["sustained_s"] == 3.0 and sustained["noisy_reasons"]
+    short_run_mean = machine.assess_during(_rows([60, 60]), 0.1, gpu_watched=False)
+    assert short_run_mean["noisy_reasons"]            # a run too short for 2 s in a row: the mean decides
+
+
+def test_assess_during_does_not_call_exactly_the_limit_noisy():
+    assert machine.assess_during(_rows([20.0] * 6), 1.0, gpu_watched=False)["noisy_reasons"] == []
+
+
+def test_assess_during_gpu_none_is_a_gap_not_zero():
+    d = machine.assess_during(_rows([1] * 4, gpu=None), 1.0, gpu_watched=True, gpu_error="PDH unavailable")
+    assert d["ext_gpu"] is None and "PDH unavailable" in d["gaps"][0] and d["noisy_reasons"] == []
+    part = machine.assess_during(_rows([1] * 4, gpu=[None, 2.0, 2.0, None]), 1.0, gpu_watched=True)
+    assert part["ext_gpu"]["observed_samples"] == 2 and any("2 of 4" in g for g in part["gaps"])
+
+
+def test_assess_during_without_samples_is_a_gap():
+    d = machine.assess_during([], 1.0, gpu_watched=False)
+    assert d["gaps"] and d["ext_cpu"] is None
+    load = machine.machine_load(dict(CLEAN_STATE), d, allow_busy=False, no_machine=False, gpu_watched=False)
+    assert load["label"] == "unknown"      # a run nobody watched is never clean
+
+
+def test_machine_load_noisy_beats_unknown():
+    d = machine.assess_during(_rows([90] * 5, gpu=None), 1.0, gpu_watched=True)  # CPU noisy, GPU not observed
+    load = machine.machine_load(dict(CLEAN_STATE), d, allow_busy=False, no_machine=False, gpu_watched=True)
+    assert load["label"] == "noisy" and load["telemetry_gaps"]
+
+
+def test_machine_load_record_is_strict_json():
+    d = machine.assess_during(_rows([3] * 4, gpu=1.0), 1.0, gpu_watched=True)
+    load = machine.machine_load(dict(CLEAN_STATE), d, allow_busy=False, no_machine=False, gpu_watched=True)
+    doc = gates.make_result("t", "0", [gates.make_gate("RS01", "n", "PASS", load["label"], None, None,
+                                                       {"machine_load": load})])
+    gates.validate(doc)
+    gates.dumps(doc)
+    assert load["thresholds"]["ext_cpu_pct"] == 20.0 and load["thresholds"]["sustained_s"] == 2.0
+
+
+# ---------------------------------------------------------------- pdh_gpu: a failure is visible
+
+class _FakePdhDll:
+    def __init__(self, collect, array):
+        self._collect, self._array = collect, array
+
+    def PdhCollectQueryData(self, q):
+        return self._collect
+
+    def PdhGetFormattedCounterArrayW(self, h, fmt, size, count, buf):
+        return self._array
+
+
+def _bare_pdh(monkeypatch, collect, array):
+    monkeypatch.setattr(pdh_gpu, "_pdh", _FakePdhDll(collect, array))
+    g = pdh_gpu.PdhGpu.__new__(pdh_gpu.PdhGpu)
+    g.q = None
+    g.counters = {"dedicated": None, "shared": None, "engine": None}
+    return g
+
+
+def test_pdh_collect_failure_raises_instead_of_returning_empty(monkeypatch):
+    g = _bare_pdh(monkeypatch, 0x800007D0, 0)
+    with pytest.raises(pdh_gpu.PdhError):
+        g.collect()
+
+
+def test_pdh_counter_array_failure_raises_instead_of_returning_empty(monkeypatch):
+    g = _bare_pdh(monkeypatch, 0, 0xC0000BB8)
+    with pytest.raises(pdh_gpu.PdhError):
+        g.collect()
+
+
+def test_pdh_no_data_is_a_real_empty_answer(monkeypatch):
+    g = _bare_pdh(monkeypatch, 0, pdh_gpu.PDH_NO_DATA)
+    assert g.collect() == {"memory": {}, "engine": {}, "engine_by_type": {}}
+
+
+# ---------------------------------------------------------------- summary precedence FAIL > NOTM > WARN > PASS
+
+def _rec(tool, result, group="g"):
+    return {"file": f"{tool}.json", "tool": tool, "groups": [group], "result": result, "summary": "", "criterion": "",
+            "time": "", "machine_idle": None}
+
+
+@pytest.mark.parametrize("results,expected", [
+    (["PASS", "PASS"], "PASS"),
+    (["PASS", "WARN"], "WARN"),
+    (["PASS", "NOTM"], "NOTM"),
+    (["WARN", "NOTM", "PASS"], "NOTM"),
+    (["NOTM", "FAIL", "PASS"], "FAIL"),
+    (["WARN", "FAIL"], "FAIL"),
+    (["NOTM"], "NOTM"),
+])
+def test_summary_group_precedence(results, expected):
+    recs = [_rec(f"t{i}", r) for i, r in enumerate(results)]
+    assert summary.group_status(recs)["g"]["status"] == expected
+
+
+def test_summary_notm_is_never_hidden_by_a_pass_in_strict_mode(tmp_path, capsys):
+    from render_qa.common import envelope, write_json
+    for name, result in (("a", "PASS"), ("b", "NOTM")):
+        write_json(envelope("t", groups=["g"], result=result), tmp_path / "r" / f"{name}.json")
+    assert summary.main([str(tmp_path / "r"), "--strict"]) == 1
+    assert "not PASS" in capsys.readouterr().err
+
+
+def test_summary_warn_passes_strict_like_a_gate_result_but_is_named(tmp_path, capsys):
+    from render_qa.common import envelope, write_json
+    write_json(envelope("t", groups=["g"], result="WARN"), tmp_path / "r" / "a.json")
+    assert summary.main([str(tmp_path / "r"), "--strict"]) == 0
+    assert "WARN" in capsys.readouterr().err
+
+
+def test_summary_markdown_lists_notm_and_warn_columns(tmp_path):
+    recs = [_rec("a", "NOTM"), _rec("b", "WARN"), _rec("c", "PASS")]
+    md = summary.markdown(recs, "t", False)
+    assert "| NOTM | WARN |" in md and "| g | **NOTM** | 3 | 0 | 1 | 1 |" in md
+
+
+def test_real_sampler_output_flows_through_summary(tmp_path, quiet_machine):
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="noisy", blockers=["CPU 70% (>20)"])
+    _run(tmp_path, "--no-gpu", "--group", "render")
+    assert summary.main([str(tmp_path / "m" / "measurement.json"), "--strict"]) == 1
+
+
+# ---------------------------------------------------------------- one real, short CPU burn (BelowNormal)
+
+BURN = ("import os, sys, time\n"
+        "try:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\n"
+        "end = time.time() + float(sys.argv[1])\n"
+        "while time.time() < end:\n    pass\n")
+
+
+def test_real_cpu_burn_during_the_run_is_notm(tmp_path, monkeypatch):
+    """Other processes really burn CPU while the command runs; the before-check was clean (faked), so only
+    the during-run watch can catch it. Burners run at below-normal priority for a few seconds."""
+    monkeypatch.setattr(machine, "machine_state", lambda *a, **k: dict(CLEAN_STATE))
+    ncpu = psutil.cpu_count() or 1
+    flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+    burners = [subprocess.Popen([sys.executable, "-c", BURN, "4.5"], creationflags=flags,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+               for _ in range(math.ceil(ncpu * 0.35) + 1)]
+    try:
+        code = ("import sys, time\nopen(sys.argv[1], 'w').write('ran')\nprint('Saved: a', flush=True)\n"
+                "time.sleep(3.0)\nprint('Saved: b', flush=True)\n")
+        out = tmp_path / "m"
+        rc = resource_sampler.main(["-d", str(out), "--interval", "0.25", "--frame-regex", "Saved: ", "--no-gpu",
+                                    "--", sys.executable, "-c", code, str(tmp_path / "marker")])
+    finally:
+        for b in burners:
+            b.kill()
+            b.wait(10)
+    z = read_envelope(out / "measurement.json")
+    assert rc == 1 and z["result"] == "NOTM", z["summary"]
+    load = z["data"]["machine_load"]
+    assert load["label"] == "noisy" and any("external CPU" in r for r in load["reasons"])
+    assert load["during"]["ext_cpu"]["mean"] > machine.LOAD_CPU_PCT
+
+
+# ---------------------------------------------------------------- external GPU: the busiest engine, not a sum of everything
+
+def test_external_gpu_is_the_busiest_engine_not_the_sum_over_engines():
+    data = {"engine": {(10, "L"): 40.0, (11, "L"): 30.0},
+            "engine_by_type": {(10, "L", "3D"): 10.0, (10, "L", "Copy"): 30.0, (11, "L", "3D"): 12.0,
+                               (11, "L", "VideoDecode"): 18.0}}
+    assert machine.external_gpu_pct(data, set()) == 30.0          # 3D 22, Copy 30, VideoDecode 18
+    assert machine.external_gpu_pct(data, {10}) == 18.0           # process 10 is the measured tree
+    assert machine.external_gpu_pct(data, {10, 11}) == 0.0        # a working table with nothing external is a real 0
+
+
+def test_external_gpu_sums_processes_on_one_engine_and_caps_at_100():
+    data = {"engine": {}, "engine_by_type": {(1, "L", "3D"): 70.0, (2, "L", "3D"): 70.0}}
+    assert machine.external_gpu_pct(data, set()) == 100.0
+
+
+def test_external_gpu_without_any_engine_table_is_none():
+    assert machine.external_gpu_pct({"engine": {}, "engine_by_type": {}}, set()) is None
+    assert machine.external_gpu_pct({"engine": {}}, set()) is None
+
+
+def test_external_gpu_falls_back_to_per_process_totals():
+    assert machine.external_gpu_pct({"engine": {(1, "L"): 12.0, (2, "L"): 9.0}}, {2}) == 12.0
+
+
+class TreeBusyPdh(FakePdh):
+    """The measured command's own processes (children of this test process) use the GPU heavily; an outside
+    process uses 2%. Only the outside process may count as load."""
+
+    seen: set = set()
+
+    def collect(self):
+        # a process is reported busy from the second collection on, so a grandchild that was just spawned
+        # (a venv launcher starting the real interpreter) cannot race the sampler's own tree snapshot
+        kids = {k.pid for k in psutil.Process().children(recursive=True)}
+        engine = {(pid, "0x1_0x2"): 90.0 for pid in kids & self.seen}
+        self.seen = self.seen | kids
+        engine[(999999, "0x1_0x2")] = 2.0
+        by_type = {(pid, luid, "3D"): v for (pid, luid), v in engine.items()}
+        return {"memory": {}, "engine": engine, "engine_by_type": by_type}
+
+
+def test_gpu_use_of_the_measured_tree_itself_is_not_external_load(tmp_path, quiet_machine, gpu_watch):
+    gpu_watch.pdh = TreeBusyPdh()
+    rc, z, _, _, _ = _run(tmp_path)
+    load = z["data"]["machine_load"]
+    assert rc == 0 and z["result"] == "PASS", z["summary"]
+    assert load["during"]["ext_gpu"]["max"] <= 2.0

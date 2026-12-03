@@ -56,6 +56,7 @@ NAMESPACES = {
     "C": "studio audit (C01-C36)",
     "X": "mjbx check (X01-X10)",
     "S": "render_qa screen gates (S01-S07)",
+    "RS": "render_qa resource-sampler (RS01-RS02)",
 }
 
 _GATE_KEYS = {"id", "name", "status", "value", "threshold", "lesson", "detail"}
