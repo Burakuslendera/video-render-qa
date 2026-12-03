@@ -29,6 +29,8 @@ def _isolate(tmp_path, monkeypatch):
     from motion_archive import human
     human._ISSUED.clear()                                   # no issued confirmation leaks from one test to the next
     monkeypatch.setenv("MOTION_ARCHIVE_TEST_HOOKS", "1")    # duck-typed terminals; real-console tests unset it
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NO_GRID", "1")  # fixture previews have no grid file; tests of the grid
+                                                            # measurement at select and bind time unset it (real_grid_checks)
     for k in ("MOTION_ARCHIVE", "MOTION_ARCHIVE_TEST_NOW", "MOTION_ARCHIVE_TEST_CRASH_AT"):
         monkeypatch.delenv(k, raising=False)
     yield
@@ -206,3 +208,10 @@ def TERMINAL(typed):  # noqa: N802
 def UNISSUED(typed):  # noqa: N802
     """The same dict, but never produced by a console: the writer must refuse it."""
     return {"schema": "human-confirmation/1", "mode": "terminal", "typed": typed}
+
+
+@pytest.fixture
+def real_grid_checks(monkeypatch):
+    """Select and bind measure the local grid of the preview again; fixture previews have no grid, so the default
+    test environment skips that measurement. A test that builds a real grid asks for the real check with this."""
+    monkeypatch.delenv("MOTION_ARCHIVE_TEST_NO_GRID", raising=False)

@@ -261,6 +261,19 @@ def _require_verified(pv: dict) -> None:
                           "and the drawn numbers were not verified); make a preview with a verified order before selecting")
 
 
+def _require_grid_matches(arc: Archive, pv: dict) -> None:
+    """Nothing is asked and nothing is written when the grid the person watched does not match the preview event:
+    the cell order, the drawn numbers and the motion id drawn in each cell are measured on the local grid (exit 1)."""
+    from . import preview as _preview
+    status, why = _preview.grid_status_for_choice(arc, pv["event_id"])
+    if status == "FAIL":
+        raise GateFailure("the grid of this preview does not match its event (AR34 FAIL: " + why + "); "
+                          "nothing was written. Make a new preview")
+    if status == "NOTM":
+        raise GateFailure("the grid of this preview cannot be measured here (AR34 NOTM: " + why + "); nothing was "
+                          "written. The grid is local only: select on the machine that holds it")
+
+
 def _select_conflict(f: catalog.Fold, video: str, slot: str) -> None:
     cur = effective_for(f, "select", video, slot)
     if cur:
@@ -327,6 +340,7 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
     if arc.cfg.human_mode == "terminal":
         pv = _pick_preview_terminal(f, video, slot, preview_ref)
         _require_verified(pv)
+        _require_grid_matches(arc, pv)
         cands = list(pv["candidates"])
         n = len(cands)
         out.say(f"preview {pv['event_id'][:8]}  grid {_grid_name(pv)}  (sha256 {pv['grid_sha256'][:8]})")
@@ -350,6 +364,7 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
                                      "video V slot S' (the number is read from the row, never from free text)")
         pv = _pick_preview_log(f, video, slot, preview_ref, row)
         _require_verified(pv)
+        _require_grid_matches(arc, pv)
         cands = list(pv["candidates"])
         n = len(cands)
         picked = row["n"]

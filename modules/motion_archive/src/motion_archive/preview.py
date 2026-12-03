@@ -873,6 +873,25 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
     return _g("AR34", status, n, "cells and order equal the event", detail)
 
 
+GRID_SKIP_ENV = "MOTION_ARCHIVE_TEST_NO_GRID"      # test hook (pytest only): previews built without a grid file
+
+
+def grid_status_for_choice(arc: Archive, preview_id: str) -> tuple[str, str]:
+    """``(status, why)``: is the preview a decision rests on really what its event says? The local grid is measured
+    again (file hash, cell order, drawn numbers and the motion id drawn in every cell, all against the event). FAIL
+    when it does not match; NOTM when it cannot be measured here (the grid is not on this machine or cannot be
+    decoded); PASS or WARN otherwise. A select and a binding are written or accepted on PASS or WARN only."""
+    if os.environ.get(GRID_SKIP_ENV) == "1" and "pytest" in __import__("sys").modules:
+        return "PASS", "test hook: not measured"
+    try:
+        g = recheck(arc, preview_id)
+    except Exception as e:                                     # never a silent pass
+        return "NOTM", f"the grid could not be measured ({type(e).__name__})"
+    det = g.get("detail") or {}
+    why = (det.get("bad") or [det.get("message")] or ["not measured"])
+    return g["status"], "; ".join(str(x) for x in why if x)[:300] or g["status"]
+
+
 def ar34_for_verify(arc: Archive, f: catalog.Fold, quick: bool = False) -> dict | None:
     """AR34 for ``verify``: every effective preview event is re-measured against its grid when the file is on this
     machine. The grid is local only, so a missing file is WARN (not measured here), never PASS. ``None`` when the

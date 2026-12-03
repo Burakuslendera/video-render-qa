@@ -49,7 +49,12 @@ Always on the person's own machine, in one of two modes (`[human-choice] mode`, 
 
    The `preview` command prints the row to copy. `<12 hex>` after `motion` is the id of the candidate in the cell: the
    same 12 hex characters are drawn in the top right corner of every cell of the grid, so the person copies what is on
-   the screen. The row is refused (exit 1, nothing written) when `motion` is missing, is not hex, is shorter than 12
+   the screen. The measurement is not left to the person: before anything is asked or written, `select` (terminal and decisions-file
+   mode alike) measures the local grid again (file hash, cell order, drawn numbers and the motion id drawn in every
+   cell, all against the preview event) and refuses with exit 1, nothing written, when that is AR34 FAIL or cannot be
+   measured here (NOTM; the grid is local only, so select on the machine that holds it). `stage bind` and
+   `export --for-video` do the same for the preview behind the recorded select: AR39 is FAIL for AR34 FAIL and NOTM
+   (never PASS) for AR34 NOTM. The row is refused (exit 1, nothing written) when `motion` is missing, is not hex, is shorter than 12
    characters, or is not the candidate recorded at that cell number in the order of the preview event. `<12 hex>` after `preview` is the prefix of the preview event id and
    after `grid` the prefix of the grid file hash the person watched (12 hex characters are 48 bits; a longer prefix up
    to the full hash is read too; an 8 character prefix is refused). The ids are content hashes of events and files that
@@ -80,6 +85,10 @@ Always on the person's own machine, in one of two modes (`[human-choice] mode`, 
    types the first 8 characters of the same digest). `basis` is the event the choice relies on. A refused call prints
    the row to write. A row that already confirmed another decision is refused with exit 1 like every other failed
    check (exit 2 is for a wrong call, such as a pipe instead of a terminal).
+
+   Migration note: rows written before round 3 (free text, a `select` without `motion`, a `choose` without `basis`,
+   an `approve` with an 8 hex code) are inert now and AR33 shows them as FAIL. An inert old `retract` does not
+   retract anything either, so a decision it targeted is effective again until it is retracted with a new row.
 
 The mode is written into every record (`confirmation.mode`). There is no signing and no key handling. The cloud only
 produces candidates and the grid video; it has no way to record a choice: the choice record is made locally and synced
@@ -136,7 +145,9 @@ the per-cell export receipts and the render receipt.
   candidates listed in the receipt, and the entry id of each stored cell receipt, with the preview event in order; a
   receipt that disagrees with the event is a FAIL. A cell receipt that is missing next to the grid is WARN (not
   measured), never PASS. A forger who rewrites the receipt and the preview event still cannot change what the person
-  saw: the id drawn in the grid is measured against the event and the select row must copy it.
+  saw: the id drawn in the grid is measured against the event, at `select`, at bind and in `verify`. The limit: a
+  forger who renders a NEW grid video with wrong ids drawn into it (their own ffmpeg pass) passes that measurement;
+  only a re-render from the L1 motion closes it, which is out of scope here and left for the follow-up.
 - The engine cannot stop someone who never uses the archive and hands a file straight to a render. The rule is applied
   on the archive path (`export --for-video`, AR39) and in the pipeline `bind` stage.
 - Anyone who can edit the configuration or the catalog files can change the rule. A change is only made visible

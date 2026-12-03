@@ -313,6 +313,35 @@ def test_a_row_for_one_preview_cannot_select_on_another_preview_of_the_same_grid
     assert env.run(*row_args(row, at, "--preview", p1["event_id"])).code == EXIT_OK
 
 
+def test_a_row_cannot_be_reused_by_an_event_that_sorts_before_the_first_use(tmp_path, monkeypatch):
+    """Audit R3b m-b: the first use of a row wins by write order, even when a later event carries an earlier timestamp
+    (or, within one second, a smaller hash) and so sorts first in the catalog."""
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NOW", "2026-12-03T12:00:00Z")
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    row, at = choose_row(pvev)
+    f.write_text(row + "\n", encoding="utf-8")
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NOW", "2026-12-03T12:00:05Z")
+    assert env.run(*choose_args(row, at, basis=pvev["event_id"])).code == EXIT_OK
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NOW", "2026-12-03T12:00:01Z")       # the second use sorts BEFORE the first
+    r = env.run(*choose_args(row, at, basis=pvev["event_id"]))
+    assert r.code == EXIT_FAIL and "already confirm" in r.err, r
+    assert len(events(env, "choice")) == 1
+    code, doc = verify_doc(env)
+    assert gate(doc, "AR33")["status"] == "PASS" and code == 0
+
+
+def test_an_invalid_event_does_not_get_the_misleading_already_confirm_message(tmp_path):
+    """Audit R3b m-c: when no event of a (quote, quote_at) pair is valid, none of them 'already' used the row."""
+    env, f, arc, mids, pvev = log_setup(tmp_path)
+    at = _ts(pvev)
+    bad = f"{at} the owner said: generate two more please"
+    f.write_text(bad + "\n", encoding="utf-8")
+    ev = forge(env, "choice", {"video": "vid", "slot": "slot1", "answer": "generate", "n": 2, "basis": {"kind": "preview", "event_id": pvev["event_id"]},
+                               "confirmation": _conf(bad, at)})
+    probs = open_archive(env).fold().problems.get(ev["event_id"], [])
+    assert probs and not any("already confirm" in p for p in probs), probs
+
+
 def test_a_choose_row_names_the_event_it_relies_on(tmp_path):
     env, f, arc, mids, pvev = log_setup(tmp_path)
     at = _ts(pvev)

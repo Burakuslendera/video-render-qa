@@ -232,6 +232,20 @@ MUTANTS = [
      b("test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one_is_not_a_pass"), "a missing cell receipt is skipped silently", True),
     ("N05", "preview.py", '    if missing and status == "PASS":', '    if False:',
      b("test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one_is_not_a_pass"), "a missing cell receipt may stay PASS", True),
+    ("E01", "workflow.py", '    if status == "FAIL":', '    if False:',
+     b("test_a6_m_a_terminal_select_on_a_permuted_preview_is_refused_and_nothing_is_written"), "select does not refuse a grid that fails AR34 (M-a)", True),
+    ("E02", "workflow.py", '    if status == "NOTM":', '    if False:',
+     b("test_a6_m_a_a_grid_that_is_not_here_cannot_be_selected_on"), "select does not refuse a grid that cannot be measured (M-a)", True),
+    ("E03", "binding.py", '    if grid_bad:', '    if False:',
+     b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "stage bind ignores AR34 of the preview behind a choice (M-a)", True),
+    ("E04", "exportcmd.py", '        if gb:', '        if False:',
+     b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "export --for-video ignores AR34 of the preview behind a choice (M-a)", True),
+    ("E05", "binding.py", '        if status in ("FAIL", "NOTM"):', '        if status == "FAIL":',
+     b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "AR39 passes when AR34 is NOTM (M-a)", True),
+    ("E06", "archive.py", '                if other["event_id"] in before:', '                if other["event_id"] in f.problems:',
+     r("test_a_row_cannot_be_reused_by_an_event_that_sorts_before_the_first_use"), "a later event that sorts first takes over a used row (m-b)", False),
+    ("E07", "catalog.py", '        if keeper is not None:', '        if True:',
+     r("test_an_invalid_event_does_not_get_the_misleading_already_confirm_message"), "the misleading already-confirm message returns (m-c)", False),
 ]
 
 

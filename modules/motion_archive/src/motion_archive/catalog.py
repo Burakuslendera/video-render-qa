@@ -304,7 +304,8 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         eff(i)
     for g in by_pair.values():              # the earliest event that passes its own checks keeps the quote
         keeper = next((x["event_id"] for x in sorted(g, key=sort_key) if x["event_id"] not in problems), None)
-        reused.update(x["event_id"] for x in g if x["event_id"] != keeper)
+        if keeper is not None:                  # every event of the pair is invalid: none of them "already" used the quote
+            reused.update(x["event_id"] for x in g if x["event_id"] != keeper)
     memo.clear()
     problems.clear()
     for i in sorted(ev_by_id):

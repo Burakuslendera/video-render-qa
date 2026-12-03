@@ -426,12 +426,12 @@ def _copy_grid(five, tmp_path, name, *, receipt=True, cells=True):
     return dst
 
 
-def _forged_preview(five, candidates, *, render_receipt_sha256=None, export_receipts=None):
+def _forged_preview(five, candidates, *, render_receipt_sha256=None, export_receipts=None, slot=None, grid_sha256=None):
     pv = five["pv"]
     arc = open_archive(five["env"])
     with arc.lock():
-        return arc.append("preview", {"order_verified": True, "video": pv["video"], "slot": pv["slot"], "candidates": candidates,
-                                      "grid_sha256": pv["grid_sha256"], "camera_sha256": pv["camera_sha256"],
+        return arc.append("preview", {"order_verified": True, "video": pv["video"], "slot": slot or pv["slot"], "candidates": candidates,
+                                      "grid_sha256": grid_sha256 or pv["grid_sha256"], "camera_sha256": pv["camera_sha256"],
                                       "display_offsets": pv["display_offsets"],
                                       "export_receipts": export_receipts or pv["export_receipts"],
                                       "render_receipt_sha256": render_receipt_sha256 or pv["render_receipt_sha256"]})
@@ -504,3 +504,56 @@ def test_a6_n1_v4_without_any_receipt_a_permuted_preview_fails_and_an_honest_one
     assert g["status"] == "WARN" and g["detail"]["missing_cell_receipts"] == [1, 2, 3, 4, 5], g
     full = _copy_grid(five, tmp_path, "full")
     assert pvm.recheck(arc, pv["event_id"], full)["status"] == "PASS"
+
+
+# ---------------------------------------------------------------- round 3b: the drawn id is measured where a choice is made and used
+
+def _events(env, kind):
+    return [e for e in open_archive(env).fold().events.values() if e["event"] == kind]
+
+
+def test_a6_m_a_terminal_select_on_a_permuted_preview_is_refused_and_nothing_is_written(five, real_grid_checks):
+    """Audit R3b M-a: the default (terminal) select used to record the wrong motion with exit 0."""
+    env, pv = five["env"], five["pv"]
+    fake = _forged_preview(five, list(reversed(pv["candidates"])))              # the grid shows another order than this event
+    assert pvm.grid_status_for_choice(open_archive(env), pv["event_id"])[0] in ("PASS", "WARN")   # the honest event measures fine
+    st, why = pvm.grid_status_for_choice(open_archive(env), fake["event_id"])
+    assert st == "FAIL", (st, why)
+    out = FakeTTY()
+    r = env.run("select", pv["video"], pv["slot"], "--preview", fake["event_id"], "--why", "cell two looks right",
+                stdin=FakeTTY("2\n"), stdout=out)
+    assert r.code == EXIT_FAIL and "AR34" in r.err and "nothing was written" in r.err, r
+    assert not _events(env, "select")
+    assert "Type the number" not in out.getvalue()                                # the person is not even asked
+
+
+def test_a6_m_a_a_grid_that_is_not_here_cannot_be_selected_on(five, real_grid_checks):
+    env, pv = five["env"], five["pv"]
+    gone = _forged_preview(five, pv["candidates"], slot="gone", grid_sha256="e" * 64)      # no file for this hash
+    r = env.run("select", pv["video"], "gone", "--why", "x", stdin=FakeTTY("1\n"), stdout=FakeTTY())
+    assert r.code == EXIT_FAIL and "NOTM" in r.err and not _events(env, "select"), r
+
+
+def test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34(five, real_grid_checks, tmp_path):
+    env, pv = five["env"], five["pv"]
+    arc = open_archive(env)
+    fake = _forged_preview(five, list(reversed(pv["candidates"])), slot="forged")
+    with arc.lock():
+        arc.append("select", {"video": pv["video"], "slot": "forged", "preview": fake["event_id"], "chosen": fake["candidates"][1],
+                              "rejected": [], "confirmation": human.terminal_confirmation("2", stdin=FakeTTY(), stdout=FakeTTY())})
+    p = tmp_path / "bind.json"
+    r = env.run("stage", "bind", "--video", pv["video"], "--slot", "forged", "--out", tmp_path / "o", "--no-blend", "--json", p)
+    doc = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    ar39 = [g for g in doc.get("gates", []) if g["id"] == "AR39"]
+    assert r.code == EXIT_FAIL and ar39 and ar39[0]["status"] == "FAIL", (r, ar39)
+    r = env.run("export", fake["candidates"][1], "--blender", "--for-video", pv["video"], "--slot", "forged",
+                "--out", tmp_path / "x.blend")
+    assert r.code == EXIT_FAIL and "AR39" in r.out + r.err, r
+    gone = _forged_preview(five, pv["candidates"], slot="gone2", grid_sha256="d" * 64)       # a grid that is not on this machine
+    with arc.lock():
+        arc.append("select", {"video": pv["video"], "slot": "gone2", "preview": gone["event_id"], "chosen": gone["candidates"][0],
+                              "rejected": [], "confirmation": human.terminal_confirmation("1", stdin=FakeTTY(), stdout=FakeTTY())})
+    p2 = tmp_path / "bind2.json"
+    r = env.run("stage", "bind", "--video", pv["video"], "--slot", "gone2", "--out", tmp_path / "o2", "--no-blend", "--json", p2)
+    ar39 = [g for g in json.loads(p2.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"]
+    assert r.code == EXIT_FAIL and ar39[0]["status"] == "NOTM", (r, ar39)                    # never PASS

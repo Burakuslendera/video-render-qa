@@ -92,9 +92,10 @@ class Archive:
             raise human.ConfirmationRefused(
                 "decision refused: a terminal confirmation must be produced by an interactive terminal in this process")
         if conf["mode"] == "log":
-            for other in existing:                  # write order, not hash order: the first use of a quote wins
+            before = catalog.fold(existing).problems        # judged without the new event: a same-second event that
+            for other in existing:                          # sorts earlier must not turn the first use into "reused"
                 oc = other.get("confirmation")
-                if other["event_id"] in f.problems:     # an event that is itself invalid takes no row away from a person
+                if other["event_id"] in before:             # an event that is itself invalid takes no row away from a person
                     continue
                 if isinstance(oc, dict) and oc.get("mode") == "log" and (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
                     raise human.QuoteRefused("decision refused: this quote and timestamp already confirm another decision")

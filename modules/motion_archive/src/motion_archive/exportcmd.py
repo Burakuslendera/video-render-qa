@@ -544,6 +544,12 @@ def _export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | 
             gates.append(_g("AR39", "FAIL", 0, ">= 1 valid select",
                             {"video": for_video, "slot": slot, "selected_in": len(st.selected_in)}))
             return ExportResult(EXIT_FAIL, _doc(gates))
+        from . import binding as _binding
+        gb = _binding._grid_refusals(arc, f, [f.events[bound["select_event"]]])
+        if gb:                                         # the grid behind the choice does not match its preview event
+            worst = "FAIL" if gb[0]["status"] == "FAIL" else "NOTM"
+            gates.append(_g("AR39", worst, 1, ">= 1 valid select", {**bound, "previews": gb}))
+            return ExportResult(EXIT_FAIL, _doc(gates))
         gates.append(_g("AR39", "PASS", 1, ">= 1 valid select",
                         {**bound, "authenticity": AR39_AUTHENTICITY}))
     if st.kind == "take":
