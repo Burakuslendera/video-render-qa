@@ -18,6 +18,10 @@
 //!    knot insertion at the failing peaks until `max error <= eps_safe`. A loop that does not converge is
 //!    returned as [`Reduction::NoConverge`]; the caller falls back to the dense plan and says so.
 //!
+//! With `subticks = m > 0` (a scene with motion blur) the check also covers `m` points inside every tick interval:
+//! the curve between two keys is a cubic, the reference between two ticks is the dense clip interpolated linearly
+//! (what the shutter gate `MB01` measures), and a key may be inserted on the nearer tick of a failing interval.
+//!
 //! `eps_safe = max(eps / 2, eps - 0.025 mm)` leaves room for Blender's own `float32` evaluation (measured
 //! about 0.011 mm). Everything is deterministic: no random numbers, ordered containers, `total_cmp` ties by index.
 
@@ -50,7 +54,12 @@ pub struct ReduceOpts {
     pub max_iters: usize,
     /// Lever arm floor, metres.
     pub r_floor_m: f64,
+    /// Interior check points per tick interval (`0`: whole ticks only; `1..=16` when the scene has motion blur).
+    pub subticks: usize,
 }
+
+/// Most interior check points per tick interval.
+pub const MAX_SUBTICKS: usize = 16;
 
 impl Default for ReduceOpts {
     fn default() -> ReduceOpts {
@@ -61,6 +70,7 @@ impl Default for ReduceOpts {
             min_sep: 10,
             max_iters: 200,
             r_floor_m: DEFAULT_R_FLOOR_M,
+            subticks: 0,
         }
     }
 }
@@ -82,7 +92,8 @@ impl ReduceOpts {
             && self.min_sep >= 1
             && self.max_iters >= 1
             && self.r_floor_m.is_finite()
-            && self.r_floor_m > 0.0;
+            && self.r_floor_m > 0.0
+            && self.subticks <= MAX_SUBTICKS;
         if ok {
             Ok(())
         } else {
@@ -146,6 +157,10 @@ pub struct ReduceReport {
     pub initial_max_mm: f64,
     /// Largest world error at the end (`float32` simulated), millimetres.
     pub final_max_mm: f64,
+    /// Interior check points per tick interval.
+    pub subticks: usize,
+    /// Largest world error between ticks at the end (`float32` simulated), millimetres; `None` without sub-ticks.
+    pub final_sub_max_mm: Option<f64>,
     /// Keys of every channel.
     pub keys_per_channel: Vec<usize>,
     /// Lever arms used, metres, per channel.
@@ -468,6 +483,36 @@ fn eval(cache: &mut Cache, c: &Curve, y: &[f64], out: &mut [f64]) {
     }
 }
 
+/// The curve at `m` interior points of every tick interval: `out[t * m + j]` is at `t + (j + 1) / (m + 1)`.
+fn eval_sub(c: &Curve, y: &[f64], m: usize, out: &mut [f64]) {
+    for k in 0..c.ticks.len() - 1 {
+        let (a, b) = (c.ticks[k], c.ticks[k + 1]);
+        let l = (b - a) as f64;
+        let (va, vb) = (f32r(y[a]), f32r(y[b]));
+        let (hr, hl) = (f32r(c.hr_y[k]), f32r(c.hl_y[k + 1]));
+        for t in a..b {
+            for j in 0..m {
+                let s = ((t - a) as f64 + (j + 1) as f64 / (m + 1) as f64) / l;
+                let r = 1.0 - s;
+                out[t * m + j] = r * r * r * va + 3.0 * r * r * s * hr + 3.0 * r * s * s * hl + s * s * s * vb;
+            }
+        }
+    }
+}
+
+/// The dense clip interpolated linearly at the interior points: the reference of a shutter sample between ticks.
+fn reference_sub(y: &[f64], m: usize) -> Vec<f64> {
+    let n = y.len();
+    let mut out = vec![0.0; (n - 1) * m];
+    for t in 0..n - 1 {
+        for j in 0..m {
+            let u = (j + 1) as f64 / (m + 1) as f64;
+            out[t * m + j] = y[t] * (1.0 - u) + y[t + 1] * u;
+        }
+    }
+    out
+}
+
 fn finish_curve(c: &Curve, y: &[f64], tick_frames: &[f64]) -> ChannelCurve {
     let m = c.ticks.len();
     let frames: Vec<f64> = c.ticks.iter().map(|&t| tick_frames[t]).collect();
@@ -491,7 +536,6 @@ fn finish_curve(c: &Curve, y: &[f64], tick_frames: &[f64]) -> ChannelCurve {
 
 struct World<'a> {
     fk: &'a Fk,
-    n: usize,
     nh: usize,
 }
 
@@ -509,10 +553,10 @@ impl World<'_> {
 }
 
 /// World error in millimetres of the signals `hat` against the truth positions, for every tick and object.
-fn errors(w: &World, hat: &[Vec<f64>], truth: &[[f64; 3]], k: usize) -> Result<Vec<f64>> {
-    let mut err = vec![0.0; w.n * k];
+fn errors(w: &World, hat: &[Vec<f64>], truth: &[[f64; 3]], k: usize, count: usize) -> Result<Vec<f64>> {
+    let mut err = vec![0.0; count * k];
     let mut buf = vec![[0.0; 3]; k];
-    for t in 0..w.n {
+    for t in 0..count {
         w.at(hat, t, &mut buf)?;
         for o in 0..k {
             let (p, q) = (buf[o], truth[t * k + o]);
@@ -523,6 +567,19 @@ fn errors(w: &World, hat: &[Vec<f64>], truth: &[[f64; 3]], k: usize) -> Result<V
         return Err(rules("a non-finite world error while reducing"));
     }
     Ok(err)
+}
+
+/// World positions `count x k` of channel signals `y` (`nc` columns of `count`).
+fn positions_of(fk: &Fk, y: &[Vec<f64>], count: usize, nh: usize) -> Result<Vec<[f64; 3]>> {
+    let k = fk.objects.len();
+    let w = World { fk, nh };
+    let mut out = vec![[0.0; 3]; count * k];
+    let mut buf = vec![[0.0; 3]; k];
+    for t in 0..count {
+        w.at(y, t, &mut buf)?;
+        out[t * k..(t + 1) * k].copy_from_slice(&buf);
+    }
+    Ok(out)
 }
 
 /// The dense truth positions `n x k` (flat, `t * k + object`) of `values`.
@@ -625,17 +682,37 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
     }
     let mut sets: Vec<BTreeSet<usize>> = dp.iter().map(|v| v.iter().copied().collect()).collect();
     // stage 4
-    let w = World { fk, n, nh };
+    let w = World { fk, nh };
+    let m = opt.subticks;
+    let np = (n - 1) * m;
+    let ref_sub: Vec<Vec<f64>> = if m > 0 { y.iter().map(|c| reference_sub(c, m)).collect() } else { vec![] };
+    let truth_sub = if m > 0 { positions_of(fk, &ref_sub, np, nh)? } else { vec![] };
+    let mut hat_sub: Vec<Vec<f64>> = if m > 0 { vec![vec![0.0; np]; nc] } else { vec![] };
+    if m > 0 {
+        for c in 0..nc {
+            eval_sub(&curves[c], &y[c], m, &mut hat_sub[c]);
+        }
+    }
     let mut iters = 0usize;
     let mut initial_max = None;
-    let final_max;
+    let (final_max, final_sub);
     loop {
-        let err = errors(&w, &hat, &truth, k)?;
+        let err = errors(&w, &hat, &truth, k, n)?;
         let tick_max: Vec<f64> = (0..n).map(|t| err[t * k..(t + 1) * k].iter().copied().fold(0.0, f64::max)).collect();
-        let cur_max = tick_max.iter().copied().fold(0.0, f64::max);
+        let cur_tick = tick_max.iter().copied().fold(0.0, f64::max);
+        let (err_sub, sub_max) = if m > 0 {
+            let e = errors(&w, &hat_sub, &truth_sub, k, np)?;
+            let mx: Vec<f64> = (0..np).map(|p| e[p * k..(p + 1) * k].iter().copied().fold(0.0, f64::max)).collect();
+            (e, mx)
+        } else {
+            (vec![], vec![])
+        };
+        let cur_sub = sub_max.iter().copied().fold(0.0, f64::max);
+        let cur_max = cur_tick.max(cur_sub);
         initial_max.get_or_insert(cur_max);
         if cur_max <= eps_safe {
-            final_max = cur_max;
+            final_max = cur_tick;
+            final_sub = (m > 0).then_some(cur_sub);
             break;
         }
         iters += 1;
@@ -646,44 +723,67 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
                 iters,
             });
         }
-        let mut fail: Vec<usize> = (0..n).filter(|&t| tick_max[t] > eps_safe).collect();
-        fail.sort_by(|&a, &b| tick_max[b].total_cmp(&tick_max[a]).then(a.cmp(&b)));
+        // probes `0..n` are ticks, `n..n + np` are interior points of the tick intervals
+        let mut fail: Vec<(f64, usize)> =
+            (0..n).filter(|&t| tick_max[t] > eps_safe).map(|t| (tick_max[t], t)).collect();
+        fail.extend((0..np).filter(|&p| sub_max[p] > eps_safe).map(|p| (sub_max[p], n + p)));
+        fail.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut used = vec![false; n];
         let mut peaks = Vec::new();
-        for t in fail {
-            if used[t] {
+        for (_, id) in fail {
+            let (t, t_hi) = if id < n { (id, id) } else { ((id - n) / m, (id - n) / m + 1) };
+            if used[t] || used[t_hi] {
                 continue;
             }
-            peaks.push(t);
+            peaks.push(id);
             let lo = t.saturating_sub(opt.min_sep);
-            let hi = (t + opt.min_sep + 1).min(n);
+            let hi = (t_hi + opt.min_sep + 1).min(n);
             used[lo..hi].fill(true);
         }
         let mut dirty: BTreeSet<usize> = BTreeSet::new();
-        for &t in &peaks {
-            let obj = (0..k).max_by(|&a, &b| err[t * k + a].total_cmp(&err[t * k + b]).then(b.cmp(&a))).expect("k > 0");
-            let ptrue = truth[t * k + obj];
-            let mut buf = vec![[0.0; 3]; k];
-            w.at(&hat, t, &mut buf)?;
-            let phat = buf[obj];
+        for &id in &peaks {
+            // what the curves hold, what the dense clip says, the error per object and the ticks a key may go on
+            let (hv, rv, row, cands): (Vec<f64>, Vec<f64>, &[f64], Vec<usize>) = if id < n {
+                (
+                    (0..nc).map(|c| hat[c][id]).collect(),
+                    (0..nc).map(|c| y[c][id]).collect(),
+                    &err[id * k..(id + 1) * k],
+                    vec![id],
+                )
+            } else {
+                let p = id - n;
+                let (t, j) = (p / m, p % m);
+                let near_first = (j + 1) as f64 / (m + 1) as f64 <= 0.5;
+                let cands = if near_first { vec![t, t + 1] } else { vec![t + 1, t] };
+                (
+                    (0..nc).map(|c| hat_sub[c][p]).collect(),
+                    (0..nc).map(|c| ref_sub[c][p]).collect(),
+                    &err_sub[p * k..(p + 1) * k],
+                    cands,
+                )
+            };
+            let obj = (0..k).max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a))).expect("k > 0");
+            let ptrue = if id < n { truth[id * k + obj] } else { truth_sub[(id - n) * k + obj] };
+            let rp = [hv[0], hv[1], hv[2]];
+            let rq_raw = [hv[3], hv[4], hv[5], hv[6]];
+            let theta: Vec<f64> = (0..nh).map(|h| fk.theta_of(h, hv[ROOT_CHANNELS + h])).collect();
+            let phat = fk.world(obj, rp, &normalised(&rq_raw)?, &theta);
             let ev = [phat[0] - ptrue[0], phat[1] - ptrue[1], phat[2] - ptrue[2]];
             let en = (ev[0] * ev[0] + ev[1] * ev[1] + ev[2] * ev[2]).sqrt();
             if en <= 1e-12 {
                 continue;
             }
             let dir = [ev[0] / en, ev[1] / en, ev[2] / en];
-            let rp = [hat[0][t], hat[1][t], hat[2][t]];
-            let rq_raw = [hat[3][t], hat[4][t], hat[5][t], hat[6][t]];
-            let theta: Vec<f64> = (0..nh).map(|h| fk.theta_of(h, hat[ROOT_CHANNELS + h][t])).collect();
             let anc: Vec<usize> =
                 (0..ROOT_CHANNELS).chain(fk.objects[obj].chain.iter().map(|&h| ROOT_CHANNELS + h)).collect();
+            let free = |c: usize| cands.iter().any(|t| !sets[c].contains(t));
             let mut scores: Vec<(f64, usize)> = Vec::new();
             for &c in &anc {
-                if sets[c].contains(&t) {
+                if !free(c) {
                     continue;
                 }
-                let truth_v = y[c][t];
-                if (hat[c][t] - truth_v).abs() < 1e-12 {
+                let truth_v = rv[c];
+                if (hv[c] - truth_v).abs() < 1e-12 {
                     continue;
                 }
                 let (mut rp2, mut rq2, mut th2) = (rp, rq_raw, theta.clone());
@@ -706,23 +806,23 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
             scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             let (best_contrib, mut best) = scores[0];
             if best_contrib <= 0.0 {
-                let mut fb: Vec<(f64, usize)> = anc
-                    .iter()
-                    .filter(|&&c| !sets[c].contains(&t))
-                    .map(|&c| (lever[c] * (hat[c][t] - y[c][t]).abs(), c))
-                    .collect();
+                let mut fb: Vec<(f64, usize)> =
+                    anc.iter().filter(|&&c| free(c)).map(|&c| (lever[c] * (hv[c] - rv[c]).abs(), c)).collect();
                 if fb.is_empty() {
                     continue;
                 }
                 fb.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 best = fb[0].1;
             }
-            sets[best].insert(t);
+            let pick = |set: &BTreeSet<usize>| cands.iter().copied().find(|t| !set.contains(t)).expect("free channel");
+            let tk = pick(&sets[best]);
+            sets[best].insert(tk);
             dirty.insert(best);
             if en * 1000.0 > 1.8 * eps_safe && scores.len() >= 2 {
                 let (sc, sci) = scores[1];
                 if sc > 0.5 * best_contrib && sc * 1000.0 > 0.35 * eps_safe {
-                    sets[sci].insert(t);
+                    let tk2 = pick(&sets[sci]);
+                    sets[sci].insert(tk2);
                     dirty.insert(sci);
                 }
             }
@@ -738,6 +838,9 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
             let ks: Vec<usize> = sets[c].iter().copied().collect();
             curves[c] = build(&mut cache, &y[c], &ks);
             eval(&mut cache, &curves[c], &y[c], &mut hat[c]);
+            if m > 0 {
+                eval_sub(&curves[c], &y[c], m, &mut hat_sub[c]);
+            }
         }
     }
     let out: Vec<ChannelCurve> = (0..nc).map(|c| finish_curve(&curves[c], &y[c], sig.tick_frames)).collect();
@@ -752,6 +855,8 @@ pub fn reduce(fk: &Fk, sig: &DenseSignals, opt: &ReduceOpts) -> Result<Reduction
         fk_iters: iters,
         initial_max_mm: initial_max.unwrap_or(0.0),
         final_max_mm: final_max,
+        subticks: m,
+        final_sub_max_mm: final_sub,
         keys_per_channel,
         lever_m: lever,
     };
@@ -766,6 +871,7 @@ impl ReduceReport {
             "keys_schneider": self.keys_schneider, "keys_dp": self.keys_dp, "keys_final": self.keys_final,
             "keys_dense": self.keys_dense, "fk_iters": self.fk_iters,
             "initial_max_mm": self.initial_max_mm, "final_max_mm_f32_sim": self.final_max_mm,
+            "subticks": self.subticks, "final_sub_max_mm_f32_sim": self.final_sub_max_mm,
             "keys_per_channel": self.keys_per_channel, "lever_m": self.lever_m,
         })
     }
@@ -791,6 +897,30 @@ pub fn evaluate_curves(curves: &[ChannelCurve], n: usize) -> Result<Vec<Vec<f64>
         }
         let mut hat = vec![0.0; n];
         eval(&mut cache, &cv, &y, &mut hat);
+        out.push(hat);
+    }
+    Ok(out)
+}
+
+/// Evaluate reduced curves at `m` interior points of every tick interval (`out[c][t * m + j]` is at
+/// `t + (j + 1) / (m + 1)`), `float32` rounded like Blender stores the keys. For tests and for the gates' reference.
+pub fn evaluate_curves_sub(curves: &[ChannelCurve], n: usize, m: usize) -> Result<Vec<Vec<f64>>> {
+    let mut out = Vec::with_capacity(curves.len());
+    for c in curves {
+        if c.ticks.first() != Some(&0) || c.ticks.last() != Some(&(n - 1)) || c.ticks.len() < 2 {
+            return Err(rules("a reduced curve does not span the clip"));
+        }
+        let cv = Curve {
+            ticks: c.ticks.clone(),
+            hr_y: c.hr.iter().map(|h| h[1]).collect(),
+            hl_y: c.hl.iter().map(|h| h[1]).collect(),
+        };
+        let mut y = vec![0.0; n];
+        for (k, &t) in c.ticks.iter().enumerate() {
+            y[t] = c.values[k];
+        }
+        let mut hat = vec![0.0; (n - 1) * m];
+        eval_sub(&cv, &y, m, &mut hat);
         out.push(hat);
     }
     Ok(out)

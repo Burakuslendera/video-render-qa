@@ -170,8 +170,9 @@ def format_transfer_summary(doc):
     return " ".join(parts) + f" [warn>{warn}mm fail>{fail}mm]"
 
 
-def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, motion_blur=None, blender_shutter=None,
-                   truth_shutter=None, allow_unknown_contacts=False, out=None, overwrite=False):
+def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, clip=None, motion_blur=None,
+                   blender_shutter=None, truth_shutter=None, allow_unknown_contacts=False, out=None,
+                   overwrite=False):
     """Run ``mjbx-blender check-adaptive``; returns the ``gate-result/1`` document (exit 0 or 1 accepted).
 
     The verdict is in the document: ``require_measured_adaptive`` (``transfer.py``) turns a FAIL or a NOTM into an error.
@@ -179,6 +180,8 @@ def check_adaptive(exe, plan_dir, blender_npz, truth_npz, *, stride, motion_blur
     cmd = [str(exe), "check-adaptive", "--plan-dir", str(plan_dir), "--blender", str(blender_npz), "--truth",
            str(truth_npz)]
     cmd += ["--no-frame-slices"] if stride is None else ["--stride", str(int(stride))]
+    if clip is not None:
+        cmd += ["--clip", str(clip)]
     if motion_blur is not None:
         cmd += ["--motion-blur", str(motion_blur)]
     if blender_shutter is not None:

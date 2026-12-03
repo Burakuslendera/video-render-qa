@@ -17,6 +17,11 @@ use serde_json::{Value, json};
 
 use crate::plan::{Marker, Plan, SceneSpec};
 
+/// `max` that keeps a NaN: `f64::max` returns the other operand, which would let a NaN read back as "no difference".
+pub fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
 /// Schema string of `readback.json`.
 pub const READBACK_SCHEMA: &str = "mjbx-blender-readback/1";
 /// Frame quantisation above this fraction of a 600 Hz tick is a `WARN`.
@@ -244,8 +249,8 @@ pub fn verify_apply(
         for i in 0..n {
             let wf = f64::from(plan.frames[i] as f32);
             let wv = f64::from(plan.values[i * nc + c] as f32);
-            max_df = max_df.max((f64::from(co[2 * i]) - wf).abs());
-            max_dv = max_dv.max((f64::from(co[2 * i + 1]) - wv).abs());
+            max_df = nan_max(max_df, (f64::from(co[2 * i]) - wf).abs());
+            max_dv = nan_max(max_dv, (f64::from(co[2 * i + 1]) - wv).abs());
             cmp_frames += 1;
             cmp_values += 1;
         }
@@ -261,6 +266,7 @@ pub fn verify_apply(
         .with("compared", json!(cmp_frames))
         .with("total", json!(total_items))
         .with("max_abs_diff_frames", if cmp_frames == 0 { Value::Null } else { json!(max_df) })
+        .with("non_finite_readback", json!(max_df.is_nan()))
         .with("curves_without_arrays", json!(missing)),
     );
     gates.push(
@@ -272,7 +278,8 @@ pub fn verify_apply(
         .rule("Blender holds exactly the float32 of every planned value")
         .with("compared", json!(cmp_values))
         .with("total", json!(total_items))
-        .with("max_abs_diff", if cmp_values == 0 { Value::Null } else { json!(max_dv) }),
+        .with("max_abs_diff", if cmp_values == 0 { Value::Null } else { json!(max_dv) })
+        .with("non_finite_readback", json!(max_dv.is_nan())),
     );
     gates.push(
         Gate::new(

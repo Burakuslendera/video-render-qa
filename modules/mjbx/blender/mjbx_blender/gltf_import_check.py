@@ -5,8 +5,9 @@ Usage::
 
     blender -b --factory-startup -P gltf_import_check.py -- <preview.glb> <expected.npz> <out-dir> --bin EXE
 
-``expected.npz`` (``names``, ``pos`` (samples, objects, 3) in metres, ``frames``) is written by ``mjbx-blender
-export-gltf --expected-out``. Blender's importer converts Y up to Z up; the world position of every leaf empty is
+``expected.npz`` (``names``, ``pos`` (samples, objects, 3) in metres, ``frames``, ``fps`` (the plan's scene rate)) is
+written by ``mjbx-blender export-gltf --expected-out``; the importer's scene runs at that rate (a file without ``fps``
+is refused: a guessed rate would shift every sample). Blender's importer converts Y up to Z up; the world position of every leaf empty is
 read with ``frame_set`` at every sample frame. The two position tables go to ``mjbx-blender check-gltf-import``, which
 owns the ``GT04`` rule (at most 1e-5 m, an object the importer did not make is NOTM); nothing is compared here.
 """
@@ -28,9 +29,15 @@ def measure(glb, expected_npz):
         names = [str(n) for n in z["names"]]
         truth = np.asarray(z["pos"], float)
         frames = np.asarray(z["frames"], float)
+        if "fps" not in z.files:
+            raise ValueError(f"{expected_npz} has no 'fps': export it again with this version of mjbx-blender")
+        fps = float(z["fps"][0])
+    if not np.isfinite(fps) or fps <= 0:
+        raise ValueError(f"the expected file's scene rate {fps!r} is not usable")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
-    sc.render.fps, sc.render.fps_base = 30, 1.0
+    sc.render.fps = int(round(fps))
+    sc.render.fps_base = round(fps) / fps
     bpy.ops.import_scene.gltf(filepath=glb)
     by_key = {}
     for o in bpy.data.objects:

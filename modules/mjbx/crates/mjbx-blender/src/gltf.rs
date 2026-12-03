@@ -262,7 +262,7 @@ pub fn write_glb(fk: &Fk, name: &str, samples: &[PoseSample], fps: f64) -> Resul
             nodes[i]["children"] = json!(ch);
         }
     }
-    while bin.len() % 4 != 0 {
+    while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
     let doc = json!({
@@ -272,7 +272,7 @@ pub fn write_glb(fk: &Fk, name: &str, samples: &[PoseSample], fps: f64) -> Resul
         "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": bin.len()}],
     });
     let mut jtext = mjbx_io::json::dumps(&doc).trim_end().to_string().into_bytes();
-    while jtext.len() % 4 != 0 {
+    while !jtext.len().is_multiple_of(4) {
         jtext.push(b' ');
     }
     let total = 12 + 8 + jtext.len() + 8 + bin.len();
@@ -487,6 +487,7 @@ pub fn gltf_to_mujoco(p: [f64; 3]) -> [f64; 3] {
 }
 
 /// The gates `GT01` (positions) and `GT02` (interpolation and time axis) of a `.glb` against the poses it should hold.
+#[allow(clippy::needless_range_loop)]
 pub fn check_gltf(
     read: &GltfRead,
     fk: &Fk,

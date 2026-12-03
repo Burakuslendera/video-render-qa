@@ -68,7 +68,16 @@ def _gates(path):
     return {g["id"]: g for g in d["gates"]}
 
 
-def _apply(bl, apply_script, rig, src, blend, *extra, check=True):
+def _apply(bl, apply_script, rig, src, blend, *extra, check=True, mb="off"):
+    """Key ``src`` onto ``rig``. In adaptive mode the render scene's motion blur must be stated: ``mb`` is ``"off"``,
+    ``"on:<shutter>:<position>"`` or ``None`` (not stated: the run must stop)."""
+    extra = list(extra)
+    if "adaptive" in extra and mb is not None and "--motion-blur" not in extra:
+        if mb == "off":
+            extra += ["--motion-blur", "off"]
+        else:
+            _, shutter, position = mb.split(":")
+            extra += ["--motion-blur", "on", "--motion-blur-shutter", shutter, "--motion-blur-position", position]
     return bl("-P", apply_script, "--", str(rig), str(src), str(blend), "--scene-fps", "30", *extra, check=check)
 
 
@@ -181,20 +190,40 @@ def test_motion_blur_on_measures_the_shutter_samples(bl, tmp_path, shutter, posi
     mb = d["gates"]["MB01"]
     assert mb["status"] == "PASS" and mb["value"] <= 1.0 and mb["detail"]["position"] == position
     assert mb["detail"]["compared"] == mb["detail"]["total"] > 0
+    # a sample every half tick over the window (the gate's floor), not the handful a render engine would take
+    need = transfer.min_shutter_steps(float(shutter), TICKS_PER_FRAME)
+    assert mb["detail"]["steps"] == mb["detail"]["min_steps"] == need >= 2 * float(shutter) * TICKS_PER_FRAME + 1
+    assert mb["detail"]["state_source"] == "input"
     record(f"d7_blur_{position}_{shutter}", {"MB01_mm": mb["value"], "samples": mb["detail"]["samples"]})
 
 
-def test_motion_blur_unmeasured_states_are_notm_and_stop_the_run(bl, tmp_path):
+def test_motion_blur_unmeasured_states_stop_the_run(bl, tmp_path):
     sub = tmp_path / "off"
     sub.mkdir()
     off = _blur(bl, sub, "off")
     assert off["raised"] is None and off["gates"]["MB01"]["status"] == "SKIP"
-    for case in ("no_samples", "unreadable", "bad_shutter"):
+    # blur on, the samples were not taken: MB01 is NOTM and the run stops
+    sub = tmp_path / "no_samples"
+    sub.mkdir()
+    d = _blur(bl, sub, "no_samples")
+    assert d["gates"]["MB01"]["status"] == "NOTM", d["gates"]["MB01"]
+    assert d["raised"] and "MB01=NOTM" in d["raised"], d["raised"]
+    # the render scene's state not stated (the factory scene that keys the clip says nothing about it), or a shutter
+    # that is no length: refused before anything is keyed
+    for case in ("unreadable", "bad_shutter"):
         sub = tmp_path / case
         sub.mkdir()
         d = _blur(bl, sub, case)
-        assert d["gates"]["MB01"]["status"] == "NOTM", (case, d["gates"]["MB01"])
-        assert d["raised"] and "MB01=NOTM" in d["raised"], (case, d["raised"])
+        assert d["raised"] and "ValueError" in d["raised"] and "motion blur" in d["raised"], (case, d["raised"])
+        assert d["gates"] is None, "nothing was measured, so no gate document may exist"
+
+
+def test_adaptive_apply_without_a_blur_statement_stops_before_saving(bl, tmp_path, apply_script):
+    _, _, rig, src, _ = _make600(tmp_path)
+    blend = tmp_path / "nb.blend"
+    r = _apply(bl, apply_script, rig, src, blend, "--mode", "adaptive", check=False, mb=None)
+    assert r.exit_code != 0 and "motion blur state" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-1200:]
+    assert not blend.exists()
 
 
 # --- the glTF preview ----------------------------------------------------------------------------------------------
@@ -279,14 +308,14 @@ def test_decimate_bench_runs_and_r11_is_within_bound(bl, tmp_path):
 # --- real data (held-out clips, other motions) ---------------------------------------------------------------------
 
 ROOT = os.environ.get("MJBX_REAL_REC_ROOT")
-CLIPS = [("P2", "A", 853), ("P3", "A", 852), ("P1", "A", 853), ("TRK_forehand_open", "T", None)]
+CLIPS = [("P2", "A", True), ("P3", "A", True), ("P1", "A", True), ("TRK_forehand_open", "T", False)]
 
 
 @pytest.fixture(scope="module")
 def real_clip(request, tmp_path_factory):
     if not ROOT:
         pytest.skip("MJBX_REAL_REC_ROOT not set (needs <name>/rec.npz and model.xml)")
-    name, label, contact = request.param
+    name, label, has_hits = request.param
     rec = Path(ROOT) / name
     if not (rec / "rec.npz").exists():
         pytest.skip(f"{rec} has no rec.npz")
@@ -295,18 +324,16 @@ def real_clip(request, tmp_path_factory):
     desc = dump_rig(m, source=name)
     (w / "rig.json").write_text(json.dumps(desc), encoding="utf-8")
     clip = w / "clip.npz"
+    events = rec / "events.json"
+    if not events.exists():
+        pytest.skip(f"{rec} has no events.json")
     subprocess.run([_exe("mjbx"), "import-rec", "--rec", str(rec / "rec.npz"), "--label", label, "--model",
-                    str(rec / "model.xml"), "--foot-flags", "none", "--out", str(clip), "--stride", "1", "--overwrite"],
-                   check=True, capture_output=True)
-    if contact is not None:
-        arr = dict(np.load(clip))
-        arr["contact_frame"] = np.array(contact, dtype="<i8")
-        np.savez(w / "clip_c.npz", **arr)
-        side = json.loads(clip.with_suffix(".json").read_text(encoding="utf-8"))
-        side["contact_frame"], side["site"] = contact, desc["sites"][0]["name"]
-        (w / "clip_c.json").write_text(json.dumps(side), encoding="utf-8")
-        clip = w / "clip_c.npz"
-    return {"name": name, "w": w, "clip": clip, "rig": w / "rig.json", "contact": contact}
+                    str(rec / "model.xml"), "--foot-flags", "none", "--events", str(events), "--out", str(clip),
+                    "--stride", "1", "--overwrite"], check=True, capture_output=True)
+    hits = sorted(int(e["adim"]) for e in json.loads(events.read_text(encoding="utf-8"))
+                  if e.get("oyuncu") == label and e.get("tur") == "kontakt")
+    return {"name": name, "w": w, "clip": clip, "rig": w / "rig.json", "has_hits": has_hits, "hits": hits,
+            "events": events, "rec": rec, "label": label}
 
 
 @pytest.mark.parametrize("real_clip", CLIPS, indirect=True, ids=[c[0] for c in CLIPS])
@@ -319,17 +346,67 @@ def test_real_clip_curve_and_blender_measurement(bl, real_clip, apply_script):
         rows.append((eps, red["keys_final"], red["final_max_mm_f32_sim"], red["keys_dense"]))
         assert red["final_max_mm_f32_sim"] <= eps, rows
     assert [r[1] for r in rows] == sorted(r[1] for r in rows), rows
-    extra = ["--allow-unknown-contacts"] if real_clip["contact"] is None else []
+    # a clip without a single hit and with unmeasured foot flags has nothing AT02 may call pinned: it needs the flag
+    extra = [] if real_clip["has_hits"] else ["--allow-unknown-contacts"]
     blend = w / "ap.blend"
     _apply(bl, apply_script, real_clip["rig"], real_clip["clip"], blend, "--mode", "adaptive", "--eps-mm", "1.0", *extra)
-    g = _gates(blend.with_name("ap.blend.mjbx") / "adaptive_gates.json")
+    work = blend.with_name("ap.blend.mjbx")
+    g = _gates(work / "adaptive_gates.json")
     assert g["AT01"]["status"] == "PASS" and g["AT01"]["value"] <= 1.0
-    if real_clip["contact"] is None:
-        assert g["AT02"]["status"] == "SKIP"
-    else:
+    head = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+    if real_clip["has_hits"]:
         assert g["AT02"]["status"] == "PASS" and g["AT02"]["value"] <= 1.0
+        assert real_clip["hits"] and all(h in head["pinned_ticks"] for h in real_clip["hits"]), real_clip["hits"]
+    else:
+        assert g["AT02"]["status"] == "WARN" and "NOT pinned" in g["AT02"]["detail"]["reason"]
+        assert g["AT02"]["detail"]["hits_pinned"] is False
     record(f"d7_real_{real_clip['name']}", {"curve": rows, "AT01_mm": g["AT01"]["value"], "AT03_mm": g["AT03"]["value"],
                                             "AT02": [g["AT02"]["status"], g["AT02"].get("value")], "blender": bl.version})
+
+
+@pytest.mark.parametrize("real_clip", CLIPS[:2], indirect=True, ids=[c[0] for c in CLIPS[:2]])
+def test_real_clip_every_hit_is_pinned_and_shutter_one_passes(bl, real_clip, apply_script):
+    """P2 and P3: both hits of player A are keys in every channel (the second hit was 0.46 / 0.54 mm off, unkeyed, and
+    AT02 said PASS), and with a shutter of one frame the samples between the ticks pass too (P3 failed with
+    1.544 mm at tick 852.5 before the reducer bounded the error between ticks)."""
+    blend = real_clip["w"] / "s1.blend"
+    _apply(bl, apply_script, real_clip["rig"], real_clip["clip"], blend, "--mode", "adaptive", "--eps-mm", "1.0",
+           mb="on:1.0:CENTER")
+    work = blend.with_name("s1.blend.mjbx")
+    g = _gates(work / "adaptive_gates.json")
+    head = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+    z = np.load(work / "plan.npz")
+    assert len(real_clip["hits"]) >= 2
+    for h in real_clip["hits"]:
+        assert h in head["pinned_ticks"]
+        f = head["scene"]["frame_start"] + h / TICKS_PER_FRAME
+        for c in head["curves"]:
+            assert np.any(np.isclose(z[f"c{c['column']}_frames"], f, atol=1e-4)), f"{c['path']}[{c['index']}] hit {h}"
+    for gid in ("AT01", "AT02", "MB01"):
+        assert g[gid]["status"] == "PASS" and g[gid]["value"] <= 1.0, (gid, g[gid])
+    assert g["MB01"]["detail"]["compared"] == g["MB01"]["detail"]["total"] > 0
+    assert g["MB01"]["detail"]["steps"] >= transfer.min_shutter_steps(1.0, TICKS_PER_FRAME)
+    record(f"d7_real_{real_clip['name']}_shutter1", {gid: g[gid]["value"] for gid in ("AT01", "AT02", "AT03", "MB01")})
+
+
+def test_real_clip_imported_without_events_is_refused_and_the_allow_flag_only_warns(bl, tmp_path_factory, apply_script):
+    if not ROOT:
+        pytest.skip("MJBX_REAL_REC_ROOT not set")
+    rec = Path(ROOT) / "P2"
+    if not (rec / "rec.npz").exists():
+        pytest.skip("no P2 record")
+    w = tmp_path_factory.mktemp("noev")
+    m = load_model((rec / "model.xml").read_text(encoding="utf-8"))
+    (w / "rig.json").write_text(json.dumps(dump_rig(m, source="p2")), encoding="utf-8")
+    subprocess.run([_exe("mjbx"), "import-rec", "--rec", str(rec / "rec.npz"), "--label", "A", "--model",
+                    str(rec / "model.xml"), "--foot-flags", "none", "--out", str(w / "c.npz"), "--stride", "1",
+                    "--overwrite"], check=True, capture_output=True)
+    r = _apply(bl, apply_script, w / "rig.json", w / "c.npz", w / "x.blend", "--mode", "adaptive", check=False)
+    assert r.exit_code != 0 and "AT02=NOTM" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-1500:]
+    assert not (w / "x.blend").exists()
+    _apply(bl, apply_script, w / "rig.json", w / "c.npz", w / "y.blend", "--mode", "adaptive", "--allow-unknown-contacts")
+    g = _gates(w / "y.blend.mjbx" / "adaptive_gates.json")
+    assert g["AT02"]["status"] == "WARN" and "NOT pinned" in g["AT02"]["detail"]["reason"], g["AT02"]
 
 
 def test_real_clip_without_a_contact_source_is_refused_unless_accepted(bl, tmp_path_factory, apply_script):
@@ -341,9 +418,12 @@ def test_real_clip_without_a_contact_source_is_refused_unless_accepted(bl, tmp_p
     w = tmp_path_factory.mktemp("noc")
     m = load_model((rec / "model.xml").read_text(encoding="utf-8"))
     (w / "rig.json").write_text(json.dumps(dump_rig(m, source="trk")), encoding="utf-8")
+    events = rec / "events.json"
+    if not events.exists():
+        pytest.skip("no TRK_forehand_open events.json")
     subprocess.run([_exe("mjbx"), "import-rec", "--rec", str(rec / "rec.npz"), "--label", "T", "--model",
-                    str(rec / "model.xml"), "--foot-flags", "none", "--out", str(w / "c.npz"), "--stride", "1",
-                    "--overwrite"], check=True, capture_output=True)
+                    str(rec / "model.xml"), "--foot-flags", "none", "--events", str(events), "--out",
+                    str(w / "c.npz"), "--stride", "1", "--overwrite"], check=True, capture_output=True)
     r = _apply(bl, apply_script, w / "rig.json", w / "c.npz", w / "x.blend", "--mode", "adaptive", check=False)
     assert r.exit_code != 0 and "AT02=NOTM" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-1500:]
     assert not (w / "x.blend").exists()
@@ -378,3 +458,49 @@ def test_require_measured_adaptive_refuses_every_gate_that_was_not_measured():
             g["detail"] = {}
     with pytest.raises(bridge.BridgeError):
         transfer.require_measured_adaptive(doc)        # a SKIP without a stated reason
+
+
+def _warn_doc(reason):
+    d = _doc(AT02=("WARN", 0.1))
+    next(g for g in d["gates"] if g["id"] == "AT02")["detail"] = {"reason": reason}
+    return d
+
+
+def test_an_at02_warn_is_accepted_only_with_the_flag_and_only_for_unpinned_hits():
+    ok = _warn_doc("the clip's events are not available (accepted by --allow-unknown-contacts: the hits are NOT pinned)")
+    transfer.require_measured_adaptive(ok, allow_unknown_contacts=True)
+    with pytest.raises(bridge.BridgeError):
+        transfer.require_measured_adaptive(ok)                                  # without the flag a WARN is an error
+    with pytest.raises(bridge.BridgeError):
+        transfer.require_measured_adaptive(_warn_doc("some other reason"), allow_unknown_contacts=True)
+    for gid in ("AT01", "MB01"):                                                # the flag does not excuse other gates
+        d = _doc(**{gid: ("WARN", 0.5)})
+        with pytest.raises(bridge.BridgeError):
+            transfer.require_measured_adaptive(d, allow_unknown_contacts=True)
+
+
+def test_the_render_scenes_blur_is_stated_never_read_from_the_keying_scene():
+    assert transfer.parse_motion_blur("off") == {"use": False, "shutter": None, "position": None}
+    on = transfer.parse_motion_blur({"use": True, "shutter": 0.5, "position": "CENTER"})
+    assert on == {"use": True, "shutter": 0.5, "position": "CENTER"}
+    assert transfer.parse_motion_blur(on) == on and transfer.parse_motion_blur(transfer.parse_motion_blur("off"))
+    for bad in (None, "on", True, {}, {"use": True}, {"use": True, "shutter": 0, "position": "CENTER"},
+                {"use": True, "shutter": -1.0, "position": "CENTER"}, {"use": True, "shutter": float("nan"), "position": "CENTER"},
+                {"use": True, "shutter": True, "position": "CENTER"}, {"use": True, "shutter": "0.5", "position": "CENTER"},
+                {"use": True, "shutter": 0.5, "position": "MIDDLE"}, {"use": True, "shutter": 0.5},
+                {"use": False, "shutter": 0.5, "position": None}, {"use": True, "shutter": 0.5, "position": "END", "x": 1}):
+        with pytest.raises(ValueError):
+            transfer.parse_motion_blur(bad)
+
+
+def test_the_shutter_sample_count_is_the_gates_floor_and_never_one_per_frame():
+    # one sample every half tick, both ends of the window included (the Rust gate is the judge; this picks the count)
+    assert transfer.min_shutter_steps(0.5, 3) == 4
+    assert transfer.min_shutter_steps(1.0, 20) == 41
+    assert transfer.min_shutter_steps(4.0, 20) == 161
+    assert transfer.min_shutter_steps(0.001, 1) == 3
+    mb = transfer.motion_blur_json(transfer.parse_motion_blur({"use": True, "shutter": 1.0, "position": "END"}), 20)
+    assert mb == {"use_motion_blur": True, "shutter": 1.0, "position": "END", "steps": 41, "engine": None, "source": "input"}
+    assert transfer.motion_blur_json(transfer.parse_motion_blur("off"), 20)["steps"] is None
+    # density unknown (the ticks are not on a whole-tick frame grid): no count, the gate is NOTM
+    assert transfer.motion_blur_json(transfer.parse_motion_blur({"use": True, "shutter": 1.0, "position": "END"}), None)["steps"] is None

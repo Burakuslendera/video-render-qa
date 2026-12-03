@@ -6,9 +6,9 @@
 //!
 //! | gate | what | `PASS` | `FAIL` | `NOTM` |
 //! | --- | --- | --- | --- | --- |
-//! | `AT01` | every render frame (a tick on a whole scene frame), every object | max <= 1 mm | max > 1 mm | not all measured, non-finite, no frame grid |
-//! | `AT02` | the pinned ticks (contact, events, foot edges, ends) | max <= 1 mm | max > 1 mm | not all measured, or no contact source known |
-//! | `MB01` | the shutter samples of every render frame, when the scene has motion blur | max <= 1 mm | max > 1 mm | blur state unknown or unusable, samples missing |
+//! | `AT01` | every render frame (a tick on a whole scene frame), every object | max <= 1 mm | max > 1 mm | not all measured, non-finite, no frame grid, stride, tick count or frame set not the plan's |
+//! | `AT02` | the pinned ticks (contact, events, foot edges, ends) | max <= 1 mm, every expected event tick pinned | max > 1 mm, or an expected event tick not pinned | not all measured, events not available (`WARN` instead with `--allow-unknown-contacts`) |
+//! | `MB01` | the shutter samples of every render frame, when the scene has motion blur | max <= 1 mm | max > 1 mm | blur state unknown or unusable, fewer samples than the plan needs |
 //! | `AT03` | every tick (information; the dense mode's `DT01` slice) | - | - | - |
 //!
 //! `SKIP` is only for what provably does not apply: motion blur read as off, or a clip that has no contact source
@@ -26,14 +26,14 @@ use mjbx_io::npy::NpyArray;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::transfer::{extract_pair, parse_names, parse_pos};
+use crate::transfer::{parse_names, parse_pos};
 
 /// A world error above this many millimetres is a `FAIL` on every adaptive gate.
 pub const ADAPTIVE_FAIL_MM: f64 = 1.0;
 /// Threshold text recorded on the gates.
 pub const ADAPTIVE_THRESHOLD_TEXT: &str = "<= 1.0 mm (FAIL > 1.0 mm; no WARN band)";
 /// Most shutter samples per render frame.
-pub const MAX_SHUTTER_STEPS: u32 = 64;
+pub const MAX_SHUTTER_STEPS: u32 = 512;
 /// Longest shutter, in frames.
 pub const MAX_SHUTTER_FRAMES: f64 = 8.0;
 
@@ -70,6 +70,17 @@ pub struct MotionBlurState {
     /// Render engine, informational.
     #[serde(default)]
     pub engine: Option<String>,
+    /// Where the state came from (`input` for settings given by the caller, `scene`), informational.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// Fewest shutter samples per render frame that still look between the clip ticks: one every half tick over the
+/// shutter window, both ends included. Fewer is `NOTM` on `MB01`: a handful of samples on whole ticks cannot see
+/// what a cubic does between two keys.
+pub fn min_shutter_steps(shutter: f64, ticks_per_frame: usize) -> u32 {
+    let per_window = (2.0 * shutter * ticks_per_frame as f64).ceil();
+    (per_window.max(2.0) as u32).saturating_add(1)
 }
 
 /// Sample times (scene frames) of the shutter, or the reason they cannot be defined.
@@ -175,8 +186,12 @@ pub struct AdaptiveInput<'a> {
     pub blender: &'a BTreeMap<String, NpyArray>,
     /// Truth positions at every clip tick.
     pub truth: &'a BTreeMap<String, NpyArray>,
-    /// Ticks per scene frame, `None` when the ticks are not on a whole-tick frame grid.
+    /// Ticks per scene frame as the caller states it, `None` when the ticks are not on a whole-tick frame grid.
     pub stride: Option<usize>,
+    /// What the plan says about its own tick grid.
+    pub plan: PlanGrid,
+    /// The event ticks the clip expects to be pinned.
+    pub events: EventTicks,
     /// Pinned ticks of the plan.
     pub pinned: &'a [usize],
     /// How many pinned ticks came from a contact, an event or a foot flag edge.
@@ -191,6 +206,40 @@ pub struct AdaptiveInput<'a> {
     pub motion_blur: Option<MotionBlurState>,
     /// Blender and truth positions at the shutter samples (`names`, `pos`, `frames`); `None` when not measured.
     pub shutter: Option<(&'a Archive, &'a Archive)>,
+}
+
+/// The tick grid of a plan: what `AT01` checks the measurement against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanGrid {
+    /// Ticks of the dense clip.
+    pub n_ticks: usize,
+    /// Scene frames per tick (`(last key frame - first key frame) / (n - 1)`).
+    pub frames_per_tick: f64,
+    /// First scene frame.
+    pub frame_start: i64,
+    /// Last scene frame.
+    pub frame_end: i64,
+}
+
+impl PlanGrid {
+    /// Ticks per scene frame when that is a whole number.
+    pub fn ticks_per_frame(&self) -> Option<usize> {
+        if !self.frames_per_tick.is_finite() || self.frames_per_tick <= 0.0 {
+            return None;
+        }
+        let r = 1.0 / self.frames_per_tick;
+        let k = r.round();
+        (k >= 1.0 && (r - k).abs() < 1e-9).then_some(k as usize)
+    }
+}
+
+/// The event ticks the clip says must hold a key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventTicks {
+    /// The clip was imported without its events, or no clip was given: nothing is known about the hits.
+    Unknown(String),
+    /// The ticks of the contact frame and of every clip event (may be empty: the clip lists none).
+    Known(Vec<usize>),
 }
 
 fn shutter_archive(a: &Archive, label: &str) -> Result<ShutterTable> {
@@ -212,8 +261,8 @@ fn shutter_archive(a: &Archive, label: &str) -> Result<ShutterTable> {
 
 /// The gates `AT01`-`AT03` and `MB01`.
 pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) -> Result<GateDoc> {
-    let (bn_a, bp_a) = extract_pair(inp.blender, "blender")?;
-    let (tn_a, tp_a) = extract_pair(inp.truth, "truth")?;
+    let (bn_a, bp_a) = extract_pair_frames(inp.blender, "blender")?;
+    let (tn_a, tp_a) = extract_pair_frames(inp.truth, "truth")?;
     let (bn, tn) = (parse_names(bn_a, "blender")?, parse_names(tn_a, "truth")?);
     if bn.is_empty() || bn != tn {
         return Err(IoError::data(Stage::Cross, "blender and truth object names are empty or do not match"));
@@ -228,6 +277,26 @@ pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) 
     let st = inp.stride.unwrap_or(0);
     let mut render = Acc::new(if st >= 1 { (n - 1) / st * k + k } else { 0 });
     let mut pin = Acc::new(inp.pinned.len() * k);
+    // the scene frame of every tick as Blender was asked for it: the optional `frames` array of the archives
+    let recorded = |a: &Archive, label: &str| -> Result<Option<Vec<f64>>> {
+        match a.get("frames") {
+            None => Ok(None),
+            Some(f) => {
+                let v = f.f64s().map_err(|e| structure(format!("{label}.frames: {}", e.msg)))?;
+                if f.shape != [n] {
+                    return Err(structure(format!("{label}.frames: shape {:?} for {n} ticks", f.shape)));
+                }
+                Ok(Some(v))
+            }
+        }
+    };
+    let tick_frames = recorded(inp.blender, "blender")?;
+    if let Some(tf) = recorded(inp.truth, "truth")?
+        && tick_frames.as_ref() != Some(&tf)
+    {
+        return Err(IoError::data(Stage::Cross, "blender and truth archives record different tick frames"));
+    }
+    let render_ticks: Vec<usize> = if st >= 1 { (0..n).step_by(st).collect() } else { vec![] };
     let pinned: std::collections::BTreeSet<usize> = inp.pinned.iter().copied().collect();
     if let Some(&bad) = pinned.iter().find(|&&p| p >= n) {
         return Err(rules(format!("pinned tick {bad} is outside the {n} ticks of the clip")));
@@ -258,48 +327,111 @@ pub fn evaluate_adaptive(inp: &AdaptiveInput, inputs: BTreeMap<String, String>) 
             .with("fail_mm", json!(ADAPTIVE_FAIL_MM))
     };
     // AT01: every render frame
-    let g01 = if inp.stride.is_none() {
-        Gate::new("AT01", "render frame max error (mm)", Status::Notm).rule(ADAPTIVE_THRESHOLD_TEXT).with(
-            "reason",
-            json!("the clip ticks are not on a whole-tick scene frame grid: render frames were not measured"),
-        )
+    let at01 = "render frame max error (mm)";
+    let grid_problem: Option<String> = if inp.stride.is_none() {
+        Some("the clip ticks are not on a whole-tick scene frame grid: render frames were not measured".into())
+    } else if n != inp.plan.n_ticks {
+        Some(format!("the blender archive holds {n} ticks, the plan {}: not the plan's tick set", inp.plan.n_ticks))
+    } else if inp.plan.ticks_per_frame() != inp.stride {
+        Some(format!(
+            "the stride {:?} is not the plan's ({:?} ticks per scene frame)",
+            inp.stride,
+            inp.plan.ticks_per_frame()
+        ))
+    } else if inp.plan.frame_end != inp.plan.frame_start + ((n - 1) as f64 * inp.plan.frames_per_tick).ceil() as i64 {
+        Some("the plan's frame range is not the one its tick grid ends on".into())
+    } else {
+        match &tick_frames {
+            None => Some("the scene frame of every tick was not recorded: the render frame set is unverified".into()),
+            Some(fr) => {
+                let want = |t: usize| inp.plan.frame_start as f64 + t as f64 * inp.plan.frames_per_tick;
+                if fr.len() != n {
+                    Some(format!("{} recorded tick frames for {n} ticks", fr.len()))
+                } else {
+                    (0..n).find(|&t| !(fr[t] - want(t)).is_finite() || (fr[t] - want(t)).abs() > 1e-6).map(|t| {
+                        format!("tick {t} was measured at scene frame {}, the plan has it at {}", fr[t], want(t))
+                    })
+                }
+            }
+        }
+    };
+    let g01 = if let Some(why) = grid_problem {
+        Gate::new("AT01", at01, Status::Notm)
+            .rule(ADAPTIVE_THRESHOLD_TEXT)
+            .with("reason", json!(why))
+            .with("plan_ticks", json!(inp.plan.n_ticks))
     } else {
         let status = classify_adaptive(render.max_mm, render.compared, render.total);
         let g = match render.max_mm {
-            Some(v) => Gate::measured("AT01", "render frame max error (mm)", status, v),
-            None => Gate::new("AT01", "render frame max error (mm)", status),
+            Some(v) => Gate::measured("AT01", at01, status, v),
+            None => Gate::new("AT01", at01, status),
         };
-        fill(g, &render).with("stride", json!(st))
+        fill(g, &render)
+            .with("stride", json!(st))
+            .with("render_frames", json!(render_ticks.len()))
+            .with("plan_ticks", json!(inp.plan.n_ticks))
     };
     gates.push(g01);
     // AT02: pinned ticks
-    let has_source = inp.contact_pins > 0;
-    let g02 = if !has_source {
-        let (status, why) = if inp.foot_flags_known {
-            (Status::Skip, "the clip has no contact frame, event or foot flag edge to pin")
-        } else if inp.allow_unknown_contacts {
-            (
-                Status::Skip,
-                "the clip has no contact source and its foot flags were never measured (accepted by --allow-unknown-contacts)",
-            )
+    let at02 = "pinned tick max error (mm)";
+    let expected: Option<&Vec<usize>> = match &inp.events {
+        EventTicks::Known(v) => Some(v),
+        EventTicks::Unknown(_) => None,
+    };
+    let missing: Vec<usize> = expected.map_or(vec![], |v| v.iter().copied().filter(|t| !pinned.contains(t)).collect());
+    let measured_pin = |g: Gate| -> Gate {
+        match pin.max_mm {
+            Some(v) => Gate::measured("AT02", at02, g.status, v),
+            None => g,
+        }
+    };
+    let incomplete = |why: String| -> Gate {
+        let (status, tail) = if inp.allow_unknown_contacts {
+            (Status::Warn, " (accepted by --allow-unknown-contacts: the hits are NOT pinned and were not checked)")
         } else {
-            (
-                Status::Notm,
-                "the clip has no contact source and its foot flags were never measured: contact frames could not be pinned",
-            )
+            (Status::Notm, "")
         };
-        Gate::new("AT02", "pinned tick max error (mm)", status)
-            .rule(ADAPTIVE_THRESHOLD_TEXT)
-            .with("reason", json!(why))
+        let g = measured_pin(Gate::new("AT02", at02, status)).rule(ADAPTIVE_THRESHOLD_TEXT);
+        g.with("reason", json!(format!("{why}{tail}")))
             .with("foot_flags_known", json!(inp.foot_flags_known))
+            .with("hits_pinned", json!(false))
             .with("end_ticks_max_mm", pin.max_mm.map_or(Value::Null, |m| json!(m)))
+    };
+    let g02 = if !missing.is_empty() {
+        Gate::new("AT02", at02, Status::Fail)
+            .rule(ADAPTIVE_THRESHOLD_TEXT)
+            .with(
+                "reason",
+                json!(format!(
+                    "{} expected event tick(s) are not pinned: {:?}",
+                    missing.len(),
+                    &missing[..missing.len().min(16)]
+                )),
+            )
+            .with("missing_event_ticks", json!(missing))
+    } else if let EventTicks::Unknown(why) = &inp.events {
+        incomplete(format!("the clip's events are not available: {why}"))
+    } else if inp.contact_pins == 0 && expected.is_some_and(Vec::is_empty) {
+        if inp.foot_flags_known {
+            Gate::new("AT02", at02, Status::Skip)
+                .rule(ADAPTIVE_THRESHOLD_TEXT)
+                .with("reason", json!("the clip lists no contact frame, event or foot flag edge to pin"))
+                .with("foot_flags_known", json!(true))
+                .with("end_ticks_max_mm", pin.max_mm.map_or(Value::Null, |m| json!(m)))
+        } else {
+            incomplete("the clip lists no event and its foot flags were never measured".into())
+        }
     } else {
         let status = classify_adaptive(pin.max_mm, pin.compared, pin.total);
         let g = match pin.max_mm {
-            Some(v) => Gate::measured("AT02", "pinned tick max error (mm)", status, v),
-            None => Gate::new("AT02", "pinned tick max error (mm)", status),
+            Some(v) => Gate::measured("AT02", at02, status, v),
+            None => Gate::new("AT02", at02, status),
         };
-        fill(g, &pin).with("pinned_ticks", json!(pinned.len())).with("contact_pins", json!(inp.contact_pins))
+        fill(g, &pin)
+            .with("pinned_ticks", json!(pinned.len()))
+            .with("contact_pins", json!(inp.contact_pins))
+            .with("expected_event_ticks", json!(expected.map_or(0, Vec::len)))
+            .with("foot_flags_known", json!(inp.foot_flags_known))
     };
     gates.push(g02);
     // AT03: every tick, information
@@ -342,6 +474,21 @@ fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<G
                 .with("engine", json!(mb.engine)));
         }
         Some(true) => {}
+    }
+    let Some(tpf) = inp.stride else {
+        return Ok(notm("the clip ticks are not on a whole-tick frame grid: the sample density cannot be set".into()));
+    };
+    if let (Some(s), Some(steps)) = (mb.shutter, mb.steps)
+        && s.is_finite()
+        && s > 0.0
+    {
+        let need = min_shutter_steps(s, tpf);
+        if steps < need {
+            return Ok(notm(format!(
+                "{steps} samples per frame measured; a shutter of {s} frames at {tpf} ticks per frame needs at least {need} (one every half tick)"
+            ))
+            .with("min_steps", json!(need)));
+        }
     }
     let times = match shutter_times(inp.frame_range.0, inp.frame_range.1, mb) {
         Ok(t) => t,
@@ -390,6 +537,50 @@ fn motion_blur_gate(inp: &AdaptiveInput, k: usize, names: &[String]) -> Result<G
         .with("shutter", json!(mb.shutter))
         .with("position", json!(mb.position))
         .with("steps", json!(mb.steps))
+        .with("min_steps", json!(mb.shutter.map(|s| min_shutter_steps(s, tpf))))
         .with("samples", json!(times.len()))
+        .with("state_source", json!(mb.source))
         .with("fail_mm", json!(ADAPTIVE_FAIL_MM)))
+}
+
+/// `names`, `pos` and an optional `frames` of a tick archive.
+fn extract_pair_frames<'a>(a: &'a Archive, label: &str) -> Result<(&'a NpyArray, &'a NpyArray)> {
+    for key in a.keys() {
+        if !["names", "pos", "frames"].contains(&key.as_str()) {
+            return Err(structure(format!(
+                "{label}: unexpected array {key:?}, expected names, pos and optional frames"
+            )));
+        }
+    }
+    let names = a.get("names").ok_or_else(|| structure(format!("{label}: missing required array \"names\"")))?;
+    let pos = a.get("pos").ok_or_else(|| structure(format!("{label}: missing required array \"pos\"")))?;
+    Ok((names, pos))
+}
+
+/// The ticks a clip says must hold a key because of a hit: its contact frame and every event. Computed from the
+/// stored `frame_sub` (the 600 Hz sample at or before the event), not from the plan's pins, so a plan that lost
+/// one is caught. A clip imported without its events is `Unknown`: "no events" is not "no hits".
+pub fn expected_event_ticks(cf: &mjbx_io::clipfile::ClipFile) -> EventTicks {
+    let c = &cf.clip;
+    let imp = cf.meta_extra.get("import");
+    if imp.and_then(|i| i.get("source")).and_then(Value::as_str) == Some("match-rec")
+        && imp.and_then(|i| i.get("events")).and_then(Value::as_str) != Some("imported")
+    {
+        return EventTicks::Unknown("the clip was imported without events.json (import-rec --events)".into());
+    }
+    let n = c.n();
+    let mut v = Vec::new();
+    if c.contact_frame >= 0 && (c.contact_frame as usize) < n {
+        v.push(c.contact_frame as usize);
+    }
+    for e in &c.events {
+        // the 600 Hz sample -> the clip tick at or before it
+        let tick = (e.frame_sub as f64 * c.fps.as_f64() / 600.0 + 1e-9).floor();
+        if tick >= 0.0 && (tick as usize) < n {
+            v.push(tick as usize);
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    EventTicks::Known(v)
 }

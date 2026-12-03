@@ -9,7 +9,7 @@ mod common;
 use common::{chain_rig, chain_rig_value, frames, wiggle, wiggly_clip};
 use mjbx_blender::fk::{Fk, normalised, quat_rotate, rodrigues};
 use mjbx_blender::reduce::{
-    DenseSignals, ROOT_CHANNELS, ReduceOpts, Reduction, evaluate_curves, reduce, truth_positions,
+    DenseSignals, ROOT_CHANNELS, ReduceOpts, Reduction, evaluate_curves, evaluate_curves_sub, reduce, truth_positions,
 };
 use mjbx_blender::rig::RigDesc;
 use mjbx_core::time::Fps;
@@ -317,4 +317,175 @@ fn stage_4_repairs_what_the_per_channel_budget_cannot_guarantee() {
     assert!(rep.fk_iters >= 1);
     assert!(rep.final_max_mm <= opt.eps_safe_mm());
     assert!(max_err_mm(&fk, &values, &c, n) <= 1.0, "and the measured world error is within 1 mm");
+}
+
+// --- between the ticks (motion blur) -----------------------------------------------------------------------------
+
+/// Largest world error, mm, at `m` interior points of every tick interval: the curves against the dense clip
+/// interpolated linearly (written here without the reducer's helpers).
+fn sub_max_err_mm(fk: &Fk, values: &[f64], curves: &[mjbx_blender::reduce::ChannelCurve], n: usize, m: usize) -> f64 {
+    let nc = curves.len();
+    let hat = evaluate_curves_sub(curves, n, m).unwrap();
+    let rows = (n - 1) * m;
+    let (mut a, mut b) = (vec![0.0; rows * nc], vec![0.0; rows * nc]);
+    for t in 0..n - 1 {
+        for j in 0..m {
+            let u = (j + 1) as f64 / (m + 1) as f64;
+            for c in 0..nc {
+                a[(t * m + j) * nc + c] = hat[c][t * m + j];
+                b[(t * m + j) * nc + c] = values[t * nc + c] * (1.0 - u) + values[(t + 1) * nc + c] * u;
+            }
+        }
+    }
+    let (pa, pb) = (truth_positions(fk, &a, rows).unwrap(), truth_positions(fk, &b, rows).unwrap());
+    pa.iter()
+        .zip(&pb)
+        .map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt() * 1000.0)
+        .fold(0.0, f64::max)
+}
+
+fn run_sub(
+    n: usize,
+    eps: f64,
+    sub: usize,
+) -> (Vec<mjbx_blender::reduce::ChannelCurve>, mjbx_blender::reduce::ReduceReport, Vec<f64>) {
+    let fk = Fk::new(&chain_rig()).unwrap();
+    let values = wiggle(n);
+    let fr = frames(n);
+    let p = pins(n, &[n / 3]);
+    let sig = DenseSignals { values: &values, n, tick_frames: &fr, pinned: &p };
+    match reduce(&fk, &sig, &ReduceOpts { eps_mm: eps, subticks: sub, ..ReduceOpts::default() }).unwrap() {
+        Reduction::Done(c, r) => (c, r, values),
+        Reduction::NoConverge { reason, .. } => panic!("no convergence: {reason}"),
+    }
+}
+
+#[test]
+fn between_ticks_a_tick_only_reduction_breaks_the_bound_and_subticks_repair_it() {
+    // measured with the probe of the first version of this test: n 1200, eps 1.0: whole ticks 0.90 mm, but 2.01 mm
+    // at points between the ticks (n 600: 0.59 against 1.68; n 200: 0.37 against 1.11)
+    let fk = Fk::new(&chain_rig()).unwrap();
+    for n in [200usize, 600, 1200] {
+        let (c0, r0, values) = run_sub(n, 1.0, 0);
+        assert!(r0.final_max_mm <= 1.0, "n {n}: the whole-tick bound holds");
+        assert!(r0.final_sub_max_mm.is_none() && r0.subticks == 0);
+        let before = sub_max_err_mm(&fk, &values, &c0, n, 8);
+        assert!(
+            before > 1.0,
+            "n {n}: without sub-ticks the error between ticks is {before} mm, the premise of the fix"
+        );
+        let (c, r, _) = run_sub(n, 1.0, 4);
+        let after = sub_max_err_mm(&fk, &values, &c, n, 8);
+        assert!(after <= 1.0, "n {n}: with sub-ticks the error at 8 interior points is {after} mm");
+        assert_eq!(r.subticks, 4);
+        let reported = r.final_sub_max_mm.expect("measured");
+        assert!(reported <= r.eps_safe_mm && reported > 0.0, "n {n}: reported {reported}");
+        assert!(
+            (reported - sub_max_err_mm(&fk, &values, &c, n, 4)).abs() < 0.02,
+            "the report matches an independent evaluation"
+        );
+        assert!(r.keys_final > r0.keys_final, "the repair adds keys");
+        assert!(r.keys_final < r.keys_dense / 2, "and stays sparse");
+        let p = pins(n, &[n / 3]);
+        for ch in &c {
+            assert!(p.iter().all(|t| ch.ticks.binary_search(t).is_ok()), "pins stay keyed");
+        }
+    }
+}
+
+#[test]
+fn subticks_are_validated_and_recorded_in_the_report() {
+    let fk = Fk::new(&chain_rig()).unwrap();
+    let n = 60;
+    let values = wiggle(n);
+    let fr = frames(n);
+    let p = pins(n, &[]);
+    let sig = DenseSignals { values: &values, n, tick_frames: &fr, pinned: &p };
+    assert!(reduce(&fk, &sig, &ReduceOpts { subticks: 17, ..ReduceOpts::default() }).is_err());
+    assert!(reduce(&fk, &sig, &ReduceOpts { subticks: 16, ..ReduceOpts::default() }).is_ok());
+    let (_, r, _) = run_sub(n, 1.0, 3);
+    let j = r.to_json();
+    assert_eq!(j["subticks"], 3);
+    assert!(j["final_sub_max_mm_f32_sim"].as_f64().unwrap() <= 1.0);
+    let (_, r, _) = run_sub(n, 1.0, 0);
+    assert!(r.to_json()["final_sub_max_mm_f32_sim"].is_null());
+}
+
+/// The lever arm of the knee (channel `ROOT_CHANNELS + 2`) with the shin geom and the site moved.
+fn knee_lever(shin_geom_z: Option<f64>, floor: f64) -> f64 {
+    let mut v = chain_rig_value();
+    let geoms = v["geoms"].as_array_mut().unwrap();
+    geoms.retain(|g| g["name"] != "shin_g");
+    if let Some(z) = shin_geom_z {
+        let mut g = geoms[0].clone();
+        g["name"] = json!("shin_g");
+        g["body"] = json!("shin");
+        g["pos"] = json!([0.0, 0.1, z]);
+        g["local_pos"] = json!([0.0, 0.1, z]);
+        geoms.push(g);
+    }
+    v["sites"] = json!([]);
+    let rig = RigDesc::from_json(&v.to_string()).unwrap();
+    let fk = Fk::new(&rig).unwrap();
+    let n = 60;
+    let values = wiggle(n);
+    let fr = frames(n);
+    let p = pins(n, &[]);
+    let sig = DenseSignals { values: &values, n, tick_frames: &fr, pinned: &p };
+    match reduce(&fk, &sig, &ReduceOpts { r_floor_m: floor, ..ReduceOpts::default() }).unwrap() {
+        Reduction::Done(_, r) => r.lever_m[ROOT_CHANNELS + 2],
+        Reduction::NoConverge { reason, .. } => panic!("{reason}"),
+    }
+}
+
+#[test]
+fn the_lever_floor_applies_only_to_a_hinge_whose_points_lie_on_its_axis() {
+    // knee axis through (0, 0.1, -0.4) along x. A tracked point 0.5 m below the axis: the lever is that distance
+    assert!((knee_lever(Some(-0.9), 0.0448) - 0.5).abs() < 1e-9);
+    // 0.02 m below the axis: smaller than the floor, and still the lever (a floor on every small lever would
+    // quietly widen the budget of a hinge whose points really are that close)
+    assert!((knee_lever(Some(-0.42), 0.0448) - 0.02).abs() < 1e-9);
+    // nothing tracked beyond the knee, or only on the axis: the floor is the lever, and it is the caller's floor
+    assert!((knee_lever(None, 0.0448) - 0.0448).abs() < 1e-12);
+    assert!((knee_lever(Some(-0.4), 0.0448) - 0.0448).abs() < 1e-12);
+    assert!((knee_lever(None, 0.1) - 0.1).abs() < 1e-12);
+}
+
+#[test]
+fn event_ticks_and_foot_edges_pin_exactly_the_ticks_they_name() {
+    // events: the tick at or before the event time, on the clip's own grid (not the next one)
+    let mut cf = wiggly_clip(90);
+    cf.clip.events.clear();
+    cf.clip.contact_frame = -1;
+    cf.clip.foot_contact_left = vec![false; 90];
+    cf.clip.foot_contact_right = vec![false; 90];
+    let ev = |t: f64| mjbx_core::clipdata::Event {
+        kind: "kontakt".into(),
+        t_sim: t,
+        frame_sub: mjbx_core::time::frame_sub_of(t, 0.0).unwrap(),
+    };
+    cf.clip.events = vec![ev(30.0 / 30.0), ev(41.5 / 30.0)];
+    let (pins, src) = pinned_ticks(&cf);
+    assert_eq!(
+        pins.iter().copied().collect::<Vec<_>>(),
+        vec![0, 30, 41, 89],
+        "an event between ticks 41 and 42 pins 41"
+    );
+    assert_eq!((src.events, src.contact, src.foot_edges), (2, 0, 0));
+    // a foot flag edge between ticks i-1 and i pins both
+    cf.clip.events.clear();
+    cf.clip.foot_contact_left = (0..90).map(|i| (20..50).contains(&i)).collect();
+    let (pins, src) = pinned_ticks(&cf);
+    assert_eq!(pins.iter().copied().collect::<Vec<_>>(), vec![0, 19, 20, 49, 50, 89]);
+    assert_eq!(src.foot_edges, 4);
+    // flags that were never measured (import-rec writes them all false and says so) pin nothing
+    cf.meta_extra.insert("import".into(), json!({"source": "match-rec", "foot_contact_flags": "none"}));
+    let (pins, src) = pinned_ticks(&cf);
+    assert_eq!(pins.iter().copied().collect::<Vec<_>>(), vec![0, 89]);
+    assert_eq!(src.foot_edges, 0);
+    // a clip without any import meta counts as measured; meta of another kind of import does too
+    cf.meta_extra.insert("import".into(), json!({"source": "other"}));
+    assert_eq!(pinned_ticks(&cf).0.len(), 6);
+    cf.meta_extra.remove("import");
+    assert_eq!(pinned_ticks(&cf).0.len(), 6);
 }

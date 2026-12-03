@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, verify_adaptive};
 use mjbx_blender::atransfer::{
-    AdaptiveInput, Archive, MotionBlurState, classify_adaptive, evaluate_adaptive, shutter_times,
+    AdaptiveInput, Archive, EventTicks, MotionBlurState, PlanGrid, classify_adaptive, evaluate_adaptive,
+    min_shutter_steps, shutter_times,
 };
 use mjbx_blender::fk::Fk;
 use mjbx_blender::gltf::{
@@ -60,7 +61,14 @@ fn adaptive_error_has_no_warn_band_and_no_pass_without_a_measurement() {
 // --- shutter samples ---------------------------------------------------------------------------------------------
 
 fn mb(on: Option<bool>, shutter: Option<f64>, pos: Option<&str>, steps: Option<u32>) -> MotionBlurState {
-    MotionBlurState { use_motion_blur: on, shutter, position: pos.map(str::to_string), steps, engine: None }
+    MotionBlurState {
+        use_motion_blur: on,
+        shutter,
+        position: pos.map(str::to_string),
+        steps,
+        engine: None,
+        source: None,
+    }
 }
 
 #[test]
@@ -117,7 +125,15 @@ fn fixture(bump_tick: usize, bump_mm: f64) -> Fixture {
     let truth_pos: Vec<f64> = (0..n * NAMES.len() * 3).map(|i| i as f64 * 0.01).collect();
     let mut b = truth_pos.clone();
     b[bump_tick * NAMES.len() * 3] += bump_mm / 1000.0;
-    Fixture { truth: world(n, &truth_pos), blender: world(n, &b) }
+    let mut blender = world(n, &b);
+    let frames: Vec<f64> = (0..n).map(|t| 1.0 + t as f64 / 3.0).collect();
+    blender.insert("frames".to_string(), NpyArray::from_f64(&[n], &frames).unwrap());
+    Fixture { truth: world(n, &truth_pos), blender }
+}
+
+/// The plan grid of the fixture: 7 ticks, 3 per scene frame, frames 1..=3.
+fn grid() -> PlanGrid {
+    PlanGrid { n_ticks: 7, frames_per_tick: 1.0 / 3.0, frame_start: 1, frame_end: 3 }
 }
 
 fn input<'a>(f: &'a Fixture, shutter: Option<(&'a Archive, &'a Archive)>) -> AdaptiveInput<'a> {
@@ -125,6 +141,8 @@ fn input<'a>(f: &'a Fixture, shutter: Option<(&'a Archive, &'a Archive)>) -> Ada
         blender: &f.blender,
         truth: &f.truth,
         stride: Some(3),
+        plan: grid(),
+        events: EventTicks::Known(vec![4]),
         pinned: &[0, 4, 6],
         contact_pins: 1,
         foot_flags_known: true,
@@ -163,6 +181,52 @@ fn at01_is_notm_without_a_render_frame_grid() {
 }
 
 #[test]
+fn at01_checks_stride_tick_count_and_frame_set_against_the_plan() {
+    let f = fixture(3, 0.1);
+    let good = input(&f, None);
+    assert_eq!(status(&run(&good), "AT01"), Status::Pass);
+    let notm = |i: &AdaptiveInput, what: &str| {
+        let d = run(i);
+        assert_eq!(status(&d, "AT01"), Status::Notm, "{what}");
+        gate(&d, "AT01").detail["reason"].as_str().unwrap().to_string()
+    };
+    // a stride the plan does not have: the "render frames" would be other ticks
+    let mut i = input(&f, None);
+    i.stride = Some(1);
+    assert!(notm(&i, "stride 1 against a 3 ticks per frame plan").contains("stride"));
+    i.stride = Some(2);
+    notm(&i, "stride 2");
+    // the plan has more ticks than the archive holds
+    let mut i = input(&f, None);
+    i.plan.n_ticks = 9;
+    assert!(notm(&i, "tick count").contains("tick"));
+    // a plan frame range that is not where the tick grid ends
+    let mut i = input(&f, None);
+    i.plan.frame_end = 5;
+    notm(&i, "frame range");
+    // the frames were not recorded at all
+    let mut g = fixture(3, 0.1);
+    g.blender.remove("frames");
+    let i = input(&g, None);
+    assert!(notm(&i, "frames not recorded").contains("not recorded"));
+    // one tick measured at another frame than the plan has it
+    let mut g = fixture(3, 0.1);
+    let mut fr = g.blender["frames"].f64s().unwrap();
+    fr[4] += 0.5;
+    g.blender.insert("frames".into(), NpyArray::from_f64(&[7], &fr).unwrap());
+    assert!(notm(&input(&g, None), "shifted frame").contains("tick 4"));
+    // a recorded list of the wrong length is a malformed archive
+    let mut g = fixture(3, 0.1);
+    g.blender.insert("frames".into(), NpyArray::from_f64(&[6], &[0.0; 6]).unwrap());
+    assert!(evaluate_adaptive(&input(&g, None), BTreeMap::new()).is_err());
+    // the plan's own grid: 4 ticks per frame is not 3
+    assert_eq!(grid().ticks_per_frame(), Some(3));
+    assert_eq!(PlanGrid { frames_per_tick: 0.3, ..grid() }.ticks_per_frame(), None);
+    assert_eq!(PlanGrid { frames_per_tick: f64::NAN, ..grid() }.ticks_per_frame(), None);
+    assert_eq!(PlanGrid { frames_per_tick: 0.0, ..grid() }.ticks_per_frame(), None);
+}
+
+#[test]
 fn at02_pins_and_the_contact_source_rules() {
     let f = fixture(4, 1.5);
     assert_eq!(status(&run(&input(&f, None)), "AT02"), Status::Fail, "a pinned tick above 1 mm fails");
@@ -171,11 +235,48 @@ fn at02_pins_and_the_contact_source_rules() {
     // no contact source: SKIP only when the flags were measured, else NOTM unless the run accepts it
     let mut i = input(&f, None);
     i.contact_pins = 0;
-    assert_eq!(status(&run(&i), "AT02"), Status::Skip);
+    i.events = EventTicks::Known(vec![]);
+    assert_eq!(status(&run(&i), "AT02"), Status::Skip, "the clip lists nothing to pin and its flags were measured");
     i.foot_flags_known = false;
     assert_eq!(status(&run(&i), "AT02"), Status::Notm, "unknown flags must not be skipped silently");
     i.allow_unknown_contacts = true;
-    assert_eq!(status(&run(&i), "AT02"), Status::Skip);
+    assert_eq!(status(&run(&i), "AT02"), Status::Warn, "the flag never turns a gap into a pass or a skip");
+}
+
+fn gate<'d>(d: &'d GateDoc, id: &str) -> &'d mjbx_io::gate::Gate {
+    d.gates.iter().find(|g| g.id == id).unwrap()
+}
+
+#[test]
+fn at02_every_expected_event_tick_must_be_pinned() {
+    // the plan pins 0, 4, 6; the clip says hits at 4 and 5: tick 5 is a hit nobody pinned (the P2/P3 second hit)
+    let f = fixture(5, 0.4);
+    let mut i = input(&f, None);
+    i.events = EventTicks::Known(vec![4, 5]);
+    let d = run(&i);
+    assert_eq!(status(&d, "AT02"), Status::Fail, "an unpinned hit is a failure even when its error is small");
+    assert_eq!(gate(&d, "AT02").detail["missing_event_ticks"], json!([5]));
+    i.events = EventTicks::Known(vec![4]);
+    assert_eq!(status(&run(&i), "AT02"), Status::Pass);
+    // a contact frame outside the plan's pins is the same failure
+    i.events = EventTicks::Known(vec![1, 4]);
+    assert_eq!(status(&run(&i), "AT02"), Status::Fail);
+}
+
+#[test]
+fn at02_without_the_clips_events_it_is_notm_and_the_allow_flag_makes_it_warn_never_pass() {
+    let f = fixture(4, 0.2);
+    let mut i = input(&f, None);
+    i.events = EventTicks::Unknown("import without events".into());
+    let d = run(&i);
+    assert_eq!(status(&d, "AT02"), Status::Notm, "pins exist but the hits are unknown: not a pass");
+    assert!(gate(&d, "AT02").detail["reason"].as_str().unwrap().contains("not available"));
+    i.allow_unknown_contacts = true;
+    let d = run(&i);
+    assert_eq!(status(&d, "AT02"), Status::Warn);
+    let why = gate(&d, "AT02").detail["reason"].as_str().unwrap();
+    assert!(why.contains("NOT pinned"), "{why}");
+    assert_eq!(gate(&d, "AT02").detail["hits_pinned"], json!(false));
 }
 
 #[test]
@@ -201,7 +302,7 @@ fn nan_and_mismatched_positions_never_pass() {
 }
 
 fn mb_on() -> MotionBlurState {
-    mb(Some(true), Some(0.5), Some("CENTER"), Some(2))
+    mb(Some(true), Some(0.5), Some("CENTER"), Some(4))
 }
 
 fn shutter_pair(good_frames: bool, bump_mm: f64) -> (BTreeMap<String, NpyArray>, BTreeMap<String, NpyArray>) {
@@ -223,7 +324,7 @@ fn mb01_every_unmeasured_case_is_notm_and_blur_off_is_skip() {
     i.motion_blur = None;
     assert_eq!(status(&run(&i), "MB01"), Status::Notm);
     // use_motion_blur unreadable
-    i.motion_blur = Some(mb(None, Some(0.5), Some("CENTER"), Some(2)));
+    i.motion_blur = Some(mb(None, Some(0.5), Some("CENTER"), Some(4)));
     assert_eq!(status(&run(&i), "MB01"), Status::Notm);
     // blur on, samples never measured
     i.motion_blur = Some(mb_on());
@@ -232,14 +333,49 @@ fn mb01_every_unmeasured_case_is_notm_and_blur_off_is_skip() {
     let (b, t) = shutter_pair(true, 0.0);
     i.shutter = Some((&b, &t));
     for bad in [
-        mb(Some(true), None, Some("CENTER"), Some(2)),
-        mb(Some(true), Some(0.5), None, Some(2)),
-        mb(Some(true), Some(0.0), Some("CENTER"), Some(2)),
+        mb(Some(true), None, Some("CENTER"), Some(4)),
+        mb(Some(true), Some(0.5), None, Some(4)),
+        mb(Some(true), Some(0.0), Some("CENTER"), Some(4)),
         mb(Some(true), Some(0.5), Some("CENTER"), Some(0)),
     ] {
         i.motion_blur = Some(bad);
         assert_eq!(status(&run(&i), "MB01"), Status::Notm);
     }
+}
+
+#[test]
+fn mb01_needs_a_sample_every_half_tick() {
+    // 3 ticks per frame, 0.5 frame shutter: ceil(2 * 0.5 * 3) + 1 = 4 samples
+    assert_eq!(min_shutter_steps(0.5, 3), 4);
+    assert_eq!(min_shutter_steps(1.0, 20), 41);
+    assert_eq!(min_shutter_steps(0.01, 1), 3, "never fewer than 3 samples: the two ends and the middle");
+    let f = fixture(3, 0.1);
+    let mut i = input(&f, None);
+    // 2 samples per frame (what a scene default of a few samples gives) cannot see between ticks
+    i.motion_blur = Some(mb(Some(true), Some(0.5), Some("CENTER"), Some(2)));
+    let frames = shutter_times(1, 3, i.motion_blur.as_ref().unwrap()).unwrap();
+    let pos: Vec<f64> = vec![0.5; frames.len() * 6];
+    let (b, t) = (shutter_arch(&frames, &pos), shutter_arch(&frames, &pos));
+    i.shutter = Some((&b, &t));
+    let d = run(&i);
+    assert_eq!(status(&d, "MB01"), Status::Notm, "fewer samples than the plan needs is never a pass");
+    assert_eq!(gate(&d, "MB01").detail["min_steps"], json!(4));
+    // exactly the minimum passes, one fewer does not
+    i.motion_blur = Some(mb(Some(true), Some(0.5), Some("CENTER"), Some(4)));
+    let frames = shutter_times(1, 3, i.motion_blur.as_ref().unwrap()).unwrap();
+    let pos: Vec<f64> = vec![0.5; frames.len() * 6];
+    let (b, t) = (shutter_arch(&frames, &pos), shutter_arch(&frames, &pos));
+    i.shutter = Some((&b, &t));
+    assert_eq!(status(&run(&i), "MB01"), Status::Pass);
+    i.motion_blur = Some(mb(Some(true), Some(0.5), Some("CENTER"), Some(3)));
+    let frames = shutter_times(1, 3, i.motion_blur.as_ref().unwrap()).unwrap();
+    let pos: Vec<f64> = vec![0.5; frames.len() * 6];
+    let (b, t) = (shutter_arch(&frames, &pos), shutter_arch(&frames, &pos));
+    i.shutter = Some((&b, &t));
+    assert_eq!(status(&run(&i), "MB01"), Status::Notm);
+    // without a whole-tick frame grid the density cannot be set
+    i.stride = None;
+    assert_eq!(status(&run(&i), "MB01"), Status::Notm);
 }
 
 #[test]
@@ -515,4 +651,31 @@ fn gt04_blender_import_nan_means_notm_and_a_shift_fails() {
     assert_eq!(status(&gate_import(&mk(&all_nan), &mk(&flat), BTreeMap::new()).unwrap(), "GT04"), Status::Notm);
     // a NaN in the truth is an error, never a pass
     assert!(gate_import(&mk(&flat), &mk(&all_nan), BTreeMap::new()).is_err());
+}
+
+fn put_nan(arrays: &mut BTreeMap<String, NpyArray>, name: &str, at: usize) {
+    let a = arrays.get_mut(name).unwrap();
+    a.data[at * 4..at * 4 + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+}
+
+#[test]
+fn a_nan_in_the_adaptive_readback_fails_w03_w04_and_w12() {
+    let p = plan(90);
+    for (array, at, gate) in [("c1_co", 2, "W03"), ("c1_co", 3, "W04"), ("c3_hl", 1, "W12"), ("c3_hr", 0, "W12")] {
+        let (rb, mut arrays) = adaptive_readback(&p);
+        put_nan(&mut arrays, array, at);
+        let d = verify(&p, &rb, &arrays);
+        assert_eq!(status(&d, gate), Status::Fail, "{array}[{at}] -> {gate}");
+        assert_eq!(gate_of(&d, gate).detail["non_finite_readback"], true);
+    }
+    // the last value of the last curve
+    let (rb, mut arrays) = adaptive_readback(&p);
+    let last = p.curves.len() - 1;
+    let m = p.channels[last].ticks.len();
+    put_nan(&mut arrays, &format!("c{last}_co"), 2 * m - 1);
+    assert_eq!(status(&verify(&p, &rb, &arrays), "W04"), Status::Fail);
+}
+
+fn gate_of<'d>(d: &'d GateDoc, id: &str) -> &'d mjbx_io::gate::Gate {
+    d.gates.iter().find(|g| g.id == id).unwrap()
 }

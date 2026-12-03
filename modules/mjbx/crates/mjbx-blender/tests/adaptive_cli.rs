@@ -212,3 +212,310 @@ fn shutter_plan_defines_times_and_refuses_what_it_cannot_define() {
     ]);
     assert!(matches!(code(&o), 0 | 1), "{}", code(&o));
 }
+
+// --- check-adaptive: the clip's hits, the plan's grid, stale plans, blur sub-samples ----------------------------------
+
+use std::collections::BTreeMap;
+
+use mjbx_blender::fk::Fk;
+use mjbx_blender::plan::{ImportOpts, plan_import};
+use mjbx_blender::reduce::truth_positions;
+use mjbx_core::clipdata::Event;
+use mjbx_core::time::Fps;
+use mjbx_io::clipfile::ClipFile;
+use mjbx_io::npy::NpyArray;
+use mjbx_io::npz::write_npz;
+
+/// A clip with a contact frame and `hits` as events (kind `kontakt`) on the 30 Hz grid of the synthetic clip.
+fn clip_with_events(n: usize, hits: &[usize]) -> ClipFile {
+    let mut cf = wiggly_clip(n);
+    cf.clip.events = hits
+        .iter()
+        .map(|&h| {
+            let t = h as f64 / 30.0;
+            Event { kind: "kontakt".into(), t_sim: t, frame_sub: mjbx_core::time::frame_sub_of(t, 0.0).unwrap() }
+        })
+        .collect();
+    cf
+}
+
+fn save_clip(d: &Path, name: &str, cf: &ClipFile) -> PathBuf {
+    let (npz, side) = write_clip(cf).unwrap();
+    let p = d.join(format!("{name}.npz"));
+    fs::write(&p, npz).unwrap();
+    fs::write(d.join(format!("{name}.json")), side).unwrap();
+    p
+}
+
+/// Blender and truth archives of a clip: Blender equals the truth plus `bump_mm` on object 0 at `bump_tick`.
+fn archives(d: &Path, cf: &ClipFile, bump: Option<(usize, f64)>) -> (PathBuf, PathBuf) {
+    let rig = mjbx_blender::rig::RigDesc::from_json(&chain_rig_value().to_string()).unwrap();
+    let dense =
+        plan_import(cf, &rig, &ImportOpts { scene_fps: Fps::F30, frame_start: 0, stride: 1, name: None }).unwrap();
+    let fk = Fk::new(&rig).unwrap();
+    let n = dense.frames.len();
+    let pos = truth_positions(&fk, &dense.values, n).unwrap();
+    let k = fk.keys().len();
+    let flat: Vec<f64> = pos.iter().flatten().copied().collect();
+    let mut b = flat.clone();
+    if let Some((t, mm)) = bump {
+        b[t * k * 3] += mm / 1000.0;
+    }
+    let names = NpyArray::from_strings(&fk.keys()).unwrap();
+    let frames: Vec<f64> = (0..n).map(|t| t as f64).collect();
+    let arch = |p: &[f64]| -> Vec<u8> {
+        let mut m = BTreeMap::new();
+        m.insert("names".to_string(), names.clone());
+        m.insert("pos".to_string(), NpyArray::from_f64(&[n, k, 3], p).unwrap());
+        m.insert("frames".to_string(), NpyArray::from_f64(&[n], &frames).unwrap());
+        write_npz(&m).unwrap()
+    };
+    let (bp, tp) = (d.join("blender.npz"), d.join("truth.npz"));
+    fs::write(&bp, arch(&b)).unwrap();
+    fs::write(&tp, arch(&flat)).unwrap();
+    (bp, tp)
+}
+
+fn check_adaptive(d: &Path, plan: &Path, extra: &[&str]) -> Output {
+    let (bp, tp) = (d.join("blender.npz"), d.join("truth.npz"));
+    let mut a = vec!["check-adaptive", "--plan-dir", s(plan), "--blender", s(&bp), "--truth", s(&tp), "--stride", "1"];
+    a.extend_from_slice(extra);
+    run(&a)
+}
+
+#[test]
+fn check_adaptive_verifies_every_hit_of_the_clip_against_the_plans_pins() {
+    let d = scratch("events");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let with = clip_with_events(300, &[120, 250]);
+    let clip = save_clip(&d, "clip", &with);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    archives(&d, &with, None);
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT01")["status"], "PASS", "{g}");
+    assert_eq!(gate(&g, "AT02")["status"], "PASS", "{g}");
+    assert_eq!(gate(&g, "AT02")["detail"]["expected_event_ticks"], 3, "contact frame and two hits");
+    // the plan of a clip that lost its events pins neither hit: the clip's hits are then unpinned -> FAIL, however
+    // small the error at the ticks that happen to be keyed (the second-hit failure of the first version)
+    let bare = wiggly_clip(300);
+    let bare_clip = save_clip(&d, "bare", &bare);
+    let (o, bare_plan) = plan_adaptive(&d, &rig, &bare_clip, "pb", &[]);
+    assert_eq!(code(&o), 0);
+    let g = doc(&check_adaptive(&d, &bare_plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "FAIL", "{g}");
+    assert_eq!(gate(&g, "AT02")["detail"]["missing_event_ticks"], json!([120, 250]));
+    // an error at a hit tick fails AT02 even where AT01 (a render frame) is the same tick
+    archives(&d, &with, Some((250, 1.5)));
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "FAIL");
+    // a clip whose tick count is not the plan's is not the plan's clip
+    let other = save_clip(&d, "other", &clip_with_events(299, &[120]));
+    let o = check_adaptive(&d, &plan, &["--clip", s(&other)]);
+    assert_ne!(code(&o), 0);
+}
+
+#[test]
+fn check_adaptive_without_the_events_is_notm_and_the_allow_flag_is_a_warn() {
+    let d = scratch("noevents");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let mut cf = clip_with_events(300, &[120]);
+    // what `import-rec` writes without --events: no events and a sidecar that says so
+    cf.meta_extra
+        .insert("import".into(), json!({"source": "match-rec", "events": "none", "foot_contact_flags": "none"}));
+    let clip = save_clip(&d, "clip", &cf);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0);
+    archives(&d, &cf, None);
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "NOTM", "{g}");
+    assert!(gate(&g, "AT02")["detail"]["reason"].as_str().unwrap().contains("not available"));
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip), "--allow-unknown-contacts"]));
+    assert_eq!(gate(&g, "AT02")["status"], "WARN", "{g}");
+    assert!(gate(&g, "AT02")["detail"]["reason"].as_str().unwrap().contains("NOT pinned"));
+    assert_eq!(gate(&g, "AT02")["detail"]["hits_pinned"], false);
+    // no clip given: nothing is known about the hits either
+    let g = doc(&check_adaptive(&d, &plan, &[]));
+    assert_eq!(gate(&g, "AT02")["status"], "NOTM");
+    let g = doc(&check_adaptive(&d, &plan, &["--allow-unknown-contacts"]));
+    assert_eq!(gate(&g, "AT02")["status"], "WARN");
+}
+
+#[test]
+fn check_adaptive_stride_and_frames_must_be_the_plans() {
+    let d = scratch("grid");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let cf = clip_with_events(300, &[120]);
+    let clip = save_clip(&d, "clip", &cf);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0);
+    archives(&d, &cf, None);
+    let (bp, tp) = (d.join("blender.npz"), d.join("truth.npz"));
+    // stride 2 on a plan with one tick per frame: AT01 would judge other ticks
+    let o = run(&[
+        "check-adaptive",
+        "--plan-dir",
+        s(&plan),
+        "--blender",
+        s(&bp),
+        "--truth",
+        s(&tp),
+        "--stride",
+        "2",
+        "--clip",
+        s(&clip),
+    ]);
+    let g = doc(&o);
+    assert_eq!(gate(&g, "AT01")["status"], "NOTM", "{g}");
+    // frames recorded on one side only: the archives do not describe the same ticks
+    let mut m = mjbx_io::npz::read_npz(&fs::read(&bp).unwrap(), &mjbx_io::limits::Limits::default()).unwrap();
+    m.remove("frames");
+    fs::write(&bp, write_npz(&m).unwrap()).unwrap();
+    let o = check_adaptive(&d, &plan, &["--clip", s(&clip)]);
+    assert_eq!(code(&o), 1);
+    assert!(o.stdout.is_empty(), "an inconsistent pair of archives is an error, not a gate document");
+    // frames recorded on neither side: the render frame set is unverified -> NOTM
+    let mut m = mjbx_io::npz::read_npz(&fs::read(&tp).unwrap(), &mjbx_io::limits::Limits::default()).unwrap();
+    m.remove("frames");
+    fs::write(&tp, write_npz(&m).unwrap()).unwrap();
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT01")["status"], "NOTM", "{g}");
+    assert!(gate(&g, "AT01")["detail"]["reason"].as_str().unwrap().contains("not recorded"));
+}
+
+#[test]
+fn a_failed_adaptive_plan_removes_the_plan_of_an_earlier_run() {
+    let d = scratch("stale");
+    let (rig, clip) = fixtures(&d, 300);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0);
+    assert!(plan.join("plan.json").exists());
+    // a reduction that cannot converge: eps 0.001 mm with one repair round is not reachable by the splitter alone;
+    // --no-dense-fallback turns the non-convergence into a failed command
+    let o = run(&[
+        "plan",
+        "--rig",
+        s(&rig),
+        "--clip",
+        s(&clip),
+        "--out-dir",
+        s(&plan),
+        "--mode",
+        "adaptive",
+        "--eps-mm",
+        "0.0000001",
+        "--dp-window",
+        "2",
+        "--no-dense-fallback",
+        "--overwrite",
+    ]);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(!plan.join("plan.json").exists(), "the stale plan.json must not survive a failed reduction");
+    assert!(!plan.join("plan.npz").exists());
+    // without --overwrite a stale plan is refused instead of removed
+    let (o, plan2) = plan_adaptive(&d, &rig, &clip, "p2", &[]);
+    assert_eq!(code(&o), 0);
+    let o = run(&[
+        "plan",
+        "--rig",
+        s(&rig),
+        "--clip",
+        s(&clip),
+        "--out-dir",
+        s(&plan2),
+        "--mode",
+        "adaptive",
+        "--eps-mm",
+        "0.0000001",
+        "--dp-window",
+        "2",
+        "--no-dense-fallback",
+    ]);
+    assert_ne!(code(&o), 0);
+    assert!(plan2.join("plan.json").exists(), "nothing was removed without --overwrite");
+}
+
+#[test]
+fn blur_subsamples_are_recorded_and_need_adaptive_mode() {
+    let d = scratch("blur");
+    let (rig, clip) = fixtures(&d, 200);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &["--blur-subsamples", "4"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let head: Value = serde_json::from_str(&fs::read_to_string(plan.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(head["report"]["reduction"]["subticks"], 4);
+    assert!(head["report"]["reduction"]["final_sub_max_mm_f32_sim"].as_f64().unwrap() <= 0.975);
+    let (o, plan0) = plan_adaptive(&d, &rig, &clip, "p0", &[]);
+    assert_eq!(code(&o), 0);
+    let head: Value = serde_json::from_str(&fs::read_to_string(plan0.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(head["report"]["reduction"]["subticks"], 0);
+    let (o, _) = plan_adaptive(&d, &rig, &clip, "p17", &["--blur-subsamples", "17"]);
+    assert_ne!(code(&o), 0, "more than 16 interior points is out of range");
+    let od = d.join("dense");
+    let o = run(&["plan", "--rig", s(&rig), "--clip", s(&clip), "--out-dir", s(&od), "--blur-subsamples", "4"]);
+    assert_eq!(code(&o), 2, "--blur-subsamples without --mode adaptive is a usage error");
+}
+
+#[test]
+fn the_ends_of_the_clip_are_not_a_contact_source() {
+    // no contact frame, no events, foot flags that never change: the only pinned ticks are the two ends. The ends are
+    // measured (end_ticks_max_mm) but they are not what AT02 is for: SKIP when the flags were measured, NOTM when not
+    let d = scratch("ends");
+    let rig = d.join("rig.json");
+    fs::write(&rig, chain_rig_value().to_string()).unwrap();
+    let mut cf = wiggly_clip(120);
+    cf.clip.contact_frame = -1;
+    cf.clip.events.clear();
+    cf.clip.foot_contact_left = vec![false; 120];
+    cf.clip.foot_contact_right = vec![false; 120];
+    let clip = save_clip(&d, "clip", &cf);
+    let (o, plan) = plan_adaptive(&d, &rig, &clip, "p", &[]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    archives(&d, &cf, None);
+    let g = doc(&check_adaptive(&d, &plan, &["--clip", s(&clip)]));
+    assert_eq!(gate(&g, "AT02")["status"], "SKIP", "{g}");
+    assert!(gate(&g, "AT02")["detail"]["reason"].as_str().unwrap().contains("no contact frame"));
+    // the same clip written by import-rec with events.json but no hit in it: flags unknown, nothing to pin -> NOTM
+    cf.meta_extra
+        .insert("import".into(), json!({"source": "match-rec", "events": "imported", "foot_contact_flags": "none"}));
+    let clip2 = save_clip(&d, "clip2", &cf);
+    let (o, plan2) = plan_adaptive(&d, &rig, &clip2, "p2", &[]);
+    assert_eq!(code(&o), 0);
+    let g = doc(&check_adaptive(&d, &plan2, &["--clip", s(&clip2)]));
+    assert_eq!(gate(&g, "AT02")["status"], "NOTM", "{g}");
+    let g = doc(&check_adaptive(&d, &plan2, &["--clip", s(&clip2), "--allow-unknown-contacts"]));
+    assert_eq!(gate(&g, "AT02")["status"], "WARN");
+}
+
+#[test]
+fn the_expected_positions_file_carries_the_plans_scene_rate() {
+    let d = scratch("gltf-fps");
+    let (rig, clip) = fixtures(&d, 90);
+    for (scene_fps, want) in [("15", 15.0), ("30", 30.0)] {
+        let od = d.join(format!("p{want:.0}"));
+        let o = run(&[
+            "plan",
+            "--rig",
+            s(&rig),
+            "--clip",
+            s(&clip),
+            "--out-dir",
+            s(&od),
+            "--mode",
+            "adaptive",
+            "--scene-fps",
+            scene_fps,
+        ]);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        let (glb, exp) = (od.join("p.glb"), od.join("fk.npz"));
+        let o =
+            run(&["export-gltf", "--rig", s(&rig), "--plan-dir", s(&od), "--out", s(&glb), "--expected-out", s(&exp)]);
+        assert_eq!(code(&o), 0, "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let m = mjbx_io::npz::read_npz(&fs::read(&exp).unwrap(), &mjbx_io::limits::Limits::default()).unwrap();
+        let fps = m["fps"].f64s().unwrap();
+        assert_eq!(fps.len(), 1);
+        assert!((fps[0] - want).abs() < 1e-9, "{} against {want}", fps[0]);
+    }
+}

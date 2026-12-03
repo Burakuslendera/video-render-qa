@@ -3,7 +3,7 @@
 //! ```text
 //! mjbx-blender plan         --rig R --clip C.npz --out-dir D [--scene-fps F] [--frame-start N] [--stride K]
 //!                           [--name X] [--sidecar S | --no-sidecar] [--report P] [--overwrite]
-//!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--no-dense-fallback]]
+//!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--blur-subsamples <m>] [--no-dense-fallback]]
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
 //! mjbx-blender finish       --rig R --raw-dir D --out clip.npz [--name X] [--report P] [--overwrite]
@@ -27,6 +27,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mjbx_blender::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
+use mjbx_blender::atransfer::EventTicks;
 use mjbx_blender::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_raw, sample_frames};
 use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
 use mjbx_blender::readback::{parse_readback, verify_apply};
@@ -54,6 +55,7 @@ const USAGE: &str = "usage:
   mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices) [--out <report.json>]
                       [--overwrite]
   mjbx-blender check-adaptive --plan-dir <dir> --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
+                              [--clip <clip.npz> [--sidecar <file>]]
                       [--motion-blur <mb.json> [--blender-shutter <b.npz> --truth-shutter <t.npz>]]
                       [--allow-unknown-contacts] [--out <report.json>] [--overwrite]
   mjbx-blender shutter-plan --motion-blur <mb.json> --frame-start <n> --frame-end <n> --out <samples.json> [--overwrite]
@@ -216,6 +218,7 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
             "alpha",
             "dp-window",
             "r-floor-m",
+            "blur-subsamples",
         ],
         &["no-sidecar", "overwrite", "no-dense-fallback"],
     )?;
@@ -260,13 +263,15 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
     let mode = a.opt.get("mode").map_or("dense", String::as_str);
-    let adaptive_opts = ["eps-mm", "alpha", "dp-window", "r-floor-m"].iter().any(|k| a.opt.contains_key(*k))
-        || a.flag("no-dense-fallback");
+    let adaptive_opts =
+        ["eps-mm", "alpha", "dp-window", "r-floor-m", "blur-subsamples"].iter().any(|k| a.opt.contains_key(*k))
+            || a.flag("no-dense-fallback");
     let (files, doc) = match mode {
         "dense" => {
             if adaptive_opts {
                 return Err(Fail::Usage(
-                    "--eps-mm, --alpha, --dp-window, --r-floor-m and --no-dense-fallback need --mode adaptive".into(),
+                    "--eps-mm, --alpha, --dp-window, --r-floor-m, --blur-subsamples and --no-dense-fallback need --mode adaptive"
+                        .into(),
                 ));
             }
             let opt = ImportOpts { scene_fps, frame_start, stride, name };
@@ -292,6 +297,11 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                     .map_or(Ok(def.dp_window), |s| s.parse())
                     .map_err(|_| Fail::Usage("--dp-window".into()))?,
                 r_floor_m: num("r-floor-m", def.r_floor_m)?,
+                subticks: a
+                    .opt
+                    .get("blur-subsamples")
+                    .map_or(Ok(def.subticks), |s| s.parse())
+                    .map_err(|_| Fail::Usage("--blur-subsamples".into()))?,
                 ..def
             };
             let ao = AdaptiveOpts { reduce, dense_fallback: !a.flag("no-dense-fallback") };
@@ -313,6 +323,22 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                         inputs,
                         gates: vec![gate],
                     };
+                    // a plan of an earlier run in this directory is stale now: it must not look current
+                    for p in [&plan_json, &plan_npz] {
+                        if p.exists() {
+                            if !a.flag("overwrite") {
+                                return Err(IoError::io(
+                                    Stage::Write,
+                                    format!(
+                                        "{} exists from an earlier run; pass --overwrite to remove it",
+                                        p.display()
+                                    ),
+                                )
+                                .into());
+                            }
+                            fs::remove_file(p).map_err(|e| io_err("cannot remove the stale plan", p, e))?;
+                        }
+                    }
                     if let Some(r) = &report_p {
                         write_all(&[(r.clone(), doc.to_text()?.into_bytes())], a.flag("overwrite"))?;
                     }
@@ -649,7 +675,18 @@ fn cmd_shutter_plan(args: &[String]) -> Result<i32, Fail> {
 fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
     let a = parse(
         args,
-        &["plan-dir", "blender", "truth", "stride", "motion-blur", "blender-shutter", "truth-shutter", "out"],
+        &[
+            "plan-dir",
+            "blender",
+            "truth",
+            "stride",
+            "motion-blur",
+            "blender-shutter",
+            "truth-shutter",
+            "clip",
+            "sidecar",
+            "out",
+        ],
         &["overwrite", "no-frame-slices", "allow-unknown-contacts"],
     )?;
     let pd = PathBuf::from(a.need("plan-dir")?);
@@ -672,8 +709,19 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
         return Err(Fail::Usage("--blender-shutter and --truth-shutter go together".into()));
     }
     let out = a.opt.get("out").map(PathBuf::from);
+    let clip_p = a.opt.get("clip").map(PathBuf::from);
+    let side_p = clip_p.as_ref().and_then(|c| {
+        Some(a.opt.get("sidecar").map_or_else(|| c.with_extension("json"), PathBuf::from))
+            .filter(|p| p.is_file() || a.opt.contains_key("sidecar"))
+    });
+    if clip_p.is_none() && a.opt.contains_key("sidecar") {
+        return Err(Fail::Usage("--sidecar needs --clip".into()));
+    }
     if let Some(o) = &out {
         let mut ins: Vec<&Path> = vec![&bp, &tp];
+        for p in [&clip_p, &side_p].into_iter().flatten() {
+            ins.push(p);
+        }
         for p in [&mb_p, &bs_p, &ts_p].into_iter().flatten() {
             ins.push(p);
         }
@@ -700,9 +748,36 @@ fn cmd_check_adaptive(args: &[String]) -> Result<i32, Fail> {
     inputs.insert("plan.json".into(), sha256_hex(ptext.as_bytes()));
     inputs.insert("blender.npz".into(), sha256_hex(&bb));
     inputs.insert("truth.npz".into(), sha256_hex(&tb));
+    let events = match &clip_p {
+        None => EventTicks::Unknown("no --clip was given, so the clip's hit ticks were not checked".into()),
+        Some(cp) => {
+            let npz = read_file(cp, limits.max_file_bytes)?;
+            let side = side_p.as_ref().map(|p| read_file(p, limits.max_sidecar_bytes)).transpose()?;
+            let cf = read_clip(&npz, side.as_deref(), &limits)?;
+            inputs.insert("clip.npz".into(), sha256_hex(&npz));
+            if cf.clip.n() != plan.n_ticks {
+                return Err(IoError::data(
+                    Stage::Cross,
+                    format!("the clip has {} ticks, the plan {}: not the plan's clip", cf.clip.n(), plan.n_ticks),
+                )
+                .into());
+            }
+            mjbx_blender::atransfer::expected_event_ticks(&cf)
+        }
+    };
+    let ch0 = plan.channels.first().ok_or_else(|| IoError::data(Stage::Rules, "the plan has no channel"))?;
+    let (f_first, f_last) = (ch0.frames[0], ch0.frames[ch0.frames.len() - 1]);
+    let grid = mjbx_blender::atransfer::PlanGrid {
+        n_ticks: plan.n_ticks,
+        frames_per_tick: (f_last - f_first) / (plan.n_ticks - 1) as f64,
+        frame_start: plan.scene.frame_start,
+        frame_end: plan.scene.frame_end,
+    };
     let inp = mjbx_blender::atransfer::AdaptiveInput {
         blender: &blender,
         truth: &truth,
+        plan: grid,
+        events,
         stride,
         pinned: &plan.pinned_ticks,
         contact_pins,
@@ -791,6 +866,8 @@ fn cmd_export_gltf(args: &[String]) -> Result<i32, Fail> {
             );
             let fr: Vec<f64> = samples.iter().map(|s| s.frame).collect();
             arr.insert("frames".to_string(), mjbx_io::npy::NpyArray::from_f64(&[fr.len()], &fr)?);
+            // the plan's scene rate: a reader that imports the file must run its scene at this rate, not at a guess
+            arr.insert("fps".to_string(), mjbx_io::npy::NpyArray::from_f64(&[1], &[fps])?);
             files.push((e.clone(), write_npz(&arr)?));
         }
         write_all(&files, a.flag("overwrite"))?;

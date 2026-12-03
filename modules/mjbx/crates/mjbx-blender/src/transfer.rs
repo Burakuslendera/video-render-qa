@@ -232,7 +232,7 @@ pub fn measure_dense_transfer_slices(
 
     let n = b_n;
     let st = stride.unwrap_or(0);
-    let half_ok = st >= 2 && st % 2 == 0;
+    let half_ok = st >= 2 && st.is_multiple_of(2);
     let mut all_ticks = SliceAccum::new(true, n * k);
     let mut half_frame = SliceAccum::new(half_ok, if half_ok { count_ticks(n, st, st / 2) * k } else { 0 });
     let mut on_frame = SliceAccum::new(st >= 1, if st >= 1 { count_ticks(n, st, 0) * k } else { 0 });

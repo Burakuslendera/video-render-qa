@@ -119,7 +119,7 @@ def main(argv):
     # reference: adaptive R11
     t0 = time.perf_counter()
     r = ac.apply_clip(rig, clip, None, work=os.path.join(work, "r11"), scene_fps=30, mode="adaptive", eps_mm=eps,
-                      allow_unknown_contacts=allow)
+                      allow_unknown_contacts=allow, motion_blur="off")
     r11_s = time.perf_counter() - t0
     sc = bpy.context.scene
     arm = r["armature"]

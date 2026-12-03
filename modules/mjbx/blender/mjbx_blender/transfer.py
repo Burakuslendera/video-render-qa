@@ -312,25 +312,46 @@ def measure_export(exe, work, names, blender_pos, desc, clip_npz, density, sourc
 # Adaptive (sparse) mode: gates AT01-AT03 and MB01 (``mjbx-blender check-adaptive``)
 # ---------------------------------------------------------------------------------------------------------------
 
-#: shutter samples per render frame the measurement takes when motion blur is on (window ends included)
-MB_MEASURE_STEPS = 9
+#: most shutter samples per render frame the gate supports (``MAX_SHUTTER_STEPS`` of ``atransfer.rs``)
+MB_MAX_STEPS = 512
 
 
-def motion_blur_state(scene, steps=MB_MEASURE_STEPS):
-    """What the scene says about motion blur, as ``mb.json``. A field Blender does not report stays ``None``: the Rust
-    gate turns an unreadable state into ``NOTM`` and never into a pass."""
-    r = scene.render
+def min_shutter_steps(shutter, ticks_per_frame_):
+    """Fewest shutter samples per render frame the gate accepts: one every half tick over the shutter window, both
+    ends included (``min_shutter_steps`` of ``atransfer.rs``; the Rust gate is the judge, this only picks the count)."""
+    return max(int(math.ceil(2.0 * shutter * ticks_per_frame_)), 2) + 1
 
-    def get(name, kind):
-        try:
-            v = getattr(r, name)
-        except AttributeError:
-            return None
-        return v if isinstance(v, kind) and not (kind is float and isinstance(v, bool)) else None
-    shutter = get("motion_blur_shutter", float)
-    return {"use_motion_blur": get("use_motion_blur", bool),
-            "shutter": None if shutter is None or not math.isfinite(shutter) else float(shutter),
-            "position": get("motion_blur_position", str), "steps": int(steps), "engine": get("engine", str)}
+
+def parse_motion_blur(spec):
+    """The caller's explicit statement about the *render* scene's motion blur, normalised.
+
+    ``"off"`` or ``{"use": False}``: blur is off. ``{"use": True, "shutter": S, "position": "START"|"CENTER"|"END"}``:
+    blur is on. Anything else (``None`` included) raises: the scene that keys the clip is a factory scene whose blur
+    flags say nothing about the scene that will be rendered, so the state is never read from it (an unknown state
+    would be a ``NOTM`` of ``MB01``, and a run that cannot be judged stops here instead)."""
+    if spec == "off" or (isinstance(spec, dict) and spec.get("use") is False and set(spec) <= {"use", "shutter", "position"}
+                         and spec.get("shutter") is None and spec.get("position") is None):
+        return {"use": False, "shutter": None, "position": None}
+    if isinstance(spec, dict) and spec.get("use") is True and set(spec) <= {"use", "shutter", "position"}:
+        s, pos = spec.get("shutter"), spec.get("position")
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
+            raise ValueError(f"motion blur is on but the shutter {s!r} is not a positive number of frames")
+        if pos not in ("START", "CENTER", "END"):
+            raise ValueError(f"motion blur is on but the position {pos!r} is not START, CENTER or END")
+        return {"use": True, "shutter": float(s), "position": pos}
+    raise ValueError(
+        f"motion blur state {spec!r} is unknown: pass 'off' or {{'use': True, 'shutter': S, 'position': P}} for the "
+        "render scene")
+
+
+def motion_blur_json(spec, ticks_per_frame_):
+    """``mb.json`` for the Rust gate from a ``parse_motion_blur`` result: the samples per frame the measurement takes
+    are the gate's minimum for this shutter and tick density (``None`` when the density is unknown)."""
+    steps = None
+    if spec["use"] and ticks_per_frame_:
+        steps = min_shutter_steps(spec["shutter"], ticks_per_frame_)
+    return {"use_motion_blur": spec["use"], "shutter": spec["shutter"], "position": spec["position"],
+            "steps": steps, "engine": None, "source": "input"}
 
 
 def interp_pose(root_pos, root_quat, hinge, ticks):
@@ -348,16 +369,20 @@ def interp_pose(root_pos, root_quat, hinge, ticks):
     return rp, q, h
 
 
-def require_measured_adaptive(doc):
+def require_measured_adaptive(doc, allow_unknown_contacts=False):
     """Raise unless the adaptive transfer was measured and passed.
 
-    ``AT01`` must be ``PASS``. ``AT02`` and ``MB01`` may be ``SKIP`` only with a stated reason (no contact source and
-    foot flags known or accepted; motion blur read as off). Any ``FAIL`` or ``NOTM`` raises; there is no ``WARN``.
+    ``AT01`` must be ``PASS``. ``AT02`` and ``MB01`` may be ``SKIP`` only with a stated reason (the clip lists no
+    contact source and its foot flags were measured; motion blur is off). Any ``FAIL`` or ``NOTM`` raises. ``WARN``
+    exists in one place only: ``AT02`` with ``allow_unknown_contacts``, which says the hits are NOT pinned; it is
+    printed by the caller, never a pass.
     """
     bridge.format_adaptive_summary(doc)
     by_id = {g["id"]: g for g in doc["gates"]}
+    warn_ok = (allow_unknown_contacts and by_id["AT02"]["status"] == "WARN"
+               and "NOT pinned" in str((by_id["AT02"].get("detail") or {}).get("reason")))
     bad = [f"{g}={by_id[g]['status']}({by_id[g].get('value')} mm)" for g in bridge.ADAPTIVE_GATE_IDS
-           if by_id[g]["status"] in ("FAIL", "NOTM", "WARN")]
+           if by_id[g]["status"] in ("FAIL", "NOTM", "WARN") and not (g == "AT02" and warn_ok)]
     if by_id["AT01"]["status"] != "PASS":
         bad.append(f"AT01 is {by_id['AT01']['status']}, PASS is required")
     if by_id["AT03"]["status"] != "INFO":
@@ -366,7 +391,7 @@ def require_measured_adaptive(doc):
         g = by_id[gid]
         if g["status"] == "SKIP" and not (g.get("detail") or {}).get("reason"):
             bad.append(f"{gid} is SKIP without a reason")
-        if g["status"] not in ("PASS", "SKIP") and f"{gid}=" not in " ".join(bad):
+        if g["status"] not in ("PASS", "SKIP") and f"{gid}=" not in " ".join(bad) and not (gid == "AT02" and warn_ok):
             bad.append(f"{gid}={g['status']}")
     if bad:
         raise bridge.BridgeError("adaptive transfer check failed: " + " ".join(bad) + " ["
@@ -398,8 +423,12 @@ def measure_shutter(exe, work, scene, desc, names, objs, clip_pose, clip_fps, sc
     return b_npz, t_npz
 
 
-def measure_apply_adaptive(exe, work, scene, desc, clip_npz, head, plan_dir, *, allow_unknown_contacts=False):
+def measure_apply_adaptive(exe, work, scene, desc, clip_npz, head, plan_dir, *, motion_blur,
+                           allow_unknown_contacts=False):
     """After keying an adaptive plan: Blender at every clip tick and at the shutter samples against FK of the clip.
+
+    ``motion_blur`` is the caller's statement about the render scene (``parse_motion_blur``); the clip is passed to the
+    gate so that every hit and contact event of the clip must be a pinned key.
 
     The verdict (``AT01`` render frames, ``AT02`` pinned ticks, ``MB01`` shutter samples) comes from
     ``mjbx-blender check-adaptive``; a FAIL or a NOTM is an error here, so the script stops before the .blend is saved.
@@ -411,6 +440,7 @@ def measure_apply_adaptive(exe, work, scene, desc, clip_npz, head, plan_dir, *, 
     scene_fps = s["fps_num"] / s["fps_den"]
     n = len(root_pos)
     start = s["frame_start"]
+    mb_spec = parse_motion_blur(motion_blur)
     frames = start + np.arange(n) * (scene_fps / clip_fps)
     objs = blender_objects(scene, desc)
     names = [k for k, _ in objs]
@@ -422,9 +452,10 @@ def measure_apply_adaptive(exe, work, scene, desc, clip_npz, head, plan_dir, *, 
     arr = np.asarray(list(names), dtype=f"<U{width}")
     b_npz = os.path.join(work, "transfer_blender.npz")
     t_npz = os.path.join(work, "transfer_truth.npz")
-    np.savez(b_npz, names=arr, pos=np.asarray(blender_pos, "<f8"))
-    np.savez(t_npz, names=arr, pos=np.asarray(truth_pos, "<f8"))
-    mb = motion_blur_state(scene)
+    np.savez(b_npz, names=arr, pos=np.asarray(blender_pos, "<f8"), frames=np.asarray(frames, "<f8"))
+    np.savez(t_npz, names=arr, pos=np.asarray(truth_pos, "<f8"), frames=np.asarray(frames, "<f8"))
+    tpf = ticks_per_frame(clip_fps, scene_fps)
+    mb = motion_blur_json(mb_spec, tpf)
     mb_json = os.path.join(work, "motion_blur.json")
     with open(mb_json, "w", encoding="utf-8", newline="\n") as f:
         json.dump(mb, f, sort_keys=True)
@@ -432,10 +463,10 @@ def measure_apply_adaptive(exe, work, scene, desc, clip_npz, head, plan_dir, *, 
     if mb["use_motion_blur"] is True:
         shut = measure_shutter(exe, work, scene, desc, names, objs, (root_pos, root_quat, hinge), clip_fps, scene_fps,
                                start, s["frame_end"], mb)
-    doc = bridge.check_adaptive(exe, plan_dir, b_npz, t_npz, stride=ticks_per_frame(clip_fps, scene_fps),
+    doc = bridge.check_adaptive(exe, plan_dir, b_npz, t_npz, stride=tpf, clip=clip_npz,
                                 motion_blur=mb_json, blender_shutter=shut[0] if shut else None,
                                 truth_shutter=shut[1] if shut else None,
                                 allow_unknown_contacts=allow_unknown_contacts,
                                 out=os.path.join(work, "adaptive_gates.json"), overwrite=True)
-    require_measured_adaptive(doc)
+    require_measured_adaptive(doc, allow_unknown_contacts)
     return doc

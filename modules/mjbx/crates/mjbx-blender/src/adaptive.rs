@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 
 use crate::fk::Fk;
 use crate::plan::{ImportOpts, Marker, Plan, Props, SceneSpec, plan_import};
-use crate::readback::{Readback, gate_enum_tables, gate_markers, gate_scene, gate_write_order, read_f32s, read_u8s};
+use crate::readback::{
+    Readback, gate_enum_tables, gate_markers, gate_scene, gate_write_order, nan_max, read_f32s, read_u8s,
+};
 use crate::reduce::{ChannelCurve, DenseSignals, ReduceOpts, Reduction, reduce};
 use crate::rig::RigDesc;
 
@@ -492,12 +494,11 @@ pub fn verify_adaptive(
         }
         cmp_ht += 1;
         for k in 0..m {
-            max_df = max_df.max((f64::from(co[2 * k]) - f64::from(ch.frames[k] as f32)).abs());
-            max_dv = max_dv.max((f64::from(co[2 * k + 1]) - f64::from(ch.values[k] as f32)).abs());
+            max_df = nan_max(max_df, (f64::from(co[2 * k]) - f64::from(ch.frames[k] as f32)).abs());
+            max_dv = nan_max(max_dv, (f64::from(co[2 * k + 1]) - f64::from(ch.values[k] as f32)).abs());
             for a in 0..2 {
-                max_dh = max_dh
-                    .max((f64::from(hl[2 * k + a]) - f64::from(ch.hl[k][a] as f32)).abs())
-                    .max((f64::from(hr[2 * k + a]) - f64::from(ch.hr[k][a] as f32)).abs());
+                max_dh = nan_max(max_dh, (f64::from(hl[2 * k + a]) - f64::from(ch.hl[k][a] as f32)).abs());
+                max_dh = nan_max(max_dh, (f64::from(hr[2 * k + a]) - f64::from(ch.hr[k][a] as f32)).abs());
             }
         }
         cmp_keys += m;
@@ -521,6 +522,7 @@ pub fn verify_adaptive(
         .with("compared", json!(cmp_keys))
         .with("total", json!(total_keys))
         .with("max_abs_diff_frames", if cmp_keys == 0 { Value::Null } else { json!(max_df) })
+        .with("non_finite_readback", json!(max_df.is_nan()))
         .with("curves_without_arrays", json!(missing)),
     );
     gates.push(
@@ -532,7 +534,8 @@ pub fn verify_adaptive(
         .rule("Blender holds exactly the float32 of every planned value")
         .with("compared", json!(cmp_keys))
         .with("total", json!(total_keys))
-        .with("max_abs_diff", if cmp_keys == 0 { Value::Null } else { json!(max_dv) }),
+        .with("max_abs_diff", if cmp_keys == 0 { Value::Null } else { json!(max_dv) })
+        .with("non_finite_readback", json!(max_dv.is_nan())),
     );
     gates.push(
         Gate::new(
@@ -573,7 +576,8 @@ pub fn verify_adaptive(
         .rule("both handles of every key hold exactly the float32 of the planned coordinates (delta == 0.0)")
         .with("compared", json!(cmp_h))
         .with("total", json!(total_keys))
-        .with("max_abs_diff", if cmp_h == 0 { Value::Null } else { json!(max_dh) }),
+        .with("max_abs_diff", if cmp_h == 0 { Value::Null } else { json!(max_dh) })
+        .with("non_finite_readback", json!(max_dh.is_nan())),
     );
     gates.push(
         Gate::new(
