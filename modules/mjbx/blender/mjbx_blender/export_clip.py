@@ -3,8 +3,12 @@ Single source of the exporter ("bake").
 
 Usage::
 
-    blender -b <clip.blend> -P export_clip.py -- <out_dir> [clip_name] [--site NAME] [--density K]
-        [--work DIR] [--bin EXE]
+    blender -b --python-exit-code 1 <clip.blend> -P export_clip.py -- <out_dir> [clip_name] [--site NAME]
+        [--density K] [--work DIR] [--bin EXE]
+
+or through ``render_qa.blender_run`` (``blender-run``), which passes ``-b --factory-startup -noaudio
+--python-exit-code 1``. A plain ``blender -b ... -P`` exits 0 when a script raises; ``main()`` ends the process with
+exit code 1 on any failure itself, so the exit code alone tells a FAIL, but keep the flag on every command line.
 
 ``--density K`` samples K times per scene frame (K = 20 on a 30 fps scene is 600 Hz); the default is 1, one
 sample per frame. The frames to sample come from ``mjbx-blender export-plan``; each sample is a
@@ -128,7 +132,7 @@ def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=Non
     # the truth of the export is the keyed action evaluated at the planned frames (fcurve.evaluate), not the pose
     # read back at the same frame_set as the world positions
     t0 = time.perf_counter()
-    source_pose = transfer.fcurve_pose(arm, desc, frames, joint_order)
+    source_pose = transfer.fcurve_pose(arm, desc, frames, joint_order)     # raises when an expected channel has no curve
     pose_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     tdoc, sdoc = transfer.measure_export(exe, work, [k for k, _ in t_objs], t_pos, desc, staged_npz, density,
@@ -138,9 +142,12 @@ def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=Non
     for ext in (".npz", ".json"):
         os.replace(os.path.join(stage, name + ext), os.path.join(out_dir, name + ext))
     return {"name": name, "samples": n, "gates": doc, "transfer": tdoc, "transfer_source": sdoc, "out": out_npz,
-            "source_pose_seconds": pose_s, "transfer_seconds": transfer_s, "backend": bridge.backend_record(exe)}
+            "source_pose_seconds": pose_s,
+            "source_pose_channels": {"expected": len(transfer.expected_channels(joint_order)), "missing": 0},
+            "transfer_seconds": transfer_s, "backend": bridge.backend_record(exe)}
 
 
+@bridge.exit_nonzero_on_error
 def main(argv=None):
     pos, opt, _ = bridge.split_options(bridge.script_args(argv or sys.argv), {"site", "density", "work", "bin"})
     if not 1 <= len(pos) <= 2:

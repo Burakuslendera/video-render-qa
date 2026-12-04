@@ -199,6 +199,19 @@ fn import_rec_needs_the_foot_flag_decision_and_writes_a_verifiable_clip() {
     let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
     assert_eq!(side["import"]["foot_contact_flags"], "none");
     assert_eq!(side["rev"], 2);
+    // the sidecar states the hash of the .npz next to it (B6, issue 71 item 4), and the report says the same
+    let npz_hash = sha256_hex(&fs::read(d.join("clip.npz")).unwrap());
+    assert_eq!(side["clip_npz_sha256"], Value::String(npz_hash.clone()));
+    assert_eq!(json_of(&o)["npz_sha256"], Value::String(npz_hash));
+    // X02 is measured on an import-rec clip: the clip hash and the source hash both match (no NOTM left in X02) ...
+    let c = run(&["check", "clip.npz", "--source", "rec.npz", "--checks", "X02,X03", "--out", "x02.json"], &d);
+    let doc: Value = serde_json::from_slice(&fs::read(d.join("x02.json")).unwrap()).unwrap();
+    let st = |id: &str| doc["gates"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap().clone();
+    assert_eq!(st("X02")["status"], "PASS", "{}", st("X02"));
+    // ... and X03 stays NOTM with its reason: there is no producer of model_digest (no MuJoCo in Rust)
+    assert_eq!(st("X03")["status"], "NOTM", "{}", st("X03"));
+    assert!(st("X03")["detail"]["not_measured"].to_string().contains("no model_digest"), "{}", st("X03"));
+    assert_ne!(code(&c), 0, "X03 NOTM must not exit 0");
     // wrong joint count is rejected and leaves no output
     let o = run(
         &[

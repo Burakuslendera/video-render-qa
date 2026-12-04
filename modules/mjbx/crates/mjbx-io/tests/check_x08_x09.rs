@@ -58,7 +58,7 @@ fn x08_sub_min_flight_airborne_run_is_skipped() {
     let d = fx.doc();
     assert_eq!(st(&d, "X08"), Status::Skip, "{:?}", gate(&d, "X08").detail);
     assert_eq!(cov(&d, "X08"), (0, 0));
-    assert_eq!(d.exit_code(), 0);
+    assert_eq!(d.exit_code(), 1); // X04 is NOTM on every scene (no independent flag reader)
 }
 
 #[test]

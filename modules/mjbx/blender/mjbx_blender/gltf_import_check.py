@@ -3,7 +3,7 @@
 
 Usage::
 
-    blender -b --factory-startup -P gltf_import_check.py -- <preview.glb> <expected.npz> <out-dir> --bin EXE
+    blender -b --factory-startup --python-exit-code 1 -P gltf_import_check.py -- <preview.glb> <expected.npz> <out-dir> --bin EXE
 
 ``expected.npz`` (``names``, ``pos`` (samples, objects, 3) in metres, ``frames``, ``fps`` (the plan's scene rate)) is
 written by ``mjbx-blender export-gltf --expected-out``; the importer's scene runs at that rate (a file without ``fps``
@@ -60,6 +60,7 @@ def measure(glb, expected_npz):
     return found, blender, truth[:, idx, :], missing
 
 
+@bridge.exit_nonzero_on_error
 def main(argv=None):
     pos, opt, _ = bridge.split_options(bridge.script_args(argv or sys.argv), {"bin"})
     if len(pos) != 3:

@@ -14,17 +14,24 @@ Rig rules (a Blender pose maps 1:1 to MuJoCo joint angles):
   the last bone of their body, coloured by the geom's rgba.
 * one empty ``<site>_site`` per MuJoCo site, custom property ``mujoco_site`` = the site name.
 
-Usage: blender -b -P build_rig.py -- <rig.json> [<out.blend>]   (the physanim wrapper calls main())
+Usage: blender -b --python-exit-code 1 -P build_rig.py -- <rig.json> [<out.blend>]   (the physanim wrapper calls main())
    or: from mjbx_blender.rig import build_rig; build_rig(desc) from another Blender script.
 
 This module is the single source of the rig builder; ``physanim/blender/build_rig.py`` only delegates here.
 """
 import json
+import os
 import sys
 
 import bmesh
 import bpy
 from mathutils import Matrix, Quaternion, Vector
+
+if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
+    from . import bridge
+else:  # run as a script: blender -P rig.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from mjbx_blender import bridge  # noqa: E402
 
 BONE_LEN = 0.05
 
@@ -211,6 +218,7 @@ def build_rig(desc, name="mujoco_rig", collection=None, materials="rgba"):
                      materials=materials)
 
 
+@bridge.exit_nonzero_on_error
 def main():
     a = script_args()
     with open(a[0], encoding="utf-8") as f:

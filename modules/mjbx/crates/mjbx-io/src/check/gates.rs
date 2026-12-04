@@ -518,6 +518,21 @@ fn x04(c: &Ctx) -> Tally {
         t.gap(2 * m, "the stance flags cannot be placed on clip frames: the scene frame count is not known");
         return t;
     }
+    // A clip made by the Blender exporter (`mjbx-blender finish`) takes its flags from the stance runs stored on the
+    // rig, and the scene reader reads the same runs back: two readers of the same stored runs. A difference is still
+    // a FAIL (one of the readers is wrong), but agreement only shows that the readers agree, so it is not measured
+    // evidence (NOTM), never a PASS.
+    // Fail safe (B6 audit round 2): X04 has no reader of an independent flag source, so agreement of the scene flags
+    // with the clip flags is never a measurement, whatever the scene or the sidecar say. `origin = independent` and
+    // `source_sha256` only bind a claim to some file, not the flags to that file, so they unlock nothing. A difference
+    // and a flag-count mismatch are still FAIL. A real reader (load the independent source, place its flags on the
+    // scene frames, compare) is the follow-up.
+    let exported = c.sidecar.contains_key("exporter")
+        || c.sidecar.contains_key("scene_frame_start")
+        || c.sidecar.contains_key("scene_density");
+    let stored = f.origin.as_deref() == Some("stored_runs");
+    t.note("flags_origin", json!(f.origin));
+    t.note("flags_from_export_or_stored_runs", json!(exported || stored));
     for (name, scene_f, clip_all) in [
         ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),
         ("foot_contact_right", &f.foot_contact_right, &c.cf.clip.foot_contact_right),
@@ -534,7 +549,17 @@ fn x04(c: &Ctx) -> Tally {
         }
         let diff = scene_f.iter().zip(clip_f).filter(|(a, b)| a != b).count();
         if diff == 0 {
-            t.ok(m);
+            t.gap(
+                m,
+                format!(
+                    "{name}: {}",
+                    concat!(
+                        "no independent flag source reader; see follow-up: the scene flags are the stance runs the ",
+                        "exporter read (or are not read from an independent source), so agreement is not an ",
+                        "independent check"
+                    )
+                ),
+            );
         } else {
             let shift = (-3i64..=3).filter(|s| *s != 0).find(|s| shifted_equal(scene_f, clip_f, *s));
             t.note(&format!("{name}_shift_frames"), json!(shift));

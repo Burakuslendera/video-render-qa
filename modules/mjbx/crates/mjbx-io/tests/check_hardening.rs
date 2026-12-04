@@ -327,7 +327,7 @@ fn x04_a_sidecar_without_scene_frame_start_is_not_measured_and_says_so() {
     fx.cf.meta_extra.remove("scene_frame_start");
     let d = fx.doc();
     assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
-    assert_eq!(cov(&d, "X04"), (1 + 2 * N as u64, 2 + 2 * N as u64));
+    assert_eq!(cov(&d, "X04"), (1, 2 + 2 * N as u64)); // the flags are never covered (no independent reader)
     assert!(gap_text(&d, "X04").contains("scene_frame_start"));
 }
 
