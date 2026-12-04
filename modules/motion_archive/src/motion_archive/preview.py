@@ -204,12 +204,54 @@ def _ffmpeg_version(ffmpeg: str) -> str:
         return "unknown"
 
 
+FONT_ENV = "MOTION_ARCHIVE_FONT"      # explicit font file; otherwise the fixed per-OS list below
+
+
+def _font_candidates() -> list:
+    if FONT_ENV in os.environ:
+        return [os.environ[FONT_ENV]]                  # an explicit choice is the only candidate: no silent fallback
+    if os.name == "nt":
+        root = (os.environ.get("SystemRoot") or "/Windows").replace("\\", "/")
+        return [f"{root}/Fonts/arial.ttf", f"{root}/Fonts/consola.ttf"]
+    if os.uname().sysname == "Darwin":
+        return ["/System/Library/Fonts/Supplemental/Arial.ttf"]
+    return ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+
+
+_FONT_SHA: dict = {}
+
+
+def font_info() -> dict:
+    """The font every drawn label uses: ``{"file": basename, "path": str, "sha256": hex}``. drawtext without an explicit
+    font file makes ffmpeg scan every system font through fontconfig in each process (seconds per call, and a face
+    that can differ from one machine to the next), so the file is always named. No font found is an error, never a
+    fall back to fontconfig."""
+    cands = _font_candidates()
+    for c in cands:
+        if Path(c).is_file():
+            path = str(Path(c)).replace("\\", "/")
+            if path not in _FONT_SHA:
+                _FONT_SHA[path] = ids.sha256_file(Path(c))
+            return {"file": Path(c).name, "path": path, "sha256": _FONT_SHA[path]}
+    raise IOFailure("no font file for the drawn labels: looked for " + ", ".join(cands)
+                    + f"; set {FONT_ENV} to a .ttf file")
+
+
+def _fontfile_opt() -> str:
+    """The ``fontfile=...`` option of a drawtext filter: the path with ``\\:`` for the drive colon, in single quotes."""
+    path = font_info()["path"]
+    if "'" in path or "\\" in path:
+        raise IOFailure("the font path cannot be written into a filter: " + path)
+    return "fontfile='" + path.replace(":", "\\:") + "'"
+
+
 def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ffmpeg: str, timeout: float = 600.0) -> None:
     """ONE ffmpeg pass: every cell is an image sequence; captions come from text files (no escaping problems);
     shorter candidates hold their last frame; a failed cell gets a red frame."""
     n = len(cells)
     longest = max(c.n_frames for c in cells)
     w, h = cell
+    fo = _fontfile_opt()
     args = [ffmpeg, "-v", "error", "-nostdin", "-y"]
     chains = []
     for i, c in enumerate(cells):
@@ -218,11 +260,11 @@ def build_grid(work: Path, cells: list, fps: Fps, cell: tuple, out_tmp: Path, ff
         (work / f"cap_txt_{i}.txt").write_text("\n".join(c.caption), encoding="ascii", newline="\n")
         (work / f"cap_id_{i}.txt").write_text(human.motion_prefix(c.id), encoding="ascii", newline="\n")
         flt = [f"tpad=stop_mode=clone:stop={longest - c.n_frames}"]
-        flt.append(f"drawtext=textfile=cap_num_{i}.txt:fontcolor=white:fontsize={max(24, h // 5)}:x=8:y=6:"
+        flt.append(f"drawtext={fo}:textfile=cap_num_{i}.txt:fontcolor=white:fontsize={max(24, h // 5)}:x=8:y=6:"
                    f"box=1:boxcolor=black@0.55:boxborderw=6")
-        flt.append(f"drawtext=textfile=cap_txt_{i}.txt:fontcolor=white:fontsize={max(11, h // 17)}:x=8:y=h-th-8:"
+        flt.append(f"drawtext={fo}:textfile=cap_txt_{i}.txt:fontcolor=white:fontsize={max(11, h // 17)}:x=8:y=h-th-8:"
                    f"box=1:boxcolor=black@0.6:boxborderw=4")
-        flt.append(f"drawtext=textfile=cap_id_{i}.txt:fontcolor=white:fontsize={_id_fontsize(cell)}:x=w-tw-8:y=6:"
+        flt.append(f"drawtext={fo}:textfile=cap_id_{i}.txt:fontcolor=white:fontsize={_id_fontsize(cell)}:x=w-tw-8:y=6:"
                    f"box=1:boxcolor=black@0.75:boxborderw=4")
         if c.status in ("FAIL", "NOTM"):
             flt.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=red:t=6")
@@ -365,13 +407,14 @@ def _remember_template(key: tuple, m):
 
 def digit_template(number: int, cell: tuple, ffmpeg: str):
     """The number box of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
-    key = ("digit", str(number), tuple(cell), str(ffmpeg))
+    fo = _fontfile_opt()
+    key = ("digit", str(number), tuple(cell), str(ffmpeg), fo)
     hit = _cached_template(key)
     if hit is not None:
         return hit
     w, h = cell
     fs = max(24, h // 5)
-    flt = (f"drawtext=text={number}:fontcolor=white:fontsize={fs}:x=8:y=6:box=1:boxcolor=black@0.55:boxborderw=6,"
+    flt = (f"drawtext={fo}:text={number}:fontcolor=white:fontsize={fs}:x=8:y=6:box=1:boxcolor=black@0.55:boxborderw=6,"
            "format=gray")
     try:
         r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1,format=yuv420p",
@@ -418,13 +461,14 @@ def _id_box(cell: tuple) -> tuple:
 
 def id_template(label: str, cell: tuple, ffmpeg: str):
     """The motion id of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
-    key = ("id", str(label), tuple(cell), str(ffmpeg))
+    fo = _fontfile_opt()
+    key = ("id", str(label), tuple(cell), str(ffmpeg), fo)
     hit = _cached_template(key)
     if hit is not None:
         return hit
     w, h = cell
     fs = _id_fontsize(cell)
-    flt = (f"drawtext=text={label}:fontcolor=white:fontsize={fs}:x=w-tw-8:y=6:box=1:boxcolor=black@0.75:boxborderw=4,"
+    flt = (f"drawtext={fo}:text={label}:fontcolor=white:fontsize={fs}:x=w-tw-8:y=6:box=1:boxcolor=black@0.75:boxborderw=4,"
            "format=gray")
     try:
         r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1,format=yuv420p",
@@ -765,7 +809,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
         scripts_dir = exportcmd.blender_scripts_dir() if preps else None
         receipt_doc = {"blender_version": meas.get("blender"),
                        "render_preview_sha256": ids.sha256_file(scripts_dir / SCRIPT) if scripts_dir else None,
-                       "ffmpeg_version": _ffmpeg_version(ffmpeg), "cells": len(shown), "render_s": round(float(meas.get("render_s", 0.0)), 2),
+                       "ffmpeg_version": _ffmpeg_version(ffmpeg), "font": font_info(), "cells": len(shown), "render_s": round(float(meas.get("render_s", 0.0)), 2),
                        "ffmpeg_s": ff_s, "camera_sha256": cam_hash, "camera": cam_name, "grid_sha256": gsha,
                        "candidates": [c.id for c in shown],
                        "order_fingerprints": [b.hex() for b in fps_list],
@@ -829,6 +873,7 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
     if len(ev["export_receipts"]) != n:
         bad.append("export receipts do not match the cell count")
     order = {"status": "WARN", "cells": [], "message": "the receipt with the cell fingerprints is not next to the grid"}
+    font_note = ""
     dig = None
     idm = None
     missing: list = []
@@ -855,6 +900,10 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
                 bad.append("the receipt differs from the one the event hashed")
                 raise ValueError("receipt hash")
             det = json.loads(rp.read_text(encoding="utf-8"))["gates"][0]["detail"]
+            was = (det.get("font") or {}).get("sha256")
+            if was != font_info()["sha256"]:                   # the labels are measured against templates drawn with THIS font
+                font_note = ("the grid was drawn with another font than this machine uses" if was
+                             else "the receipt does not name the font the grid was drawn with") + ": the drawn labels were measured with another typeface"
             if det.get("candidates") != ev["candidates"]:      # the receipt must list the event's candidates, in order
                 bad.append("the receipt lists other candidates, or the same ones in another order, than the event")
             for k in range(1, n + 1):                           # and each cell's export receipt must be its candidate's
@@ -882,9 +931,13 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
             order = {"status": "WARN", "cells": [], "message": f"the cell order could not be measured ({type(e).__name__})"}
     status, why = combine_order(bool(bad), order["status"],
                                 merge_labels("WARN" if dig is None else dig["status"], "WARN" if idm is None else idm["status"]))
+    if status == "PASS" and font_note:
+        status, why = "WARN", font_note
     if missing and status == "PASS":
         status, why = "WARN", "the export receipt of cell(s) " + ", ".join(map(str, missing)) + " is not next to the grid"
     detail = {"bad": bad, "order": order}
+    if font_note:
+        detail["font"] = font_note
     if idm is not None:
         detail["ids"] = idm
     if missing:

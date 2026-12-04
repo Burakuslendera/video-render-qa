@@ -208,6 +208,7 @@ def test_a6_05_a_reordered_real_grid_fails_the_recheck_and_the_receipt_holds_the
     assert [c["status"] for c in order["cells"]] == ["PASS"] * 5 and [c["status"] for c in digits["cells"]] == ["PASS"] * 5
     gp = grid_path(env, pv)
     rec = json.loads(Path(str(gp) + ".receipt.json").read_text(encoding="utf-8"))["gates"][0]["detail"]
+    assert rec["font"]["sha256"] == pvm.font_info()["sha256"] and rec["font"]["file"]
     assert len(rec["order_fingerprints"]) == 5 and all(len(x) == 2 * pvm.FP_ROWS * pvm.FP_COLS * pvm.FP_SAMPLES
                                                        for x in rec["order_fingerprints"])
     g = pvm.recheck(arc, pv["event_id"])

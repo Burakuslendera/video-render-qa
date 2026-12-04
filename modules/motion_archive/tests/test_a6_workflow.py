@@ -850,7 +850,7 @@ def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     grid, _cells, fp = _real_grid(tmp_path, "rc", 3, cids=mids)
     from render_qa import gates as rq_gates
     from motion_archive import ids
-    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0], cids=mids)
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
@@ -1081,7 +1081,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     assert g["status"] == "WARN" and code == 0 and "ABSENT" in json.dumps(g["detail"]["previews"])
     arc = open_archive(env)
     grid, _c, fp = _real_grid(tmp_path, "vg", 3, cids=mids)
-    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     out_dir = arc.cfg.archive_dir / ".pending" / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
     import shutil
@@ -1111,7 +1111,7 @@ def _installed_preview(env, mids, tmp_path, name, slot, *, verified):
     from motion_archive import ids
     arc = open_archive(env)
     grid, _cells, fp = _real_grid(tmp_path, name, 3, cids=mids)
-    detail = {"candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
@@ -1181,3 +1181,65 @@ def test_a6_few_candidates_line_is_printed_and_nothing_is_generated(env, monkeyp
     r = env.run("slot", "vid", "slot1")
     assert "few candidates (1 of 3)" in r.out and "generate N" in r.out, r
     assert not events(env, "generate")
+
+
+# ---------------------------------------------------------------- the drawn labels name their font
+
+def test_a6_font_every_drawtext_names_a_font_file(tmp_path, monkeypatch):
+    """drawtext without fontfile= scans every system font in each ffmpeg process (seconds per call): never allowed."""
+    seen = []
+    real = subprocess.run
+
+    def spy(args, *a, **k):
+        seen.append(list(args) if isinstance(args, (list, tuple)) else [str(args)])
+        return real(args, *a, **k)
+
+    monkeypatch.setattr(pvm.subprocess, "run", spy)
+    pvm._TEMPLATES.clear()
+    _real_grid(tmp_path, "fontarg", 2)
+    pvm.digit_template(1, (480, 270), shutil.which("ffmpeg"))
+    pvm.id_template("m_0123456789a", (480, 270), shutil.which("ffmpeg"))
+    flt = [a for argv in seen for a in argv if "drawtext=" in a]
+    assert len(flt) >= 3 and all(a.count("drawtext=") == a.count("drawtext=fontfile='") for a in flt), flt
+    assert all("\\:" in a.split("fontfile='")[1].split("'")[0] for a in flt if os.name == "nt")     # the drive colon is escaped
+
+
+def test_a6_font_missing_is_a_clear_error_never_a_fontconfig_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv(pvm.FONT_ENV, str(tmp_path / "nope.ttf"))
+    with pytest.raises(pvm.IOFailure) as e:
+        pvm.font_info()
+    assert "no font file" in str(e.value) and pvm.FONT_ENV in str(e.value)
+    with pytest.raises(pvm.IOFailure):
+        pvm.build_grid(tmp_path, [pvm.Cell("m_" + "0" * 24, 1, "c1", 5, "PASS")], pvm.Fps.parse("30/1"), (480, 270), tmp_path / "g.mp4", "ffmpeg")
+    with pytest.raises(pvm.IOFailure):
+        pvm.digit_template(1, (480, 270), "ffmpeg")
+
+
+def test_a6_font_info_records_the_sha256_of_the_chosen_file(tmp_path, monkeypatch):
+    f = tmp_path / "x.ttf"
+    f.write_bytes(b"not a real font, only bytes")
+    monkeypatch.setenv(pvm.FONT_ENV, str(f))
+    info = pvm.font_info()
+    from motion_archive import ids
+    assert info["sha256"] == ids.sha256_file(f) and info["file"] == "x.ttf"
+
+
+def test_a6_font_a_changed_font_makes_recheck_say_so(pv, tmp_path, monkeypatch):
+    env, mids, _pvev = pv
+    arc = open_archive(env)
+    grid, _cells, fp = _real_grid(tmp_path, "fc", 3, cids=mids)
+    from render_qa import gates as rq_gates
+    from motion_archive import ids
+    detail = {"font": {"file": "other.ttf", "path": "x", "sha256": "0" * 64}, "candidates": mids,
+              "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    rp = Path(str(grid) + ".receipt.json")
+    rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
+    cr = _cell_receipts(grid, mids)
+    h = "a" * 64
+    with arc.lock():
+        ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids,
+                                    "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                    "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                    "export_receipts": cr, "render_receipt_sha256": ids.sha256_file(rp)})
+    g = pvm.recheck(arc, ev["event_id"], grid)
+    assert g["status"] == "WARN" and "another font" in g["detail"]["font"], g
