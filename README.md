@@ -32,11 +32,22 @@ Available now:
   Blender, a round-trip verifier, and feasibility metrics (torque ratio, stance force, air residuals, centre
   of pressure, floating feet, self-penetration). Standalone: its own `pyproject.toml`, no dependency on the
   rest of this repository.
+- **mjbx** ([modules/mjbx](modules/mjbx/README.md)): a Rust workspace (`mjbx-core`, `mjbx-io`, `mjbx-sample`,
+  `mjbx-blender`, `mjbx-py`) plus the Blender glue in `modules/mjbx/blender/mjbx_blender`. It reads and writes
+  `physanim-clip` rev 1 and rev 2 files, samples sparse keys to the 600 Hz `Reference600` grid, transfers clips
+  between MuJoCo and Blender (dense by default, opt-in adaptive key reduction, glTF preview), and checks the result
+  with gates (`mjbx check`, the `DT`, `AT`, `QA` gate families). Commands: `mjbx` and `mjbx-blender`. The
+  physanim Blender scripts delegate to it.
 - **Motion archive** ([modules/motion_archive](modules/motion_archive/README.md)): an append-only, content-addressed
   archive of motion clips with an event catalog that merges safely across clones, lint for every line and text
   object, `verify` gates, git-LFS handling, and human confirmation (terminal or user-chosen log file) for every
   recorded decision. Nothing in the archive is ever selected automatically.
+- **Screen content gates and provenance**: `screen-gates` (S01, S02, S03, S05, S07 on rendered frames and a camera dump) and
+  `provenance` (`record` / `check` of `run.json`), see [python/README.md](python/README.md).
 - **leak-guard**: keeps private material out of the repository and its history (see below).
+- **External-code guard**: permanent rules for any code taken from other projects (no socket or server, no code
+  execution, `blender -b` only), enforced by `modules/mjbx/tools/external_code_guard.py` in the pre-commit hook and CI;
+  see [docs/EXTERNAL_CODE.md](docs/EXTERNAL_CODE.md).
 
 Planned (see [docs/PLAN.md](docs/PLAN.md)):
 
@@ -54,10 +65,12 @@ Planned (see [docs/PLAN.md](docs/PLAN.md)):
   live in project repositories.
 - **physanim**: feasibility optimizer and tracker gate.
 
+The status of each part is in [docs/PLAN.md](docs/PLAN.md).
 ## Status
 
 Milestone 1 (import of the measurement tools) is done; the physanim module (milestone 1b) holds the stable
-parts of the physics-animation work. Milestones 2-6 are not started. See [docs/PLAN.md](docs/PLAN.md),
+parts of the physics-animation work, and mjbx, the motion archive, the pipeline runner and the shared gate-result
+format have been added since. Milestones 2-6 of the plan are not started. See [docs/PLAN.md](docs/PLAN.md),
 [docs/IMPORT_NOTES.md](docs/IMPORT_NOTES.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Setup
@@ -67,11 +80,16 @@ git config core.hooksPath .githooks   # enables leak-guard
 (cd python && uv sync)                # measurement tools and gpu-run (Python 3.13)
 (cd modules/physanim && uv sync)      # physics-animation module (needs MuJoCo; Blender for blender/)
 (cd modules/motion_archive && uv sync) # motion archive (Python 3.13; git and git-lfs for sync tests)
+(cd modules/mjbx && cargo build -p mjbx-cli -p mjbx-blender)  # mjbx and mjbx-blender (Rust >= 1.88; see modules/mjbx/README.md)
 npm test                              # leak-guard tests (Node >= 20)
 ```
 
+The pre-commit hook also runs the external-code guard with any Python >= 3.9 (set `EXTERNAL_CODE_GUARD_PYTHON` to
+pick one); a commit is blocked when no interpreter is found.
+
 Measurement tools: [python/README.md](python/README.md). Physics animation:
-[modules/physanim/README.md](modules/physanim/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md). Running the tests: [docs/TESTING.md](docs/TESTING.md).
+[modules/physanim/README.md](modules/physanim/README.md). MuJoCo-Blender transfer:
+[modules/mjbx/README.md](modules/mjbx/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md). Running the tests: [docs/TESTING.md](docs/TESTING.md).
 
 ## leak-guard
 
@@ -113,6 +131,55 @@ Ideas (not code) are taken from:
 Rendering stays in Remotion; HyperFrames is not used as an engine. The physics-animation module builds on
 published methods (bibliography in [modules/physanim/docs/REFERENCES.md](modules/physanim/docs/REFERENCES.md));
 no third-party code is vendored.
+
+## Papers and methods this work builds on
+
+Only methods that the code or its documentation cites are listed. Each entry names the place where it is used;
+a longer bibliography (with the background reading for the planned optimizer) is in
+[modules/physanim/docs/REFERENCES.md](modules/physanim/docs/REFERENCES.md). No third-party code is vendored.
+
+- E. Todorov, T. Erez, Y. Tassa, "MuJoCo: A physics engine for model-based control," IEEE/RSJ IROS 2012, pp.
+  5026-5033. [doi:10.1109/IROS.2012.6386109](https://doi.org/10.1109/IROS.2012.6386109). Forward kinematics and
+  inverse dynamics in `modules/physanim` (`model.py`, `verify.py`, `feasibility.py`).
+- C. K. Liu, Z. Popovic, "Synthesis of Complex Dynamic Character Motion from Simple Animations," ACM Transactions
+  on Graphics 21(3), SIGGRAPH 2002, pp. 408-416. [doi:10.1145/566654.566596](https://doi.org/10.1145/566654.566596).
+  Ballistic centre of mass and constant angular momentum in flight: the air residual metrics of
+  `physanim.feasibility` and the flight metrics and solver (`physanim.flight_metrics`, `physanim.flight`).
+- V. Kurtz, A. Castro, A. O. Onol, H. Lin, "Inverse dynamics trajectory optimization for contact-implicit model
+  predictive control," The International Journal of Robotics Research, 2025 (arXiv 2023).
+  [arXiv:2309.01813](https://arxiv.org/abs/2309.01813),
+  [doi:10.1177/02783649251344635](https://doi.org/10.1177/02783649251344635). Background for the free-floating
+  inverse-dynamics check (`mj_inverse`, forces recovered from positions) in `physanim.feasibility`.
+- S. Kajita, F. Kanehiro, K. Kaneko, K. Fujiwara, K. Harada, K. Yokoi, H. Hirukawa, "Biped walking pattern
+  generation by using preview control of zero-moment point," IEEE ICRA 2003, pp. 1620-1626.
+  [doi:10.1109/ROBOT.2003.1241826](https://doi.org/10.1109/ROBOT.2003.1241826). Cart-table CoM planning stage in
+  `physanim/flight/centroidal.py`.
+- K. Nishiwaki, S. Kagami, Y. Kuniyoshi, M. Inaba, H. Inoue, "Online generation of humanoid walking motion based on
+  a fast generation method of motion pattern that follows desired ZMP," IEEE/RSJ IROS 2002, pp. 2684-2689.
+  [doi:10.1109/IRDS.2002.1041675](https://doi.org/10.1109/IRDS.2002.1041675). Iterative CoP compensation rows
+  (measured, then replaced by the two-stage solve) in `physanim/flight/rows.py`.
+- J.-B. Mouret, J. Clune, "Illuminating search spaces by mapping elites," 2015,
+  [arXiv:1504.04909](https://arxiv.org/abs/1504.04909). Elite-per-cell selection in `physanim/flight/sweep.py`.
+- T. F. Gonzalez, "Clustering to minimize the maximum intercluster distance," Theoretical Computer Science 38,
+  1985, pp. 293-306. [doi:10.1016/0304-3975(85)90224-5](https://doi.org/10.1016/0304-3975(85)90224-5).
+  Farthest-point order of the selected candidates in `physanim/flight/sweep.py`.
+- F. N. Fritsch, R. E. Carlson, "Monotone piecewise cubic interpolation," SIAM Journal on Numerical Analysis
+  17(2), 1980, pp. 238-246. [doi:10.1137/0717021](https://doi.org/10.1137/0717021). PCHIP tangents and the
+  region condition for recorded velocities in `mjbx-sample` (`tangent.rs`).
+- H. Akima, "A new method of interpolation and smooth curve fitting based on local procedures," Journal of the
+  ACM 17(4), 1970, pp. 589-602. [doi:10.1145/321607.321609](https://doi.org/10.1145/321607.321609). Akima tangents
+  in `mjbx-sample` (`tangent.rs`).
+- M.-J. Kim, M.-S. Kim, S. Y. Shin, "A general construction scheme for unit quaternion curves with simple high order
+  derivatives," SIGGRAPH 1995, pp. 369-376. [doi:10.1145/218380.218486](https://doi.org/10.1145/218380.218486).
+  Cumulative cubic Bezier root orientation in `mjbx-sample` (`kks.rs`).
+- P. J. Schneider, "An algorithm for automatically fitting digitized curves," in A. S. Glassner (ed.), Graphics
+  Gems, Academic Press, 1990, pp. 612-626 (ISBN 0-12-286166-3; the chapter has no DOI; C code at
+  <https://github.com/erich666/GraphicsGems>). Recursive Bezier splitting in the adaptive key reduction
+  (`mjbx-blender`, `reduce.rs`).
+- P. K. Sen, "Estimates of the regression coefficient based on Kendall's tau," Journal of the American Statistical
+  Association 63(324), 1968, pp. 1379-1389.
+  [doi:10.1080/01621459.1968.10480934](https://doi.org/10.1080/01621459.1968.10480934). The Theil-Sen slope of the
+  PyO3 memory gate (`modules/mjbx/tools/pyo3_rss_gate.py`, `d8_gate_report.py`).
 
 ## License
 

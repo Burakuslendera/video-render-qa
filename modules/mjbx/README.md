@@ -1,9 +1,18 @@
 # mjbx
 
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
-the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2),
-`mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
-`modules/mjbx/blender/mjbx_blender` (package D5), and `mjbx-py`, the PyO3 wheel and the Blender extension (package D6).
+the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2, with `mjbx check` of
+package D4), `mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
+`modules/mjbx/blender/mjbx_blender` (package D5, adaptive key reduction D7), and `mjbx-py`, the PyO3 wheel and the
+Blender extension (package D6). Sanitizer, Miri, PyO3 and fuzz evidence is package D8. Python helpers live in
+`tools/`; `fuzz/` is a separate workspace. Build and try the two commands (Rust >= 1.88; the shared toolchain
+setup is under "Commands" at the end):
+
+```
+cargo build -p mjbx-cli -p mjbx-blender
+target/debug/mjbx --help            # usage of the mjbx command line (prints the usage, exit 0)
+target/debug/mjbx-blender --help
+```
 
 ## mjbx-core
 
@@ -35,7 +44,7 @@ mjbx verify   <clip.npz> [--sidecar <file>] [--no-sidecar] [--out <report.json>]
 mjbx selftest [--out <report.json>] [--overwrite]
 mjbx upgrade  <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]   rev 1 to rev 2
 mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
-                --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
+                [--events <events.json>] --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
 mjbx sample   <request.json> [--out <sampled.json>] [--overwrite]       mjbx-sample: SampleRequest in, Sampled out (package D9)
 ```
 
@@ -106,8 +115,8 @@ recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the bes
 ## mjbx check (package D4)
 
 ```
-mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
-           [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
+mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>] [--model-digest <digest.json>]
+           [--model-digest-hash <sha256>] [--scene <scene.json>] [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
            [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05] [--out <report.json>] [--overwrite]
 ```
 
@@ -135,6 +144,9 @@ mjbx-blender finish         --rig <rig.json> --raw-dir <dir> --out <clip.npz> [-
 mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
                             [--out <report.json>] [--overwrite]
 ```
+
+The adaptive and glTF subcommands (`plan --mode adaptive`, `check-adaptive`, `shutter-plan`, `export-gltf`,
+`check-gltf`, `check-gltf-import`) are listed under package D7 below; `mjbx-blender --help` prints all of them.
 
 The Python package `modules/mjbx/blender/mjbx_blender` contains only Blender API glue and never computes
 clip math:
