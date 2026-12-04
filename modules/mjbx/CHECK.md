@@ -7,7 +7,7 @@ document (`docs/GATE_RESULT.md`). It reads the files; it never rewrites them.
 mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>]
            [--model-digest <digest.json>] [--model-digest-hash <sha256>] [--scene <scene.json>]
            [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>]
-           [--axis-test <result.json>] [--allow-synthetic] [--checks X01,X05,...]
+           [--axis-test <result.json>] [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05,...]
            [--out <report.json>] [--overwrite]
 ```
 
@@ -34,15 +34,15 @@ mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>]
 | X01 | sidecar `joints[].range_rad` and/or `joint_ranges[]` (what the Blender exporter writes; both present must agree) equals the rig range, 1e-6 rad | `--model` or `--scene`; a producer that writes one of the two range forms (see below) |
 | X02 | `clip_npz_sha256` equals sha256 of the `.npz`; `source_sha256` (or `import.rec_sha256`, which `import-rec` writes) equals sha256 of `--source`; both present must agree | `--source` for the second part |
 | X03 | clip `model_digest.hash` equals the given digest hash; the clip's digest JSON hashes to its hash; with two full digests a hash difference is judged by tolerance (1e-12 + 1e-9 relative, quaternions sign-aware) and is a WARN when within it | `--model-digest` or `--model-digest-hash` |
-| X04 | scene frame count equals `(n - 1) / scene_density + 1` for a clip of `n` frames (rule below), starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal the clip flags on the scene frames (every `scene_density`-th clip frame), frame by frame (a shift of up to 3 frames is named); the flag agreement is always NOTM (no independent flag source reader, below); a difference is FAIL | `--scene` |
+| X04 | scene frame count equals `(n - 1) / scene_density + 1` for a clip of `n` frames (rule below), starts at `scene_frame_start` (the sidecar key, or `--scene-frame-start <n>` for a sim clip applied to Blender, whose apply-time start is in no file; neither: NOTM; both must agree, else FAIL; the number is a claim compared with the scene's own `frame_start`, it unlocks nothing else; it is recorded as `detail.scene_frame_start_claimed`, and `mjbx check` prints a note on stderr when the option cannot be used because X04 is not requested or `--scene` is missing); stance flags equal the clip flags on the scene frames (every `scene_density`-th clip frame), frame by frame (a shift of up to 3 frames is named); the flag agreement is always NOTM (no independent flag source reader, below); a difference is FAIL | `--scene` |
 | X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm (a non-finite `site_world` row in the clip is a FAIL, like `physanim.verify`; a non-finite value on the model side is not measured); every hinge of the model is in the clip (else NOTM: forward kinematics would hold it at `ref`) | `--model`, `--scene`; `site_world` in the clip |
 | X06 | every value inside its range (1e-6 rad); no limit within 0.1 rad of a half turn from `qpos0` | a range from sidecar, model or scene |
 | X07 | every key path (`pose.bones["name"].property`, from the action bound to the armature) is readable; its rotation property matches the bone's rotation mode; no position keys on a connected bone; every hinge the clip animates has a rotation curve that is not muted and has keys (scale, location, muted and empty curves do not drive a hinge: NOTM naming the bone) | `--scene` |
 | X08 | CoM acceleration kink in flights (accel 6 m/s^2, dv 0.3 m/s, spike 0.5 m/s; the `physanim.kinks` rule, window 5, flight at least 12 samples, edge guard 13) | rev 2 `contact_flags`, `--com` |
-| X09 | `frame_map_old == frame_map_new`; scene fps / fps_base times `scene_density` equals the clip's frame rate (no `scene_density` and different rates: NOTM) | `--scene` |
+| X09 | `frame_map_old == frame_map_new`; scene fps / fps_base times `scene_density` equals the clip's frame rate (no `scene_density` and different rates: NOTM). A clip that stores its rate as a decimal (29.97, 24.975: `detail.clip_rate_spelling` = Snapped, 1e-6 relative from the exact fraction) is a WARN even when the rates match. The scene rate is classified by `Fps::classify_blender`: a whole rate or an exact NTSC fraction `k * 1000 / 1001` (24, 25, 30, 48, 50, 60, 120 over 1.001, float32 base included) is PASS; any other fraction that matches (10/3) is WARN; a pair Blender cannot give (`fps_base` under 1e-4 or over 1e6, a rate that overflows) is FAIL, and for the density of X04 a NOTM naming the base | `--scene` |
 | X10 | clip not synthetic (WARN with `--allow-synthetic`); f32 frame quantisation within half a 600 Hz tick; axis test within 1 px (recomputed from `worst_px`); `.bin` name sha8 equals the source hash, `.bin` JSON has schema `match-rec-bin` rev 1, the source hash, and arrays that tile the `.bin` from offset 0 without gap or overlap (whole-number shapes, checked arithmetic) | `--scene`, `--axis-test`, `--bin`, `--bin-json`, `--source` |
 
-Thresholds are the Python ones: the 6 decimal rounding of the exporter (range 1e-6), `physanim.verify`
+Thresholds are the Python ones: `RANGE_TOL` 1e-6 rad (the Python exporter kept 6 decimals; the Rust exporter writes the rig range unrounded, so what the tolerance covers today is the float32 store of a Blender limit: measured worst error 2.4e-7 rad for values below 8 rad in magnitude, 9.5e-7 up to 32, so a range beyond +-32 rad would be a FAIL, not hidden; pinned by a test: a scene range of +-37 rad is a FAIL), `physanim.verify`
 (`site_world` 1 mm), `physanim.kinks` (C3) and `physanim.model` (C4). X08 has a golden file shared with
 the Python test suite.
 
@@ -78,8 +78,10 @@ from a key above (a typo), is an error: the comparison it was meant for would si
 
 Producers today: `mjbx import-rec` writes `import.rec_sha256` (read by X02 as the source hash) and, since package
 B6, `clip_npz_sha256` (the hash of the `.npz` next to the sidecar, as `mjbx-blender finish` does), so X02 is measured on
-an `import-rec` clip given `--source`. It writes no `joints[].range_rad`, so X01 stays NOTM on an `import-rec` clip until
-a producer writes those keys. That is stated, not worked around.
+an `import-rec` clip given `--source`. Since A3 part 2 it also writes `joint_ranges` (the form the Blender exporter writes)
+from the MJCF given with `--model`, in radians, so X01 can be measured on an `import-rec` clip checked against a scene or against another model file. A comparison is never skipped: any difference with the model or the scene is a FAIL. But while the sidecar ranges are the table `import-rec` copied from an MJCF (`import.joint_ranges.source = "model"` and no `exporter` key), a model that agrees is no evidence about the rig (it is that file, or a copy of it; `import.joint_ranges.model_sha256` is informational), so with no other leg the hinge is a gap and X01 is NOTM. A scene that agrees is a real leg, and so is the model once Blender has exported the clip (`mjbx-blender finish` writes the rig's ranges, sets `exporter` and renames the import note to `joint_ranges_at_import`). A hinge with no range in the model (unlimited), a hinge the model does not define, and a model the range reader cannot
+read get no entry and are named in `import.joint_ranges` (`unlimited`, `missing`, `error`); X01 is NOTM for them. With
+`--joints` (no model) nothing is written and X01 stays NOTM. Nothing is guessed.
 
 X03 has no producer: `model_digest` is computed from the compiled MuJoCo arrays (`physanim.model.model_digest`), and
 there is no MuJoCo in Rust, so neither `import-rec` nor `mjbx-blender finish` can write it. X03 is NOTM ("the clip

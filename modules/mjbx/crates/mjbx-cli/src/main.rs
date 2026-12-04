@@ -30,6 +30,7 @@ const USAGE: &str = "usage:
   mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>] [--model-digest <digest.json>]
              [--model-digest-hash <sha256>] [--scene <scene.json>] [--com <com.npy>] [--source <rec.npz>]
              [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>] [--allow-synthetic]
+             [--scene-frame-start <n>]
              [--checks X01,X02,...] [--out <report.json>] [--overwrite]
   mjbx selftest [--out <report.json>] [--overwrite]
   mjbx sample <request.json> [--out <sampled.json>] [--overwrite]
@@ -273,6 +274,7 @@ fn cmd_check(args: &[String]) -> Result<i32, Fail> {
             "bin-json",
             "axis-test",
             "checks",
+            "scene-frame-start",
         ],
         &["no-sidecar", "overwrite", "allow-synthetic"],
     )?;
@@ -306,6 +308,17 @@ fn cmd_check(args: &[String]) -> Result<i32, Fail> {
         None => vec![],
     };
     mjbx_io::check::requested(&checks).map_err(|e| Fail::Usage(e.msg))?;
+    // a sim clip applied to Blender has no scene_frame_start in its sidecar: the caller says where the scene starts
+    let scene_frame_start =
+        match a.opt.get("scene-frame-start") {
+            None => None,
+            Some(v) => Some(v.parse::<i64>().map_err(|_| {
+                Fail::Usage(format!("--scene-frame-start {v:?} is not a whole number (negative allowed)"))
+            })?),
+        };
+    if scene_frame_start.is_some() && (!checks.is_empty() && !checks.iter().any(|c| c == "X04") || scene.is_none()) {
+        eprintln!("mjbx: --scene-frame-start only matters to gate X04, and X04 needs --scene: it was not used");
+    }
     let input = CheckInput {
         npz: Some(NamedBytes { name: &npz_name, bytes: &bytes }),
         sidecar: named(n_side.as_deref(), &side),
@@ -318,6 +331,7 @@ fn cmd_check(args: &[String]) -> Result<i32, Fail> {
         bin: named(n_bin.as_deref(), &bin),
         bin_json: named(n_bjson.as_deref(), &bin_json),
         axis_test: named(n_axis.as_deref(), &axis),
+        scene_frame_start,
         allow_synthetic: a.flags.iter().any(|f| f == "allow-synthetic"),
         checks,
     };
@@ -502,11 +516,14 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
         Some(s) => s.parse().map_err(|_| Fail::Usage("--stride must be a positive integer".into()))?,
         None => 1,
     };
+    let mut model_xml = None;
     let (names, source) = match (a.opt.get("model"), a.opt.get("joints")) {
         (Some(m), None) => {
             let xml = String::from_utf8(read_file(Path::new(m), 64 << 20)?)
                 .map_err(|_| Fail::Io(IoError::data(Stage::Structure, "model.xml is not UTF-8")))?;
-            (joint_names_from_mjcf(&xml)?, format!("model:{}", file_name(Path::new(m))))
+            let names = joint_names_from_mjcf(&xml)?;
+            model_xml = Some(xml);
+            (names, format!("model:{}", file_name(Path::new(m))))
         }
         (None, Some(j)) => (j.split(',').map(str::to_string).collect::<Vec<_>>(), "joints option".to_string()),
         _ => return Err(Fail::Usage("give exactly one of --model and --joints".into())),
@@ -542,6 +559,11 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
     if let Some(m) = a.opt.get("model") {
         inputs.push(Path::new(m));
     }
+    // the hinge ranges of the model go into the sidecar (`joint_ranges`), so `mjbx check` X01 can measure them; without a
+    // model (`--joints`) there is no range to write and X01 stays NOTM for the clip
+    if let Some(xml) = &model_xml {
+        mjbx_io::rec::add_joint_ranges_from_mjcf(&mut cf, xml);
+    }
     // the sidecar states the hash of the .npz it describes (gate X02 of `mjbx check` measures it); the .npz does not
     // depend on the sidecar, so the second write must give the same bytes
     let (npz0, _) = write_clip(&cf)?;
@@ -563,6 +585,12 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
 }
 
 fn run(argv: Vec<String>) -> i32 {
+    // test hook, compiled in only with the cargo feature `test-hooks` (off by default, so no binary of a normal build, debug or
+    // release, has the switch): the CLI-level test that a panic anywhere below exits 4 needs a panic, and no real path panics
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("MJBX_FORCE_PANIC_FOR_TEST").is_some() {
+        panic!("forced panic (MJBX_FORCE_PANIC_FOR_TEST)");
+    }
     let Some(cmd) = argv.first() else {
         eprintln!("{USAGE}");
         return 2;
@@ -599,15 +627,37 @@ fn run(argv: Vec<String>) -> i32 {
     }
 }
 
-fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    match std::panic::catch_unwind(|| run(argv)) {
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(4)),
-        Err(_) => {
-            eprintln!("mjbx: internal error");
-            ExitCode::from(4)
-        }
+/// Run `f` and turn its result into the process exit code: a panic is an internal error (exit 4; the one stderr line comes from
+/// the panic hook `main` installs; nothing on stdout), and so is a code that does not fit a process status. No path of the program is known to
+/// panic, so the contract is tested through this function and through the whole binary
+/// (`MJBX_FORCE_PANIC_FOR_TEST`, see `run`, with `--features test-hooks`).
+fn guarded<F: FnOnce() -> i32 + std::panic::UnwindSafe>(f: F) -> u8 {
+    match std::panic::catch_unwind(f) {
+        Ok(code) => u8::try_from(code).unwrap_or(4),
+        Err(_) => 4,
     }
+}
+
+fn main() -> ExitCode {
+    // a panic prints exactly one line on stderr (message and place), then `guarded` turns it into exit 4
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map_or(String::new(), |l| {
+            format!(
+                " ({}:{})",
+                std::path::Path::new(l.file()).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned()),
+                l.line()
+            )
+        });
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        eprintln!("mjbx: internal error: {}{place}", msg.replace(['\n', '\r'], " "));
+    }));
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    ExitCode::from(guarded(|| run(argv)))
 }
 
 #[cfg(test)]
@@ -619,6 +669,16 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_panic_is_exit_4_and_a_code_that_does_not_fit_is_exit_4() {
+        assert_eq!(guarded(|| 0), 0);
+        assert_eq!(guarded(|| 1), 1);
+        assert_eq!(guarded(|| 3), 3);
+        assert_eq!(guarded(|| -> i32 { panic!("boom") }), 4);
+        assert_eq!(guarded(|| 256), 4, "a status that does not fit a byte is an internal error, not 0");
+        assert_eq!(guarded(|| -1), 4);
     }
 
     #[test]

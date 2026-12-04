@@ -40,7 +40,7 @@ mjbx sample   <request.json> [--out <sampled.json>] [--overwrite]       mjbx-sam
 ```
 
 `mjbx sample` (package D9) runs `mjbx-sample` on one request file and writes the same JSON as the `sample_json`
-example. Exit 0 written, 1 the sampler refused the request (message on stderr, nothing written), 2 usage, 3 I/O, 4 internal error (a panic caught at the boundary; none is known). The
+example. Exit 0 written, 1 the sampler refused the request (message on stderr, nothing written), 2 usage, 3 I/O, 4 internal error (a panic caught at the boundary; none is known). A panic prints one stderr line. The whole-binary test of that exit code needs a panic, so it uses the cargo feature `test-hooks` (off by default; `cargo test -p mjbx-cli --features test-hooks`, with its own `--target-dir`: the run leaves a hooked `mjbx` in `target/debug`); a build without the feature, debug or release, has no such switch (a test checks the binary). The
 Python side (`physanim.ref_backend`, `PHYSANIM_REF_BACKEND=shadow`) calls it through `MJBX_BIN`, one function that the
 PyO3 wheel (package D6) will replace; see `modules/physanim/docs/REF_BACKEND.md`.
 
@@ -108,7 +108,7 @@ recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the bes
 ```
 mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
            [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
-           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+           [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05] [--out <report.json>] [--overwrite]
 ```
 
 Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
@@ -232,7 +232,7 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
 - An export keeps the source clip's `import` block (`rec_sha256`, ...) and writes `clip_npz_sha256`, so `mjbx check`
-  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
+  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too, and `joint_ranges` from its `--model`. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
   "no contact": the sidecar says `foot_contact_known: false`, `E05` is WARN and `scene_probe` emits no `flags`.
 
 Notes on the numbers (P2 clip, Blender 5.3.0):

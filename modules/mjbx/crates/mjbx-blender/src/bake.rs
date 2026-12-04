@@ -328,7 +328,7 @@ pub fn finish_export(
     // provenance of the source clip survives the round trip; unknown foot flags stay unknown (the arrays are False)
     meta_extra.insert("foot_contact_known".to_string(), json!(p.foot_flags_known));
     if let Some(i) = &p.import {
-        meta_extra.insert("import".to_string(), i.clone());
+        meta_extra.insert("import".to_string(), import_for_export(i));
     }
     meta_extra.insert("joint_ranges".to_string(), Value::Object(ranges));
     meta_extra.insert("exporter".to_string(), json!("mjbx-blender"));
@@ -413,4 +413,28 @@ pub fn gate_doc(inputs: BTreeMap<String, String>, gates: Vec<Gate>) -> Result<Ga
         GateDoc { tool: "mjbx-blender finish".into(), tool_version: env!("CARGO_PKG_VERSION").into(), inputs, gates };
     doc.validate()?;
     Ok(doc)
+}
+
+/// The `import` block of the source clip for the exported sidecar. Its `joint_ranges` note says import-rec copied the
+/// ranges from an MJCF; the exporter writes the rig's own ranges over them, so the note is kept under another name
+/// (`joint_ranges_at_import`) and no longer describes the sidecar's `joint_ranges`.
+fn import_for_export(import: &Value) -> Value {
+    let mut v = import.clone();
+    if let Some(o) = v.as_object_mut()
+        && let Some(n) = o.remove("joint_ranges")
+    {
+        o.insert("joint_ranges_at_import".to_string(), n);
+    }
+    v
+}
+
+#[cfg(test)]
+mod import_note_tests {
+    #[test]
+    fn the_import_note_about_copied_ranges_is_renamed_on_export() {
+        let v = super::import_for_export(&serde_json::json!({"source": "x", "joint_ranges": {"source": "model"}}));
+        assert!(v.get("joint_ranges").is_none());
+        assert_eq!(v["joint_ranges_at_import"]["source"], "model");
+        assert_eq!(v["source"], "x");
+    }
 }

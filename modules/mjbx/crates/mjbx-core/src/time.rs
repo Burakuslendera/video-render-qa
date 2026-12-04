@@ -66,8 +66,8 @@ pub enum RateSpelling {
     /// A whole number of frames per second (`24`, `25`, `30`, `60`, ...).
     Integer,
     /// An exact NTSC style fraction: `k * 1000 / 1001` for a whole `k` (23.976, 25/1.001, 29.97, 48/1.001,
-    /// 50/1.001, 59.94, ...), reached from an exact spelling (a Blender `fps_base` of 1.001 as float32, or a
-    /// fraction).
+    /// 50/1.001, 59.94, ...), reached from an exact spelling (a Blender `fps_base` of 1.001 as float32, or the
+    /// `f64` of the fraction itself such as `30000.0 / 1001.0`).
     Ntsc,
     /// A decimal spelling of an NTSC rate that was moved to the exact fraction (`29.97` became 30000/1001).
     /// The stored decimal differs from the fraction by up to `1e-5` relative.
@@ -83,9 +83,13 @@ impl RateSpelling {
     }
 }
 
+/// Relative distance under which a stored `f64` rate is the exact spelling of an NTSC fraction (see
+/// [`Fps::classify_f64`]); the same 1e-12 the fraction search uses for "exact".
+pub const NTSC_EXACT_REL: f64 = 1e-12;
+
 /// `k * 1000 / 1001` for a whole `k`, not itself a whole rate: `rate * 1.001` is an integer.
 fn is_ntsc_fraction(f: Fps) -> bool {
-    f.den != 1 && (f.num as u64 * 1001) % (f.den as u64 * 1000) == 0
+    f.den != 1 && (f.num as u64 * 1001).is_multiple_of(f.den as u64 * 1000)
 }
 
 /// A frame rate as a reduced positive fraction `num/den` (frames per second).
@@ -186,12 +190,24 @@ impl Fps {
         Ok((f, !known))
     }
 
-    /// Interpret a stored `f64` frame rate (clip rev 1 keeps `fps` as a float). Integers are exact; the
-    /// decimal spellings 23.976, 29.97, 59.94 (within 1e-5 relative of `k * 1000/1001`) snap to the exact NTSC
-    /// fraction and the second tuple field is [`RateSpelling::Snapped`]; an integer is
-    /// [`RateSpelling::Integer`]; any other value must be a simple fraction (denominator up to 10000, within
-    /// 1e-12 relative) or it is rejected, and it is [`RateSpelling::Ntsc`] when that fraction is an exact
-    /// `k * 1000 / 1001` and [`RateSpelling::Approx`] otherwise (12.5, 29.975).
+    /// Interpret a stored `f64` frame rate (clip rev 1 keeps `fps` as a float). Integers are exact
+    /// ([`RateSpelling::Integer`]).
+    ///
+    /// An NTSC rate (`k * 1000 / 1001`, `k` not a multiple of 1001) is recognised in two spellings:
+    ///
+    /// - the exact one, `x` within [`NTSC_EXACT_REL`] (1e-12) relative of `k * 1000.0 / 1001.0`: the `f64` that
+    ///   `30000.0 / 1001.0`, `30 / 1.001` or `numpy.float64(30000) / 1001` gives. Measured (#116): these spellings
+    ///   differ from each other by at most 1 ulp (2.2e-16 relative) and every decimal spelling with at most six
+    ///   digits (23.976, 29.97, 59.94, 47.952, 119.88, ...) is at least 6.6e-7 relative away, so the bound separates
+    ///   them with a margin of five orders. It is [`RateSpelling::Ntsc`], the same kind the Blender scene gives for
+    ///   the same fraction ([`Fps::classify_blender`]); before #116 it came back as `Snapped`, so one rate was `Ntsc`
+    ///   from the scene and `Snapped` from the clip.
+    /// - the decimal one, within 1e-5 relative (23.976, 29.97, 59.94): snapped to the exact fraction,
+    ///   [`RateSpelling::Snapped`].
+    ///
+    /// Any other value must be a simple fraction (denominator up to 10000, within 1e-12 relative) or it is rejected;
+    /// it is [`RateSpelling::Approx`] (12.5, 29.975), or [`RateSpelling::Ntsc`] if that fraction turns out to be an
+    /// exact NTSC one (not reachable after the check above; kept so the kind always follows the fraction).
     pub fn classify_f64(x: f64) -> Result<(Fps, RateSpelling)> {
         if !x.is_finite() || x <= 0.0 || x > 1.0e6 {
             return Err(CoreError::BadFps(format!("{x}")));
@@ -200,9 +216,12 @@ impl Fps {
             return Ok((Fps::new(x as u32, 1)?, RateSpelling::Integer));
         }
         let k = (x * 1001.0 / 1000.0).round();
-        if k >= 1.0 {
-            let ntsc = k * 1000.0 / 1001.0;
-            if (k as u64) % 1001 != 0 && (x - ntsc).abs() <= 1e-5 * x {
+        if k >= 1.0 && !(k as u64).is_multiple_of(1001) {
+            let off = (x - k * 1000.0 / 1001.0).abs();
+            if off <= NTSC_EXACT_REL * x {
+                return Ok((Fps::new(k as u32 * 1000, 1001)?, RateSpelling::Ntsc));
+            }
+            if off <= 1e-5 * x {
                 return Ok((Fps::new(k as u32 * 1000, 1001)?, RateSpelling::Snapped));
             }
         }
