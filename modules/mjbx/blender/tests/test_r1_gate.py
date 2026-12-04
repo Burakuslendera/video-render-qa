@@ -39,6 +39,8 @@ ALLOWED_UNVERIFIABLE = {
                                                                        "loads the archive adapter plugins by file path"),
     "modules/motion_archive/src/motion_archive/generate/run.py": (
         {"import importlib": 2, "setattr with a computed name": 1}, "loads the generator plugins; sets run attributes"),
+    "modules/mjbx/tools/pyo3_rss_gate.py": ({"import importlib": 1},
+                                            "imports the built mjbx PyO3 module by name to measure its memory; no bpy"),
     "modules/motion_archive/src/motion_archive/normalise.py": ({"setattr with a computed name": 1},
                                                                "adds the fields of a statistics dataclass"),
 }
