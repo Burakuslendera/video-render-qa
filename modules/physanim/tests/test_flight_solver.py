@@ -289,13 +289,16 @@ def test_band_failure_is_diverged(model, monkeypatch):
 
 def test_band_failure_in_the_whole_body_step_is_diverged(model, monkeypatch):
     """The planner factorises fine; only the whole-body LM step fails (its own except branch)."""
-    import types
-    from physanim.flight import band, solver
+    from physanim.flight import band
     Q, flags = jump(model)
+    real, calls = band.solve, []
 
-    def boom(*a, **k):
+    def boom(A, rhs):
+        calls.append(1)
+        if len(calls) == 1:                      # the planner's solve of the first round
+            return real(A, rhs)
         raise band.BandError("forced")
-    monkeypatch.setattr(solver, "band", types.SimpleNamespace(solve=boom, BandError=band.BandError))
+    monkeypatch.setattr(band, "solve", boom)
     r = solve_batch(model, [Candidate(q=Q, flags=flags, q_feet=Q)], _cfg())[0]
     assert r.status == "diverged" and not r.converged and r.q is None
 

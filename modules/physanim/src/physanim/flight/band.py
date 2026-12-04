@@ -80,6 +80,30 @@ def solve(A: np.ndarray, rhs: np.ndarray) -> np.ndarray:
     return solve_factored(cholesky(A), rhs)
 
 
+def solve_each(A: np.ndarray, rhs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``A x = rhs`` per system, with a failed system never taking the others down.
+
+    Returns ``(x, ok)``: ``ok[b]`` is False for a system that is not symmetric positive definite (or has
+    non-finite entries); its ``x[b]`` is zero. The whole batch is tried first; only when that raises
+    :class:`BandError` are the systems solved one by one, so the result of a system never depends on which other
+    systems share its batch (``solve`` rejects the whole batch for one bad member).
+    """
+    B = A.shape[0]
+    try:
+        return solve(A, rhs), np.ones(B, bool)
+    except BandError:
+        pass
+    x = np.zeros(rhs.shape)
+    ok = np.zeros(B, bool)
+    for b in range(B):
+        try:
+            x[b] = solve(A[b:b + 1], rhs[b:b + 1])[0]
+            ok[b] = True
+        except BandError:
+            pass
+    return x, ok
+
+
 def to_dense(A: np.ndarray) -> np.ndarray:
     """Dense (B, n m, n m) matrices of a block band (tests and diagnostics)."""
     B, n, p, m = _check(A)

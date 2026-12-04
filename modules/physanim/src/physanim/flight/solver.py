@@ -297,7 +297,10 @@ def _problem(st: _Setup, cands: list[Candidate], cfg: SolverConfig, fls, wins, i
             for fi in range(F):
                 kf = sample_kinematics(st.m, d, qf[fi, lo - 2:lo - 2 + K], st.sel, st.root, st.feet)
                 tgt_pos[i, :, fi], tgt_quat[i, :, fi] = kf.foot_pos[:, fi], kf.foot_quat[:, fi]
-    return Problem(lo=lo, hi=hi, free=free, stance=flags.any(axis=2), flags=flags, jerk_ok=jerk_ok,
+    own = np.zeros((Bc, nW), bool)
+    for i in idx:
+        own[i, wins[i][0][0] - lo:wins[i][-1][1] - lo + 1] = True
+    return Problem(lo=lo, hi=hi, own=own, free=free, stance=flags.any(axis=2), flags=flags, jerk_ok=jerk_ok,
                    com_anchor=com_anchor, L_anchor=L_anchor, tgt_pos=tgt_pos, tgt_quat=tgt_quat,
                    Q0=np.stack([c.q for c in cands]), com0=com0)
 
@@ -331,10 +334,14 @@ def _plan_targets(st, cfg, pb, idx, Q):
             hh = convex_hull(pts[np.isfinite(pts).all(axis=1)])
             if len(hh) >= 3:
                 hulls[j][k] = np.asarray(hh)
-    N, b, has = half_planes(hulls)
+    # the half-plane arrays have a fixed width (the most vertices a hull of the flagged sole points can have), not the
+    # widest hull of this batch: the reductions over the vertex axis then add the same terms in the same order
+    # whatever the other candidates are
+    n_max = len(st.feet) * max(8 * len(f.geoms) for f in st.feet)
+    N, b, has = half_planes(hulls, n_max=n_max)
     cop_ok = has & (Fz >= cfg.cxy_min_fz_bw * st.mass * st.g)
     c, Lp, info = plan(c0, L0, z, Fz, cop_ok, N, b, pb.com_anchor[idx], pb.L_anchor[idx], ~pb.free[idx], h=H,
-                       mass=st.mass, sigma_m=cfg.cxy_sigma_m, acc_sigma_mps2=cfg.cxy_acc_sigma_mps2,
+                       mass=st.mass, span=pb.own[idx], sigma_m=cfg.cxy_sigma_m, acc_sigma_mps2=cfg.cxy_acc_sigma_mps2,
                        sigma_L=cfg.cxy_sigma_L_nms, Ld_sigma=cfg.cxy_Ld_sigma_nm, margin_m=cfg.cxy_margin_m)
     if pb.cxy_tgt is None:
         pb.cxy_tgt = np.zeros((pb.free.shape[0], nW, 2))
@@ -362,14 +369,22 @@ def _predict(q, delta):
 def _subproblem(A0, r0, ineqs, lam, max_inner):
     """Gauss-Newton step with the one-sided rows handled by an active set inside the linear model: rows that are
     violated now, or that the last trial step predicts to be violated, are added as linear rows (sticky), until
-    no new row turns up. The CoP rows are linearised at the predicted CoP (nearest hull edge there)."""
+    no new row turns up. The CoP rows are linearised at the predicted CoP (nearest hull edge there).
+
+    Every candidate runs its own active-set rounds: it keeps the step of the round in which its set stopped growing
+    (or of the last round) and is not touched by later rounds that the other candidates still need, so its step
+    does not depend on which candidates share the call. Returns ``(delta, inner, ok)``: the steps, the number of
+    rounds of each candidate, and False for a candidate whose normal equations were not positive definite
+    (its step is zero)."""
     R, nW, _, nvs, _ = A0.shape
     ii = np.arange(nvs)
     active = [np.isfinite(q.x) & (q.x > 0) for q in ineqs]
     p_lin = [q.vals for q in ineqs]
-    delta = None
-    inner = 0
-    for inner in range(max_inner):
+    delta = np.zeros((R, nW, nvs))
+    inner = np.zeros(R, int)
+    ok = np.ones(R, bool)
+    todo = np.ones(R, bool)                  # candidates whose active set is still being settled
+    for rnd in range(max_inner):
         A = A0.copy()
         rhs = r0.copy()
         for q, act, pl in zip(ineqs, active, p_lin):
@@ -391,19 +406,27 @@ def _subproblem(A0, r0, ineqs, lam, max_inner):
             _add(A, rhs, np.zeros(R), G, w, r, q.k0)
         diag = np.diagonal(A[:, :, 0], axis1=-2, axis2=-1).copy()
         A[:, :, 0, ii, ii] += lam[:, None, None] * np.maximum(diag, 1e-12)
-        delta = band.solve(A, rhs)
-        grew = False
+        t_idx = np.nonzero(todo)[0]
+        d_t, ok_t = band.solve_each(A[t_idx], rhs[t_idx])
+        delta[t_idx] = d_t
+        ok[t_idx] = ok_t
+        grew = np.zeros(R, bool)
         for n_, q in enumerate(ineqs):
             v, p = _predict(q, delta)
             new = (v > 0) & ~active[n_]
+            new[~todo] = False
             if new.any():
                 active[n_] |= new
-                grew = True
+                grew |= new.reshape(R, -1).any(axis=1)
             if p is not None:
-                p_lin[n_] = p
-        if not grew:
+                p_lin[n_] = np.where(todo.reshape((R,) + (1,) * (p.ndim - 1)), p, p_lin[n_])
+        settled = todo & (~grew | ~ok)
+        inner[settled] = rnd + 1
+        todo &= ~settled
+        if not todo.any():
             break
-    return delta, inner + 1
+    inner[todo] = max_inner
+    return delta, inner, ok
 
 
 def _pack(ev, j):
@@ -471,13 +494,13 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
         acc[i] = _pack(ev, j)
         hist[i].append(dict(it=0, merit=acc[i]["merit"], com=acc[i]["com"], L=acc[i]["L"], zmp=acc[i]["zmp"],
                             lam=float(lam[i]), acc=True))
-    iters = {i: 0 for i in active}
+    iters = {i: 0 for i in active}      # LM iterations of each candidate: its own count, as in a solve of it alone
+    cnt = {i: 0 for i in active}        # the loop counter of a solve of the candidate alone
     scale = np.r_[[cfg.max_step_m] * 3, [cfg.max_step_rad] * (nvs - 3)]
     ka = np.arange(1, nW - 1)
     kl = np.arange(1, nW - 2)
     rounds = cfg.cxy_rounds if "cxy" in cfg.groups else 1
     L_conv = cfg.L_conv_bwm * st.mass * st.g * H        # per-sample step of L (N m s)
-    it = 0
     best: dict[int, tuple] = {}
 
     def excess(a):
@@ -493,48 +516,60 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             if i not in best or e < best[i][0]:
                 best[i] = (e, Q[i].copy(), acc[i], status[i], rnd)
     for rnd in range(rounds):
+        # candidates whose own loop is still going (the loop of a solve of the candidate alone would not have
+        # stopped); the batch loop runs until the last of them stops, and none of them is moved by the others
+        alive = {i for i in active if "cxy" not in cfg.groups or status[i] != "diverged"}
         if "cxy" in cfg.groups:
             live = [i for i in active if status[i] != "diverged"]
             if not live:
                 break
-            try:
-                info = _plan_targets(st, cfg, pb, live, Q)
-            except band.BandError:
-                for i in live:                     # as in the LM step: a failed factorisation is never a result
+            info = _plan_targets(st, cfg, pb, live, Q)
+            pos = {i: j for j, i in enumerate(live)}
+            for i in live:                        # a failed factorisation is never a result (see the LM step)
+                if info["failed"][pos[i]]:
                     status[i] = "diverged"
-                break
-            ev = evaluate(st, cfg, pb, live, Q, mu_c, mu_L, cfg.groups)
-            for j, i in enumerate(live):
+                    hist[i].append(dict(it=cnt[i], round=rnd, failed="plan"))
+                    alive.discard(i)
+            live_ok = [i for i in live if status[i] != "diverged"]
+            if live_ok:
+                ev = evaluate(st, cfg, pb, live_ok, Q, mu_c, mu_L, cfg.groups)
+            for j, i in enumerate(live_ok):
                 if not ev.finite[j]:
                     status[i] = "diverged"
                     continue
                 status[i] = "running"
                 lam[i] = cfg.lm_lambda0
                 acc[i] = _pack(ev, j)
-                hist[i].append(dict(it=it, round=rnd, merit=acc[i]["merit"], com=acc[i]["com"], L=acc[i]["L"],
-                                    zmp=acc[i]["zmp"], plan_iter=info["iterations"],
-                                    plan_viol_m=float(info["max_violation_m"][j]), plan_conv=bool(info["converged"][j])))
+                hist[i].append(dict(it=cnt[i], round=rnd, merit=acc[i]["merit"], com=acc[i]["com"], L=acc[i]["L"],
+                                    zmp=acc[i]["zmp"], plan_iter=int(info["iterations_each"][pos[i]]),
+                                    plan_viol_m=float(info["max_violation_m"][pos[i]]),
+                                    plan_conv=bool(info["converged"][pos[i]])))
         for _ in range(cfg.final_iter if rnd == rounds - 1 else cfg.max_iter):
-            it += 1
+            for i in alive:
+                cnt[i] += 1
             run = [i for i in active if status[i] == "running"]
+            alive &= set(run)
             if not run:
                 break
             Ab = np.stack([acc[i]["A"] for i in run])
             rb = np.stack([acc[i]["rhs"] for i in run])
-            try:
-                delta, n_inner = _subproblem(Ab, rb, _stack_ineqs([acc[i]["ineqs"] for i in run]), lam[run], cfg.max_inner)
-            except band.BandError:
-                for i in run:
-                    status[i] = "diverged"
-                break
+            delta, n_inner, ok_sub = _subproblem(Ab, rb, _stack_ineqs([acc[i]["ineqs"] for i in run]), lam[run],
+                                                 cfg.max_inner)
             steps = {}
             for j, i in enumerate(run):
+                if not ok_sub[j]:                 # normal equations not positive definite: never a result
+                    status[i] = "diverged"
+                    hist[i].append(dict(it=cnt[i], failed="lm"))
+                    alive.discard(i)
+                    continue
                 dj = np.where(pb.free[i][:, None], delta[j], 0.0)
                 f = float(np.max(np.abs(dj) / scale))
                 if not np.isfinite(f):
                     status[i] = "diverged"
+                    alive.discard(i)
                     continue
                 steps[i] = dj / f if f > 1.0 else dj
+            n_inner = {i: int(n_inner[j]) for j, i in enumerate(run)}
             run = [i for i in run if status[i] == "running"]
             if not run:
                 break
@@ -549,7 +584,10 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
                 for i in pending:
                     dv = np.zeros((nW, m.nv))
                     dv[:, st.sel] = alpha * steps[i]
-                    Qt[i, lo:hi + 1] = integrate_pos(Q[i, lo:hi + 1], dv, 1.0)
+                    # only the samples the candidate may move are integrated: the others (outside its own windows,
+                    # inside the batch window) must stay bit-identical to the input, not renormalised
+                    Qt[i, lo:hi + 1] = np.where(pb.free[i][:, None], integrate_pos(Q[i, lo:hi + 1], dv, 1.0),
+                                                Q[i, lo:hi + 1])
                 ev_a = evaluate(st, cfg, pb, pending, Qt, mu_c, mu_L, cfg.groups)
                 still = []
                 for j, i in enumerate(pending):
@@ -560,13 +598,13 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
                         took[i] = (alpha, _pack(ev_a, j)) if i not in took or alpha == cfg.ls_alphas[0] else took[i]
                 pending = still
             for i in run:
-                iters[i] = it
+                iters[i] = cnt[i]
                 old = acc[i]["merit"]
                 alpha, pk = took[i]
                 new = float(pk["merit"])
                 ok = i not in pending
-                hist[i].append(dict(it=it, merit=new, com=float(pk["com"]), L=float(pk["L"]),
-                                    zmp=int(pk["zmp"]), lam=float(lam[i]), acc=ok, inner=n_inner, alpha=alpha))
+                hist[i].append(dict(it=cnt[i], merit=new, com=float(pk["com"]), L=float(pk["L"]),
+                                    zmp=int(pk["zmp"]), lam=float(lam[i]), acc=ok, inner=n_inner[i], alpha=alpha))
                 if not ok:
                     lam[i] *= 10.0
                     if lam[i] > cfg.lm_lambda_max:
@@ -591,7 +629,7 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
     for i in active:
         if i in best:
             _, Q[i], acc[i], status[i], r_best = best[i]
-            hist[i].append(dict(it=it, best_round=r_best, excess=best[i][0]))
+            hist[i].append(dict(it=cnt[i], best_round=r_best, excess=best[i][0]))
         # the returned motion is converged when its equality residuals (ballistic CoM, constant L) are within
         # tolerance; a diverged or non-finite motion never is
         if status[i] != "diverged":
@@ -603,12 +641,13 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
         if s == "running":
             s = "not_converged"
         a = acc[i]
+        wlo, whi = wins[i][0][0], wins[i][-1][1]       # the candidate's own solve range, not the batch window
         res = dict(merit=a["merit"], com_accel_err_mps2=a["com"], L_step_err_nms=a["L"], parts=a["parts"],
                    zmp_rows=a["zmp"])
         q = Q[i].copy()
         if s == "diverged" or not np.isfinite(q).all():
             results[i] = SolveResult(q=None, qvel=None, qacc=None, converged=False, iterations=iters[i],
-                                     status="diverged", flights=fls[i], windows=[(lo, hi)], residuals=res,
+                                     status="diverged", flights=fls[i], windows=[(wlo, whi)], residuals=res,
                                      compute_s=elapsed / len(active), clip_rad=0.0, history=hist[i])
             continue
         hq = st.sel_hinge_qpos
@@ -624,7 +663,7 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             res.update(post_clip_com_mps2=a2["com"], post_clip_L_nms=a2["L"])
             if s == "ok" and not (a2["com"] <= cfg.com_tol_mps2 and a2["L"] <= L_conv):
                 s = "not_converged"
-        v, a_ = fd_vel_acc(q[lo - 1:hi + 2], H)
+        v, a_ = fd_vel_acc(q[wlo - 1:whi + 2], H)
         # whole-output plausibility against the input (every sample, window boundaries and flag edges
         # included): the gates do not see a defect on single stance samples, so an ok must pass this too
         t_pl = time.perf_counter()
@@ -633,7 +672,7 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
         if s == "ok" and not pl["ok"]:
             s = "implausible"
         results[i] = SolveResult(q=q, qvel=v, qacc=a_, converged=(s == "ok"), iterations=iters[i], status=s,
-                                 flights=fls[i], windows=[(lo, hi)], residuals=res,
+                                 flights=fls[i], windows=[(wlo, whi)], residuals=res,
                                  compute_s=elapsed / len(active) + (time.perf_counter() - t_pl),
                                  clip_rad=clip, history=hist[i], plausibility=pl)
     return results
