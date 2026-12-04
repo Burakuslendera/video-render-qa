@@ -1162,7 +1162,7 @@ def test_a6_order_ratio_candidates_only_a_little_nearer_than_the_next_one_are_no
     """Audit C10: an own distance of 2 against a nearest other of 3 is NOT an order that was measured."""
     import numpy as np
     cols, rows = pvm.layout_for(2)
-    w, h = 48, 30
+    w, h = 96, 100
     img = np.zeros((rows * h, cols * w), np.uint8)
     img[0:h, 0:w] = 102                                    # cell 1 shows 102: 2 from its own 100, 3 from the other 105
     r_, c_ = divmod(1, cols)
@@ -1243,3 +1243,22 @@ def test_a6_font_a_changed_font_makes_recheck_say_so(pv, tmp_path, monkeypatch):
                                     "export_receipts": cr, "render_receipt_sha256": ids.sha256_file(rp)})
     g = pvm.recheck(arc, ev["event_id"], grid)
     assert g["status"] == "WARN" and "another font" in g["detail"]["font"], g
+
+
+def test_a6_fingerprint_a_cell_too_small_is_not_measured_and_never_divides_by_zero():
+    """A cell with fewer pixels than fingerprint blocks used to divide by a zero block size (numpy warned and went on):
+    that is now a refusal to fingerprint, and the order is reported as not measured (WARN here, NOTM in AR34), never PASS."""
+    import warnings
+    import numpy as np
+    cols, rows = pvm.layout_for(2)
+    w, h = 48, 30                                                  # 9 rows in the fingerprint band, 12 are needed
+    assert not pvm.fingerprintable((w, h)) and pvm.fingerprintable((96, 100))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                             # a RuntimeWarning (divide by zero) would fail the test
+        with pytest.raises(ValueError):
+            pvm.fingerprint(np.zeros((h, w), np.uint8))
+        img = np.zeros((rows * h, cols * w), np.uint8)
+        res = pvm.measure_order({0: img}, 2, (w, h), [b"x", b"y"], [[0], [0]])
+    assert res["status"] == "WARN" and res["cells"] == [] and "too small" in res["message"], res
+    st, _why = pvm.combine_order(False, res["status"], None)
+    assert st == "NOTM"                                            # nobody verified the order: never a pass

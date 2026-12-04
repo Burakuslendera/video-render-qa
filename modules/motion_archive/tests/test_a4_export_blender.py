@@ -203,7 +203,12 @@ def test_a4_09_nested_lock_and_busy_lock(world, tmp_path):
         argv = ["--archive", str(env.base), "export", mid, "--blender", "--out", str(tmp_path / "b.blend"),
                 "--lock", str(lockdir), "--lock-max-wait", "2"]
         code = cli.main(argv)
-        assert code == EXIT_LOCK and 1.5 < time.monotonic() - t0 < 8
+        waited = time.monotonic() - t0
+        # The lock was really waited for (the configured 2 s busy timeout, minus slack: > 1.5 s). The upper bound is only a
+        # sanity cap against a hang: the call is a few Python and ffmpeg start-ups that take 2.1 s on a quiet machine and
+        # 3.5 s or 9 s on this shared one (measured on origin/main and on this branch alike), so a tight bound tests the
+        # machine load, not the lock.
+        assert code == EXIT_LOCK and 1.5 < waited < 60, waited
         assert not (tmp_path / "b.blend").exists()
     # nested: a holder whose child runs the export: no waiting (< 5 s of lock handling), mode inherited
     with gpu_lock("holder", wait_s=0.2, max_s=5, lock=lockdir) as lk:

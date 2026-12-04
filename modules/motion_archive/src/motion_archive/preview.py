@@ -317,11 +317,20 @@ def fp_frames(n_frames: int) -> list:
     return [min(last, max(0, n_frames * k // (FP_SAMPLES + 1))) for k in range(1, FP_SAMPLES + 1)]
 
 
+def fingerprintable(cell: tuple) -> bool:
+    """True when a cell of this size has at least one pixel in every fingerprint block. A smaller cell would divide
+    by a zero block size (``reduceat`` then also repeats a neighbour value): it is never fingerprinted, never a pass."""
+    w, h = cell
+    return int(h * 0.66) - int(h * 0.36) >= FP_ROWS and w >= FP_COLS
+
+
 def fingerprint(gray) -> bytes:
     """Block-average fingerprint of the middle band of a grey picture (2-D uint8): clear of the number box at the
     top left and the caption at the bottom left."""
     gray = np.asarray(gray)
     h, w = gray.shape
+    if not fingerprintable((w, h)):
+        raise ValueError(f"a {w}x{h} cell is too small to fingerprint ({FP_ROWS}x{FP_COLS} blocks)")
     reg = gray[int(h * 0.36):int(h * 0.66)].astype(np.float64)
     ri = np.linspace(0, reg.shape[0], FP_ROWS + 1).astype(int)
     ci = np.linspace(0, w, FP_COLS + 1).astype(int)
@@ -356,6 +365,8 @@ def measure_order(frames: dict, n: int, cell: tuple, fps_list: list, mids: list)
     too alike to be told apart."""
     cols, _rows = layout_for(n)
     w, h = cell
+    if not fingerprintable(cell):
+        return {"status": "WARN", "cells": [], "message": f"the cell size {w}x{h} is too small to fingerprint: the order was not measured"}
     d = [[0.0] * n for _ in range(n)]
     for i in range(n):
         r_, c_ = divmod(i, cols)
