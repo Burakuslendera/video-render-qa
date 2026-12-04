@@ -374,8 +374,8 @@ The bridge runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Ble
 1. **Security.** The `mcp-for-blender` server opens a socket without authentication and executes arbitrary Python
    sent to it. Anything that can reach the port runs code as the user. A batch pipeline that touches clips and
    `.blend` files must not hold such a door open.
-2. **It does not start headless.** The server add-on does not start under `blender -b` (its `addon.py` returns early
-   when `bpy.app.background` is true), and every bridge run is `blender -b --factory-startup`.
+2. **It does not start headless.** The server add-on does not start under `blender -b` (per the F4g web survey, its `addon.py` returns early
+   when `bpy.app.background` is true; not checked against the code), and every bridge run is `blender -b --factory-startup`.
 3. **Replacement.** Scene inspection is done by `scene_probe.py`, which is read-only, has no socket, runs inside the
    same headless Blender run and prints plain JSON.
 
