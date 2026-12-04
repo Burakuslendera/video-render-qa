@@ -564,6 +564,60 @@ observation on 60 candidates of one clip, not a proof.
 - keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
   (max difference 0.0) and the perturbation identity is exact.
 
+## Measurements after PR #69 (issue #74 items 2 - 5; fast lane sets 0 - 3, keys46 r1, CPU)
+
+Measured at the head of this change (main c33d5c1 plus this PR; 85 commits after PR #69's merge 07c75d0, among them the
+stance-contact work C6a), `fast_lane_params(20, seed)` for seeds 0 - 3, the generator's own pad rule (0.23 s).
+Solver status over the 80 candidates: 79 `ok`, 1 `not_converged` (set 2 index 2, F02 9.33 %, not on the issue's list).
+
+- **Item 2, F06 limit reference** (all of F01 - F06, C33, C35 PASS; F07 is WARN-only and not counted; per set 0 / 1 / 2 / 3):
+  limit from the candidate's own input 20 / 20 / 19 / 20 = **79**; from the unperturbed base clip 18 / 17 / 19 / 18 =
+  **72**; from the input the generator of main before PR #69 (e24c838) makes for the same parameters 20 / 20 / 19 / 20
+  = **79**. At PR #69 the same three counts were 26 / 20 / 25 (own / base / main input). The reference is still the
+  owner's decision in #53 item 2; this only reports the counts. With F07 required to PASS as well the head has 9 + 7 +
+  8 + 11 = 35 candidates.
+- **Items 3 and 4, F02 of the listed candidates** (percent of stance samples with the CoP more than 20 mm out of the
+  support polygon; limit 5; pre69 = e24c838, pr69 = 07c75d0 as in the issue, head = this change):
+
+  | candidate | pre69 | pr69 | head |
+  | --- | ---: | ---: | ---: |
+  | set 0 seed 1 | 2.36 (implausible) | 5.28 | 3.53 |
+  | set 0 seed 12 | 2.09 (implausible) | 5.21 | 4.25 |
+  | set 1 seed 3 | 3.84 (not converged) | 6.06 | 3.08 |
+  | set 2 seed 3 | 3.06 | 8.42 | 2.32 |
+  | set 2 seed 10 | 5.29 | 5.32 (not converged) | 4.19 |
+  | set 2 seed 15 | 1.83 | 10.06 | 1.55 |
+  | set 2 seed 19 | 2.87 (implausible) | 11.29 | 2.18 |
+  | set 3 seed 13 | 1.86 | 2.36 | 3.01 |
+  | set 3 seed 14 | 3.25 | 5.51 | 2.19 |
+  | set 3 seed 19 | 3.64 | 6.96 | 1.85 |
+
+  The pr69 column reproduces the issue's numbers (set 2 seed 19 11.29, set 3 seed 13 2.36, set 3 seed 19 6.96).
+  At the head every listed candidate passes F02, and every one except set 3 seed 13 is below its pre69 value where the
+  pre69 candidate was `ok`; set 3 seed 13 is 3.01 against 1.86 (both pass). The regressions of PR #69 are therefore
+  not present at the head; they were not traced to one change (85 commits lie between).
+- **Item 3, why the arm delay moves F02** (head, one candidate solved alone with the arm delay and with `arm_phase`
+  0; angular-momentum rate about the CoM from `H(q) v`, arms alone versus the whole body):
+  set 2 seed 19: F02 2.18 % (25 of 1146 samples) with the delay, 1.56 % (18 of 1154) without; set 3 seed 13: 3.01 %
+  (34 of 1128) against 2.74 % (31 of 1130). Peak horizontal angular-momentum rate of the arms is 131 - 137 N m of
+  898 - 994 N m for the whole body (about 14 %), but at the stance samples with the CoP out the vertical force is low
+  (median 0.55 and 0.83 BW) and the CoP shift the arms alone cause, `Ld_arm / Fz`, is 25.6 mm (set 2 seed 19) and
+  25.1 mm (set 3 seed 13) on average, above the 20 mm tolerance of the gate; 9 of 25 and 11 of 34 of those samples
+  have an arm share of at least 20 mm. So a delay of 16 - 17 samples matters because the CoP is a moment divided by a
+  small vertical force near take-off and landing, not because the arm changes the CoM path; the arm peak
+  acceleration is 294 -> 358 rad/s^2 (set 2 seed 19). The size of the effect at the head (+0.6 and +0.3 percentage
+  points) is far below the +6.9 points seen at PR #69, which no longer reproduces.
+- **Item 5, batch dependence**: the issue's F02 5.19 % / 5.48 % spread for set 0 seed 1 was not reproduced, and its
+  cause is not established. At 07c75d0 (PR #69's merge) the candidate has F02 5.2783 % alone and 5.2783 % in a batch of
+  four (neither is 5.19 or 5.48); a batch of 5 and a batch of 7 (the 4-worker and 3-worker cuts) were started but
+  killed unfinished after about an hour because the machine was starved, so other cuts at that commit are untested. At
+  the head the candidate has F02 3.5262206 % alone and in each of four batch compositions measured before the fix
+  (max |dq| 1.6e-8 / 3.6e-8). The spread may have come from a different index, config or commit than the ones
+  re-run here. What was measured and fixed is the batch dependence of the solver itself (toy model: one candidate
+  differed by 3.4e-12 before, 0.0 after; see the batch API section above), which is bit-identical across batch
+  compositions after the change.
+
+
 ## Follow-ups
 
 - The studio `audit_kink.py` reads a clip, not a `Reference600`: on a solver output the studio side reports C35
