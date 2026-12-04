@@ -34,7 +34,7 @@ mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>]
 | X01 | sidecar `joints[].range_rad` and/or `joint_ranges[]` (what the Blender exporter writes; both present must agree) equals the rig range, 1e-6 rad | `--model` or `--scene`; a producer that writes one of the two range forms (see below) |
 | X02 | `clip_npz_sha256` equals sha256 of the `.npz`; `source_sha256` (or `import.rec_sha256`, which `import-rec` writes) equals sha256 of `--source`; both present must agree | `--source` for the second part |
 | X03 | clip `model_digest.hash` equals the given digest hash; the clip's digest JSON hashes to its hash; with two full digests a hash difference is judged by tolerance (1e-12 + 1e-9 relative, quaternions sign-aware) and is a WARN when within it | `--model-digest` or `--model-digest-hash` |
-| X04 | scene frame count equals `(n - 1) / scene_density + 1` for a clip of `n` frames (rule below), starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal the clip flags on the scene frames (every `scene_density`-th clip frame), frame by frame (a shift of up to 3 frames is named); the flag agreement is NOTM unless `scene.flags.origin` is `independent` and `scene.flags.source_sha256` matches `--source` (below) | `--scene` |
+| X04 | scene frame count equals `(n - 1) / scene_density + 1` for a clip of `n` frames (rule below), starts at `scene_frame_start` (a sidecar without it: NOTM); stance flags equal the clip flags on the scene frames (every `scene_density`-th clip frame), frame by frame (a shift of up to 3 frames is named); the flag agreement is always NOTM (no independent flag source reader, below); a difference is FAIL | `--scene` |
 | X05 | scene `qpos0` equals the model `ref`; `site_world` equals MJCF forward kinematics at every frame, 1 mm (a non-finite `site_world` row in the clip is a FAIL, like `physanim.verify`; a non-finite value on the model side is not measured); every hinge of the model is in the clip (else NOTM: forward kinematics would hold it at `ref`) | `--model`, `--scene`; `site_world` in the clip |
 | X06 | every value inside its range (1e-6 rad); no limit within 0.1 rad of a half turn from `qpos0` | a range from sidecar, model or scene |
 | X07 | every key path (`pose.bones["name"].property`, from the action bound to the armature) is readable; its rotation property matches the bone's rotation mode; no position keys on a connected bone; every hinge the clip animates has a rotation curve that is not muted and has keys (scale, location, muted and empty curves do not drive a hinge: NOTM naming the bone) | `--scene` |
@@ -85,16 +85,16 @@ X03 has no producer: `model_digest` is computed from the compiled MuJoCo arrays 
 there is no MuJoCo in Rust, so neither `import-rec` nor `mjbx-blender finish` can write it. X03 is NOTM ("the clip
 carries no model_digest") on every clip they make, and stays so until a Python producer embeds the digest.
 
-X04 flags, fail safe (B6 audit round 1): `mjbx-blender finish` makes the clip's foot flags from the stance runs stored
-on the rig, and `scene_probe` reads the same runs back (`scene.flags.origin` = `stored_runs`). The agreement of the two
-says the two readers agree with each other, not that the flags equal anything independent. The flag agreement is
-therefore a check only on positive evidence: `scene.flags.origin` is `independent` AND `scene.flags.source_sha256` equals
-the sha256 of the file given as `--source`. In every other case (`stored_runs`, no origin, `independent` without the
-hash or with another one, no `--source`, an `exporter` key of any value or type, `scene_frame_start` or `scene_density`
-in the sidecar) agreement is NOTM with the reason "not an independent check" (never PASS), and `flags_origin` is
-reported. The sidecar is not hashed, so editing or respelling its statements can never unlock a PASS. A difference in
-the flags and a flag count that does not match stay FAIL in every case. Nothing writes `origin: independent` yet: an
-independent flag source (read from the source clip, not the rig) has to produce it together with the hash (follow-up).
+X04 flags, fail safe (B6 audit rounds 1 and 2): `mjbx-blender finish` makes the clip's foot flags from the stance runs
+stored on the rig, and `scene_probe` reads the same runs back (`scene.flags.origin` = `stored_runs`). Agreement of the
+two says the two readers agree with each other, not that the flags equal anything independent. X04 has no reader of an
+independent flag source, so **X04 can report only FAIL or NOTM today**: a flag that differs, or a flag count that does not
+match, is FAIL; agreement is NOTM ("no independent flag source reader; see follow-up"), whatever the scene says in
+`flags.origin` / `flags.source_sha256` and whatever the sidecar says (`exporter` key of any value, `scene_frame_start`,
+`scene_density`). Those statements only bind a claim to a file, not the flags to that file, so they unlock nothing. A real
+reader (load the independent source's flags, place them on the scene frames, compare; PASS on agreement, FAIL on a
+difference, NOTM when the source has no flags) is the follow-up; until then a whole-document run of `mjbx check` that
+includes X04 exits 1.
 
 ## Dense bake: `scene_density`
 

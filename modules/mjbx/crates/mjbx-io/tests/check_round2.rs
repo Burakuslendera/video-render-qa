@@ -26,8 +26,7 @@ fn dense2(fx: &mut Fx) {
     info["frame_end"] = json!(16);
     let pick = |v: &[bool]| v.iter().step_by(2).copied().collect::<Vec<_>>();
     let (l, r) = (pick(&fx.cf.clip.foot_contact_left), pick(&fx.cf.clip.foot_contact_right));
-    fx.scene["scene"]["flags"] = json!({"foot_contact_left": l, "foot_contact_right": r, "origin": "independent",
-                                        "source_sha256": mjbx_io::npz::sha256_hex(SOURCE)});
+    fx.scene["scene"]["flags"] = json!({"foot_contact_left": l, "foot_contact_right": r});
 }
 
 // ------------------------------------------------------------------------------------- MAJOR-1: scene_density
@@ -94,9 +93,9 @@ fn x04_a_dense_bake_passes_with_the_frame_count_of_the_scene_grid() {
     let mut fx = Fx::good();
     dense2(&mut fx);
     let d = fx.run(&["X04"]).unwrap();
-    assert_eq!(st(&d, "X04"), Status::Pass, "{:?}", gate(&d, "X04").detail);
-    // frame count, start, and 16 flags per foot
-    assert_eq!(cov(&d, "X04"), (2 + 2 * 16, 2 + 2 * 16));
+    // X04 has no independent flag source reader: the frame count and start are measured, the 32 flags are not
+    assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
+    assert_eq!(cov(&d, "X04"), (2, 2 + 2 * 16));
     assert_eq!(gate(&d, "X04").detail["scene_density"], json!(2));
 }
 
@@ -137,8 +136,7 @@ fn x04_dense_flags_are_compared_on_the_scene_frames_only() {
     let mut fx = Fx::good();
     dense2(&mut fx);
     let (l, r) = (fx.cf.clip.foot_contact_left.clone(), fx.cf.clip.foot_contact_right.clone());
-    fx.scene["scene"]["flags"] = json!({"foot_contact_left": l, "foot_contact_right": r, "origin": "independent",
-                                        "source_sha256": mjbx_io::npz::sha256_hex(SOURCE)});
+    fx.scene["scene"]["flags"] = json!({"foot_contact_left": l, "foot_contact_right": r});
     let d = fx.run(&["X04"]).unwrap();
     assert_eq!(st(&d, "X04"), Status::Fail, "{:?}", gate(&d, "X04").detail);
     assert!(failed_text(&d, "X04").contains("foot_contact_left"));

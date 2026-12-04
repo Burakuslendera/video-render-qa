@@ -131,9 +131,15 @@ def test_the_exit_wrapper_ends_every_failure_with_code_1_and_lets_an_explicit_ex
     def main():
         raise raised
 
-    with pytest.raises(SystemExit) as e:
+    try:
         main()
-    assert e.value.code == code
+    except SystemExit as e:
+        got = e.code
+    except BaseException as e:      # an interrupt that escapes the wrapper fails this test, it must not abort the session
+        pytest.fail(f"{raised!r} escaped the wrapper as {e!r}")
+    else:
+        pytest.fail("the wrapper returned instead of ending the process")
+    assert got == code
     if code == 1 and not isinstance(raised, SystemExit):
         assert type(raised).__name__ in capsys.readouterr().err        # the traceback is printed, not swallowed
 

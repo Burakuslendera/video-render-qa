@@ -31,12 +31,18 @@ fn the_consistent_fixture_passes_every_gate_over_its_full_extent() {
     assert_eq!(d.gates.len(), 10);
     for g in &d.gates {
         let (c, t) = cov(&d, &g.id);
-        assert_eq!(g.status, Status::Pass, "{}: {:?}", g.id, g.detail);
-        assert!(t > 0 && c == t, "{} coverage {c} of {t}", g.id);
+        if g.id == "X04" {
+            // no independent flag source reader: frame count and start are measured, the 2 x N flags are not
+            assert_eq!(g.status, Status::Notm, "{}: {:?}", g.id, g.detail);
+            assert_eq!((c, t), (2, 2 + 2 * N as u64));
+        } else {
+            assert_eq!(g.status, Status::Pass, "{}: {:?}", g.id, g.detail);
+            assert!(t > 0 && c == t, "{} coverage {c} of {t}", g.id);
+        }
         assert!(g.lesson.is_some() && g.threshold.is_some());
     }
-    assert_eq!(d.overall(), Status::Pass);
-    assert_eq!(d.exit_code(), 0);
+    assert_eq!(d.overall(), Status::Notm);
+    assert_eq!(d.exit_code(), 1);
     assert_eq!(d.tool, "mjbx check");
     let text = d.to_text().unwrap();
     assert!(text.contains("\"schema\": \"gate-result/1\"") && text.contains("\"lesson\": \"R7,B12\""));
@@ -241,7 +247,7 @@ fn x10_a_synthetic_clip_fails_unless_allowed() {
     fx.allow_synthetic = true;
     let d = fx.doc();
     assert_eq!(st(&d, "X10"), Status::Warn);
-    assert_eq!(d.exit_code(), 0);
+    assert_eq!(d.exit_code(), 1); // X04 is NOTM on every scene (no independent flag reader)
 }
 
 #[test]
@@ -327,7 +333,7 @@ fn a_clip_without_flights_skips_x08_and_the_verdict_stays_defined() {
     let d = fx.doc();
     assert_eq!(st(&d, "X08"), Status::Skip);
     assert_eq!(cov(&d, "X08"), (0, 0));
-    assert_eq!(d.exit_code(), 0);
+    assert_eq!(d.exit_code(), 1); // X04 is NOTM on every scene (no independent flag reader)
 }
 
 #[test]
@@ -380,7 +386,7 @@ fn a_digest_within_tolerance_but_with_another_hash_is_a_warning() {
     fx.digest = nudged;
     let d = fx.doc();
     assert_eq!(st(&d, "X03"), Status::Warn, "{:?}", gate(&d, "X03").detail);
-    assert_eq!(d.exit_code(), 0);
+    assert_eq!(d.exit_code(), 1); // X04 is NOTM on every scene (no independent flag reader)
     // the same nudge beyond tolerance fails
     let mut fx = Fx::good();
     let mut moved = g["digest"]["digest"].clone();
@@ -719,7 +725,12 @@ fn ten_of_ten_negative_fixtures_fail_and_the_positive_fixture_passes() {
         }
     };
     let good = Fx::good().doc();
-    assert_eq!(good.exit_code(), 0);
+    // the positive fixture passes every gate except X04, which is NOTM on every scene (no independent flag reader)
+    assert_eq!(good.exit_code(), 1);
+    assert_eq!(
+        good.gates.iter().filter(|g| g.status != Status::Pass).map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        ["X04"]
+    );
     write("positive", &good);
     for n in 1..=10 {
         let id = format!("X{n:02}");

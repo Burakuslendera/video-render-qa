@@ -31,13 +31,6 @@ fn not_measured(fx: &Fx, why: &str) {
 }
 
 #[test]
-fn x04_with_an_independent_source_named_by_its_hash_passes() {
-    let fx = Fx::good();
-    let d = fx.doc();
-    assert_eq!(st(&d, "X04"), Status::Pass, "{:?}", gate(&d, "X04").detail);
-}
-
-#[test]
 fn x04_on_an_exported_clip_with_agreeing_flags_is_not_measured_never_pass() {
     let mut fx = Fx::good();
     exporter(&mut fx, json!("mjbx-blender"));
@@ -91,24 +84,42 @@ fn x04_a_clip_with_the_exporters_own_keys_is_not_measured_without_independent_ev
 }
 
 #[test]
-fn x04_independent_needs_the_hash_of_the_given_source() {
-    // the bare word
-    let mut fx = Fx::good();
-    flags_mut(&mut fx).as_object_mut().unwrap().remove("source_sha256");
-    not_measured(&fx, "independent without a hash");
-    // a hash of something else
-    let mut fx = Fx::good();
-    flags_mut(&mut fx)["source_sha256"] = json!(sha256_hex(b"another source"));
-    not_measured(&fx, "independent with the wrong hash");
-    // the right hash but no --source given: nothing to bind it to
-    let mut fx = Fx::good();
-    fx.drop = vec!["source"];
-    let d = fx.doc();
-    assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
-    // the right hash on an exported clip: positive evidence wins
+fn x04_origin_independent_is_never_a_pass_with_or_without_the_hash_and_the_source() {
+    // Option B (audit round 2): X04 has no reader of an independent flag source, so a declaration, even one that names
+    // the hash of the given `--source`, only binds a claim to a file, not the flags to that file. NOTM in every case.
+    for (hash, with_source) in [
+        (Some(sha256_hex(SOURCE)), true),
+        (Some(sha256_hex(SOURCE)), false),
+        (Some(sha256_hex(b"another source")), true),
+        (None, true),
+        (None, false),
+    ] {
+        let mut fx = Fx::good();
+        let f = flags_mut(&mut fx).as_object_mut().unwrap();
+        f.insert("origin".into(), json!("independent"));
+        let why = format!("independent, hash {hash:?}, source {with_source}");
+        match hash {
+            Some(h) => drop(f.insert("source_sha256".into(), json!(h))),
+            None => drop(f.remove("source_sha256")),
+        }
+        if !with_source {
+            fx.drop = vec!["source"];
+        }
+        not_measured(&fx, &why);
+    }
     let mut fx = Fx::good();
     exporter(&mut fx, json!("mjbx-blender"));
-    assert_eq!(st(&fx.doc(), "X04"), Status::Pass);
+    flags_mut(&mut fx)["origin"] = json!("independent");
+    flags_mut(&mut fx)["source_sha256"] = json!(sha256_hex(SOURCE));
+    not_measured(&fx, "independent with the right hash on an export");
+}
+
+#[test]
+fn x04_agreeing_flags_on_a_plain_scene_are_not_a_pass_either() {
+    // no origin at all, no export key but the start the gate needs: the agreement itself is a gap
+    let d = Fx::good().doc();
+    assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
+    assert_eq!(d.exit_code(), 1);
 }
 
 #[test]

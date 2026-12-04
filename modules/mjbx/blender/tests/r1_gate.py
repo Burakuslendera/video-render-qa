@@ -30,6 +30,12 @@ referenced, also ``builtins.exec``), ``compile``, ``__import__``, ``importlib`` 
 computed ``getattr`` name whose result is called (in a file that imports ``bpy``), a ``setattr`` or ``globals()[...]`` /
 ``__dict__[...]`` / ``vars(...).update(...)`` with a computed name.
 
+Not followed either (audit round 2, listed for the follow-up): keyframe writes through ``enumerate`` / ``zip`` /
+``reversed`` / ``list(...)[i]`` / ``next(iter(...))`` over ``keyframe_points``; a collection returned by a local function,
+built in a comprehension, passed as a default argument or through ``**kwargs``; key-writing operators
+(``bpy.ops.graph.paste``, ``bpy.ops.action.paste``, ``bpy.ops.graph.bake_keys``, ``bpy.ops.graph.interpolation_type``,
+``bpy.ops.pose.paste``), ``FCurve.convert_to_keyframes``, ``fc.modifiers.new``; ``from operator import attrgetter as x``.
+
 Not covered at all, said plainly: objects handed in from another module (a function that only receives ``bag`` and calls
 ``bag.fcurves.new`` *is* seen, one that receives ``fcs`` from a file that is not scanned is not), run-time reflection that
 never spells the names (``dir()``, ``vars()`` iteration), and in-place changes that are not creation or a keyframe-field
@@ -362,9 +368,11 @@ def _is_namespace(n):
 def scan(text):
     """Findings of the one-source lint in one file: ``defs`` (sorted names), ``alias``, ``legacy``, ``create``,
     ``dynamic``, ``unparsed`` (booleans), ``unverifiable`` (sorted list of what could not be followed) and
-    ``create_lines`` (line numbers of the creations and keyframe writes, for an explicit allowlist)."""
+    ``create_lines`` / ``create_counts`` (line numbers of the creations and keyframe writes and how many on each line) and
+    ``unverifiable_counts`` (how many of each kind), for explicit allowlists that pin exactly what was reviewed."""
     out = {"defs": [], "alias": False, "legacy": False, "create": False, "dynamic": False, "unparsed": False,
-           "unverifiable": [], "create_lines": []}
+           "unverifiable": [], "create_lines": [],
+           "unverifiable_counts": {}, "create_counts": {}}
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -373,7 +381,7 @@ def scan(text):
     ga = _getattr_aliases(tree)
     tree = ast.fix_missing_locations(_Normalise(ga).visit(tree))
     m = _Model(tree)
-    unv = set()
+    unv = []
     uses_bpy = any((isinstance(n, ast.Import) and any(a.name.split(".")[0] == "bpy" for a in n.names))
                    or (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "bpy")
                    for n in ast.walk(tree))
@@ -387,11 +395,11 @@ def scan(text):
     # a computed attribute name is dynamic only when the result is then *used to act* (called, or an attribute taken)
     computed = {name for target, value, element in m.binds if not element
                 for name, v in m._pairs(target, value) if computed_getattr(v)}
-    lines = set()
+    lines = []
 
     def create(node):
         out["create"] = True
-        lines.add(getattr(node, "lineno", 0))
+        lines.append(getattr(node, "lineno", 0))
 
     call_funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     for n in ast.walk(tree):
@@ -408,7 +416,7 @@ def scan(text):
             out["alias"] = True
         if isinstance(n, (ast.Import, ast.ImportFrom)):
             if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
-                unv.add("star import")
+                unv.append("star import")
             for a in n.names:
                 if a.asname in NAMES and a.name.split(".")[-1] != a.asname:
                     out["alias"] = True
@@ -420,7 +428,7 @@ def scan(text):
             only_metadata = isinstance(n, ast.ImportFrom) and all(a.name in ("metadata", "resources") for a in n.names)
             for r in roots:
                 if r in ("importlib", "runpy") and not only_metadata:
-                    unv.add(f"import {r}")
+                    unv.append(f"import {r}")
         # --- stores
         targets = (n.targets if isinstance(n, ast.Assign)
                    else [n.target] if isinstance(n, (ast.AnnAssign, ast.AugAssign)) else [])
@@ -430,21 +438,21 @@ def scan(text):
             if m.stores_keyframe(t):
                 create(n)                               # ``kp.co[1] = y``
             if isinstance(t, ast.Subscript) and _is_namespace(t.value) and _const_str(t.slice) is None:
-                unv.add("namespace write with a computed name")
+                unv.append("namespace write with a computed name")
         # --- names that stand for exec / eval
         if isinstance(n, ast.Name) and n.id in ("exec", "eval") and id(n) not in call_funcs:
-            unv.add(f"reference to {n.id}")
+            unv.append(f"reference to {n.id}")
         if isinstance(n, ast.Attribute) and n.attr in ("exec", "eval") and isinstance(n.value, ast.Name) \
                 and n.value.id in ("builtins", "__builtins__"):
-            unv.add(f"builtins.{n.attr}")
+            unv.append(f"builtins.{n.attr}")
         if isinstance(n, ast.Call):
             f = n.func
             if isinstance(f, ast.Name) and f.id in ("eval", "exec"):
                 out["dynamic"] = True
             if isinstance(f, ast.Name) and f.id == "compile":
-                unv.add("compile")
+                unv.append("compile")
             if isinstance(f, ast.Name) and f.id == "__import__":
-                unv.add("__import__")
+                unv.append("__import__")
             if computed_getattr(f) or (isinstance(f, ast.Name) and f.id in computed):
                 out["dynamic"] = out["dynamic"] or uses_bpy      # ``getattr(x, name)(...)``: any method, named at run time
             if isinstance(f, ast.Name) and f.id == "setattr" and len(n.args) >= 2:
@@ -452,7 +460,7 @@ def scan(text):
                 if s in NAMES:
                     out["alias"] = True
                 elif s is None:
-                    unv.add("setattr with a computed name")
+                    unv.append("setattr with a computed name")
                 elif s in KEYFRAME_FIELDS and m.is_kf(n.args[0]):
                     create(n)
             if isinstance(f, ast.Attribute) and f.attr == "update" and _is_namespace(f.value):
@@ -462,7 +470,7 @@ def scan(text):
                 if any(k in NAMES for k in keys):
                     out["alias"] = True
                 elif not literal or any(k.arg is None for k in n.keywords):
-                    unv.add("namespace update with computed names")
+                    unv.append("namespace update with computed names")
             callee = _callee_name(f)
             if callee.startswith(CREATE_PREFIXES) or callee == "foreach_set":
                 create(n)
@@ -483,8 +491,10 @@ def scan(text):
             if n.attr == "fcurves" and m.is_action(n.value):
                 out["legacy"] = True                                # ``<action>.fcurves``: the pre-layered API
     out["defs"] = sorted(set(out["defs"]))
-    out["unverifiable"] = sorted(unv)
-    out["create_lines"] = sorted(lines)                         # where creations / keyframe writes were found
+    out["unverifiable"] = sorted(set(unv))
+    out["unverifiable_counts"] = {k: unv.count(k) for k in sorted(set(unv))}
+    out["create_lines"] = sorted(set(lines))                    # where creations / keyframe writes were found
+    out["create_counts"] = {ln: lines.count(ln) for ln in sorted(set(lines))}   # how many on each line
     return out
 
 

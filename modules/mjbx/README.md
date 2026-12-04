@@ -153,8 +153,12 @@ Single-source rule (R1), enforced by a lint, not a proof (`blender/tests/r1_gate
 `test_r1_gate.py` over `modules/` and `python/`): it follows aliases, parameters, containers, `getattr` spellings and
 keyframe stores, and reports what it cannot follow (`eval`/`exec`, `__import__`, `importlib`, computed `setattr`/`globals()`
 writes, star imports) as findings; its docstring lists what it does not cover (objects handed in from another module,
-reflection that never spells the names). The two deliberate fault-injection writes in `archive_export.py` are allowlisted by
-path and line. All `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
+reflection that never spells the names). Not followed yet either (follow-up): keyframe writes through `enumerate`/`zip`/
+`reversed`/`list(...)[i]` over `keyframe_points`; a collection returned by a helper, built in a comprehension, passed as a
+default argument or `**kwargs`; `bpy.ops.graph.paste`/`bake_keys`/`interpolation_type`, `bpy.ops.action.paste`,
+`bpy.ops.pose.paste`, `FCurve.convert_to_keyframes`, `fc.modifiers.new`; `from operator import attrgetter as x`. The two
+deliberate fault-injection writes in `archive_export.py` are allowlisted by path, line, exact line text and count; the four
+reviewed non-Blender files by the count of each unfollowable construct. All `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
 only in `modules/mjbx/blender/mjbx_blender/fcurves.py`. Likewise, `apply_clip.py`, `export_clip.py`, and
 `rig.py` live only in `modules/mjbx/blender/mjbx_blender/`; the scripts under `modules/physanim/blender/`
 (`apply_clip.py`, `export_clip.py`, `build_rig.py`) are thin wrappers that delegate to `mjbx_blender`.
@@ -222,8 +226,8 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   with the count (`transfer.missing_channels`); the pose bone's current value is never used as the source truth. Per
   run on the P2 clip (7,501 ticks) the cost is in the B6 measurement table below, on top of the `frame_set` sampling.
 - `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`):
-  agreement is `NOTM` there (never `PASS`), a difference is a `FAIL`; only flags the scene states as `independent`
-  with the sha256 of the given `--source` count as a check, whatever the sidecar says (CHECK.md; nothing writes it yet). `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
+  agreement is `NOTM` there (never `PASS`), a difference is a `FAIL`; X04 can report only `FAIL` or `NOTM` until a reader of
+  an independent flag source exists (CHECK.md), so a whole-document `mjbx check` that includes X04 exits 1. `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
 - Every rig geom and site must be in the scene: a missing one stops the run and is named.
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.

@@ -290,7 +290,7 @@ def test_mjbx_check_measures_the_gates_that_the_probe_feeds(bl, tmp_path, apply_
 def test_x04_on_the_source_clip_is_still_not_measured_while_the_flags_are_the_rigs_stored_runs(
         bl, tmp_path, apply_script, export_script):
     """Fail safe (audit round 1): the probe writes ``origin: stored_runs``, so even the original source clip (not an
-    export, no exporter key) is NOT a PASS: only a scene whose flags say ``independent`` and carry the hash of the given
+    export, no exporter key) is NOT a PASS: X04 has no independent flag source reader (audit round 2), so nothing unlocks a PASS, not even ``independent`` with the hash of the given
     source may pass (``check_x04_origin.rs``). Agreeing flags are reported, as a gap, never as a measurement."""
     _, left, _, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
     _, st = _check(tmp_path, tmp_path / "in" / "probe.npz", scene, "X04", "check_src.json")
@@ -305,7 +305,7 @@ def test_x04_on_the_source_clip_is_still_not_measured_while_the_flags_are_the_ri
 
 def test_x04_statement_edits_on_a_real_export_never_turn_notm_into_pass(bl, tmp_path, apply_script, export_script):
     """The auditor's round-1 probe, kept: on a real toy export (exporter probe + scene probe), editing or respelling
-    the sidecar and scene statements without an independent source and its hash never yields PASS."""
+    the sidecar and scene statements never yields PASS (X04 has no independent flag source reader)."""
     import shutil
     _, _, scene_d, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
     clip = tmp_path / "out" / "probe.npz"
@@ -342,6 +342,24 @@ def test_x04_statement_edits_on_a_real_export_never_turn_notm_into_pass(bl, tmp_
     variant("scene_origin_missing", scene_edit=lambda s: s["scene"]["flags"].pop("origin"))
     variant("scene_origin_null", scene_edit=lambda s: s["scene"]["flags"].update(origin=None))
     variant("scene_origin_unknown_word", scene_edit=lambda s: s["scene"]["flags"].update(origin="measured"))
+    # the auditor's round-2 repro: the scene names the hash of a junk `--source`, and the checker is given that file
+    import hashlib
+    import subprocess
+    junk = tmp_path / "junk.txt"
+    junk.write_text("not a flag source", encoding="utf-8")
+    d = tmp_path / "junk_source"
+    d.mkdir()
+    shutil.copy2(clip, d / "probe.npz")
+    (d / "probe.json").write_text(json.dumps(side), encoding="utf-8")
+    sc = json.loads(json.dumps(scene_d))
+    sc["scene"]["flags"].update(origin="independent", source_sha256=hashlib.sha256(junk.read_bytes()).hexdigest())
+    (d / "scene.json").write_text(json.dumps(sc), encoding="utf-8")
+    out = d / "c.json"
+    r = subprocess.run([_mjbx_exe(), "check", str(d / "probe.npz"), "--scene", str(d / "scene.json"), "--model",
+                        str(tmp_path / "model.xml"), "--source", str(junk), "--checks", "X04", "--out", str(out)],
+                       capture_output=True, text=True)
+    res["junk_source_with_its_hash"] = {g["id"]: g["status"] for g in json.loads(out.read_text(encoding="utf-8"))["gates"]}["X04"]
+    assert r.returncode == 1, r.stderr
     record("x04_statement_edits_on_a_real_export", res)
     assert set(res.values()) == {"NOTM"}, res
 

@@ -15,27 +15,31 @@ WRAP = REPO / "modules" / "physanim" / "blender"
 
 
 FCURVES_PY = "modules/mjbx/blender/mjbx_blender/fcurves.py"
-#: (repo path, line) of keyframe writes outside fcurves.py that are allowed, and why: the audit archive export injects
-#: a deliberate fault into a copy of the animation to prove the QA gate fails on it (not an importer or exporter write).
+#: (repo path, line) of keyframe writes outside fcurves.py that are allowed: the exact (stripped) text of that line, how
+#: many creations or writes it holds, and why. The audit archive export injects a deliberate fault into a copy of the
+#: animation to prove the QA gate fails on it (not an importer or exporter write). Changing the line, or adding a second
+#: creation to it, is a finding again.
 ALLOWED_WRITES_WHY = {
-    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 149): "fault injection: kp.co[1] shifted on purpose",
-    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 160): "fault injection: keyframe value shifted on purpose",
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 149): (
+        'kp.co[1] = kp.co[1] + float(f["amplitude"]) * float(rng.choice([-1.0, 1.0]))', 1,
+        "fault injection: kp.co[1] shifted on purpose"),
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 160): (
+        'fc.keyframe_points[int(f.get("key", 1))].co[1] += float(f["delta"])', 1,
+        "fault injection: keyframe value shifted on purpose"),
 }
-
-
 ALLOWED_WRITES = set(ALLOWED_WRITES_WHY)
 
-
-#: files outside the Blender bridge that use a construct the lint cannot follow, reviewed one by one: path -> (findings, why).
-#: None of them touches animation data or the protected names; a new entry needs the same review.
+#: files outside the Blender bridge that use a construct the lint cannot follow, reviewed one by one:
+#: path -> ({kind: how many}, why). None of them touches animation data or the protected names; a new entry, or one more
+#: instance of an allowed kind, needs the same review.
 ALLOWED_UNVERIFIABLE = {
-    "modules/physanim/src/physanim/feasibility.py": (["setattr with a computed name"],
+    "modules/physanim/src/physanim/feasibility.py": ({"setattr with a computed name": 1},
                                                      "copies override keys onto a config dataclass"),
-    "modules/motion_archive/src/motion_archive/adapters/__init__.py": (["import importlib"],
+    "modules/motion_archive/src/motion_archive/adapters/__init__.py": ({"import importlib": 1},
                                                                        "loads the archive adapter plugins by file path"),
-    "modules/motion_archive/src/motion_archive/generate/run.py": (["import importlib", "setattr with a computed name"],
-                                                                  "loads the generator plugins; sets run attributes"),
-    "modules/motion_archive/src/motion_archive/normalise.py": (["setattr with a computed name"],
+    "modules/motion_archive/src/motion_archive/generate/run.py": (
+        {"import importlib": 2, "setattr with a computed name": 1}, "loads the generator plugins; sets run attributes"),
+    "modules/motion_archive/src/motion_archive/normalise.py": ({"setattr with a computed name": 1},
                                                                "adds the fields of a statistics dataclass"),
 }
 
@@ -162,7 +166,8 @@ def test_a_file_that_does_not_parse_is_reported_not_skipped():
 def test_clean_code_and_mentions_in_comments_and_strings_are_not_flagged(src):
     r = hits(src)
     assert r == {"defs": [], "alias": False, "legacy": False, "create": False, "dynamic": False,
-                 "unparsed": False, "unverifiable": [], "create_lines": []}, (src, r)
+                 "unparsed": False, "unverifiable": [], "create_lines": [], "unverifiable_counts": {},
+                 "create_counts": {}}, (src, r)
 
 
 def _classify(files):
@@ -176,13 +181,19 @@ def _classify(files):
         if h["legacy"]:
             r["legacy"].append(rel)
         if h["create"] and rel != FCURVES_PY:
-            # an explicit allowlist entry (path + line, reason in ALLOWED_WRITES_WHY), never a silent miss
-            rest = [ln for ln in h["create_lines"] if (rel, ln) not in ALLOWED_WRITES]
-            r["allowed"] += [(rel, ln) for ln in h["create_lines"] if (rel, ln) in ALLOWED_WRITES]
+            # an explicit allowlist entry (path + line + exact line text + count, reason in ALLOWED_WRITES_WHY)
+            lines = text.splitlines()
+            rest = []
+            for ln in h["create_lines"]:
+                want = ALLOWED_WRITES_WHY.get((rel, ln))
+                if want and lines[ln - 1].strip() == want[0] and h["create_counts"][ln] == want[1]:
+                    r["allowed"].append((rel, ln))
+                else:
+                    rest.append(ln)
             if rest:
                 r["direct_new"].append(f"{rel}:{rest}")
-        if h["unverifiable"] and ALLOWED_UNVERIFIABLE.get(rel, ([], ""))[0] != h["unverifiable"]:
-            r["unverifiable"].append(f"{rel}: {h['unverifiable']}")
+        if h["unverifiable"] and ALLOWED_UNVERIFIABLE.get(rel, ({}, ""))[0] != h["unverifiable_counts"]:
+            r["unverifiable"].append(f"{rel}: {h['unverifiable_counts']}")
         elif h["unverifiable"]:
             r["allowed_unv"].append(rel)
         for key in ("alias", "dynamic", "unparsed"):
@@ -254,6 +265,9 @@ ROUND1_CREATE = (
     "for kp in fc.keyframe_points:" + NL + "  kp.handle_left_type = 'AUTO'",
     "def bump(k):" + NL + "  k.co[1] = 0" + NL + "bump(fc.keyframe_points[0])",
     "setattr(fc.keyframe_points[0], 'co', (1, 2))",
+    "d = {'c': bag.fcurves}" + NL + "d.get('c').new('a')",                      # an element method of a container (RF)
+    "colls = [bag.fcurves]" + NL + "list(colls)[0].new('a')",                    # an element function (RF)
+    "kp = fc.keyframe_points if ok else other" + NL + "kp[0].co[1] = 1",         # a conditional over keyframe points (RI)
 )
 ROUND1_LEGACY = (
     "import bpy" + NL + "act = bpy.data.actions['x']" + NL + "n = len(act.fcurves)",
@@ -278,6 +292,7 @@ ROUND1_UNVERIFIABLE = (
     ("vars(mod).update(table)", "namespace update with computed names"),
     ("mod.__dict__.update(**table)", "namespace update with computed names"),
     ("from elsewhere import *", "star import"),
+    ("from importlib import metadata, import_module", "import importlib"),      # metadata only means ALL names (RD)
 )
 ROUND1_CLEAN = (
     "for fc in bag.fcurves:" + NL + "  fc.evaluate(1.0)" + NL + "  names.add(fc.data_path)",   # reading; a set of paths
@@ -338,23 +353,39 @@ def test_the_repo_exemption_is_one_exact_path_not_every_file_called_fcurves_py()
     assert _classify([("modules/mjbx/blender/mjbx_blender/fcurves.py.bak.py", create)])["direct_new"] != []
 
 
-def test_an_allowed_write_is_allowed_only_at_its_own_path_and_line():
-    path, line = next(iter(ALLOWED_WRITES))
-    src = NL * (line - 1) + "fc.keyframe_points[0].co[1] += 1"
+def test_an_allowed_write_is_allowed_only_at_its_own_path_line_text_and_count():
+    path, line = "modules/mjbx/blender/mjbx_blender/archive_export.py", 160     # a self-contained statement
+    text, count, _ = ALLOWED_WRITES_WHY[(path, line)]
+    src = NL * (line - 1) + text
+    assert hits(src)["create_lines"] == [line]                                    # the statement is really seen
     assert _classify([(path, src)])["direct_new"] == []
     assert _classify([(path, NL + src)])["direct_new"] != []                    # another line of the same file
     assert _classify([("modules/other/x.py", src)])["direct_new"] != []         # the same line of another file
+    # a second creation appended to the allowed line (the auditor's repro), or a changed statement, is a finding
+    assert _classify([(path, src + "; bag.fcurves.new('x', index=0)")])["direct_new"] != []
+    assert _classify([(path, src + "; fc.keyframe_points[0].co[0] = 0.0")])["direct_new"] != []
+    assert _classify([(path, NL * (line - 1) + text.replace("[1]", "[0]", 1))])["direct_new"] != []
 
 
-def test_a_review_entry_for_unverifiable_constructs_must_match_exactly():
+def test_a_review_entry_for_unverifiable_constructs_pins_the_count_per_kind():
     path = "modules/physanim/src/physanim/feasibility.py"
-    assert ALLOWED_UNVERIFIABLE[path][0] == ["setattr with a computed name"]
-    assert _classify([(path, "setattr(o, name, 1)")])["unverifiable"] == []
-    assert _classify([(path, "setattr(o, name, 1)" + NL + "m = __import__('x')")])["unverifiable"] != []   # one more kind
-    assert _classify([("modules/other/x.py", "setattr(o, name, 1)")])["unverifiable"] != []                # another file
+    assert ALLOWED_UNVERIFIABLE[path][0] == {"setattr with a computed name": 1}
+    one = "setattr(o, name, 1)"
+    assert _classify([(path, one)])["unverifiable"] == []
+    assert _classify([(path, one + NL + one)])["unverifiable"] != []                              # one more of the same kind
+    assert _classify([(path, one + NL + "m = __import__('x')")])["unverifiable"] != []            # one more kind
+    assert _classify([("modules/other/x.py", one)])["unverifiable"] != []                         # another file
+    run = "modules/motion_archive/src/motion_archive/generate/run.py"
+    assert ALLOWED_UNVERIFIABLE[run][0] == {"import importlib": 2, "setattr with a computed name": 1}
+    two = "import importlib" + NL + "import importlib.util" + NL + one
+    assert _classify([(run, two)])["unverifiable"] == []
+    assert _classify([(run, two + NL + "import runpy")])["unverifiable"] != []
+    assert _classify([(run, two + NL + "import importlib.abc")])["unverifiable"] != []            # a third importlib import
 
 
 def test_every_allowed_write_is_a_real_line_of_the_named_file_and_is_a_write():
-    for (rel, ln), why in ALLOWED_WRITES_WHY.items():
+    for (rel, ln), (text, count, why) in ALLOWED_WRITES_WHY.items():
         assert why
-        assert ln in hits((REPO / rel).read_text(encoding="utf-8"))["create_lines"], (rel, ln)
+        src = (REPO / rel).read_text(encoding="utf-8")
+        assert ln in hits(src)["create_lines"], (rel, ln)
+        assert src.splitlines()[ln - 1].strip() == text and hits(src)["create_counts"][ln] == count, (rel, ln)
