@@ -383,22 +383,24 @@ records `NOTM`; the switch is refused when `MJBX_D6_REQUIRED=1`. Not tested: tha
 | Blender | Platform | Mode tested | Result |
 |---|---|---|---|
 | 5.3.0 | Windows, local | script mode and the installed extension (package D6) | all checks pass; the reference for the recorded numbers |
-| 5.2.4 LTS | Linux x86-64, rented cloud GPU box (NVIDIA L40S, driver 620.70.06), 5 Dec 2026 | script mode only (`tools/cloud/smoke.sh`) | PASS |
+| 5.2.4 LTS | Linux x86-64, rented cloud GPU box (NVIDIA L40S, driver 620.70.06), 5 Dec 2026 | script mode only (the bundle-layout ancestor of `tools/cloud/smoke.sh`; the same logic) | PASS |
 
 Blender 5.2.4 against 5.3.0 on the same toy rig and 600 Hz clip (480 ticks, 24 frames at 30 fps):
 
 | check | 5.3.0 | 5.2.4 |
 |---|---|---|
-| regress d1 / d2 / d3 / d5 against the recorded results | 88/88, 91/91, 31/31, 16/16 | identical, 226/226, 0 mismatches |
+| regress d1 / d2 / d3 / d5 against the recorded results | 88/88, 91/91, 31/31, 16/16 | 226/226 within the 2e-3 tolerance of the recorded 5.3.0 values, 0 mismatches |
 | apply dense, `verify-apply` | W01-W07 PASS (W08 SKIP, W09-W10 INFO) | identical |
 | apply dense DT01 / DT02 / DT03 (mm) | 0.000446 / 0.000292 / 0.000299 | 0.000446 / 0.000356 / 0.000357 |
 | apply adaptive (eps 1 mm) AT01 (mm) | 0.4761 PASS | 0.4761 PASS (identical) |
 | export at density 20, DT01 / DT02 / DT03 (mm) | 0.000420 / 0.000290 / 0.000315 | 0.000420 / 0.000363 / 0.000347 |
 
-- Measured: only DT02 and DT03 differ, by about 0.00006 mm, far below the 0.02 mm warn threshold. Cause not isolated;
+- Measured: only DT02 and DT03 differ, by at most about 0.00007 mm (0.000058 to 0.000073 mm across dense and export), far below the 0.02 mm warn threshold. Cause not isolated;
   probably float32 storage or Linux against Windows (inference).
-- Measured: `blender_manifest.toml` has `blender_version_min = "5.3.0"`, so the installed extension is refused on 5.2.4.
-  Only script mode was run there, and no Linux wheel was built or installed.
+- Measured: `blender_manifest.toml` has `blender_version_min = "5.3.0"`. Inference (not tried): Blender therefore
+  refuses to install the extension on 5.2.4. Only script mode was run there, and no Linux wheel was built or installed.
+- The 5.2.4 regress outputs were compared by `smoke_summary.py` with the recorded 5.3.0 files (absolute tolerance
+  2e-3); the raw 5.2.4 files were not pulled back, so bit-for-bit identity was not measured.
 - Not tested: opening a `.blend` saved in Blender 5.3 in 5.2.4 (forward compatibility), the installed extension on
   5.2.x, and any Blender other than the two above.
 - The cloud run is described in [tools/cloud/README.md](tools/cloud/README.md). Whether to lower `blender_version_min`

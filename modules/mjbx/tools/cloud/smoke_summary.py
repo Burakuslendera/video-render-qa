@@ -59,7 +59,9 @@ def gates(p):
 
 
 ok = True
-res = {"regress": {}, "gates": {}}
+import bpy  # noqa: E402  (this script runs inside Blender)
+
+res = {"blender_version": bpy.app.version_string, "regress": {}, "gates": {}}
 for name in ("d1_quat_flip", "d2_fcurve_handles", "d3_time_euler", "d5_armature"):
     got = load(os.path.join(OUT, name + ".json"))
     if "_error" in got:
@@ -80,7 +82,7 @@ for label, path in (("dense_plan", "dense.blend.mjbx/plan_gates.json"),
                     ("export_transfer", "export/probe.mjbx/transfer_gates.json")):
     g = gates(os.path.join(OUT, path))
     res["gates"][label] = g
-    if "_error" in g or any(v["status"] not in GOOD for v in g.values()):
+    if "_error" in g or not g or any(v["status"] not in GOOD for v in g.values()):
         ok = False
 at = res["gates"].get("adaptive_gates", {}).get("AT01", {})
 if not (at.get("status") == "PASS" and at.get("value") is not None and at["value"] <= 1.0):
