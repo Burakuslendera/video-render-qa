@@ -101,9 +101,13 @@ def test_a6_09_non_tty_is_refused_in_a_real_subprocess_even_with_the_test_hook(p
     """A separate process with piped stdin: refused (exit 2), nothing written. The test hook is ignored outside pytest."""
     env, mids, _ = pv
     e = dict(os.environ, MOTION_ARCHIVE_TEST_HOOKS="1")
+    # The child starts at normal priority and has a generous timeout: it needs ~2 s, but a fresh Python at the parent's
+    # BelowNormal priority was starved for 130 s on the shared machine (the test then measured the scheduler, not the
+    # refusal). The refusal-comes-first order is asserted separately and deterministically below.
+    flags = 0x00000020 if os.name == "nt" else 0                   # NORMAL_PRIORITY_CLASS
     for argv in (select_args("--number", "2"), ["choose", "vid", "slot1", "stop"]):
         p = subprocess.run([sys.executable, "-m", "motion_archive", "--archive", str(env.base), *argv], input="2\n0\n",
-                           capture_output=True, text=True, env=e, timeout=120)
+                           capture_output=True, text=True, env=e, timeout=900, creationflags=flags)
         assert p.returncode == EXIT_USAGE, (p.stdout, p.stderr)
     assert not events(env, "select") and not events(env, "choice")
 
@@ -1262,3 +1266,20 @@ def test_a6_fingerprint_a_cell_too_small_is_not_measured_and_never_divides_by_ze
     assert res["status"] == "WARN" and res["cells"] == [] and "too small" in res["message"], res
     st, _why = pvm.combine_order(False, res["status"], None)
     assert st == "NOTM"                                            # nobody verified the order: never a pass
+
+
+def test_a6_09_non_tty_select_is_refused_before_any_preview_or_grid_work(pv, monkeypatch):
+    """The refusal of a non-interactive select is the first thing that runs: nothing is looked up, measured or rendered."""
+    env, mids, _ = pv
+    from io import StringIO
+    from motion_archive import workflow as wf
+
+    def boom(*a, **k):
+        raise AssertionError("work was done before the non-interactive refusal")
+
+    for name in ("_pick_preview_terminal", "_require_verified", "_require_grid_matches"):
+        monkeypatch.setattr(wf, name, boom)
+    monkeypatch.setattr(pvm, "grid_status_for_choice", boom)
+    r = env.run(*select_args(), stdin=StringIO("2\n"), stdout=StringIO())
+    assert r.code == EXIT_USAGE, r
+    assert not events(env, "select")

@@ -252,6 +252,8 @@ MUTANTS = [
      w("test_a6_font_a_changed_font_makes_recheck_say_so"), "recheck does not compare the font sha256", False),
     ("E10", "preview.py", '    if not fingerprintable(cell):', '    if False:',
      w("test_a6_fingerprint_a_cell_too_small_is_not_measured_and_never_divides_by_zero"), "a too-small cell is fingerprinted by dividing by a zero block (silent nan/inf)", False),
+    ("E11", "workflow.py", '        if not human._interactive(', '        if False and not human._interactive(',
+     w("test_a6_09_non_tty_select_is_refused_before_any_preview_or_grid_work"), "a non-interactive select does preview or grid work before it is refused", False),
 ]
 
 
