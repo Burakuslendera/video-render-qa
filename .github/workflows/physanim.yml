@@ -37,5 +37,8 @@ jobs:
           assert scipy.__version__ == "1.17.1", scipy.__version__
           print(sys.version.split()[0], "scipy", scipy.__version__)
           PY
+      - name: TEMP diag ci120
+        continue-on-error: true
+        run: uv run --locked --python 3.11 python tests/_diag_ci120.py
       - name: physanim tests
         run: uv run --locked --python 3.11 pytest -q
