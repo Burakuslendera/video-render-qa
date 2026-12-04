@@ -704,6 +704,22 @@ def test_a6_05_ar34_measures_the_cell_order(tmp_path):
     assert r["status"] == "NOTM" and [c["status"] for c in r["order"]["cells"]][:2] == ["NOTM", "NOTM"]      # numbers not checked here
 
 
+def _png_bytes(img) -> bytes:
+    """A truecolour PNG of an (h, w, 3) uint8 array, written without any external tool."""
+    import struct
+    import zlib
+    h, w, _c = img.shape
+    raw = b"".join(b" " + img[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"PNG
+
+" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
 def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None, cids=None):
     """A grid built by ``build_grid`` (numbers and captions included) from synthetic frames. ``content[p]`` is the
     candidate whose frames sit at position p, ``numbers[p]`` the number drawn there. Returns (grid, cells, fingerprints)."""
@@ -719,10 +735,9 @@ def _real_grid(tmp_path, name, n, *, content=None, numbers=None, levels=None, ci
         d.mkdir(parents=True)
         ramp = np.linspace(0, 60, w, dtype=np.float64)[None, :, None] * np.ones((h, 1, 3))
         img = np.clip(20 + 45 * (k if levels is None else levels[k]) + ramp, 0, 255).astype(np.uint8)
+        png = _png_bytes(img)                                       # no ffmpeg call: the five frames of a cell are identical
         for fr in range(5):
-            p = subprocess.run([ff, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-i", "-",
-                                "-frames:v", "1", str(d / f"{fr + 1:05d}.png")], input=img.tobytes(), capture_output=True)
-            assert p.returncode == 0, p.stderr
+            (d / f"{fr + 1:05d}.png").write_bytes(png)
         fps_list.append(pvm.cell_fingerprint(d, 5, (w, h), ff))
     content = content or list(range(n))
     numbers = numbers or list(range(1, n + 1))
