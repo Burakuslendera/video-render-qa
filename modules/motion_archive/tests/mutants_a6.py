@@ -246,6 +246,10 @@ MUTANTS = [
      r("test_a_row_cannot_be_reused_by_an_event_that_sorts_before_the_first_use"), "a later event that sorts first takes over a used row (m-b)", False),
     ("E07", "catalog.py", '        if keeper is not None:', '        if True:',
      r("test_an_invalid_event_does_not_get_the_misleading_already_confirm_message"), "the misleading already-confirm message returns (m-c)", False),
+    ("E08", "preview.py", 'f"drawtext={fo}:textfile=cap_id_', 'f"drawtext=textfile=cap_id_',
+     w("test_a6_font_every_drawtext_names_a_font_file"), "one drawtext of the grid has no fontfile (fontconfig scan, 8-10 s)", False),
+    ("E09", "preview.py", 'if was != font_info()["sha256"]:', 'if False:',
+     w("test_a6_font_a_changed_font_makes_recheck_say_so"), "recheck does not compare the font sha256", False),
 ]
 
 

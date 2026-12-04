@@ -850,7 +850,7 @@ def test_a6_05_recheck_compares_the_grid_hash_and_the_order(pv, tmp_path):
     grid, _cells, fp = _real_grid(tmp_path, "rc", 3, cids=mids)
     from render_qa import gates as rq_gates
     from motion_archive import ids
-    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.receipt_font(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     other, _oc, _of = _real_grid(tmp_path, "rc2", 3, content=[2, 1, 0], cids=mids)
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
@@ -1081,7 +1081,7 @@ def test_a6_verify_lists_ar34_warn_when_the_grid_is_not_here_and_pass_or_fail_wh
     assert g["status"] == "WARN" and code == 0 and "ABSENT" in json.dumps(g["detail"]["previews"])
     arc = open_archive(env)
     grid, _c, fp = _real_grid(tmp_path, "vg", 3, cids=mids)
-    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.receipt_font(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     out_dir = arc.cfg.archive_dir / ".pending" / "previews"
     out_dir.mkdir(parents=True, exist_ok=True)
     import shutil
@@ -1111,7 +1111,7 @@ def _installed_preview(env, mids, tmp_path, name, slot, *, verified):
     from motion_archive import ids
     arc = open_archive(env)
     grid, _cells, fp = _real_grid(tmp_path, name, 3, cids=mids)
-    detail = {"font": pvm.font_info(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
+    detail = {"font": pvm.receipt_font(), "candidates": mids, "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
     h = "a" * 64
@@ -1230,7 +1230,7 @@ def test_a6_font_a_changed_font_makes_recheck_say_so(pv, tmp_path, monkeypatch):
     grid, _cells, fp = _real_grid(tmp_path, "fc", 3, cids=mids)
     from render_qa import gates as rq_gates
     from motion_archive import ids
-    detail = {"font": {"file": "other.ttf", "path": "x", "sha256": "0" * 64}, "candidates": mids,
+    detail = {"font": {"file": "other.ttf", "sha256": "0" * 64}, "candidates": mids,
               "order_fingerprints": [b.hex() for b in fp], "order_frames": [pvm.fp_frames(5)] * 3}
     rp = Path(str(grid) + ".receipt.json")
     rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))

@@ -208,7 +208,7 @@ def test_a6_05_a_reordered_real_grid_fails_the_recheck_and_the_receipt_holds_the
     assert [c["status"] for c in order["cells"]] == ["PASS"] * 5 and [c["status"] for c in digits["cells"]] == ["PASS"] * 5
     gp = grid_path(env, pv)
     rec = json.loads(Path(str(gp) + ".receipt.json").read_text(encoding="utf-8"))["gates"][0]["detail"]
-    assert rec["font"]["sha256"] == pvm.font_info()["sha256"] and rec["font"]["file"]
+    assert rec["font"] == pvm.receipt_font() and "path" not in rec["font"]
     assert len(rec["order_fingerprints"]) == 5 and all(len(x) == 2 * pvm.FP_ROWS * pvm.FP_COLS * pvm.FP_SAMPLES
                                                        for x in rec["order_fingerprints"])
     g = pvm.recheck(arc, pv["event_id"])
@@ -516,23 +516,25 @@ def _events(env, kind):
 def test_a6_m_a_terminal_select_on_a_permuted_preview_is_refused_and_nothing_is_written(five, real_grid_checks):
     """Audit R3b M-a: the default (terminal) select used to record the wrong motion with exit 0."""
     env, pv = five["env"], five["pv"]
-    fake = _forged_preview(five, list(reversed(pv["candidates"])))              # the grid shows another order than this event
+    fake = _forged_preview(five, list(reversed(pv["candidates"])), slot="permuted")   # the grid shows another order than this event
+    before = len(_events(env, "select"))                                        # the module-scoped env may hold selects of other tests
     assert pvm.grid_status_for_choice(open_archive(env), pv["event_id"])[0] in ("PASS", "WARN")   # the honest event measures fine
     st, why = pvm.grid_status_for_choice(open_archive(env), fake["event_id"])
     assert st == "FAIL", (st, why)
     out = FakeTTY()
-    r = env.run("select", pv["video"], pv["slot"], "--preview", fake["event_id"], "--why", "cell two looks right",
+    r = env.run("select", pv["video"], "permuted", "--preview", fake["event_id"], "--why", "cell two looks right",
                 stdin=FakeTTY("2\n"), stdout=out)
     assert r.code == EXIT_FAIL and "AR34" in r.err and "nothing was written" in r.err, r
-    assert not _events(env, "select")
+    assert len(_events(env, "select")) == before
     assert "Type the number" not in out.getvalue()                                # the person is not even asked
 
 
 def test_a6_m_a_a_grid_that_is_not_here_cannot_be_selected_on(five, real_grid_checks):
     env, pv = five["env"], five["pv"]
     gone = _forged_preview(five, pv["candidates"], slot="gone", grid_sha256="e" * 64)      # no file for this hash
+    before = len(_events(env, "select"))
     r = env.run("select", pv["video"], "gone", "--why", "x", stdin=FakeTTY("1\n"), stdout=FakeTTY())
-    assert r.code == EXIT_FAIL and "NOTM" in r.err and not _events(env, "select"), r
+    assert r.code == EXIT_FAIL and "NOTM" in r.err and len(_events(env, "select")) == before, r
 
 
 def test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34(five, real_grid_checks, tmp_path):

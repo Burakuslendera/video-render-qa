@@ -237,6 +237,12 @@ def font_info() -> dict:
                     + f"; set {FONT_ENV} to a .ttf file")
 
 
+def receipt_font() -> dict:
+    """What a receipt says about the font: the file name and its sha256, never the path (receipts carry no path)."""
+    i = font_info()
+    return {"file": i["file"], "sha256": i["sha256"]}
+
+
 def _fontfile_opt() -> str:
     """The ``fontfile=...`` option of a drawtext filter: the path with ``\\:`` for the drive colon, in single quotes."""
     path = font_info()["path"]
@@ -809,7 +815,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
         scripts_dir = exportcmd.blender_scripts_dir() if preps else None
         receipt_doc = {"blender_version": meas.get("blender"),
                        "render_preview_sha256": ids.sha256_file(scripts_dir / SCRIPT) if scripts_dir else None,
-                       "ffmpeg_version": _ffmpeg_version(ffmpeg), "font": font_info(), "cells": len(shown), "render_s": round(float(meas.get("render_s", 0.0)), 2),
+                       "ffmpeg_version": _ffmpeg_version(ffmpeg), "font": receipt_font(), "cells": len(shown), "render_s": round(float(meas.get("render_s", 0.0)), 2),
                        "ffmpeg_s": ff_s, "camera_sha256": cam_hash, "camera": cam_name, "grid_sha256": gsha,
                        "candidates": [c.id for c in shown],
                        "order_fingerprints": [b.hex() for b in fps_list],
