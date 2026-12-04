@@ -30,19 +30,29 @@ def fixed_clip(m, n=24):
     return grounded(m, Q)
 
 
-def probe() -> dict:
+def report() -> dict:
+    """The feasibility report of the fixed clip (rounded values, small)."""
     m = load_model(toy_model.xml())
-    Q = fixed_clip(m)
-    c = clip(m, Q)
+    c = clip(m, fixed_clip(m))
     cfg = CheckConfig.from_dict(dict(feet=toy_model.FEET, torque_skip=["hip", "knee", "ankle"], rate_hz=600))
-    rep = check(m, c, cfg)
-    from physanim.model import layout
+    return check(m, c, cfg)
+
+
+def dense():
+    """The dense resample (``physanim.spline.Dense``) of the fixed clip: ts, q, v, a, key_index."""
+    from physanim.model import clip_qpos, layout
+    m = load_model(toy_model.xml())
+    c = clip(m, fixed_clip(m))
     lay = layout(m)
     tk = np.asarray(c["t"], float)
-    from physanim.model import clip_qpos
     Qk, _ = clip_qpos(m, c, None)
-    d = resample_free_root(tk, Qk, 1.0 / 600.0, [lay.qposadr[h] for h in lay.hinges],
-                           [lay.dofadr[h] for h in lay.hinges], m.nv, "not-a-knot", None)
+    return resample_free_root(tk, Qk, 1.0 / 600.0, [lay.qposadr[h] for h in lay.hinges],
+                              [lay.dofadr[h] for h in lay.hinges], m.nv, "not-a-knot", None)
+
+
+def probe() -> dict:
+    rep = report()
+    d = dense()
     h = hashlib.sha256()
     for a in (d.ts, d.q, d.v, d.a, d.key_index):
         h.update(np.ascontiguousarray(a).tobytes())
