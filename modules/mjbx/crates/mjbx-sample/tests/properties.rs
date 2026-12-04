@@ -157,8 +157,21 @@ fn bessel_and_qvel_reproduce_a_parabola() {
     assert!(worst > 1.0, "{worst}");
 }
 
+/// Miri runs with isolation: proptest's failure persistence calls `GetCurrentDirectoryW`, which isolation refuses
+/// (not UB, but the run stops). Under Miri the persistence is off and the case count is small.
+fn proptest_config() -> ProptestConfig {
+    let mut c = ProptestConfig::default();
+    if cfg!(miri) {
+        c.cases = 4;
+        c.failure_persistence = None;
+    } else {
+        c.cases = 128;
+    }
+    c
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: if cfg!(miri) { 4 } else { 128 }, ..ProptestConfig::default() })]
+    #![proptest_config(proptest_config())]
 
     #[test]
     fn pchip_is_monotone_and_does_not_overshoot(steps in prop::collection::vec(0.0f64..0.2, 8..20), up in any::<bool>()) {
@@ -371,4 +384,59 @@ fn qacc_root_angular_reports_finite_difference_spans() {
     s.qacc = Some(mat(150, NQ - 1, |_, _| 0.0));
     r.strict_spans = vec![s];
     assert_eq!(sample(&r).unwrap().meta["qacc_root_angular"], "exact");
+}
+
+#[test]
+fn span_root_rates_without_source_velocity_are_second_order() {
+    // body rotation about x with angle a t^2 / 2: the exact body rate is a t and the exact acceleration a.
+    // Rates between samples are a (t + dt/2); the averaged interior value and the 1.5 / -0.5 end formulas are
+    // exact for this motion, so any change of the weights (0.5, 1.5, -0.5) or of the indices shows up.
+    let a = 3.0;
+    let (k0, len) = (205usize, 40usize);
+    let mut r = request(30, TangentRule::Pchip);
+    let q = mat(len, NQ, |i, c| {
+        let t = (k0 + i) as f64 / 600.0;
+        let mut row = motion(t);
+        row[3..7].copy_from_slice(&quat_axis_angle([1.0, 0.0, 0.0], 0.5 * a * t * t));
+        row[c]
+    });
+    r.strict_spans =
+        vec![StrictSpan { label: "rot".into(), k0, q, qvel: None, qacc: None, channels: Some(vec![3, 4, 5, 6]) }];
+    let out = sample(&r).unwrap();
+    for i in 0..len {
+        let t = (k0 + i) as f64 / 600.0;
+        let (wx, wy, wz) = (get(&out.qvel, k0 + i, 3), get(&out.qvel, k0 + i, 4), get(&out.qvel, k0 + i, 5));
+        assert!((wx - a * t).abs() < 1e-9 && wy.abs() < 1e-12 && wz.abs() < 1e-12, "row {i}: {wx} vs {}", a * t);
+        // finite difference of those rates: exactly a (central inside, one-sided second order at the ends)
+        assert!((get(&out.qacc, k0 + i, 3) - a).abs() < 1e-7, "row {i}: {}", get(&out.qacc, k0 + i, 3));
+    }
+    assert_eq!(out.meta["qacc_root_angular"], "approximate");
+}
+
+#[test]
+fn clamp_applies_to_each_bound_on_its_own() {
+    // only an upper bound: the hinge never exceeds it, is pinned to it exactly, and the low side is untouched
+    let mut r = request(30, TangentRule::Akima);
+    let plain = sample(&r).unwrap();
+    let (lo_plain, hi_plain) = (0..plain.q.rows)
+        .map(|k| get(&plain.q, k, 7))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+    assert!(lo_plain < -0.4 && hi_plain > 0.4, "{lo_plain} {hi_plain}");
+    r.joint_range = Some(vec![[-10.0, 0.4], [-10.0, 10.0]]);
+    let up = sample(&r).unwrap();
+    let hi_cl = (0..up.q.rows).map(|k| get(&up.q, k, 7)).fold(f64::NEG_INFINITY, f64::max);
+    let lo_cl = (0..up.q.rows).map(|k| get(&up.q, k, 7)).fold(f64::INFINITY, f64::min);
+    assert_eq!(hi_cl, 0.4);
+    assert_eq!(lo_cl, lo_plain);
+    let over = (0..plain.q.rows).filter(|&k| get(&plain.q, k, 7) > 0.4).count();
+    assert!(over > 0 && up.report.clamped_counts[0] == over, "{over} {:?}", up.report.clamped_counts);
+    // only a lower bound, the mirror image
+    r.joint_range = Some(vec![[-0.4, 10.0], [-10.0, 10.0]]);
+    let dn = sample(&r).unwrap();
+    let lo_cl = (0..dn.q.rows).map(|k| get(&dn.q, k, 7)).fold(f64::INFINITY, f64::min);
+    let hi_cl = (0..dn.q.rows).map(|k| get(&dn.q, k, 7)).fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(lo_cl, -0.4);
+    assert_eq!(hi_cl, hi_plain);
+    let under = (0..plain.q.rows).filter(|&k| get(&plain.q, k, 7) < -0.4).count();
+    assert!(under > 0 && dn.report.clamped_counts[0] == under, "{under} {:?}", dn.report.clamped_counts);
 }

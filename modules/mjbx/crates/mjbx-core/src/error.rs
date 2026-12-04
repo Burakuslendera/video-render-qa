@@ -22,6 +22,8 @@ pub enum CoreError {
     BadFps(String),
     /// A time or tick value outside the range the contract can represent.
     TimeRange(String),
+    /// A value that a narrower numeric type cannot hold (a magnitude above `f32::MAX`). Not a time problem.
+    Range(String),
     /// A schema problem: wrong format string, unsupported revision, bad field.
     Schema(String),
     /// A Blender enum table problem (value outside the table, mismatch after write).
@@ -38,6 +40,7 @@ impl fmt::Display for CoreError {
             CoreError::Hemisphere { index } => write!(f, "hemisphere rule violated at sample {index}"),
             CoreError::BadFps(s) => write!(f, "bad frame rate: {s}"),
             CoreError::TimeRange(s) => write!(f, "time out of range: {s}"),
+            CoreError::Range(s) => write!(f, "value out of range: {s}"),
             CoreError::Schema(s) => write!(f, "schema error: {s}"),
             CoreError::Enum(s) => write!(f, "enum error: {s}"),
         }

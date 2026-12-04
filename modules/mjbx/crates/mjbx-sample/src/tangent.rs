@@ -113,17 +113,27 @@ pub fn akima_from_slopes(d: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// A slope with `|d| <= FLAT_REL * max|d|` is a flat interval for [`fc_limit`]. Round-off in `q* q` leaves a
+/// "flat" interval with a slope like 1e-18 instead of 0 (D3 audit, A02: the first clip key's y tangent went
+/// from 0.0449 to 1.3e-15 through `m / d`); one rule for exact zero and round-off zero.
+pub const FLAT_REL: f64 = 1e-12;
+
 /// Apply the Fritsch-Carlson region condition to tangents `m` (one per knot) against slopes `d`, left to right.
-/// For an interval with `d != 0`, `alpha = m[k] / d`, `beta = m[k+1] / d`; when `alpha^2 + beta^2 > 9` both are
+/// For an interval with `d` not flat, `alpha = m[k] / d`, `beta = m[k+1] / d`; when `alpha^2 + beta^2 > 9` both are
 /// scaled by `3 / sqrt(alpha^2 + beta^2)`. A `fixed` knot is never changed: the free end alone is reduced until the
-/// condition holds (to zero if the fixed end alone violates it). Intervals with `d == 0` are left alone (the
-/// condition is undefined there). Returns `(scaled, unresolved)`: intervals whose tangents were changed, and
+/// condition holds (to zero if the fixed end alone violates it). Flat intervals (`|d| <= FLAT_REL * max|d|`,
+/// exact zero included) are left alone: the condition is undefined there.
+///
+/// Only the circle step of Fritsch & Carlson 1980 is applied. The sign step (zero a tangent whose sign
+/// disagrees with a neighbouring slope) and the zeroing of tangents on flat intervals are not part of this
+/// function; recorded velocities may legitimately disagree with the slopes. Returns `(scaled, unresolved)`: intervals whose tangents were changed, and
 /// intervals that still violate the condition because both ends are fixed or the fixed end alone exceeds 3.
 pub fn fc_limit(m: &mut [f64], d: &[f64], fixed: &[bool]) -> (usize, usize) {
     let (mut scaled, mut unresolved) = (0, 0);
+    let flat = FLAT_REL * d.iter().fold(0.0f64, |a, x| a.max(x.abs()));
     for k in 0..d.len() {
         let dk = d[k];
-        if dk == 0.0 {
+        if dk.abs() <= flat {
             continue;
         }
         let (a, b) = (m[k] / dk, m[k + 1] / dk);
@@ -216,5 +226,47 @@ mod tests {
         assert_eq!(m, [4.0, 4.0]);
         let mut m = [1.0, 1.0];
         assert_eq!(fc_limit(&mut m, &d, &[false, false]), (0, 0));
+    }
+
+    #[test]
+    fn fc_limit_keeps_the_sign_of_the_free_tangent_next_to_a_fixed_one() {
+        // the free end is the right one (fixed left): a negative free tangent stays negative
+        let d = [1.0];
+        let mut m = [2.0, -4.0];
+        assert_eq!(fc_limit(&mut m, &d, &[true, false]), (1, 0));
+        assert!((m[1] + 5f64.sqrt()).abs() < 1e-12, "{m:?}");
+        // the free end is the left one (fixed right), negative slope and positive tangent
+        let d = [-1.0];
+        let mut m = [4.0, -2.0];
+        assert_eq!(fc_limit(&mut m, &d, &[false, true]), (1, 0));
+        assert!((m[0] - 5f64.sqrt()).abs() < 1e-12, "{m:?}"); // the tangent was +4, it stays positive
+        assert_eq!(m[1], -2.0);
+        // a free tangent of the opposite sign to the slope keeps its own sign (no sign step)
+        let d = [1.0];
+        let mut m = [-4.0, 2.0];
+        assert_eq!(fc_limit(&mut m, &d, &[false, true]), (1, 0));
+        assert!((m[0] + 5f64.sqrt()).abs() < 1e-12 && m[1] == 2.0, "{m:?}");
+    }
+
+    #[test]
+    fn fc_limit_treats_roundoff_slope_as_flat() {
+        // A02: a slope of -8.7e-19 next to slopes of order 1 is round-off of an exactly flat interval
+        for tiny in [0.0, -8.7e-19, 8.7e-19, 1e-13] {
+            let d = [1.0, tiny, 1.0];
+            let mut m = [0.0449, 0.0449, 0.7, 0.7];
+            let before = m;
+            assert_eq!(fc_limit(&mut m, &d, &[false; 4]), (0, 0), "{tiny}");
+            assert_eq!(m, before, "{tiny}: tangents around a flat interval must not be touched");
+        }
+        // a slope 1e-9 of the largest is NOT flat: the same tangents are scaled into the circle
+        let d = [1.0, 1e-9, 1.0];
+        let mut m = [0.0449, 0.0449, 0.7, 0.7];
+        let (scaled, _) = fc_limit(&mut m, &d, &[false; 4]);
+        assert_eq!(scaled, 1);
+        assert!(m[1].abs() < 1e-8 && m[2].abs() < 1e-8, "{m:?}");
+        // all slopes flat: nothing happens, and no division by a zero scale
+        let mut m = [1.0, 2.0, 3.0];
+        assert_eq!(fc_limit(&mut m, &[0.0, 0.0], &[false; 3]), (0, 0));
+        assert_eq!(m, [1.0, 2.0, 3.0]);
     }
 }
