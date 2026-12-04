@@ -303,6 +303,49 @@ def test_x04_on_the_source_clip_is_still_not_measured_while_the_flags_are_the_ri
     record("x04_against_source_clip_toy", cov)
 
 
+def test_x04_statement_edits_on_a_real_export_never_turn_notm_into_pass(bl, tmp_path, apply_script, export_script):
+    """The auditor's round-1 probe, kept: on a real toy export (exporter probe + scene probe), editing or respelling
+    the sidecar and scene statements without an independent source and its hash never yields PASS."""
+    import shutil
+    _, _, scene_d, scene = _applied_with_flags(bl, tmp_path, apply_script, export_script)
+    clip = tmp_path / "out" / "probe.npz"
+    side = json.loads((tmp_path / "out" / "probe.json").read_text(encoding="utf-8"))
+    res = {}
+
+    def variant(name, side_edit=None, scene_edit=None):
+        d = tmp_path / name
+        d.mkdir()
+        shutil.copy2(clip, d / "probe.npz")
+        sd = json.loads(json.dumps(side))
+        if side_edit:
+            side_edit(sd)
+        (d / "probe.json").write_text(json.dumps(sd), encoding="utf-8")
+        sc = json.loads(json.dumps(scene_d))
+        if scene_edit:
+            scene_edit(sc)
+        (d / "scene.json").write_text(json.dumps(sc), encoding="utf-8")
+        _, st = _check(tmp_path, d / "probe.npz", d / "scene.json", "X04", f"{name}.check.json")
+        res[name] = st["X04"]["status"]
+
+    variant("as_exported")
+    variant("sidecar_no_exporter", side_edit=lambda s: s.pop("exporter"))
+    variant("sidecar_exporter_case", side_edit=lambda s: s.update(exporter="MJBX-Blender"))
+    variant("sidecar_exporter_space", side_edit=lambda s: s.update(exporter="mjbx-blender "))
+    variant("sidecar_exporter_list", side_edit=lambda s: s.update(exporter=["mjbx-blender"]))
+    variant("sidecar_exporter_other", side_edit=lambda s: s.update(exporter="physanim"))
+    variant("sidecar_no_export_keys", side_edit=lambda s: [s.pop(k, None) for k in ("exporter", "scene_frame_start",
+                                                                                   "scene_density")])
+    variant("scene_origin_independent_no_hash", scene_edit=lambda s: s["scene"]["flags"].update(origin="independent"))
+    variant("scene_origin_independent_wrong_hash",
+            scene_edit=lambda s: s["scene"]["flags"].update(origin="independent", source_sha256="0" * 64))
+    variant("scene_origin_capitalised", scene_edit=lambda s: s["scene"]["flags"].update(origin="Independent"))
+    variant("scene_origin_missing", scene_edit=lambda s: s["scene"]["flags"].pop("origin"))
+    variant("scene_origin_null", scene_edit=lambda s: s["scene"]["flags"].update(origin=None))
+    variant("scene_origin_unknown_word", scene_edit=lambda s: s["scene"]["flags"].update(origin="measured"))
+    record("x04_statement_edits_on_a_real_export", res)
+    assert set(res.values()) == {"NOTM"}, res
+
+
 # --- gate id namespaces (docs/GATE_RESULT.md) ----------------------------------------------------------------
 
 def _table_ids():

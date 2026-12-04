@@ -533,9 +533,11 @@ fn x04(c: &Ctx) -> Tally {
     let stored = f.origin.as_deref() == Some("stored_runs");
     let independent =
         f.origin.as_deref() == Some("independent") && f.source_sha256.is_some() && f.source_sha256 == c.source_sha;
-    let self_compare = !independent && (exported || stored);
+    // fail safe: anything that is not positively independent is a self-comparison, whatever the sidecar says
+    let self_compare = !independent;
     if self_compare {
         t.note("flags_origin", json!(f.origin));
+        t.note("flags_from_export_or_stored_runs", json!(exported || stored));
     }
     for (name, scene_f, clip_all) in [
         ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),

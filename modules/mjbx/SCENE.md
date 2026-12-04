@@ -115,8 +115,9 @@ more fields that Blender can provide:
    `frame_end`). The stance flags of the scene; omit it (or `null`) when the rig does not carry them, then X04
    reports the flag comparison as not measured. `scene.flags.origin` (optional) says where they come from:
    `stored_runs` (what `scene_probe` writes: the stance runs the importer stored on the rig, the same data the
-   exporter reads) or `independent`. On a clip made by `mjbx-blender finish` (sidecar `exporter` =
-   `mjbx-blender`) X04 treats only `independent` flags as a check; see CHECK.md.
+   exporter reads) or `independent`. X04 treats the flags as a check only when `origin` is `independent` and
+   `scene.flags.source_sha256` (sha256 of the independent source, lower-case hex) equals the sha256 of the `--source`
+   file; anything else is NOTM, whatever the clip sidecar says (CHECK.md). No tool writes `independent` yet.
 
 Everything else stays as it is. `data_path` must remain `fcurve.data_path` unmodified, and the writer must not
 add keys that are not in this document without a change to `scene.rs` first.

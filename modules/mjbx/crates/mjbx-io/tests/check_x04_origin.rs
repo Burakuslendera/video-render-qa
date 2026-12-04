@@ -141,3 +141,24 @@ fn x04_on_an_exported_clip_with_a_missing_flag_still_fails() {
     only_fails(&d, "X04");
     assert!(gate(&d, "X04").detail["failed"].to_string().contains("foot_contact_left"));
 }
+
+#[test]
+fn x04_a_clip_with_no_export_keys_at_all_is_not_measured_unless_the_flags_are_independent() {
+    // an `apply_clip` import compared with its source clip, a hand-made scene: nothing says "export", and still no PASS
+    // without positive evidence (mutant: a self-comparison needs an export key)
+    for origin in [Some("stored_runs"), None] {
+        let mut fx = Fx::good();
+        fx.cf.meta_extra.remove("scene_frame_start");
+        let f = flags_mut(&mut fx).as_object_mut().unwrap();
+        f.remove("source_sha256");
+        match origin {
+            Some(o) => drop(f.insert("origin".into(), json!(o))),
+            None => drop(f.remove("origin")),
+        }
+        let d = fx.doc();
+        assert_eq!(st(&d, "X04"), Status::Notm, "{origin:?}: {:?}", gate(&d, "X04").detail);
+        // the flags are reported as a self-comparison too, not only the missing scene start
+        let why = gate(&d, "X04").detail["not_measured"].to_string();
+        assert!(why.contains("not an independent check"), "{origin:?}: {why}");
+    }
+}

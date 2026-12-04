@@ -14,6 +14,32 @@ from r1_gate import hits
 WRAP = REPO / "modules" / "physanim" / "blender"
 
 
+FCURVES_PY = "modules/mjbx/blender/mjbx_blender/fcurves.py"
+#: (repo path, line) of keyframe writes outside fcurves.py that are allowed, and why: the audit archive export injects
+#: a deliberate fault into a copy of the animation to prove the QA gate fails on it (not an importer or exporter write).
+ALLOWED_WRITES_WHY = {
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 149): "fault injection: kp.co[1] shifted on purpose",
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 160): "fault injection: keyframe value shifted on purpose",
+}
+
+
+ALLOWED_WRITES = set(ALLOWED_WRITES_WHY)
+
+
+#: files outside the Blender bridge that use a construct the lint cannot follow, reviewed one by one: path -> (findings, why).
+#: None of them touches animation data or the protected names; a new entry needs the same review.
+ALLOWED_UNVERIFIABLE = {
+    "modules/physanim/src/physanim/feasibility.py": (["setattr with a computed name"],
+                                                     "copies override keys onto a config dataclass"),
+    "modules/motion_archive/src/motion_archive/adapters/__init__.py": (["import importlib"],
+                                                                       "loads the archive adapter plugins by file path"),
+    "modules/motion_archive/src/motion_archive/generate/run.py": (["import importlib", "setattr with a computed name"],
+                                                                  "loads the generator plugins; sets run attributes"),
+    "modules/motion_archive/src/motion_archive/normalise.py": (["setattr with a computed name"],
+                                                               "adds the fields of a statistics dataclass"),
+}
+
+
 def _py_files(*roots):
     for r in roots:
         yield from (p for p in Path(r).rglob("*.py") if "__pycache__" not in p.parts)
@@ -136,39 +162,199 @@ def test_a_file_that_does_not_parse_is_reported_not_skipped():
 def test_clean_code_and_mentions_in_comments_and_strings_are_not_flagged(src):
     r = hits(src)
     assert r == {"defs": [], "alias": False, "legacy": False, "create": False, "dynamic": False,
-                 "unparsed": False}, (src, r)
+                 "unparsed": False, "unverifiable": [], "create_lines": []}, (src, r)
+
+
+def _classify(files):
+    """The findings of the repository scan over ``[(repo-relative path, text)]``."""
+    r = {"defs": {"apply_clip": [], "export_clip": []}, "legacy": [], "direct_new": [], "alias": [], "dynamic": [],
+         "unparsed": [], "unverifiable": [], "allowed": [], "allowed_unv": []}
+    for rel, text in files:
+        h = hits(text)
+        for name in h["defs"]:
+            r["defs"][name].append(rel)
+        if h["legacy"]:
+            r["legacy"].append(rel)
+        if h["create"] and rel != FCURVES_PY:
+            # an explicit allowlist entry (path + line, reason in ALLOWED_WRITES_WHY), never a silent miss
+            rest = [ln for ln in h["create_lines"] if (rel, ln) not in ALLOWED_WRITES]
+            r["allowed"] += [(rel, ln) for ln in h["create_lines"] if (rel, ln) in ALLOWED_WRITES]
+            if rest:
+                r["direct_new"].append(f"{rel}:{rest}")
+        if h["unverifiable"] and ALLOWED_UNVERIFIABLE.get(rel, ([], ""))[0] != h["unverifiable"]:
+            r["unverifiable"].append(f"{rel}: {h['unverifiable']}")
+        elif h["unverifiable"]:
+            r["allowed_unv"].append(rel)
+        for key in ("alias", "dynamic", "unparsed"):
+            if h[key]:
+                r[key].append(rel)
+    return r
 
 
 def test_one_source_of_apply_and_export_and_no_legacy_fcurves_api():
     sources = [p for p in _py_files(REPO / "modules", REPO / "python")
                if "tests" not in p.parts and "regress" not in p.parts]
-    defs = {"apply_clip": [], "export_clip": []}
-    legacy, direct_new, alias, dynamic, unparsed = [], [], [], [], []
-    for p in sources:
-        h = hits(p.read_text(encoding="utf-8"))
-        rel = str(p.relative_to(REPO)).replace("\\", "/")
-        for name in h["defs"]:
-            defs[name].append(rel)
-        if h["legacy"]:
-            legacy.append(rel)
-        if h["create"] and p.name != "fcurves.py":
-            direct_new.append(rel)
-        if h["alias"]:
-            alias.append(rel)
-        if h["dynamic"]:
-            dynamic.append(rel)
-        if h["unparsed"]:
-            unparsed.append(rel)
-    record("r1_ast_gate", {"scanned_files": len(sources), "defs": defs, "legacy_api_hits": legacy,
-                           "fcurve_creation_outside_fcurves_py": direct_new, "aliases": alias, "dynamic": dynamic,
-                           "unparsed": unparsed})
+    r = _classify((str(p.relative_to(REPO)).replace("\\", "/"), p.read_text(encoding="utf-8")) for p in sources)
+    defs = r["defs"]
+    record("r1_ast_gate", {"scanned_files": len(sources), "defs": defs, "legacy_api_hits": r["legacy"],
+                           "fcurve_creation_outside_fcurves_py": r["direct_new"], "aliases": r["alias"],
+                           "dynamic": r["dynamic"], "unverifiable": r["unverifiable"],
+                           "allowed_writes": r["allowed"], "unparsed": r["unparsed"]})
     assert [len(v) for v in defs.values()] == [1, 1], defs
-    assert legacy == [], legacy
-    assert direct_new == [], direct_new
-    assert alias == [], alias
-    assert dynamic == [], dynamic
-    assert unparsed == [], unparsed
+    for key in ("legacy", "direct_new", "alias", "dynamic", "unverifiable", "unparsed"):
+        assert r[key] == [], (key, r[key])
+    assert sorted(r["allowed_unv"]) == sorted(ALLOWED_UNVERIFIABLE), (r["allowed_unv"], "a stale or missing review entry")
+    assert sorted(r["allowed"]) == sorted(ALLOWED_WRITES), (r["allowed"], "an allowlist entry that no longer matches is stale")
     # the gate sees the real definitions: it is not blind (a scan that finds nothing anywhere proves nothing)
     assert defs["apply_clip"] == ["modules/mjbx/blender/mjbx_blender/apply_clip.py"], defs
     assert defs["export_clip"] == ["modules/mjbx/blender/mjbx_blender/export_clip.py"], defs
-    assert hits((REPO / "modules/mjbx/blender/mjbx_blender/fcurves.py").read_text(encoding="utf-8"))["create"]
+    assert hits((REPO / FCURVES_PY).read_text(encoding="utf-8"))["create"]
+
+
+# --- audit round 1: constructions the first ast gate did not follow ---------------------------------------------------
+
+NL = chr(10)
+ROUND1_CREATE = (
+    # the alias is used before the binding it follows in walk order: needs the fixed point, not one pass (mutant MR1)
+    "def f():" + NL + "  also.new('a')" + NL + "also = fcs" + NL + "fcs = bag.fcurves",
+    "bag.fcurves[0] = x",                                                       # a store into the collection (MR4)
+    "bag.fcurves[i] = other",
+    "def mk(fcs):" + NL + "  fcs.new('a')" + NL + "mk(bag.fcurves)",             # a collection passed as a parameter
+    "(lambda c: c.new('a'))(bag.fcurves)",
+    "def mk(*, fcs):" + NL + "  fcs.new('a')" + NL + "mk(fcs=bag.fcurves)",
+    "class Box:" + NL + "  def go(self, c):" + NL + "    c.new('a')" + NL + "  def run(self, bag):" + NL
+    + "    self.go(bag.fcurves)",
+    "self.fcs = bag.fcurves" + NL + "self.fcs.new('a')",                        # an attribute target
+    "d = {'c': bag.fcurves}" + NL + "d['c'].new('a')",                          # a container element
+    "l = [bag.fcurves]" + NL + "l[0].new('a')",
+    "for c in [bag.fcurves, other.fcurves]:" + NL + "  c.new('a')",
+    "fcs = bag.fcurves if ok else None" + NL + "fcs.new('a')",                  # a conditional / boolean alias
+    "fcs = other or bag.fcurves" + NL + "fcs.new('a')",
+    "import operator" + NL + "operator.attrgetter('fcurves')(bag).new('a')",
+    "import operator" + NL + "operator.attrgetter('fcurves.new')(bag)('a')",
+    "import operator" + NL + "operator.methodcaller('new', 'a')(bag.fcurves)",
+    "import functools" + NL + "functools.partial(getattr, bag)('fcurves').new('a')",
+    "ga = getattr" + NL + "ga(bag, 'fcurves').new('a')",
+    "import builtins" + NL + "builtins.getattr(bag, 'fcurves').new('a')",
+    "bag.fcurves.__getattribute__('new')('a')",
+    "type(bag.fcurves).new(bag.fcurves, 'a')",
+    "bag.fcurves.new_from_fcurve(src)",                                         # Blender 5.3 creators
+    "obj.animation_data.drivers.from_existing(src_driver=d)",
+    "obj.driver_add('location', 0)",
+    "obj.animation_data.drivers.new('location')",
+    "import bpy" + NL + "bpy.ops.nla.bake(frame_start=1, frame_end=9)",
+    "from bpy_extras import anim_utils" + NL + "anim_utils.bake_action(obj, action=None, frames=range(9), bake_options=o)",
+    "import bpy" + NL + "a2 = bpy.data.actions['x'].copy()",
+    "action.copy()",
+    "fc.keyframe_points[0].co = (1.0, 2.0)",                                    # keyframe value writes
+    "for kp in fc.keyframe_points:" + NL + "  kp.co.y = 0.0",
+    "kp = fc.keyframe_points" + NL + "kp[3].co[1] = 2.0",
+    "for kp in fc.keyframe_points:" + NL + "  kp.co[1] += 1.0",
+    "for kp in fc.keyframe_points:" + NL + "  kp.interpolation = 'LINEAR'",
+    "for kp in fc.keyframe_points:" + NL + "  kp.handle_left_type = 'AUTO'",
+    "def bump(k):" + NL + "  k.co[1] = 0" + NL + "bump(fc.keyframe_points[0])",
+    "setattr(fc.keyframe_points[0], 'co', (1, 2))",
+)
+ROUND1_LEGACY = (
+    "import bpy" + NL + "act = bpy.data.actions['x']" + NL + "n = len(act.fcurves)",
+    "import bpy" + NL + "for a in bpy.data.actions:" + NL + "  n = len(a.fcurves)",
+    "def f(act):" + NL + "  return act.fcurves",
+    "acts = bpy.data.actions" + NL + "x = acts.get('n')" + NL + "x.fcurves",
+    "cb = ly.strips[0].channelbags" + NL + "cb[0]",
+    "n = len(strip.channelbags)",
+)
+ROUND1_UNVERIFIABLE = (
+    ("bpy = __import__('bpy')", "__import__"),
+    ("import importlib", "import importlib"),
+    ("from importlib import import_module", "import importlib"),
+    ("import runpy", "import runpy"),
+    ("c = compile(src, 'x', 'exec')", "compile"),
+    ("import builtins" + NL + "builtins.exec(code)", "builtins.exec"),
+    ("e = exec" + NL + "e(code)", "reference to exec"),
+    ("f = eval", "reference to eval"),
+    ("globals()['apply_' + suffix] = f", "namespace write with a computed name"),
+    ("vars(mod)[name] = f", "namespace write with a computed name"),
+    ("setattr(mod, 'apply_' + suffix, f)", "setattr with a computed name"),
+    ("vars(mod).update(table)", "namespace update with computed names"),
+    ("mod.__dict__.update(**table)", "namespace update with computed names"),
+    ("from elsewhere import *", "star import"),
+)
+ROUND1_CLEAN = (
+    "for fc in bag.fcurves:" + NL + "  fc.evaluate(1.0)" + NL + "  names.add(fc.data_path)",   # reading; a set of paths
+    "kp = fc.keyframe_points[0]" + NL + "v = kp.co[1]" + NL + "w = list(kp.co)",
+    "for v in mesh.vertices:" + NL + "  v.co = (0, 0, 0)",                                      # a mesh vertex, not a key
+    "pts = []" + NL + "pts.insert(0, 1)" + NL + "seen = set()" + NL + "seen.add(1)",
+    "def f(a):" + NL + "  a.new('x')" + NL + "f(plan)",                                         # a parameter, but not a curve
+    "d = {'k': 1}" + NL + "d['k'] = 2" + NL + "n = d.get('k')",
+    "import operator" + NL + "k = operator.attrgetter('name')(obj)",
+    "vars(mod).update({'x': 1})",
+    "globals()['other'] = 1",
+    "setattr(obj, 'location', v)",
+    "x = type(obj)" + NL + "y = getattr(obj, 'name', None)",
+    "copy = something.copy()",
+    "for fc in bag.fcurves:" + NL + "  fc.insert(0, 1)",                  # the elements of a collection are curves
+    "from importlib import metadata as _md",                                                  # package metadata only
+)
+
+
+@pytest.mark.parametrize("src", ROUND1_CREATE)
+def test_round1_creation_and_keyframe_writes_are_seen(src):
+    assert hits(src)["create"], src
+
+
+@pytest.mark.parametrize("src", ROUND1_LEGACY)
+def test_round1_legacy_api_is_seen(src):
+    assert hits(src)["legacy"], src
+
+
+@pytest.mark.parametrize("src,what", ROUND1_UNVERIFIABLE)
+def test_round1_what_cannot_be_followed_is_reported_not_passed(src, what):
+    assert what in hits(src)["unverifiable"], (src, hits(src))
+
+
+@pytest.mark.parametrize("src", ROUND1_CLEAN)
+def test_round1_reads_and_unrelated_code_are_not_flagged(src):
+    r = hits(src)
+    assert not (r["create"] or r["legacy"] or r["alias"] or r["dynamic"] or r["unverifiable"]), (src, r)
+
+
+def test_the_round1_names_of_the_fixed_point_need_more_than_one_pass():
+    """MR1: the alias chain is only resolved when the loop runs to a fixed point (3 hops, opposite walk order)."""
+    src = "def f():" + NL + "  c.new('a')" + NL + "c = b" + NL + "b = a" + NL + "a = bag.fcurves"
+    assert hits(src)["create"]
+
+
+def test_create_lines_name_the_line_of_a_write():
+    r = hits("x = 1" + NL + "fc.keyframe_points[0].co[1] += 1" + NL + "y = 2")
+    assert r["create_lines"] == [2]
+
+
+def test_the_repo_exemption_is_one_exact_path_not_every_file_called_fcurves_py():
+    """A ``fcurves.py`` anywhere else is scanned like any other file (the first ast gate exempted by basename)."""
+    create = "bag.fcurves.new('a')"
+    assert FCURVES_PY == "modules/mjbx/blender/mjbx_blender/fcurves.py"
+    assert _classify([(FCURVES_PY, create)])["direct_new"] == []
+    assert _classify([("modules/other/fcurves.py", create)])["direct_new"] != []
+    assert _classify([("modules/mjbx/blender/mjbx_blender/fcurves.py.bak.py", create)])["direct_new"] != []
+
+
+def test_an_allowed_write_is_allowed_only_at_its_own_path_and_line():
+    path, line = next(iter(ALLOWED_WRITES))
+    src = NL * (line - 1) + "fc.keyframe_points[0].co[1] += 1"
+    assert _classify([(path, src)])["direct_new"] == []
+    assert _classify([(path, NL + src)])["direct_new"] != []                    # another line of the same file
+    assert _classify([("modules/other/x.py", src)])["direct_new"] != []         # the same line of another file
+
+
+def test_a_review_entry_for_unverifiable_constructs_must_match_exactly():
+    path = "modules/physanim/src/physanim/feasibility.py"
+    assert ALLOWED_UNVERIFIABLE[path][0] == ["setattr with a computed name"]
+    assert _classify([(path, "setattr(o, name, 1)")])["unverifiable"] == []
+    assert _classify([(path, "setattr(o, name, 1)" + NL + "m = __import__('x')")])["unverifiable"] != []   # one more kind
+    assert _classify([("modules/other/x.py", "setattr(o, name, 1)")])["unverifiable"] != []                # another file
+
+
+def test_every_allowed_write_is_a_real_line_of_the_named_file_and_is_a_write():
+    for (rel, ln), why in ALLOWED_WRITES_WHY.items():
+        assert why
+        assert ln in hits((REPO / rel).read_text(encoding="utf-8"))["create_lines"], (rel, ln)

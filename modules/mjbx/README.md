@@ -149,7 +149,12 @@ clip math:
 | `bridge.py` | locates `mjbx-blender` via `--bin` or `MJBX_BLENDER_BIN`, executes subcommands, and parses `gate-result/1` output |
 | `scene_probe.py` | read-only scene serializer emitting plain-JSON `mjbx-scene/1` dictionaries (actions via `strip.channelbag(slot)`, bones, constraints) without making decisions |
 
-Single-source rule (R1): all `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
+Single-source rule (R1), enforced by a lint, not a proof (`blender/tests/r1_gate.py`, an `ast` scan run by
+`test_r1_gate.py` over `modules/` and `python/`): it follows aliases, parameters, containers, `getattr` spellings and
+keyframe stores, and reports what it cannot follow (`eval`/`exec`, `__import__`, `importlib`, computed `setattr`/`globals()`
+writes, star imports) as findings; its docstring lists what it does not cover (objects handed in from another module,
+reflection that never spells the names). The two deliberate fault-injection writes in `archive_export.py` are allowlisted by
+path and line. All `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
 only in `modules/mjbx/blender/mjbx_blender/fcurves.py`. Likewise, `apply_clip.py`, `export_clip.py`, and
 `rig.py` live only in `modules/mjbx/blender/mjbx_blender/`; the scripts under `modules/physanim/blender/`
 (`apply_clip.py`, `export_clip.py`, `build_rig.py`) are thin wrappers that delegate to `mjbx_blender`.
@@ -165,7 +170,9 @@ run 0, with `--python-exit-code 1` it is 1, `sys.exit(3)` gives 3). Run the scri
 `--python-exit-code 1` yourself; every usage line in the module docstrings does. Independently of that, the entry
 points `apply_clip.py`, `export_clip.py` and `archive_export.py` end the process with exit code 1 on any failure
 themselves (`bridge.exit_nonzero_on_error`), so a caller that checks only the exit code of the documented command
-cannot miss a FAIL (tested: `blender/tests/test_b6_deferred.py`).
+cannot miss a FAIL (tested: `blender/tests/test_b6_deferred.py`). `rig.py`, `decimate_bench.py` and `gltf_import_check.py`
+do the same. A failure *before* the decorator exists (the file does not compile, `import bpy` fails, a package import
+fails) cannot be caught by it: only `--python-exit-code 1` (or `blender-run`) turns that into a non-zero exit.
 
 ```
 cargo build -p mjbx-blender
@@ -216,7 +223,7 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   run on the P2 clip (7,501 ticks) the cost is in the B6 measurement table below, on top of the `frame_set` sampling.
 - `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`):
   agreement is `NOTM` there (never `PASS`), a difference is a `FAIL`; only flags the scene states as `independent`
-  count as a check (CHECK.md). `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
+  with the sha256 of the given `--source` count as a check, whatever the sidecar says (CHECK.md; nothing writes it yet). `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
 - Every rig geom and site must be in the scene: a missing one stops the run and is named.
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
