@@ -217,6 +217,7 @@ def test_toy_solo_solve_matches_a_pinned_result(world):
                           min_air=cfg.min_air_samples, pad=int(round(0.2 * 600)), edge=cfg.edge, feet=feet())
     r = solve_batch(m, [Candidate(q=q, flags=fl, q_feet=qf)], cfg)[0]
     assert (r.status, r.iterations) == ("not_converged", 2)
+    assert [h.get("inner") for h in r.history] == [None, None, 4, 3, None]      # active-set rounds of the steps
     assert r.residuals["merit"] == pytest.approx(722964363.3449516, rel=1e-8)
     assert float(r.q.sum()) == pytest.approx(780.4019210480192, rel=1e-8)
     assert float(np.abs(r.q).sum()) == pytest.approx(1789.64335008731, rel=1e-8)
@@ -226,9 +227,9 @@ def test_planner_cost_and_path_do_not_depend_on_the_window_width():
     """The same plan in a narrow window and padded with samples of another candidate (fixed, outside ``span``) gives a
     bit-identical path and objective: the objective is summed exactly (``rowsum``), whatever the array length."""
     rng = np.random.default_rng(3)
-    n, off, pad_n, h, M = 40, 12, 64, 1 / 600, 60.0
+    n, off, pad_n, h, M = 41, 11, 67, 1 / 600, 60.0
     hull = np.array([[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]])
-    c_own = np.cumsum(rng.normal(0.0, 0.004, (n, 2)), axis=0)
+    c_own = np.cumsum(rng.normal(0.0, 0.004, (n, 2)) * 10.0 ** rng.uniform(-3, 0, (n, 2)), axis=0)
     L_own = rng.normal(0.0, 1.0, (n, 2))
 
     def build(width, o):

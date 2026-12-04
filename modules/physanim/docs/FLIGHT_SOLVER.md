@@ -143,6 +143,12 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   7. the half-plane arrays of the planner were as wide as the widest hull of the batch (fixed width now), the
      iteration counter was the loop's (now the candidate's own count, as in a solve of it alone), and `windows`,
      `qvel`, `qacc` covered the batch window (now the candidate's own range).
+  Which of these were measured as the cause on the toy: the exactly rounded sum in the row groups, the planner span
+  mask, the window-integration mask, the windows / qvel / qacc range, the loop counter and the failure isolation (each
+  one, put back, changes a result bit). The fixed half-plane width is protected by a test of the width itself; the
+  exactly rounded sum of the planner objective is protected by a narrow-versus-padded plan test (alignment dependent
+  `ndarray.sum`). The exactly rounded prior cost is defensive: with a sequential `einsum` the zero padding of a wider
+  window does not change the sum, and no input was found that makes the plain sum differ.
   `compute_s` and `wall_share_s` are timings and are not part of this statement. The statement is for one machine
   and one numpy / BLAS build; results of different builds can differ in the last bits (thread count of the BLAS
   library does not matter at toy sizes: three toy candidates solved with 1, 2 and 8 OpenBLAS threads give the
