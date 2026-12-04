@@ -66,7 +66,14 @@ def rowsum(x: np.ndarray) -> np.ndarray:
     the array length and alignment, so the last bits of a merit would change with the batch, and the comparisons of
     merits (accepted step, settled) with them. ``math.fsum`` returns the correctly rounded sum whatever the order.
     """
-    return np.array([math.fsum(x[b].ravel().tolist()) for b in range(x.shape[0])])
+    out = np.empty(x.shape[0])
+    for b in range(x.shape[0]):
+        try:
+            out[b] = math.fsum(x[b].ravel().tolist())
+        except (OverflowError, ValueError):     # finite terms whose sum overflows, or inf - inf: as np.sum (inf / nan)
+            with np.errstate(all="ignore"):
+                out[b] = float(np.sum(x[b], dtype=float))
+    return out
 
 
 def integrate_pos(q: np.ndarray, v: np.ndarray, dt: float = 1.0) -> np.ndarray:

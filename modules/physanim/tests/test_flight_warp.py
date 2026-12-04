@@ -820,8 +820,8 @@ def test_max_delay_samples_is_unsigned_for_either_sign_of_arm_phase(model):
 
 def test_min_arm_dtau_is_recorded_next_to_min_dtau_and_matches_an_independent_computation(model):
     """``rep["warp"]["min_arm_dtau"]`` is the smallest step of the arm time map ``tau(t - a ww(t))`` (issue 74 item 6):
-    recomputed here from ``tau`` and the envelope, ``None`` without an arm delay, and the same value appears for a
-    delay that is only just feasible and for one that raises."""
+    recomputed here from ``tau`` and the envelope, and ``None`` without an arm delay. (A delay that raises writes no
+    run.json record; the error message carries the number.)"""
     Q, flags, base = _rich_base(model)
     n = base.n
     for arm in (12, -12, 30):

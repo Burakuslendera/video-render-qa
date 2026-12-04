@@ -114,10 +114,11 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   config numbers finite and in range. A bad input raises `SolveError` before anything is solved.
 - A failed block factorisation (planner or LM step) makes that candidate `diverged`, never `ok`; the other
   candidates of the chunk are solved on (`band.solve_each` falls back to one system at a time only after the batch
-  was rejected).
+  was rejected); the history of the candidate gets a `failed` entry (`plan` or `lm`).
 - **A candidate's result does not depend on the other candidates of its batch** (issue 74 item 5): the same input
   gives a bit-identical `q`, status, iteration count, residuals and `qvel` / `qacc` alone, in any order, in any chunk
-  size (`batch_chunk`) and next to candidates with other windows (`tests/test_flight_batch_determinism.py`).
+  size (`batch_chunk`) and next to candidates with other windows, for any `edge` >= 2: a row exists only where
+  its whole stencil lies in the candidate's own range (`tests/test_flight_batch_determinism.py`).
   The couplings that were removed, found by comparing the normal equations of one candidate solved alone and in a
   pair step by step (on main the first difference was 3.7e-12 in `q` on the toy jump):
   1. the merit (cost) was summed with `einsum` over the batch window; the order of that sum depends on the window
@@ -144,7 +145,7 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
      `qvel`, `qacc` covered the batch window (now the candidate's own range).
   `compute_s` and `wall_share_s` are timings and are not part of this statement. The statement is for one machine
   and one numpy / BLAS build; results of different builds can differ in the last bits (thread count of the BLAS
-  library does not matter for these sizes: three toy candidates solved with 1, 2 and 8 OpenBLAS threads give the
+  library does not matter at toy sizes: three toy candidates solved with 1, 2 and 8 OpenBLAS threads give the
   same SHA-256 of all output `q`).
 
 ### Generator and sweep (motion-archive contract, AKIS section 4)
@@ -596,23 +597,30 @@ Solver status over the 80 candidates: 79 `ok`, 1 `not_converged` (set 2 index 2,
   At the head every listed candidate passes F02, and every one except set 3 seed 13 is below its pre69 value where the
   pre69 candidate was `ok`; set 3 seed 13 is 3.01 against 1.86 (both pass). The regressions of PR #69 are therefore
   not present at the head; they were not traced to one change (85 commits lie between).
-- **Item 3, why the arm delay moves F02** (head, one candidate solved alone with the arm delay and with `arm_phase`
-  0; angular-momentum rate about the CoM from `H(q) v`, arms alone versus the whole body):
-  set 2 seed 19: F02 2.18 % (25 of 1146 samples) with the delay, 1.56 % (18 of 1154) without; set 3 seed 13: 3.01 %
-  (34 of 1128) against 2.74 % (31 of 1130). Peak horizontal angular-momentum rate of the arms is 131 - 137 N m of
-  898 - 994 N m for the whole body (about 14 %), but at the stance samples with the CoP out the vertical force is low
-  (median 0.55 and 0.83 BW) and the CoP shift the arms alone cause, `Ld_arm / Fz`, is 25.6 mm (set 2 seed 19) and
-  25.1 mm (set 3 seed 13) on average, above the 20 mm tolerance of the gate; 9 of 25 and 11 of 34 of those samples
-  have an arm share of at least 20 mm. So a delay of 16 - 17 samples matters because the CoP is a moment divided by a
-  small vertical force near take-off and landing, not because the arm changes the CoM path; the arm peak
-  acceleration is 294 -> 358 rad/s^2 (set 2 seed 19). The size of the effect at the head (+0.6 and +0.3 percentage
-  points) is far below the +6.9 points seen at PR #69, which no longer reproduces.
+- **Item 3, arm delay and F02** (head, one candidate solved alone with the arm delay and with `arm_phase` 0;
+  angular-momentum rate about the CoM from `H(q) v`, arms alone versus the whole body). F02: set 2 seed 19 2.18 %
+  (25 of 1146 samples) with the delay, 1.56 % (18 of 1154) without; set 3 seed 13 3.01 % (34 of 1128) against
+  2.74 % (31 of 1130). The CoP shift the arms alone cause, `Ld_arm / Fz`, at the stance samples with the CoP out:
+
+  | candidate | run | outside samples | mean shift mm | median shift mm | n >= 20 mm | median Fz BW |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: |
+  | set 2 seed 19 | delay 16 | 25 | 25.6 | 5.6 | 9 | 0.55 |
+  | set 2 seed 19 | no delay | 18 | 27.9 | 25.0 | 10 | 0.54 |
+  | set 3 seed 13 | delay -17 | 34 | 25.1 | 10.8 | 11 | 0.83 |
+  | set 3 seed 13 | no delay | 31 | 18.2 | 7.7 | 7 | 1.13 |
+
+  The arms contribute about 20 - 28 mm at the low-force samples in both runs (the with-delay mean is carried by a few
+  samples: medians 5.6 and 10.8 mm), so this trace does not show why the delay adds 7 and 3 outside samples. The
+  cause of the delay's effect on F02 is not established at the head, and the +6.9 point effect seen at PR #69 does
+  not reproduce (the head effect is +0.6 and +0.3 points). Peak horizontal angular-momentum rate of the arms is
+  131 - 137 N m of 898 - 994 N m for the whole body; the arm peak acceleration is 294 -> 358 rad/s^2 (set 2 seed 19).
 - **Item 5, batch dependence**: the issue's F02 5.19 % / 5.48 % spread for set 0 seed 1 was not reproduced, and its
   cause is not established. At 07c75d0 (PR #69's merge) the candidate has F02 5.2783 % alone and 5.2783 % in a batch of
   four (neither is 5.19 or 5.48); a batch of 5 and a batch of 7 (the 4-worker and 3-worker cuts) were started but
-  killed unfinished after about an hour because the machine was starved, so other cuts at that commit are untested. At
-  the head the candidate has F02 3.5262206 % alone and in each of four batch compositions measured before the fix
-  (max |dq| 1.6e-8 / 3.6e-8). The spread may have come from a different index, config or commit than the ones
+  killed unfinished after about an hour because the machine was starved, so other cuts at that commit are untested. On main
+  (c33d5c1, without this change) the candidate has F02 3.5262206 % alone and in each of four batch compositions
+  (max |dq| 1.6e-8 / 3.6e-8); the head lane run (with this change, one batched run) gives 3.5262206 % as well, so
+  the change does not move this result. A solo-versus-batch check of the real model with the change is not done. The spread may have come from a different index, config or commit than the ones
   re-run here. What was measured and fixed is the batch dependence of the solver itself (toy model: one candidate
   differed by 3.4e-12 before, 0.0 after; see the batch API section above), which is bit-identical across batch
   compositions after the change.

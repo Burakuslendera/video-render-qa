@@ -147,7 +147,6 @@ def test_plan_freezes_a_candidate_when_it_is_done():
     n, h, M = 40, 1 / 600, 60.0
     z = np.full((1, n), 0.9)
     Fz = np.full((1, n), M * 9.81)
-    sq = np.array([[0.05, 0.05], [-0.05, 0.05], [-0.05, -0.05], [0.05, -0.05]])[::-1][::-1]
     hull = [[np.array([[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]])] * n]
     N, b, has = centroidal.half_planes(hull)
     ok = has & True
@@ -167,3 +166,40 @@ def test_plan_freezes_a_candidate_when_it_is_done():
     assert i_both["iterations_each"][1] > i_both["iterations_each"][0]
     assert np.array_equal(c_both[0], c_alone[0]) and np.array_equal(L_both[0], L_alone[0])
 
+
+
+def test_rowsum_is_exact_and_overflow_gives_inf_or_nan_not_an_exception():
+    from physanim.flight.kin import rowsum
+    x = np.array([[1e16, 1.0, -1e16], [0.1] * 10])
+    assert list(rowsum(x)) == [1.0, 1.0]                    
+    big = np.full((1, 2, 1), 1.0e308)                         # finite terms, the sum overflows
+    assert rowsum(big)[0] == np.inf
+    assert np.isnan(rowsum(np.array([[np.inf, -np.inf]]))[0])
+
+
+def test_edge_two_result_does_not_depend_on_batch_composition(world):
+    """``SolverConfig`` accepts ``edge`` 2: the anchors next to the start of a candidate's own range then have free
+    samples in their stencils, and a batch whose window starts earlier must not add rows there."""
+    m, _, _, _ = world
+    cfg = SolverConfig(feet=feet(), edge=2, max_iter=1, final_iter=1, cxy_rounds=1)
+    base = reference(m, *jump(m))
+    cands = []
+    for p in PERTS:
+        q, fl, qf = G.perturb(m, base, G.Perturbation(*p), crouch_dofs=("knee_r", "knee_l"), arm_dofs=("shoulder",),
+                              min_air=cfg.min_air_samples, pad=int(round(0.2 * 600)), edge=2, feet=feet())
+        cands.append(Candidate(q=q, flags=fl, q_feet=qf))
+    solo = [solve_batch(m, [c], cfg)[0] for c in cands]
+    for i, r in zip(range(3), solve_batch(m, cands, cfg)):
+        _same(r, solo[i])
+    for i, r in zip((2, 1), solve_batch(m, [cands[2], cands[1]], cfg)):
+        _same(r, solo[i])
+
+
+def test_zmp_group_result_is_per_candidate(world):
+    """The non-default ``zmp`` row group (diagnostics) is batch independent as well."""
+    m, cfg, cands, _ = world
+    cfg2 = dataclasses.replace(cfg, groups=cfg.groups + ("zmp",), max_iter=3, final_iter=3, cxy_rounds=1)
+    solo = [solve_batch(m, [c], cfg2)[0] for c in cands[:2]]
+    both = solve_batch(m, cands[:2], cfg2)
+    for r, s in zip(both, solo):
+        _same(r, s)

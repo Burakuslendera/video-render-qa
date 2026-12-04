@@ -528,6 +528,7 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             for i in live:                        # a failed factorisation is never a result (see the LM step)
                 if info["failed"][pos[i]]:
                     status[i] = "diverged"
+                    hist[i].append(dict(it=cnt[i], round=rnd, failed="plan"))
                     alive.discard(i)
             live_ok = [i for i in live if status[i] != "diverged"]
             if live_ok:
@@ -558,6 +559,7 @@ def _solve_chunk(st: _Setup, cands: list[Candidate], cfg: SolverConfig, n: int) 
             for j, i in enumerate(run):
                 if not ok_sub[j]:                 # normal equations not positive definite: never a result
                     status[i] = "diverged"
+                    hist[i].append(dict(it=cnt[i], failed="lm"))
                     alive.discard(i)
                     continue
                 dj = np.where(pb.free[i][:, None], delta[j], 0.0)

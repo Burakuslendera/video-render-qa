@@ -98,6 +98,7 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
     finite &= np.isfinite(L).all(axis=(1, 2)) & np.isfinite(V).all(axis=(1, 2))
     dev = diff_pos(pb.Q0[idx, lo:lo + nW], Qr[:, lo:lo + nW], 1.0)[..., st.sel]
     fr = pb.free[idx]
+    own = pb.own[idx] if pb.own is not None else np.ones_like(fr)
     sig = st.sigma
     ii = np.arange(nvs)
     # prior (fixed samples get a huge weight: they do not move)
@@ -112,6 +113,9 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
         # a stencil with at least one free sample: the stencils that reach into the fixed edge samples tie the
         # free motion to them (without them the deviation could step at the window boundary in one sample)
         inside = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1] | fr[:, ks + 2]
+        # a row exists only where its whole stencil lies in the candidate's own range (as in a solo solve, whose
+        # window is that range), so that no row reaches a fixed sample outside it: batch independence for any edge
+        inside &= own[:, ks - 1] & own[:, ks + 2]
         # the cut at a flag edge applies to the root translation only, and to the one stencil that carries an
         # acceleration step (contact force on / off), so that a one-sample impulse is not free; rotation and
         # hinges stay smooth, else single-sample joint kinks appear whose analytic CoM acceleration (mj_inverse)
@@ -211,6 +215,7 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
     Fn = len(st.feet)
     lo, nW = pb.lo, pb.nW
     fr = pb.free[idx]
+    own = pb.own[idx] if pb.own is not None else np.ones_like(fr)
     stance = pb.stance[idx]
     flags = pb.flags[idx]
     M = st.mass
@@ -228,6 +233,8 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
     # the fixed edge samples (stencil free, fixed, fixed) carries the force of the step into them, and without
     # its row a pull there was free (fast lane: -1.5 .. -3.6 BW on the sample hi-2)
     anyfree = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1]
+    # anchors 2 .. n-3 of the candidate's own range only (the solo anchor range), see the jerk rows
+    anyfree &= own[:, ks - 2] & own[:, ks + 2]
     ok = stance[:, ks] & anyfree
     s_f = 1.0 / (cfg.fz_scale_bw * bw)
     xf = np.where(ok, (cfg.fz_min_bw * bw - F[..., 2]) * s_f, np.nan)[..., None]
