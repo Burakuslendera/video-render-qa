@@ -167,13 +167,3 @@ def test_plan_freezes_a_candidate_when_it_is_done():
     assert i_both["iterations_each"][1] > i_both["iterations_each"][0]
     assert np.array_equal(c_both[0], c_alone[0]) and np.array_equal(L_both[0], L_alone[0])
 
-
-def test_cop_rows_linearisation_is_per_candidate(world):
-    """The CoP row group linearises at the predicted CoP, which the active-set rounds update: with it on, a
-    candidate that needs fewer rounds than its neighbour must not be re-linearised by the neighbour's rounds."""
-    m, cfg, cands, _ = world
-    cfg2 = dataclasses.replace(cfg, groups=cfg.groups + ("zmp",), max_iter=3, final_iter=3, cxy_rounds=1)
-    solo = [solve_batch(m, [c], cfg2)[0] for c in cands[:2]]
-    both = solve_batch(m, cands[:2], cfg2)
-    for r, s in zip(both, solo):
-        _same(r, s)

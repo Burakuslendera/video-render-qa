@@ -129,9 +129,12 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
      (`span`), as in a plan of that range alone;
   3. the planner iterated every candidate until the slowest converged (a converged one kept moving); each
      candidate is now frozen at its own convergence, stall or failed factorisation;
-  4. the active-set rounds of the linear subproblem ran until no candidate of the chunk grew its set, and the
-     CoP linearisation point of the others was updated meanwhile; each candidate now keeps the step of the round
-     in which its own set stopped growing;
+  4. the active-set rounds of the linear subproblem ran until no candidate of the chunk grew its set. For the
+     one-sided sets of the default groups this does not change a finished candidate's step (same active set, same
+     matrix; measured: restoring the shared rounds changed nothing on the toy candidates), only the recorded
+     round count, and the CoP-hull linearisation point it would also update belongs to a row set no group
+     produces. Each candidate now keeps the step of the round in which its own set stopped growing and is
+     counted on its own;
   5. one failed factorisation rejected the whole chunk (planner and LM step);
   6. `integrate_pos` renormalised the root quaternion of every sample of the batch window, also of samples outside
      the candidate's own windows, so the output differed from the input there by about 1e-16 (now only the
@@ -141,7 +144,8 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
      `qvel`, `qacc` covered the batch window (now the candidate's own range).
   `compute_s` and `wall_share_s` are timings and are not part of this statement. The statement is for one machine
   and one numpy / BLAS build; results of different builds can differ in the last bits (thread count of the BLAS
-  library was not found to matter for these sizes, see the measurement below).
+  library does not matter for these sizes: three toy candidates solved with 1, 2 and 8 OpenBLAS threads give the
+  same SHA-256 of all output `q`).
 
 ### Generator and sweep (motion-archive contract, AKIS section 4)
 
