@@ -4,6 +4,7 @@ Three perturbed toy jumps with different flight windows are solved alone and in 
 chunking; the results must be bit-identical (``q``, status, iteration counts, residuals, the decisions in the history).
 """
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -170,8 +171,8 @@ def test_plan_freezes_a_candidate_when_it_is_done():
 
 def test_rowsum_is_exact_and_overflow_gives_inf_or_nan_not_an_exception():
     from physanim.flight.kin import rowsum
-    x = np.array([[1e16, 1.0, -1e16], [0.1] * 10])
-    assert list(rowsum(x)) == [1.0, 1.0]                    
+    x = np.array([[1e16, 1.0, -1e16], [0.1, 0.1, 0.1]])
+    assert list(rowsum(x)) == [1.0, math.fsum([0.1, 0.1, 0.1])]                    
     big = np.full((1, 2, 1), 1.0e308)                         # finite terms, the sum overflows
     assert rowsum(big)[0] == np.inf
     assert np.isnan(rowsum(np.array([[np.inf, -np.inf]]))[0])
