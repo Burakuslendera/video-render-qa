@@ -17,7 +17,12 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
   definition behind studio gate C35 ([docs/KINKS.md](docs/KINKS.md));
 - the **flight reference solver** (`physanim.flight`): ballistic CoM and constant angular momentum in flight with a
   supportable neighbouring stance, solved for a batch of candidates, plus the acceptance gates and the batch
-  generator / sweep selection ([docs/FLIGHT_SOLVER.md](docs/FLIGHT_SOLVER.md)).
+  generator / sweep selection ([docs/FLIGHT_SOLVER.md](docs/FLIGHT_SOLVER.md));
+- **walk gates** (`physanim.walk_gates`): WK01-WK03 judge stance foot slide (WK01), the absence of a flight phase (WK02) and the loop seam (WK03) of a walk clip
+  ([docs/WALK_GATES.md](docs/WALK_GATES.md));
+- the **reference backend switch** (`physanim.ref_backend`, `PHYSANIM_REF_BACKEND`): a shadow run of the Rust sampler
+  `mjbx-sample` next to the Python reference code; the Python code stays the only active output
+  ([docs/REF_BACKEND.md](docs/REF_BACKEND.md)).
 
 The `physanim` Python package is self-contained: it does not import anything from the rest of this repository
 and can be copied out on its own (the thin Blender wrappers in `blender/` delegate to
@@ -97,11 +102,13 @@ to their body's last bone, and every site becomes an empty `<site>_site`. Detail
 modules/physanim/
   README.md  pyproject.toml
   src/physanim/   clip.py (format), model.py (MuJoCo layout, clip <-> qpos, rig dump), spline.py,
-                  geometry.py, verify.py, feasibility.py, kinks.py, cli.py,
-                  flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep)
+                  geometry.py, verify.py, feasibility.py, flight_metrics.py, kinks.py, reference.py (Reference600),
+                  ref_backend.py, walk_gates.py, cli.py,
+                  flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep, warp, contact, plaus, kin, phases)
   blender/        build_rig.py, apply_clip.py, export_clip.py (thin wrappers -> modules/mjbx/blender/mjbx_blender)
   tests/          synthetic toy biped (toy_model.py) and synthetic clips only
-  docs/           CLIP_FORMAT.md, FEASIBILITY.md, FLIGHT_SOLVER.md, KINKS.md, REFERENCE600.md, REFERENCES.md
+  docs/           CLIP_FORMAT.md, FEASIBILITY.md, FLIGHT_METRICS.md, FLIGHT_SOLVER.md, KINKS.md, REFERENCE600.md,
+                  REF_BACKEND.md, WALK_GATES.md, REFERENCES.md
 ```
 
 ## Tests
@@ -129,7 +136,9 @@ tests fail instead of skipping.
 | rig dump, Blender rig / apply / export | stable (tested by a Blender 5.3 round trip) |
 | round-trip verifier | stable |
 | feasibility metrics | stable definitions; limits beyond the physical defaults are left to the user |
-| flight reference solver | new (C6): batch API, gates F01-F05 + C33 / C35, generator and sweep |
+| flight reference solver | batch API, gates F01-F05 + C33 / C35, generator and sweep; candidate results independent of the batch |
+| walk gates WK01-WK03 | synthetic trajectories only; no walking clip exists yet ([docs/WALK_GATES.md](docs/WALK_GATES.md)) |
+| reference backend (Rust sampler) | shadow run only; the Python code stays the active output |
 | feasibility optimizer (stance torques, general clips) | planned |
 | tracker gate | planned |
 
@@ -138,6 +147,8 @@ tests fail instead of skipping.
 - **Feasibility optimizer**: correct a clip so it satisfies the metrics as constraints (momentum in
   flight, CoP inside support, torque limits) with a smooth low-dimensional correction.
 - **Tracker gate**: accept a clip only if a physics tracker can follow it without falling.
+
+CI (`.github/workflows/physanim.yml`) runs the suite on Python 3.11 with the locked dependency set.
 
 For GPU-heavy Blender renders on a shared machine, the parent repository's `gpu-run` command (render-qa)
 serializes GPU jobs; physanim itself does not depend on it.
