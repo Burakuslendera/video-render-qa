@@ -29,6 +29,7 @@ import numpy as np
 from . import gates as G
 from .common import (ciede2000, decode_filter, ffmpeg_path, read_video_frames, srgb_to_lab, video_frame_count,
                      video_info)
+from .config import guard as _config_guard
 
 TOOL = "render_qa.screen_gates"
 TOOL_VERSION = "0.1.0"
@@ -652,6 +653,7 @@ def _parse_tone(text: str) -> dict:
         raise ValueError(f"exposure {exp!r} is not a number") from None
 
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="screen-gates", description="Screen content gates S01, S02, S03, S05, S07.")
     ap.add_argument("--video")

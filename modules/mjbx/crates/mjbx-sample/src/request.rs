@@ -339,14 +339,16 @@ impl SampleRequest {
             if let Some(a) = &s.qacc {
                 check_matrix(&format!("span {:?} qacc", s.label), a, len, nq - 1)?;
             }
-            if s.k0 + len > self.n {
-                return Err(SampleError::BadSpan(format!(
-                    "{:?}: samples {}..{} leave the grid",
-                    s.label,
-                    s.k0,
-                    s.k0 + len
-                )));
-            }
+            // checked: k0 comes from the request, so `k0 + len` must not wrap past usize::MAX
+            let end = match s.k0.checked_add(len) {
+                Some(e) if e <= self.n => e,
+                _ => {
+                    return Err(SampleError::BadSpan(format!(
+                        "{:?}: samples {}..+{len} leave the grid",
+                        s.label, s.k0
+                    )));
+                }
+            };
             let ch: Vec<usize> = match &s.channels {
                 None => (0..nq).collect(),
                 Some(c) => c.clone(),
@@ -363,7 +365,7 @@ impl SampleRequest {
                     check_unit_quat(&format!("span {:?} row {r}", s.label), &row(&s.q, r)[3..7])?;
                 }
             }
-            let (a, b) = (s.k0, s.k0 + len - 1);
+            let (a, b) = (s.k0, end - 1);
             for (ua, ub, uch, ul) in &used {
                 if a <= *ub && *ua <= b && ch.iter().any(|c| uch.contains(c)) {
                     return Err(SampleError::BadSpan(format!("{:?} overlaps {ul:?} on a shared channel", s.label)));

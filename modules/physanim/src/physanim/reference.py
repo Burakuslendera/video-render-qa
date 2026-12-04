@@ -161,7 +161,8 @@ class Reference600:
             bad("contact_names must be a tuple, unique, one per contact_flags column")
         if not all(isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9_]*", s) for s in self.contact_names):
             bad("contact_names must match [a-z][a-z0-9_]*")
-        if self.clamped is not None and isinstance(self.clamped, np.ndarray) and self.clamped.ndim == 2                 and self.clamped.shape[1] >= 6 and self.clamped[:, :6].any():
+        if (self.clamped is not None and isinstance(self.clamped, np.ndarray) and self.clamped.ndim == 2
+                and self.clamped.shape[1] >= 6 and self.clamped[:, :6].any()):
             bad("clamped must not mark the root dofs 0..5")
         for name, shape in (("clamped", self.qvel.shape), ("key_mask", (n,)), ("strict_mask", (n,))):
             a = getattr(self, name)

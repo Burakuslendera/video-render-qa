@@ -13,6 +13,9 @@
   Used as `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER`; see asan-test.ps1. Do not put it in a global
   cargo config.
 
+  `asan-run.ps1 --check` only looks for the runtime: exit 0 when it is found, 3 when it is not (package D8: a
+  missing runtime is NOTM for the gate, never a pass).
+
   Exit codes: the program's own code; 3 when the ASan runtime cannot be found; 4 when the program
   failed to load the runtime.
 #>
@@ -30,6 +33,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $dir 'clang_rt.asan_dynamic-x86_64.d
     exit 3
 }
 $env:Path = "$dir;$env:Path"
+if ($args.Count -ge 1 -and $args[0] -eq '--check') { [Console]::Out.WriteLine("asan-run: runtime found in $dir"); exit 0 }
 if ($args.Count -eq 0) { [Console]::Error.WriteLine('asan-run: usage: asan-run.ps1 <exe> [args...]'); exit 2 }
 $exe = $args[0]
 $rest = @()

@@ -26,14 +26,17 @@ disagree, `Reference600.validate()` is the tie-breaker and the text is a bug.
   record: for the tracker adapter the pre-roll length (0.5 s with the usual hold), the value a tracker record
   stores as `t_clip0_s`. `t_clip0_s` is **not** used in a `Reference600` meta (validate rejects it).
 - **General mapping (a tracker record's reference clock can hold).** The tracker may stop its reference clock
-  (gate waits, rate changes; `metrics.clock_hold_s`: 49 of the 54 records in the 032 tracking folder hold, up to
+  (gate waits, rate changes; `metrics.clock_hold_s`: in one measured set of 54 tracker records, 49 hold, up to
   0.58 s). Then record time and contract time are not a constant offset apart. The exact mapping is the record's
   per-step array `ref_clock_<label>` (clip time of the reference at each record step, float32, so about 1e-4 s
   resolution at 10 s): the record step `s` plays contract time `ref_clock_<label>[s]`. To find a
   `Reference600` event `t_sim` in a record, search `ref_clock_<label>` for it; do not add an offset.
 - The simple formula `t_sim_record = t_contract + sim_time_of_clip_zero_s` holds **only for a record without
-  reference-clock hold** (up to the first hold). Consumers that cannot check `clock_hold_s == 0` must use
-  `ref_clock_<label>`.
+  reference-clock hold** (up to the first hold), and even then it is **one sample (1/600 s) late**: without a hold,
+  record step `s` plays reference sample `s + 1`, so `ref_clock_<label>[s]` is `s / 600 - sim_time_of_clip_zero_s
+  + 1/600`. Measured on two hold-free records: `(s / 600 - sim_time_of_clip_zero_s) - ref_clock_<label>[s]` is
+  exactly -1 sample (-1/600 s). The offset-only formula is therefore good to one sample at best; a consumer that
+  needs sample accuracy, or cannot check `clock_hold_s == 0`, must use `ref_clock_<label>` (the exact mapping).
 
 ## Arrays
 
@@ -137,6 +140,20 @@ padding; 30 fps keys land exactly on every 20th sample of a 30 fps clip). A samp
 nodes with `qvel` as the tangent. `strict_mask[k]` marks samples inside a strict span (the span's samples are
 the clip's own, to round-off); a producer that does not know its strict spans omits the field. Both optional;
 absence means "unknown", not "none".
+
+**`mjbx-sample` and the tracker adapter mark different things.** The two differ on hold padding and on span
+edges (D3 audit, keys46 r1: 174 versus 72 marked samples, of which 90 are padding keys and 12 phase ticks):
+
+| producer | marks | does not mark |
+|---|---|---|
+| tracker adapter (C1) | source keys inside the clip's own range | hold padding, strict-span edges |
+| `mjbx-sample` | every request key that lies on the grid (`key_t`, hold-padding keys included; `meta.pad_s` tells how many seconds each side), and every phase tick | strict-span edge knots |
+
+A consumer that needs only authored keys subtracts the first `pad_s.pre` and the last `pad_s.post` seconds; the span
+edges are `strict_mask` run boundaries (and `strict_spans` of the request). The SH09 check of `ref_backend`
+(`_request_knots`) takes the knots from the REQUEST and requires `key_mask` to contain every on-grid request key and
+at most one extra entry per contact change, so marking the span edges in `key_mask` would raise that check to FAIL:
+the mask is kept as is and the difference is documented here.
 
 ## Metadata
 

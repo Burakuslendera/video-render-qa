@@ -41,6 +41,7 @@ from .proctree import run_tracked
 from . import gl_adapter
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, add_common_args, envelope, gpu_lock, image_sequence,
                      machine_record, npx_path, read_image_rgb, utf8_stdout, write_json)
+from .config import guard as _config_guard
 
 
 def _pixel_md5(path: Path) -> str:
@@ -152,6 +153,7 @@ def _log_slice(log: Path, start: int) -> str:
         return f.read().decode("utf-8", errors="replace")
 
 
+@_config_guard
 def main(argv=None, runner=_run):
     utf8_stdout()
     d = config.seek_parity_defaults()

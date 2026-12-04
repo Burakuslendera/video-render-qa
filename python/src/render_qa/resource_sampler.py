@@ -47,6 +47,7 @@ from .common import RESULT_FAIL, RESULT_NOTM, RESULT_PASS, RESULT_WARN, envelope
 from .gpu_lock import RC_LOCK_SETUP, LockSetupError
 from .proctree import identity
 from .winjob import popen_in_job
+from .config import guard as _config_guard
 
 PROFILES = {
     # Remotion 4: "Rendered 1/300" ... "Rendered 300/300"
@@ -336,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = build_parser()

@@ -124,6 +124,19 @@ impl ClipMeta {
     /// Parse a sidecar and check `format` and `rev`. Anything else (wrong format, revision 0 or 3,
     /// malformed JSON) is a `Schema` error, never a panic.
     pub fn from_json(text: &str) -> Result<ClipMeta> {
+        // a count is a whole JSON integer, strictly: say so by name (serde alone would not name the key)
+        if let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(text) {
+            for key in ["frames", "contact_frame"] {
+                if let Some(serde_json::Value::Number(n)) = o.get(key)
+                    && !n.is_u64()
+                    && !n.is_i64()
+                {
+                    return Err(CoreError::Schema(format!(
+                        "sidecar key '{key}' must be a whole number written without a decimal point, got {n}"
+                    )));
+                }
+            }
+        }
         let m: ClipMeta = serde_json::from_str(text).map_err(|e| CoreError::Schema(format!("sidecar json: {e}")))?;
         if m.format != FORMAT {
             return Err(CoreError::Schema(format!("format {:?}, expected {FORMAT:?}", m.format)));

@@ -28,6 +28,7 @@ from pathlib import Path
 
 from .gpu_lock import HELD_ENV, LockSetupError, gpu_lock, gpu_lock_dir, held_by_ancestor
 from .proctree import run_tracked
+from .config import guard as _config_guard
 
 SEPARATOR = "--next--"
 RC_USAGE = 2
@@ -69,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+@_config_guard
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = build_parser()
