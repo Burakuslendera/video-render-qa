@@ -1,9 +1,18 @@
 # mjbx
 
 Rust transfer plugin between MuJoCo clips and Blender (plan package family D). This directory holds
-the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2),
-`mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
-`modules/mjbx/blender/mjbx_blender` (package D5), and `mjbx-py`, the PyO3 wheel and the Blender extension (package D6).
+the workspace: `mjbx-core` (package D1), `mjbx-io` and the `mjbx` command line (package D2, with `mjbx check` of
+package D4), `mjbx-sample` (package D3), and `mjbx-blender` together with the Blender Python bridge
+`modules/mjbx/blender/mjbx_blender` (package D5, adaptive key reduction D7), and `mjbx-py`, the PyO3 wheel and the
+Blender extension (package D6). Sanitizer, Miri, PyO3 and fuzz evidence is package D8. Python helpers live in
+`tools/`; `fuzz/` is a separate workspace. Build and try the two commands (Rust >= 1.88; the shared toolchain
+setup is under "Commands" at the end):
+
+```
+cargo build -p mjbx-cli -p mjbx-blender
+target/debug/mjbx --help            # default target dir; with the shared setup it is $CARGO_TARGET_DIR/debug
+target/debug/mjbx-blender --help
+```
 
 ## mjbx-core
 
@@ -35,7 +44,7 @@ mjbx verify   <clip.npz> [--sidecar <file>] [--no-sidecar] [--out <report.json>]
 mjbx selftest [--out <report.json>] [--overwrite]
 mjbx upgrade  <in.npz> <out.npz> [--sidecar <file>] [--no-sidecar] [--overwrite]   rev 1 to rev 2
 mjbx import-rec --rec <rec.npz> --label <L> (--model <model.xml> | --joints <a,b,c>) --foot-flags none
-                --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
+                [--events <events.json>] --out <out.npz> [--stride <k>] [--name <name>] [--overwrite]
 mjbx sample   <request.json> [--out <sampled.json>] [--overwrite]       mjbx-sample: SampleRequest in, Sampled out (package D9)
 ```
 
@@ -106,8 +115,8 @@ recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the bes
 ## mjbx check (package D4)
 
 ```
-mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
-           [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
+mjbx check <clip.npz> [--sidecar <file>] [--no-sidecar] [--model <model.xml>] [--model-digest <digest.json>]
+           [--model-digest-hash <sha256>] [--scene <scene.json>] [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
            [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05] [--out <report.json>] [--overwrite]
 ```
 
@@ -135,6 +144,9 @@ mjbx-blender finish         --rig <rig.json> --raw-dir <dir> --out <clip.npz> [-
 mjbx-blender check-transfer --blender <world.npz> --truth <truth.npz> (--stride <k> | --no-frame-slices)
                             [--out <report.json>] [--overwrite]
 ```
+
+The adaptive and glTF subcommands (`plan --mode adaptive`, `check-adaptive`, `shutter-plan`, `export-gltf`,
+`check-gltf`, `check-gltf-import`) are listed under package D7 below; `mjbx-blender --help` prints all of them.
 
 The Python package `modules/mjbx/blender/mjbx_blender` contains only Blender API glue and never computes
 clip math:
@@ -393,83 +405,11 @@ Rust (`f64`, `#![forbid(unsafe_code)]`) rather than ad-hoc RPC calls, and the si
 
 ### Sanitizers, Miri, the PyO3 boundary and fuzzing (package D8)
 
-Evidence is separate from the verdict. The runners record raw facts (`d8-evidence/1`) and decide nothing; every
-verdict is made by `tools/d8_gate_report.py`, which merges them into one `gate-result/1` document (gates `QA01` to
-`QA08`, see `docs/GATE_RESULT.md`). A missing input, a runtime that is not installed, a selfcheck that did not run or
-a tool that did not see its deliberate bug is `NOTM` (exit 1), never `PASS`.
-
-| Gate | What | Runner |
-|---|---|---|
-| QA01/QA02 | AddressSanitizer on Windows MSVC (nightly): selfcheck of heap, stack and use-after-free, then the workspace | `tools/d8_san.py asan-win` |
-| QA03 | AddressSanitizer + LeakSanitizer on Linux: the same classes plus a leak | `tools/d8_san.py asan-linux` |
-| QA04 | Valgrind memcheck on Linux: heap, use-after-free and a definite leak, then the workspace | `tools/d8_san.py valgrind` |
-| QA05 | Miri on `mjbx-core` only (pure Rust; a crate with a `links` key or a `-sys` dependency is refused), with a test-count floor | `tools/d8_san.py miri` |
-| QA06 | PyO3 boundary: 100 000 calls per call shape (success and error paths) grow the private memory by at most 1 MiB (a Theil-Sen slope, not a two-point difference) and change no reference count | `tools/pyo3_rss_gate.py` |
-| QA07 | libFuzzer, 10 minutes per target, 0 crashes, ooms and timeouts; a planted-bug target proves the harness catches a crash | `fuzz/run_fuzz.py` |
-| QA08 | roll-up of QA01 to QA07 | `tools/d8_gate_report.py` |
-
-```
-# Windows: ASan and Miri (devTools env first); the profile guard judges the user profile before and after
-python -I tools/d8_san.py asan-win --out <ev>/asan-win
-python -I tools/d8_san.py miri     --out <ev>/miri
-# PyO3: build the wheel (maturin, see package D6), stamp it with the commit, unpack it, point the gate at both
-python -I tools/d8_prov.py stamp-wheel --wheel <whl>
-python -I tools/pyo3_rss_gate.py --module-dir <unpacked wheel> --wheel <whl> --out <ev>/pyo3.json
-# Linux (the agent-owned VM; the shared rules are below). The copy has no .git: d8_prov.py describes the committed
-# tree before the copy (`write-source`) and the runners on the VM re-hash every file against it.
-python3 -I tools/d8_san.py asan-linux --out <ev>/asan-linux
-python3 -I tools/d8_san.py valgrind   --out <ev>/valgrind
-python3 fuzz/run_fuzz.py --out <ev>/fuzz --seconds 600 --corpus <seeds> --dict fuzz/dictionaries/edge_numbers.dict
-# the verdict (--expect-head defaults to HEAD of the checkout; the evidence must have been produced at that commit)
-python -I tools/d8_gate_report.py --out gate.json --asan-win <ev>/asan-win --asan-linux <ev>/asan-linux     --valgrind <ev>/valgrind --miri <ev>/miri --pyo3 <ev>/pyo3.json --fuzz <ev>/fuzz
-```
-
-Linux runs need a CPU that valgrind can use: start the VM with `-cpu host` (on a generic virtual CPU valgrind can
-stop with SIGILL; this was not reproduced here, the VM runs fine, and `d8_san.py` records that as a failed preflight, i.e. `NOTM`). On Arch the glibc and
-`glibc-debug` packages must be the same version, or valgrind refuses to start (memcmp redirection). The fuzz
-workspace (`fuzz/`) has its own `Cargo.lock` and `unsafe_code = "forbid"`; the targets are built by `cargo fuzz` with
-debug assertions and overflow checks on. `fuzz/examples/seed_gen.rs` and `fuzz/seed_corpus.py` write the seed corpus
-from the real writers and the repository fixtures; `fuzz/examples/probe_overflow.rs` is the hand probe of the
-overflow and recursion candidates (see `crates/mjbx-io/tests/check_d8_hardening.rs` for what it found).
-
-Evidence is bound to what it measured. Every record carries the git head, the tree id of `modules/mjbx`, a dirty flag and
-a `verified` flag for a copy without `.git`; the check kind and platform; the tool versions; the exact argv and the
-relevant environment (`RUSTFLAGS`, the cargo runner, `ASAN_OPTIONS`, `MIRIFLAGS`) of every step; and the sha256 of every
-log. A PyO3 record also carries the sha256 of the wheel and of the head it was built from. `d8_gate_report.py` makes the
-gates NOTM for: another head or tree, a dirty or unverified tree, another platform or check kind, a command of the wrong
-shape (no `--workspace`, another crate under Miri, no `-dict`, `-timeout=0`, `-max_total_time` below 600, no sanitizer
-flag), a log that changed or lies outside its directory, and a wheel that is not the stamped one. A change to any file of
-`modules/mjbx` (this README included) changes the tree id, so the evidence must be collected again at the final commit.
-The Rust tests also include fixtures of `modules/physanim` and `modules/motion_archive`; the dirty flag and the
-`.d8_source.json` file list cover those two directories as well (their tree ids are not part of the recorded tree id).
-The evidence is not signed: it guards against accidents (a stale copy, another commit, a wrong command), not against
-someone who edits the record and its log hashes consistently.
-
-How QA06 decides (the same rule is in `pyo3_rss_gate.py` and `d8_gate_report.py`): every shape runs in 3 separate
-interpreters; each run records the resident set and the private bytes at 21 points (after the warm-up and after each 5 000
-calls, each time after `gc.collect()`). The report takes the Theil-Sen slope (the median of all pair slopes) of the private
-bytes over the whole run (limit: 1 MiB per 100 000 calls, 10.49 B/call) and over its second half (limit 5.24 B/call, the
-plan's 256 KiB per 50 000 calls); a run is "over" when either slope is. A shape FAILs only when all 3 runs are over (the
-repetition rule of CPython's `regrtest -R`); 1 or 2 runs over is NOT MEASURED, never PASS. The resident set is recorded
-for information only: the working set is trimmed under memory pressure. The two-point deltas (`rss_delta`,
-`private_delta`, second-half deltas) stay in the record for information. Four harness selfchecks run 3 times each and are
-required: a leak of 16 B/call (`malloc` without `free`; the allocator's chunk makes it about 35 B/call) and a leak of
-exactly 12 B/call (one more page committed each time the calls have used the pages taken; both must FAIL in all 3 runs), a leaked
-reference (the count must change), and a noise shape that takes and returns 1 MiB on every call and holds 900 KiB for
-13 000 calls at a time (the memory jumps between two levels, as the allocator does for the 221 KB result of
-`sample_json.ok_large`; it must PASS, or the gate is NOT MEASURED because it false-alarms). A level shift in the middle
-of the second half of one run is read as a slope by an 11-point Theil-Sen, so such a run counts as over; this is what the
-3 repetitions are for.
-
-Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
-leak is not detectable by the PyO3 gate (its selfchecks inject a leak of about 35 B/call and one of exactly 12 B/call; the
-measured slopes are in the evidence); the `InternalError` path of
-`sample_json` has no shape of its own (no request panics the sampler today; `_selftest_panic` builds the same exception
-class); Valgrind does not follow child processes (`--trace-children` is off: the 32 summarised processes are test
-executables and the CLI tests' own children run outside memcheck, recorded as `valgrind_trace_children: false`); the fuzz
-selfcheck has a 300 s limit and found its planted bug after about 113 s; libFuzzer found none of the
-overflow and recursion bugs of the probe within minutes, so a clean fuzz run is evidence about the reached code, not a
-proof.
+Evidence is separate from the verdict: the runners (`tools/d8_san.py`, `tools/pyo3_rss_gate.py`, `fuzz/run_fuzz.py`) record raw facts
+and `tools/d8_gate_report.py` merges them into one `gate-result/1` document with the gates `QA01` to `QA08`
+(ASan on Windows and Linux, Valgrind, Miri on `mjbx-core`, the PyO3 memory boundary, libFuzzer, and a roll-up). A missing
+input or a tool that did not see its deliberate bug is `NOTM`, never `PASS`; evidence is bound to the git head and tree it
+measured. Commands, the gate table, the QA06 rule, the evidence binding and the known limits: [docs/D8.md](docs/D8.md).
 
 ## Commands
 

@@ -6,6 +6,7 @@ Needs the ``mjbx`` executable for the tests marked ``rust``: ``MJBX_BIN`` or ``m
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -22,6 +23,24 @@ from physanim.spline import resample_free_root
 # sha256 of PROBE.probe() produced against the unchanged main sources (a3f0...: commit 0a78eb5)
 MAIN_DENSE_SHA256 = "7c80ccab29897fb11fe36f5e4db86abad80942c51117aa14f25c7036adfebda4"
 MAIN_REPORT_SHA256 = "84a7f0c261262dba96347d0300391b23ace85d1aa6b816bb0ea7733952005923"
+
+# The dense arrays are float output of np.linalg.solve (numpy's bundled OpenBLAS, in spline_second_derivatives), whose last
+# bits depend on the CPU kernel picked at run time. Honest limits of this check:
+# * The exact byte hash pins ONE CPU/BLAS path: the machine it was produced on (Windows, numpy 2.5.5, scipy 1.18.1).
+#   Even with identical locked versions, two Linux hashes (061084e6, 10b84132) appeared on different runners, so another
+#   Windows machine could in principle differ too. The array comparison below is the gate that holds everywhere.
+# * The tolerance was measured on ONE runner only (ubuntu-latest, numpy 2.4.6 / scipy 1.17.1, CI run 47391464444, hash
+#   061084e6, AVX512_ICL): against the Windows arrays q differs by <= 3.3e-16, v by <= 1.4e-14, a by <= 6.1e-13 (<= 2e-14
+#   of the array's largest magnitude); ts and key_index are bit-equal; the report hash is equal. The 10b84132 variant was
+#   NOT measured; the tolerance has ~500x margin over the measured noise, which is the only protection for it.
+# * The reference (golden/ref_default_dense.npz) is bound to the pin: load_dense_reference() hashes it and requires
+#   MAIN_DENSE_SHA256, so a regenerated reference cannot slip through with a stale hash.
+# How to re-pin deliberately: regenerate on the pinned platform (PROBE.dense() -> np.savez_compressed with ts, q, v, a,
+# key_index), set MAIN_DENSE_SHA256 to the probe's new dense_sha256 in the same commit, and explain in the PR why the
+# default path legitimately changed. Never update only one of the two.
+EXACT_HASH_PLATFORMS = ("win32",)
+DENSE_REF = Path(__file__).resolve().parent / "golden" / "ref_default_dense.npz"
+DENSE_TOL_OF_SCALE = 1e-11
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -189,10 +208,99 @@ def _run_probe(env_value, monkeypatch):
 
 
 @pytest.mark.parametrize("val", [None, "", "py"])
-def test_default_path_is_byte_equal_to_main(val, monkeypatch):
+def test_default_path_matches_main(val, monkeypatch):
+    """Report hash exact everywhere; dense: exact hash on win32 only, arrays within tolerance of the pinned reference on all."""
     got = _run_probe(val, monkeypatch)
-    assert got["dense_sha256"] == MAIN_DENSE_SHA256
+    # the report is rounded values; it was equal on every platform measured, so it stays an exact check everywhere
     assert got["report_sha256"] == MAIN_REPORT_SHA256
+    if sys.platform in EXACT_HASH_PLATFORMS:
+        assert got["dense_sha256"] == MAIN_DENSE_SHA256
+    # on every platform (also where the byte hash is checked): the arrays against the stored reference
+    bad = dense_mismatches(PROBE.dense(), load_dense_reference())
+    assert not bad, bad
+
+
+def load_dense_reference():
+    """The stored reference arrays, bound to the pin. A missing, non-finite or not-pinned reference is a failure."""
+    assert DENSE_REF.is_file(), f"missing reference {DENSE_REF}: the default-path check cannot run"
+    with np.load(DENSE_REF) as z:
+        ref = {k: z[k] for k in ("ts", "q", "v", "a", "key_index")}
+    h = hashlib.sha256()
+    for k in ("ts", "q", "v", "a", "key_index"):          # the probe's order
+        h.update(np.ascontiguousarray(ref[k]).tobytes())
+    assert h.hexdigest() == MAIN_DENSE_SHA256, "the reference does not hash to MAIN_DENSE_SHA256 (re-pin both together)"
+    for k in ("ts", "q", "v", "a"):
+        assert np.all(np.isfinite(ref[k])), f"reference {k} has a non-finite value"
+    return ref
+
+
+def dense_mismatches(d, ref, tol=DENSE_TOL_OF_SCALE):
+    """Messages for every array of ``d`` (a ``Dense``) that differs from ``ref``: ts and key_index exactly, q, v and a
+    by at most ``tol`` times the array's largest magnitude. An empty list means equal."""
+    out = []
+    for k in ("ts", "q", "v", "a", "key_index"):
+        x, r = np.asarray(getattr(d, k)), ref[k]
+        if x.shape != r.shape or x.dtype != r.dtype:
+            out.append(f"{k}: shape/dtype {x.shape}/{x.dtype} != {r.shape}/{r.dtype}")
+        elif not np.all(np.isfinite(x)):
+            out.append(f"{k}: not finite")
+        elif k in ("ts", "key_index"):
+            if not np.array_equal(x, r):
+                out.append(f"{k}: not equal")
+        else:
+            lim = tol * float(np.abs(r).max())
+            worst = float(np.abs(x - r).max())
+            if not worst <= lim:
+                out.append(f"{k}: max abs diff {worst:.3e} > {lim:.3e}")
+    return out
+
+
+def test_dense_reference_accepts_last_bit_noise_and_rejects_a_real_change():
+    ref = load_dense_reference()
+    d = PROBE.dense()
+    assert dense_mismatches(d, ref) == []
+    rng = np.random.default_rng(0)
+    noisy = copy.deepcopy(d)
+    for k in ("q", "v", "a"):       # absolute noise of 1e-12 x the array's max: ~50x the measured 2e-14 of scale
+        arr = getattr(noisy, k)
+        arr += 1e-12 * float(np.abs(arr).max()) * rng.uniform(-1, 1, arr.shape)
+    assert dense_mismatches(noisy, ref) == []
+    for k, col in (("q", 8), ("v", 7), ("a", 10)):     # columns that carry signal (hinge tracks)
+        assert np.ptp(getattr(d, k)[:, col]) > 0.1, (k, col)
+        for rel in (1e-6, 1e-9):    # one value in the middle of the array changed by rel x the array's max
+            bad = copy.deepcopy(d)
+            arr = getattr(bad, k)
+            arr[arr.shape[0] // 2, col] += rel * float(np.abs(arr).max())
+            assert dense_mismatches(bad, ref), (k, rel)
+    shifted = copy.deepcopy(d)
+    shifted.key_index[5] += 1
+    assert dense_mismatches(shifted, ref)
+
+
+def _save_ref(tmp_path, monkeypatch, edit):
+    ref = load_dense_reference()
+    edit(ref)
+    f = tmp_path / "ref.npz"
+    np.savez_compressed(f, **ref)
+    monkeypatch.setattr(sys.modules[__name__], "DENSE_REF", f)
+
+
+def test_reference_that_does_not_match_the_pin_fails(tmp_path, monkeypatch):
+    _save_ref(tmp_path, monkeypatch, lambda r: r["v"].__setitem__((10, 7), r["v"][10, 7] * (1 + 1e-9)))
+    with pytest.raises(AssertionError, match="MAIN_DENSE_SHA256"):
+        load_dense_reference()
+
+
+def test_reference_with_inf_fails(tmp_path, monkeypatch):
+    _save_ref(tmp_path, monkeypatch, lambda r: r["a"].__setitem__((10, 7), np.inf))
+    with pytest.raises(AssertionError):
+        load_dense_reference()
+
+
+def test_missing_dense_reference_is_a_failure(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "DENSE_REF", Path("no-such-dir") / "ref.npz")
+    with pytest.raises(AssertionError, match="cannot run"):
+        load_dense_reference()
 
 
 @pytest.mark.parametrize("val", [None, "", "py"])

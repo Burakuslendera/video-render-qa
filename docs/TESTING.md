@@ -28,15 +28,20 @@ A test result is only comparable to another one when the interpreter and the
 resolved package versions are the same. State both when reporting a result
 (`python -VV` and `pip list`).
 
-## One command for both suites
+## One command for the three suites
 
 From the repository root, with the shared dev venv's interpreter in `$PY`:
 
 ```sh
-( cd python && "$PY" -I -m pytest -q ) && ( cd modules/physanim && "$PY" -I -m pytest -q )
+( cd python && "$PY" -I -m pytest -q ) && ( cd modules/physanim && "$PY" -I -m pytest -q ) && \
+  ( cd modules/motion_archive && "$PY" -I -m pytest -q )
 ```
 
-Each project sets `pythonpath = ["src"]` in its pytest configuration, so the
+The Rust workspace `modules/mjbx` has its own tests (`cargo test`, and the pytest suites under
+`modules/mjbx/blender/tests` that need Blender; the plain pytest suite `modules/mjbx/tools/tests` needs no Blender); see [../modules/mjbx/README.md](../modules/mjbx/README.md).
+
+Each project sets `pythonpath` in its pytest configuration (`["src"]`; motion-archive also adds
+`../../python/src`), so the
 tests import the sources of the checkout they run from. This avoids an
 editable install that would silently point at some other worktree. The
 render-qa `tests/conftest.py` also exports `PYTHONPATH` so that child
