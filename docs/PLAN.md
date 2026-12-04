@@ -39,7 +39,7 @@ All fixed in milestone 1; details and verification in [IMPORT_NOTES.md](IMPORT_N
   `gpu-run` (run any command under the GPU lock) added afterwards.
 - Milestone 1b (physanim module): merged (format, Blender scripts, verifier, feasibility and flight metrics, flight
   reference solver, walk gates). Feasibility optimizer and tracker gate are planned.
-- Added since (separate tracks, see the module READMEs): the shared gate-result/1 format
+- Added since, outside the numbered milestones (separate tracks, see the module READMEs): the shared gate-result/1 format
   ([GATE_RESULT.md](GATE_RESULT.md)), screen gates and provenance, the pipeline runner ([PIPELINE.md](PIPELINE.md)),
   `blender-run`, the motion archive (`modules/motion_archive`) and the Rust MuJoCo-Blender transfer plugin
   (`modules/mjbx`).

@@ -18,7 +18,7 @@ Physics-checked character animation between **MuJoCo** and **Blender**:
 - the **flight reference solver** (`physanim.flight`): ballistic CoM and constant angular momentum in flight with a
   supportable neighbouring stance, solved for a batch of candidates, plus the acceptance gates and the batch
   generator / sweep selection ([docs/FLIGHT_SOLVER.md](docs/FLIGHT_SOLVER.md));
-- **walk gates** (`physanim.walk_gates`): WK01-WK03 judge stance foot slide and the loop seam of a walk clip
+- **walk gates** (`physanim.walk_gates`): WK01-WK03 judge stance foot slide (WK01), the absence of a flight phase (WK02) and the loop seam (WK03) of a walk clip
   ([docs/WALK_GATES.md](docs/WALK_GATES.md));
 - the **reference backend switch** (`physanim.ref_backend`, `PHYSANIM_REF_BACKEND`): a shadow run of the Rust sampler
   `mjbx-sample` next to the Python reference code; the Python code stays the only active output
@@ -104,7 +104,7 @@ modules/physanim/
   src/physanim/   clip.py (format), model.py (MuJoCo layout, clip <-> qpos, rig dump), spline.py,
                   geometry.py, verify.py, feasibility.py, flight_metrics.py, kinks.py, reference.py (Reference600),
                   ref_backend.py, walk_gates.py, cli.py,
-                  flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep, warp, contact, plaus)
+                  flight/ (solver, rows, centroidal plan, band solver, measure, generate, sweep, warp, contact, plaus, kin, phases)
   blender/        build_rig.py, apply_clip.py, export_clip.py (thin wrappers -> modules/mjbx/blender/mjbx_blender)
   tests/          synthetic toy biped (toy_model.py) and synthetic clips only
   docs/           CLIP_FORMAT.md, FEASIBILITY.md, FLIGHT_METRICS.md, FLIGHT_SOLVER.md, KINKS.md, REFERENCE600.md,

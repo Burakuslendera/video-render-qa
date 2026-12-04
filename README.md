@@ -25,7 +25,7 @@ Available now:
 - **GPU lock (opt-in, off by default)**: when a lock folder is set, one GPU job at a time across agents and
   checkouts, with process-tree tracking; `gpu-run` runs any command (for example a Blender or Remotion render)
   while holding it. With no setting `gpu-run` runs the command unlocked.
-- **Pipeline runner**: `pipeline-run` runs a TOML list of stages with a provenance-keyed cache, `--resume`, the opt-in GPU
+- **Pipeline runner**: `pipeline-run` runs a TOML list of stages with an opt-in provenance-keyed cache (`--cache`), `--resume`, the opt-in GPU
   lock for GPU stages, atomic outputs and one result table. See [docs/PIPELINE.md](docs/PIPELINE.md).
 - **Physics-based animation** ([modules/physanim](modules/physanim/README.md)): a clip format for MuJoCo
   joint coordinates, Blender scripts that build a rig from a MuJoCo model and move clips in and out of
@@ -33,8 +33,8 @@ Available now:
   of pressure, floating feet, self-penetration). Standalone: its own `pyproject.toml`, no dependency on the
   rest of this repository.
 - **mjbx** ([modules/mjbx](modules/mjbx/README.md)): a Rust workspace (`mjbx-core`, `mjbx-io`, `mjbx-sample`,
-  `mjbx-blender`, `mjbx-py`) plus the Blender glue in `modules/mjbx/blender/mjbx_blender`. It reads and writes
-  `physanim-clip` rev 1 and rev 2 files, samples sparse keys to the 600 Hz `Reference600` grid, transfers clips
+  `mjbx-blender`, `mjbx-py`) plus the Blender glue in `modules/mjbx/blender/mjbx_blender`. It reads
+  `physanim-clip` rev 1 and rev 2 files and writes rev 2 only (`mjbx upgrade` converts rev 1), samples sparse keys to the 600 Hz `Reference600` grid, transfers clips
   between MuJoCo and Blender (dense by default, opt-in adaptive key reduction, glTF preview), and checks the result
   with gates (`mjbx check`, the `DT`, `AT`, `QA` gate families). Commands: `mjbx` and `mjbx-blender`. The
   physanim Blender scripts delegate to it.
@@ -65,7 +65,9 @@ Planned (see [docs/PLAN.md](docs/PLAN.md)):
   live in project repositories.
 - **physanim**: feasibility optimizer and tracker gate.
 
-The status of each part is in [docs/PLAN.md](docs/PLAN.md).
+The shipped parts and their status are in [docs/PLAN.md](docs/PLAN.md), section Status; the planned parts
+above have no status there yet.
+
 ## Status
 
 Milestone 1 (import of the measurement tools) is done; the physanim module (milestone 1b) holds the stable
