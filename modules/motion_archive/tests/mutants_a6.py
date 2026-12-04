@@ -294,7 +294,10 @@ def main() -> int:
         seen.add(key)
         p = _pytest(m[4])
         if p.returncode != 0:
-            print(f"BASELINE FAILS for {m[0]}: {(p.stdout.strip().splitlines() or [''])[-1]}")
+            lines = p.stdout.strip().splitlines()
+            print(f"BASELINE FAILS for {m[0]}: {(lines or [''])[-1]}")
+            keep = [ln for ln in lines if ln.startswith(("E ", "FAILED", "ERROR", ">")) or "Error" in ln][:60]
+            print(chr(10).join(keep) or chr(10).join(lines[-40:]), flush=True)
             return 2
     rows = []
     for m in sel:
