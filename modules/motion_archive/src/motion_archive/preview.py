@@ -348,8 +348,27 @@ def _digit_box(cell: tuple) -> tuple:
     return min(w, int(fs * 1.1) + 24), min(h, int(fs * 1.5) + 20)
 
 
+_TEMPLATES: dict = {}        # (kind, text, cell, ffmpeg) -> read-only mask; a template is a pure function of these
+
+
+def _cached_template(key: tuple):
+    m = _TEMPLATES.get(key)
+    return m
+
+
+def _remember_template(key: tuple, m):
+    if m is not None:                                   # a failure is never remembered: the next call tries again
+        m.setflags(write=False)
+        _TEMPLATES[key] = m
+    return m
+
+
 def digit_template(number: int, cell: tuple, ffmpeg: str):
     """The number box of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
+    key = ("digit", str(number), tuple(cell), str(ffmpeg))
+    hit = _cached_template(key)
+    if hit is not None:
+        return hit
     w, h = cell
     fs = max(24, h // 5)
     flt = (f"drawtext=text={number}:fontcolor=white:fontsize={fs}:x=8:y=6:box=1:boxcolor=black@0.55:boxborderw=6,"
@@ -364,7 +383,7 @@ def digit_template(number: int, cell: tuple, ffmpeg: str):
         return None
     bw, bh = _digit_box(cell)
     m = np.frombuffer(r.stdout, np.uint8).reshape(h, w)[:bh, :bw] > DIGIT_LEVEL
-    return m if m.sum() > 0 else None
+    return _remember_template(key, m if m.sum() > 0 else None)
 
 
 def measure_digits(first, n: int, cell: tuple, ffmpeg: str) -> dict:
@@ -399,6 +418,10 @@ def _id_box(cell: tuple) -> tuple:
 
 def id_template(label: str, cell: tuple, ffmpeg: str):
     """The motion id of a cell as ``build_grid`` draws it, rendered alone on black (a boolean mask), or ``None``."""
+    key = ("id", str(label), tuple(cell), str(ffmpeg))
+    hit = _cached_template(key)
+    if hit is not None:
+        return hit
     w, h = cell
     fs = _id_fontsize(cell)
     flt = (f"drawtext=text={label}:fontcolor=white:fontsize={fs}:x=w-tw-8:y=6:box=1:boxcolor=black@0.75:boxborderw=4,"
@@ -413,7 +436,7 @@ def id_template(label: str, cell: tuple, ffmpeg: str):
         return None
     x0, y1 = _id_box(cell)
     m = np.frombuffer(r.stdout, np.uint8).reshape(h, w)[:y1, x0:] > DIGIT_LEVEL
-    return m if m.sum() > 0 else None
+    return _remember_template(key, m if m.sum() > 0 else None)
 
 
 def measure_ids(first, labels: list, cell: tuple, ffmpeg: str) -> dict:
