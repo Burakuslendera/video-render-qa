@@ -30,7 +30,7 @@ from .common import (RESULT_FAIL, RESULT_INFO, RESULT_NOTM, RESULT_PASS, add_com
                      machine_record, utf8_stdout, write_json)
 from .config import guard as _config_guard
 from .flicker_scan import tile_std, zigzag
-from .frame_stream import DEFAULT_FPS, gray_frames, source_kind, video_fps
+from .frame_stream import DEFAULT_FPS, gray_frames, source_kind, video_fps, window
 
 # (width, height, tile): each tile is 60x60 px of a 1080p frame
 RESOLUTIONS = ((960, 540, 30), (1280, 720, 40), (1920, 1080, 60))
@@ -58,11 +58,11 @@ def shimmer_rates(tile_stds: np.ndarray, zs: tuple[float, ...], bg_std: float, f
 
 def measure(source, *, fps: float, start_s: float, duration_s: float, zs: tuple[float, ...], bg_std: float,
             resolutions: Iterable[tuple[int, int, int]] = RESOLUTIONS) -> dict:
-    offset = int(round(start_s * fps))
+    offset, ss = window(source, fps, start_s)
     out = {}
     for w, h, ts in resolutions:
         stds = np.array([tile_std(f.astype(np.float32), ts)
-                         for _, f in gray_frames(source, w, h, fps=fps, start_s=start_s, duration_s=duration_s)])
+                         for _, f in gray_frames(source, w, h, fps=fps, start_s=ss, duration_s=duration_s)])
         if not len(stds):
             raise ValueError("no frames decoded")
         r = shimmer_rates(stds, zs, bg_std, offset)
@@ -101,7 +101,7 @@ def main(argv=None):
     rates = {k: v["by_z"][head]["rate_per_1k_bg_tile_frames"] for k, v in res.items()}
     unmeasured = [k for k, v in rates.items() if v is None]
     data = {
-        "source": {"kind": kind, "name": Path(x.source).name, "window_start_s": x.start,
+        "source": {"kind": kind, "name": Path(x.source).name, "window_start_s": x.start, "first_frame": window(x.source, fps, x.start)[0],
                    "window_duration_s": x.duration or None},
         "fps": fps, "headline_z": zs[0], "bg_std": x.bg_std, "by_resolution": res,
         "headline_rate_per_1k": rates, "ffmpeg": ffmpeg_version(),

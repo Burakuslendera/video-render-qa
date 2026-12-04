@@ -73,3 +73,25 @@ def test_a_failed_decode_is_an_error_not_a_short_clip(tmp_path):
     bad.write_bytes(b"not a video")
     with pytest.raises(RuntimeError, match="ffmpeg failed"):
         list(frame_stream.gray_frames(bad, 160, 90))
+
+
+def test_window_rounds_the_start_up_to_a_frame_boundary(tmp_path):
+    write_sequence(tmp_path / "s", 5, prefix="element-", start=190)
+    for start, offset in ((0.0, 0), (1.0 / 30, 1), (1.01, 31), (1.049, 32), (1.0, 30), (0.3, 9)):
+        n, ss = frame_stream.window(tmp_path / "s", 30.0, start)
+        assert n == 190 + offset
+        assert ss == 0.0 or abs(ss - offset / 30) < 1e-12
+
+
+def test_relative_ffmpeg_path_in_config_is_relative_to_the_config_file(tmp_path, monkeypatch):
+    import shutil
+    real = common.ffmpeg_path()
+    sub = tmp_path / "cfg"
+    (sub / "bin").mkdir(parents=True)
+    exe = sub / "bin" / Path(real).name
+    shutil.copy(real, exe)
+    (sub / "render-qa.toml").write_text('[paths]\nffmpeg = "bin/' + exe.name + '"\n', encoding="utf-8")
+    monkeypatch.setenv("RENDER_QA_CONFIG", str(sub / "render-qa.toml"))
+    monkeypatch.chdir(tmp_path)                      # not the config directory
+    config.load_file.cache_clear()
+    assert Path(common.ffmpeg_path()) == exe

@@ -13,7 +13,8 @@ black = equal, then red, yellow and white as the largest channel difference appr
 
 Blind spots: both sides are decoded to 8-bit RGB (a video through its tagged matrix and range), so a
 difference below one 8-bit step is invisible; a sequence of different length is a FAIL, never a prefix match;
-frames are paired by position, not by file number.
+frames are paired by position, not by file number
+(the file numbers are recorded; an image directory with a gap or mixed naming is refused).
 
 Exit code: 0 = PASS (max channel difference <= --max-diff, default 0, and PSNR >= --min-psnr if given), 1 = FAIL.
 """
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, ffmpeg_version, machine_record, read_source,
+from .common import (VIDEO_EXTENSIONS, RESULT_FAIL, RESULT_PASS, add_common_args, envelope, ffmpeg_version, machine_record, read_source,
                      utf8_stdout, write_json)
 from .config import guard as _config_guard
 from .frame_stream import rgb_frames, source_kind
@@ -74,7 +75,7 @@ def _is_single(spec: str) -> bool:
     if "@" in spec:
         return True
     p = Path(spec)
-    return p.is_file() and p.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".nut", ".m4v", ".y4m"}
+    return p.is_file() and p.suffix.lower() not in VIDEO_EXTENSIONS
 
 
 def compare_sequences(a_src: str, b_src: str, *, keep_worst: bool) -> tuple[dict, tuple | None]:
@@ -93,9 +94,9 @@ def compare_sequences(a_src: str, b_src: str, *, keep_worst: bool) -> tuple[dict
         if fa is None or fb is None:
             break
         i, ra = fa
-        _, rb = fb
+        j, rb = fb
         c = compare(ra, rb)
-        per_frame.append({"frame": i, **c})
+        per_frame.append({"frame": i, **({"frame_b": j} if j != i else {}), **c})
         if not c["identical"]:
             key = (c["max_diff"], -(c["psnr_db"] if c["psnr_db"] is not None else 1e9))
             if worst is None or key > worst[0]:
@@ -149,6 +150,7 @@ def main(argv=None):
             c = compare(A, B)
         except ValueError as e:
             raise SystemExit(f"frame-diff: {e}")
+        ma, mb = ({**m, "path": Path(m["path"]).name} for m in (ma, mb))
         data = {"mode": "frame", "a": ma, "b": mb, "size": [A.shape[1], A.shape[0]], **c}
         max_diff, psnr_ok = c["max_diff"], (x.min_psnr is None or c["psnr_db"] is None or c["psnr_db"] >= x.min_psnr)
         length_ok = True
@@ -178,7 +180,8 @@ def main(argv=None):
                    + (f", worst frame {data['worst_frame']['frame']} (max diff {data['worst_frame']['max_diff']}, "
                       f"PSNR {data['worst_frame']['psnr_db']} dB)" if data["worst_frame"] else "")
                    + ("" if data["length_match"] else f"; lengths differ ({data['frames_a']} / {data['frames_b']})"))
-    data["ffmpeg"] = ffmpeg_version()
+    kinds = ([ma["kind"], mb["kind"]] if single_a else [data["a"]["kind"], data["b"]["kind"]])
+    data["ffmpeg"] = ffmpeg_version() if "video" in kinds else None      # not needed (and not required) for images
     ok = max_diff <= x.max_diff and psnr_ok and length_ok
     result = RESULT_PASS if ok else RESULT_FAIL
     crit = f"max channel difference <= {x.max_diff}" + (f" and PSNR >= {x.min_psnr} dB" if x.min_psnr is not None else "")

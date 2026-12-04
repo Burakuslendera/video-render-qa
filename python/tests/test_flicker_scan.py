@@ -73,9 +73,92 @@ def test_full_frame_flash_is_a_global_spike():
     assert 7 in r["pop_frames"][0]
 
 
-def test_a_two_frame_flash_is_a_documented_blind_spot():
-    r = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=2))
-    assert r["spike_count"] == 0
+@pytest.mark.parametrize("length", [2, 3])
+def test_multi_frame_flash_is_found_with_its_length_and_extent(length):
+    r = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=length))
+    assert r["spike_count"] == 0                      # the single-frame metric stays as it was
+    assert r["flash_count"] == 1
+    f = r["flashes_top"][0]
+    assert (f["frame"], f["length_frames"], f["tiles"]) == (9, length, 12)
+    assert f["bbox_px"] == [40, 20, 120, 80] and f["area_fraction"] == pytest.approx(12 / 72, abs=1e-5)
+    assert r["flash_frames"] == [[9, length]]
+
+
+def test_a_flash_longer_than_the_limit_is_a_documented_blind_spot():
+    r = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=4))
+    assert r["flash_count"] == 0 and r["spike_count"] == 0
+    assert run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=4),
+                max_flash_frames=4)["flash_count"] == 1
+
+
+def test_a_one_frame_flash_is_not_also_a_flash():
+    r = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60))
+    assert r["spike_count"] == 1 and r["flash_count"] == 0
+
+
+def ramp_frames(values, at=6):
+    frames = base_frames(24)
+    for i, v in enumerate(values):
+        frames = flash(frames, at=at + i, rect=(40, 20, 120, 80), delta=v)
+    return frames
+
+
+@pytest.mark.parametrize("name,values", [
+    ("slow fade up, hold", [10, 20, 30, 40, 50, 60, 60, 60, 60, 60]),
+    ("slow fade up and down, 6 wide", [10, 20, 30, 30, 20, 10]),
+    ("slow fade up and down, 8 wide", [8, 16, 24, 32, 32, 24, 16, 8]),
+    ("fade up over 6, instant off", [10, 20, 30, 40, 50, 60]),
+])
+def test_slow_fades_are_not_flashes(name, values):
+    r = run(ramp_frames(values))
+    assert r["flash_count"] == 0, name
+
+
+def test_flash_search_can_be_turned_off():
+    r = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=2), max_flash_frames=1)
+    assert r["flash_count"] == 0
+
+
+@needs_ffmpeg
+def test_cli_default_result_fails_on_a_two_frame_flash(tmp_path):
+    frames = [np.stack([g] * 3, axis=-1) for g in flash(base_frames(24), at=11, rect=(40, 20, 120, 80), delta=70, length=2)]
+    v = write_video(tmp_path / "f2.mp4", frames)
+    out = tmp_path / "o.json"
+    rc = flicker_scan.main([str(v), "--width", str(W), "--height", str(H), "--tile", str(TS), "--no-machine", "-o", str(out)])
+    z = read_envelope(out)
+    assert rc == 1 and z["result"] == "FAIL" and z["data"]["flash_frames"] == [[11, 2]]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("start,first", [(1.01, 31), (1.049, 32), (1.0, 30), (0.0, 0)])
+def test_start_off_a_frame_boundary_rounds_up_and_numbers_stay_absolute(tmp_path, start, first):
+    frames = [np.stack([g] * 3, axis=-1) for g in flash(base_frames(60), at=40, rect=(40, 20, 120, 80), delta=70)]
+    v = write_video(tmp_path / "s.mp4", frames)
+    out = tmp_path / "o.json"
+    flicker_scan.main([str(v), "--start", str(start), "--width", str(W), "--height", str(H), "--tile", str(TS),
+                       "--no-machine", "--info", "-o", str(out)])
+    d = read_envelope(out)["data"]
+    assert d["source"]["first_frame"] == first and d["frame_offset"] == first
+    assert d["frames"] == 60 - first
+    assert d["spikes_top"][0]["frame"] == 40
+
+
+@needs_ffmpeg
+def test_image_directory_numbers_come_from_the_file_names(tmp_path):
+    from PIL import Image
+    d = tmp_path / "seq"
+    d.mkdir()
+    for i, g in enumerate(flash(base_frames(30), at=10, rect=(40, 20, 120, 80), delta=70)):
+        Image.fromarray(g).save(d / f"element-{190 + i:04d}.png")
+    out = tmp_path / "o.json"
+    flicker_scan.main([str(d), "--width", str(W), "--height", str(H), "--tile", str(TS), "--no-machine", "--info",
+                       "-o", str(out)])
+    r = read_envelope(out)["data"]
+    assert r["spikes_top"][0]["frame"] == 200 and r["source"]["first_frame"] == 190
+    flicker_scan.main([str(d), "--start", "0.2", "--width", str(W), "--height", str(H), "--tile", str(TS),
+                       "--no-machine", "--info", "-o", str(out)])
+    r = read_envelope(out)["data"]
+    assert r["source"]["first_frame"] == 196 and r["spikes_top"][0]["frame"] == 200
 
 
 def test_flash_below_the_threshold_is_ignored():

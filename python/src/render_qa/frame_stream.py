@@ -11,6 +11,7 @@ last frame raises, so a truncated decode is never read as a short clean clip.
 """
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 import tempfile
@@ -73,6 +74,20 @@ def image_pattern(directory) -> tuple[str, int, int]:
     return pattern, first, len(items)
 
 
+def window(source, fps: float, start_s: float) -> tuple[int, float]:
+    """(absolute number of the first analysed frame, -ss seconds) for a window starting at `start_s`.
+
+    Rule: START is rounded UP to the next frame boundary, so the window begins at the first frame at or after
+    START (ceil(START * fps), with a 1e-9 tolerance). The absolute frame number is that offset plus the first
+    frame number of the source: 0 for a video, the number in the first file name for an image directory. The
+    returned -ss is half a frame before the first frame of a video, so a timestamp a hair above the frame time can
+    never skip it (an image sequence is cut exactly at the frame time)."""
+    offset = max(0, int(math.ceil(start_s * fps - 1e-9)))
+    first = image_pattern(source)[1] if source_kind(source) == "images" else 0
+    ss = 0.0 if offset == 0 else (offset if source_kind(source) == "images" else offset - 0.5) / fps
+    return first + offset, ss
+
+
 def _input_args(source, fps: float, start_s: float) -> list[str]:
     seek = ["-ss", repr(float(start_s))] if start_s else []
     if source_kind(source) == "images":
@@ -120,12 +135,14 @@ def gray_frames(source, width: int, height: int, *, fps: float = DEFAULT_FPS, st
 
 def rgb_frames(source) -> Iterator[tuple[int, np.ndarray]]:
     """Full-size RGB frames. Videos use the explicit decode filter (tag-driven matrix and range); image
-    directories are read with Pillow (alpha dropped), one file per frame. The index is the position, 0-based."""
+    directories are read with Pillow (alpha dropped), one file per frame, after the `image_pattern` gap check.
+    The index is the file number for images and the 0-based position for videos."""
     kind = source_kind(source)
     if kind == "images":
-        for i, (_, p) in enumerate(image_sequence(source, "*.*")):
+        image_pattern(source)        # refuses a gap, mixed naming or an empty directory
+        for n, p in image_sequence(source, "*.*"):
             if p.suffix.lower() in IMAGE_EXTENSIONS:
-                yield i, read_image_rgb(p)
+                yield n, read_image_rgb(p)
         return
     info = video_info(source)
     w, h = int(info["width"]), int(info["height"])
@@ -148,4 +165,4 @@ def source_size(source) -> tuple[int, int]:
 
 
 __all__ = ["DEFAULT_FPS", "gray_frames", "rgb_frames", "image_pattern", "source_kind", "source_size", "video_fps",
-           "is_video"]
+           "is_video", "window"]

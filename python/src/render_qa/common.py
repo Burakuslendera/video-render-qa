@@ -123,14 +123,20 @@ def machine_record(args, interval: float = 1.0):
 # ---------------------------------------------------------------- ffmpeg
 
 def _configured_ffmpeg() -> str | None:
-    """$RENDER_QA_FFMPEG or [paths] ffmpeg from the config file (a program name or a file path), else None."""
-    v = config.get("paths", "ffmpeg", "RENDER_QA_FFMPEG")
-    if v is None or not str(v).strip():
+    """$RENDER_QA_FFMPEG or [paths] ffmpeg from the config file, else None. A bare program name is looked up on
+    PATH; anything with a directory part is a path (relative to the config file when it comes from there, to the
+    current directory when it comes from the environment), like every other path setting."""
+    raw = config.get("paths", "ffmpeg", "RENDER_QA_FFMPEG")
+    if raw is None or not str(raw).strip():
         return None
-    v = str(v).strip()
-    found = shutil.which(v) or (v if Path(v).is_file() else None)
+    raw = str(raw).strip()
+    if "/" in raw or "\\" in raw:
+        p = config.get_path("paths", "ffmpeg", "RENDER_QA_FFMPEG", None)
+        found = str(p) if p is not None and p.is_file() else None
+    else:
+        found = shutil.which(raw)
     if not found:
-        raise SystemExit(f"RENDER_QA_FFMPEG / paths.ffmpeg points to a missing program: {v}")
+        raise SystemExit(f"RENDER_QA_FFMPEG / paths.ffmpeg points to a missing program: {raw}")
     return found
 
 

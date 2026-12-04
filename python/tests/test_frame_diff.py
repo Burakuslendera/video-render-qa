@@ -72,7 +72,7 @@ def test_single_frames_identical_pass_and_difference_fails_with_heatmap(tmp_path
     assert frame_diff.main([a, same, "--no-machine", "-o", str(out)]) == 0
     z = read_envelope(out)
     assert z["result"] == "PASS" and z["data"]["identical"] and z["version"] == render_qa.__version__
-    assert z["data"]["ffmpeg"].lower().startswith("ffmpeg") and z["tool"] == "frame-diff"
+    assert z["tool"] == "frame-diff" and z["data"]["ffmpeg"] is None
 
     other = save(tmp_path / "c.png", bump(base, (40, 30, 90, 60), 25))
     hm = tmp_path / "out" / "heat.png"
@@ -161,3 +161,34 @@ def test_video_sequences_and_a_video_frame_selector(tmp_path):
     # single frame of a video against the same frame of the other video (tolerance for encoder noise)
     assert frame_diff.main([f"{v1}@3", f"{v3}@3", "--no-machine", "-o", str(out), "--max-diff", "8"]) == 0
     assert frame_diff.main([f"{v1}@4", f"{v3}@4", "--no-machine", "-o", str(out), "--max-diff", "8"]) == 1
+
+
+def test_a_gapped_image_directory_is_refused(tmp_path):
+    a = make_dir(tmp_path / "a", 3)
+    b = make_dir(tmp_path / "b", 3)
+    (tmp_path / "b" / "element-001.png").rename(tmp_path / "b" / "element-005.png")
+    for pair in ((a, b), (b, a)):
+        with pytest.raises(SystemExit, match="gap"):
+            frame_diff.main([*pair, "--no-machine"])
+
+
+def test_sequence_records_file_numbers_when_they_differ(tmp_path):
+    a = make_dir(tmp_path / "a", 3)
+    write_sequence(tmp_path / "b", 3, prefix="element-", start=10)
+    out = tmp_path / "o.json"
+    assert frame_diff.main([a, str(tmp_path / "b"), "--no-machine", "-o", str(out)]) == 1
+    # same content only by seed, so frames differ; the point is that B's numbers are kept
+    d = read_envelope(out)["data"]
+    assert d["worst_frame"]["frame_b"] >= 10
+
+
+def test_json_has_names_not_paths_and_images_need_no_ffmpeg(tmp_path, monkeypatch):
+    def boom():
+        raise SystemExit("ffmpeg not found")
+    monkeypatch.setattr(frame_diff, "ffmpeg_version", boom)
+    a = save(tmp_path / "a.png", scene(seed=3))
+    b = save(tmp_path / "b.png", scene(seed=3))
+    out = tmp_path / "o.json"
+    assert frame_diff.main([a, b, "--no-machine", "-o", str(out)]) == 0
+    d = read_envelope(out)["data"]
+    assert d["a"]["path"] == "a.png" and d["b"]["path"] == "b.png" and d["ffmpeg"] is None
