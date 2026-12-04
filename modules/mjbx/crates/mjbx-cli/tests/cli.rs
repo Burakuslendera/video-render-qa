@@ -632,3 +632,126 @@ fn sample_refuses_overflowing_shapes_without_a_panic() {
     assert_eq!(code(&o2), 1, "{}", String::from_utf8_lossy(&o2.stderr));
     assert!(!String::from_utf8_lossy(&o2.stderr).contains("internal error"));
 }
+
+// ------------------------------------------------------------------------------------------ #67 items 1 and 7
+
+#[test]
+fn check_scene_frame_start_is_compared_with_the_scene_and_never_a_pass() {
+    // a sim clip applied to Blender: no scene_frame_start in its sidecar, the caller says where the scene starts
+    let d = check_dir("check-frame-start");
+    let x04 = |extra: &[&str]| {
+        let mut a = vec!["check", "c.npz", "--checks", "X04", "--scene", "scene.json"];
+        a.extend_from_slice(extra);
+        let o = run(&a, &d);
+        (code(&o), if o.stdout.is_empty() { Value::Null } else { json_of(&o) }, o)
+    };
+    let not_measured = |doc: &Value| doc["gates"][0]["detail"]["not_measured"].to_string();
+    // without the option the start is not compared, and the gate says so
+    let (c0, doc, _) = x04(&[]);
+    assert_eq!((c0, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")));
+    assert!(not_measured(&doc).contains("--scene-frame-start was not given"), "{doc}");
+    // the right start compares it (the gap about the start is gone) and the flags keep the gate NOTM, never PASS
+    let (c1, doc, _) = x04(&["--scene-frame-start", "1"]);
+    assert_eq!((c1, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")));
+    assert!(!not_measured(&doc).contains("scene start was not compared"), "{doc}");
+    assert_eq!(doc["gates"][0]["detail"]["scene_frame_start_source"], "--scene-frame-start");
+    // the wrong start is a FAIL
+    let (c2, doc, _) = x04(&["--scene-frame-start", "2"]);
+    assert_eq!((c2, doc["gates"][0]["status"].as_str()), (1, Some("FAIL")));
+    assert!(doc["gates"][0]["detail"]["failed"].to_string().contains("starts at 1"), "{doc}");
+    let (c3, doc, _) = x04(&["--scene-frame-start", "-3"]);
+    assert_eq!((c3, doc["gates"][0]["status"].as_str()), (1, Some("FAIL")));
+    // not a whole number: usage error, no document
+    for bad in ["abc", "1.5", "", "0x1", "9223372036854775808"] {
+        let (c, _, o) = x04(&["--scene-frame-start", bad]);
+        assert_eq!(c, 2, "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.stdout.is_empty(), "{bad:?}");
+    }
+    assert_eq!(code(&run(&["check", "c.npz", "--scene-frame-start"], &d)), 2);
+    assert_eq!(code(&run(&["check", "c.npz", "--scene-frame-start", "1", "--scene-frame-start", "1"], &d)), 2);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_forced_panic_exits_4_with_one_line_and_no_stdout() {
+    // `run` panics when MJBX_FORCE_PANIC_FOR_TEST is set (debug builds only); the guard in `main` must turn it into exit 4
+    let d = check_dir("forced-panic");
+    for args in [vec!["check", "c.npz"], vec!["selftest"], vec![]] {
+        let o = exe().args(&args).env("MJBX_FORCE_PANIC_FOR_TEST", "1").current_dir(&d).output().unwrap();
+        assert_eq!(code(&o), 4, "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.stdout.is_empty(), "{args:?}: nothing may reach stdout");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("mjbx: internal error"), "{err}");
+    }
+    // the hook is inert without the variable
+    assert_eq!(code(&run(&["selftest", "extra"], &d)), 2);
+}
+
+// ------------------------------------------------------------------------------------------ #67 item 5
+
+const RANGE_MODEL: &str = "<mujoco><compiler angle='radian'/><worldbody><body><freejoint/><body><joint name='knee' range='-1 1.5'/>\
+    <body><joint name='hip' range='-0.5 0.5'/></body></body></body></worldbody></mujoco>";
+
+fn import_dir(name: &str, model: &str) -> PathBuf {
+    let d = tmp(name);
+    let n = 20usize;
+    let q: Vec<f64> = (0..n).flat_map(|i| [0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.01 * i as f64, 0.0]).collect();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("qpos_A".to_string(), NpyArray::from_f64(&[n, 9], &q).unwrap());
+    m.insert("t_step".to_string(), NpyArray::from_i64(&[n], &(0..n as i64).collect::<Vec<_>>()).unwrap());
+    fs::write(d.join("rec.npz"), write_npz(&m).unwrap()).unwrap();
+    fs::write(d.join("model.xml"), model).unwrap();
+    d
+}
+
+fn import(d: &Path, rig: &[&str]) {
+    let mut a = vec!["import-rec", "--rec", "rec.npz", "--label", "A"];
+    a.extend_from_slice(rig);
+    a.extend_from_slice(&["--foot-flags", "none", "--out", "clip.npz", "--overwrite"]);
+    let o = run(&a, d);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn x01(d: &Path, model: &str) -> (i32, Value) {
+    let o = run(&["check", "clip.npz", "--checks", "X01", "--model", model], d);
+    (code(&o), json_of(&o))
+}
+
+#[test]
+fn import_rec_writes_the_model_ranges_and_x01_measures_them() {
+    let d = import_dir("import-ranges", RANGE_MODEL);
+    import(&d, &["--model", "model.xml"]);
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(side["joint_ranges"], serde_json::json!({"knee": [-1.0, 1.5], "hip": [-0.5, 0.5]}));
+    assert_eq!(side["import"]["joint_ranges"]["written"], serde_json::json!(["hip", "knee"]));
+    // the clip and the model it came from agree: X01 PASS, measured over both hinges
+    let (c, doc) = x01(&d, "model.xml");
+    assert_eq!((c, doc["gates"][0]["status"].as_str()), (0, Some("PASS")), "{doc}");
+    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 2, "total": 2}));
+    // another rig: the ranges differ, so X01 is a FAIL (the check is not a copy of the import)
+    fs::write(d.join("other.xml"), RANGE_MODEL.replace("-1 1.5", "-1 1.6")).unwrap();
+    let (c, doc) = x01(&d, "other.xml");
+    assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("FAIL")), "{doc}");
+    assert!(doc["gates"][0]["detail"]["failed"].to_string().contains("knee"), "{doc}");
+}
+
+#[test]
+fn import_rec_without_a_range_to_write_leaves_x01_not_measured() {
+    // an unlimited hinge has no range: nothing is written for it, X01 says so (NOTM), the limited one is still compared
+    let d = import_dir("import-unlimited", &RANGE_MODEL.replace("range='-0.5 0.5'", "limited='false'"));
+    import(&d, &["--model", "model.xml"]);
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(side["joint_ranges"], serde_json::json!({"knee": [-1.0, 1.5]}));
+    assert_eq!(side["import"]["joint_ranges"]["unlimited"], serde_json::json!(["hip"]));
+    let (c, doc) = x01(&d, "model.xml");
+    assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
+    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 1, "total": 2}));
+    // --joints (no model): no range at all, X01 NOTM, no joint_ranges key
+    let d = import_dir("import-joints", RANGE_MODEL);
+    import(&d, &["--joints", "knee,hip"]);
+    let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
+    assert!(side.get("joint_ranges").is_none(), "{side}");
+    let (c, doc) = x01(&d, "model.xml");
+    assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
+    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 0, "total": 2}));
+}

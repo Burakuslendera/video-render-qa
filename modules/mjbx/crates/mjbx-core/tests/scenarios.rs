@@ -823,3 +823,92 @@ fn sidecar_counts_are_whole_json_integers_and_the_error_names_the_key() {
     let ok = r#"{"format":"physanim-clip","rev":2,"name":"x","fps":30,"frames":331,"contact_frame":-1}"#;
     assert!(clipdata::ClipMeta::from_json(ok).is_ok());
 }
+
+// ---------------------------------------------------------------------------------------------- #116 item 1
+
+/// The `f64` spellings a producer can give an NTSC rate `k * 1000 / 1001` (measured over k = 1..999:
+/// they differ by at most 1 ulp).
+fn ntsc_spellings(k: u32) -> [f64; 3] {
+    [f64::from(k) * 1000.0 / 1001.0, f64::from(k * 1000) / 1001.0, f64::from(k) / 1.001]
+}
+
+#[test]
+fn the_exact_f64_of_an_ntsc_fraction_is_ntsc_not_snapped() {
+    for k in [24u32, 25, 30, 48, 50, 60, 120, 7, 143, 1, 1000, 240] {
+        let want = Fps::new(k * 1000, 1001).unwrap();
+        for x in ntsc_spellings(k) {
+            assert_eq!(Fps::classify_f64(x).unwrap(), (want, RateSpelling::Ntsc), "k {k} x {x:e}");
+        }
+    }
+    // the three constants named in the issue
+    assert_eq!(Fps::classify_f64(24000.0 / 1001.0).unwrap(), (Fps::NTSC24, RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_f64(30000.0 / 1001.0).unwrap(), (Fps::NTSC30, RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_f64(60000.0 / 1001.0).unwrap(), (Fps::NTSC60, RateSpelling::Ntsc));
+    // the legacy flag of from_f64 means "a decimal was snapped": the exact spelling is not one
+    assert!(!Fps::from_f64(30000.0 / 1001.0).unwrap().1);
+    assert!(Fps::from_f64(29.97).unwrap().1);
+}
+
+#[test]
+fn the_same_rate_has_the_same_kind_from_the_scene_and_from_the_clip() {
+    // one fraction, two producers: Blender (fps, 1.001 as float32) and a clip that stores the f64 of the fraction
+    let base = f64::from(1.001f32);
+    for fps in 1u32..=240 {
+        let (fb, kb) = Fps::classify_blender(fps, base).unwrap();
+        for x in ntsc_spellings(fps) {
+            let (fc, kc) = Fps::classify_f64(x).unwrap();
+            assert_eq!((fb, kb), (fc, kc), "fps {fps} x {x:e}");
+        }
+        assert_eq!(kb, RateSpelling::Ntsc, "fps {fps}");
+    }
+}
+
+#[test]
+fn the_ntsc_spelling_bound_is_one_e_minus_12_and_decimals_stay_snapped() {
+    let x = 30000.0 / 1001.0;
+    assert_eq!(Fps::classify_f64(x * (1.0 + 1e-13)).unwrap(), (Fps::NTSC30, RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_f64(x * (1.0 - 1e-13)).unwrap(), (Fps::NTSC30, RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_f64(x * (1.0 + 1e-11)).unwrap(), (Fps::NTSC30, RateSpelling::Snapped));
+    assert_eq!(Fps::classify_f64(x * (1.0 - 1e-11)).unwrap(), (Fps::NTSC30, RateSpelling::Snapped));
+    // 1e-5 relative still snaps, 2e-5 does not (it is a different rate then)
+    assert_eq!(Fps::classify_f64(x * (1.0 + 9e-6)).unwrap().1, RateSpelling::Snapped);
+    assert_ne!(Fps::classify_f64(x * (1.0 + 2e-5)).unwrap().1, RateSpelling::Snapped);
+    for (dec, fps) in
+        [(23.976, Fps::NTSC24), (29.97, Fps::NTSC30), (59.94, Fps::NTSC60), (47.952, Fps::new(48000, 1001).unwrap())]
+    {
+        assert_eq!(Fps::classify_f64(dec).unwrap(), (fps, RateSpelling::Snapped), "{dec}");
+    }
+    // whole numbers and a plain fraction never become Ntsc
+    assert_eq!(Fps::classify_f64(1001.0 * 1000.0 / 1001.0).unwrap().1, RateSpelling::Integer);
+    assert_eq!(Fps::classify_f64(12.5).unwrap().1, RateSpelling::Approx);
+}
+
+#[test]
+fn a_blender_base_of_1_001_with_a_denominator_other_than_1001_is_ntsc() {
+    // 7 / 1.001 = 7000/1001 = 1000/143 and 143 / 1.001 = 143000/1001 = 1000/7: the reduced denominator is not 1001
+    let base = f64::from(1.001f32);
+    assert_eq!(Fps::classify_blender(7, base).unwrap(), (Fps::new(1000, 143).unwrap(), RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_blender(143, base).unwrap(), (Fps::new(1000, 7).unwrap(), RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_blender(7, 1.001).unwrap().1, RateSpelling::Ntsc);
+    // and the clip side agrees (same kind and fraction)
+    assert_eq!(Fps::classify_f64(7000.0 / 1001.0).unwrap(), (Fps::new(1000, 143).unwrap(), RateSpelling::Ntsc));
+    assert_eq!(Fps::classify_f64(143000.0 / 1001.0).unwrap(), (Fps::new(1000, 7).unwrap(), RateSpelling::Ntsc));
+    // a base that is not 1.001 stays Approx
+    assert_eq!(Fps::classify_blender(7, 1.002).unwrap().1, RateSpelling::Approx);
+}
+
+#[test]
+fn the_fps_base_bound_is_exactly_1e_minus_4() {
+    // refused: every base under 1e-4 (needs a denominator above 10000), including the three the issue names
+    for base in [5.0e-5, 7.0e-5, 9.0e-5, 9.9e-5, 9.99e-5] {
+        for fps in [1u32, 24, 30] {
+            for b in [base, f64::from(base as f32)] {
+                let r = Fps::classify_blender(fps, b);
+                assert!(matches!(r, Err(CoreError::BadFps(_))), "fps {fps} base {b:e}: {r:?}");
+            }
+        }
+    }
+    // accepted: 1e-4 itself and the next simple fraction above it, 1/9999
+    assert_eq!(Fps::classify_blender(1, 1.0e-4).unwrap().0, Fps::new(10000, 1).unwrap());
+    assert_eq!(Fps::classify_blender(1, 1.0 / 9999.0).unwrap().0, Fps::new(9999, 1).unwrap());
+}

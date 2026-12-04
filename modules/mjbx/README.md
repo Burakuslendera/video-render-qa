@@ -108,7 +108,7 @@ recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the bes
 ```
 mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
            [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
-           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+           [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05] [--out <report.json>] [--overwrite]
 ```
 
 Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
@@ -232,7 +232,7 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
 - An export keeps the source clip's `import` block (`rec_sha256`, ...) and writes `clip_npz_sha256`, so `mjbx check`
-  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
+  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too, and `joint_ranges` from its `--model`. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
   "no contact": the sidecar says `foot_contact_known: false`, `E05` is WARN and `scene_probe` emits no `flags`.
 
 Notes on the numbers (P2 clip, Blender 5.3.0):

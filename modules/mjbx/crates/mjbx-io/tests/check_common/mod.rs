@@ -54,6 +54,8 @@ pub struct Fx {
     pub keep_orphan_bin_json: bool,
     pub drop: Vec<&'static str>,
     pub allow_synthetic: bool,
+    /// `--scene-frame-start`
+    pub frame_start_arg: Option<i64>,
 }
 
 /// CoM track of a clean hop: stance, a ballistic flight of 220 samples, stance.
@@ -140,6 +142,7 @@ impl Fx {
             keep_orphan_bin_json: false,
             drop: vec![],
             allow_synthetic: false,
+            frame_start_arg: None,
         }
     }
 
@@ -191,6 +194,7 @@ impl Fx {
             bin: has("bin").then_some(NamedBytes { name: &self.bin_name, bytes: &self.bin }),
             bin_json: has_bin_json.then_some(NamedBytes { name: "scene.bin.json", bytes: bin_json.as_bytes() }),
             axis_test: has("axis").then_some(NamedBytes { name: "axis.json", bytes: axis.as_bytes() }),
+            scene_frame_start: self.frame_start_arg,
             allow_synthetic: self.allow_synthetic,
             checks: checks.iter().map(|s| (*s).to_string()).collect(),
         };

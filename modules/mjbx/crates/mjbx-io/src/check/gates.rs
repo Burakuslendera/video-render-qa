@@ -38,6 +38,8 @@ pub(crate) struct Ctx {
     bin_json: Option<Value>,
     axis: Option<Value>,
     allow_synthetic: bool,
+    /// `--scene-frame-start`: the scene start frame the caller states for a clip whose sidecar has no `scene_frame_start`.
+    frame_start_arg: Option<i64>,
     /// Scene frames per clip step: the clip runs at `density` times the scene rate (`scene_density`).
     density: Option<u64>,
 }
@@ -198,6 +200,7 @@ impl Ctx {
             bin_json,
             axis,
             allow_synthetic: inp.allow_synthetic,
+            frame_start_arg: inp.scene_frame_start,
             density,
         })
     }
@@ -267,7 +270,7 @@ fn density_of(c: &Ctx, s: &Scene) -> Density {
     if let Some(d) = c.density {
         return Density::Known(d);
     }
-    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+    match Fps::classify_blender(s.scene.fps, s.scene.fps_base) {
         Ok((f, _)) if f == c.cf.clip.fps => Density::Known(1),
         Ok(_) => Density::Unknown(
             "the clip rate differs from the scene rate and the sidecar has no scene_density to explain it".into(),
@@ -495,18 +498,38 @@ fn x04(c: &Ctx) -> Tally {
             );
         }
     }
-    match meta_start {
-        None => t.gap(
-            1,
-            format!("the sidecar has no scene_frame_start: {}, so the scene start was not compared", why_no_sidecar(c)),
-        ),
-        Some(v) => match v.as_i64() {
-            Some(m) if m == info.frame_start => t.ok(1),
-            Some(m) => {
-                t.fail(1, format!("scene_frame_start of the sidecar is {m}, the scene starts at {}", info.frame_start))
-            }
-            None => t.fail(1, "scene_frame_start of the sidecar is not an integer"),
-        },
+    // the claimed start: the sidecar (a clip made by the Blender exporter) and/or `--scene-frame-start` (a sim clip applied to
+    // Blender, whose apply-time start is in no file). Two claims must agree; one claim is compared with the scene.
+    let side = meta_start.map(Value::as_i64);
+    let (claimed, source) = match (side, c.frame_start_arg) {
+        (None, None) => {
+            t.gap(
+                1,
+                format!(
+                    "the sidecar has no scene_frame_start and --scene-frame-start was not given: {}, so the scene start was not compared",
+                    why_no_sidecar(c)
+                ),
+            );
+            (None, "none")
+        }
+        (Some(None), _) => {
+            t.fail(1, "scene_frame_start of the sidecar is not an integer");
+            (None, "sidecar")
+        }
+        (Some(Some(m)), Some(a)) if m != a => {
+            t.fail(1, format!("scene_frame_start of the sidecar is {m}, --scene-frame-start says {a}"));
+            (None, "sidecar and --scene-frame-start")
+        }
+        (Some(Some(m)), _) => (Some(m), "sidecar"),
+        (None, Some(a)) => (Some(a), "--scene-frame-start"),
+    };
+    t.note("scene_frame_start_source", json!(source));
+    if let Some(m) = claimed {
+        if m == info.frame_start {
+            t.ok(1);
+        } else {
+            t.fail(1, format!("scene_frame_start of the {source} is {m}, the scene starts at {}", info.frame_start));
+        }
     }
     // flags are per scene frame: one unit per scene frame and foot
     let m = expected.and_then(|e| u64::try_from(e).ok()).unwrap_or(n);
@@ -1010,9 +1033,14 @@ fn x09(c: &Ctx) -> Tally {
         }
         _ => t.gap(1, "the scene does not report frame_map_old and frame_map_new"),
     }
-    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+    // A rate Blender cannot give (a base below 1e-4, a pair that overflows) is a FAIL, never a PASS. A rate that is neither
+    // a whole number nor an exact NTSC fraction (`RateSpelling::needs_report`) matches but is worth a WARN; 25/1.001,
+    // 48/1.001 and 50/1.001 are exact NTSC fractions and are not reported (the legacy flag reported them).
+    match Fps::classify_blender(s.scene.fps, s.scene.fps_base) {
         Err(e) => t.fail(1, format!("scene fps {} / fps_base {}: {e}", s.scene.fps, s.scene.fps_base)),
-        Ok((f, approx)) => {
+        Ok((f, spelling)) => {
+            let approx = spelling.needs_report();
+            t.note("scene_rate_spelling", json!(format!("{spelling:?}")));
             t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
             t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
             let clip = c.cf.clip.fps;
@@ -1023,7 +1051,7 @@ fn x09(c: &Ctx) -> Tally {
             match (c.density, same(1)) {
                 (None, true) => {
                     if approx {
-                        t.warn(1, "the rate matches but is not one of the standard rates");
+                        t.warn(1, "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)");
                     } else {
                         t.ok(1);
                     }
@@ -1054,7 +1082,7 @@ fn x09(c: &Ctx) -> Tally {
                             ),
                         );
                     } else if approx {
-                        t.warn(1, "the rate matches but is not one of the standard rates");
+                        t.warn(1, "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)");
                     } else {
                         t.ok(1);
                     }

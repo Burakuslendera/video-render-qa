@@ -101,6 +101,10 @@ escapes `\` and `"` with a backslash.
 
 ## What D5 must emit (changes relative to the current `scene_to_dict`)
 
+Update (A3 part 2): all three fields below are emitted today by `blender/mjbx_blender/scene_probe.py` (`_bones` writes `qpos0` and
+`range_rad`, `_flags` writes `scene.flags` with `origin = stored_runs`); `test_bridge.py::test_scene_probe_carries_qpos0_range_rad_and_flags`
+checks them against MuJoCo on Blender 5.3.0. The text below is kept as the specification they follow.
+
 The current output of `scene_to_dict` is read as it is (checked on a real Blender 5.3 scene with a 31 hinge
 rig: `tests/fixtures/scene_probe_real.json`). To make X01, X04, X05 and X06 measurable the reader needs three
 more fields that Blender can provide:
