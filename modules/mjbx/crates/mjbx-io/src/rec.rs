@@ -314,6 +314,8 @@ fn qvel_check(clip: Clip) -> Result<Clip> {
 pub fn add_joint_ranges_from_mjcf(cf: &mut ClipFile, xml: &str) {
     use crate::check::mjcf::Model;
     let mut note = serde_json::Map::new();
+    // `mjbx check` X01 compares these ranges with a rig only when the rig is not this very model
+    note.insert("model_sha256".into(), json!(sha256_hex(xml.as_bytes())));
     match Model::parse(xml) {
         Err(e) => {
             note.insert("error".into(), json!(e));

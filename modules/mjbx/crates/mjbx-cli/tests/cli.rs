@@ -671,10 +671,22 @@ fn check_scene_frame_start_is_compared_with_the_scene_and_never_a_pass() {
     assert_eq!(code(&run(&["check", "c.npz", "--scene-frame-start", "1", "--scene-frame-start", "1"], &d)), 2);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn the_panic_hook_is_not_in_a_build_without_the_feature() {
+    // the switch exists only with `--features test-hooks`: a default build (debug or release) ignores the variable
+    let d = check_dir("no-hook");
+    let o = exe().args(["selftest"]).env("MJBX_FORCE_PANIC_FOR_TEST", "1").current_dir(&d).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("internal error"));
+    let bin = fs::read(env!("CARGO_BIN_EXE_mjbx")).unwrap();
+    assert!(!bin.windows(24).any(|w| w == b"MJBX_FORCE_PANIC_FOR_TEST"), "the binary carries the switch name");
+}
+
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_forced_panic_exits_4_with_one_line_and_no_stdout() {
-    // `run` panics when MJBX_FORCE_PANIC_FOR_TEST is set (debug builds only); the guard in `main` must turn it into exit 4
+    // `run` panics when MJBX_FORCE_PANIC_FOR_TEST is set (feature `test-hooks`); the guard in `main` must turn it into exit 4
     let d = check_dir("forced-panic");
     for args in [vec!["check", "c.npz"], vec!["selftest"], vec![]] {
         let o = exe().args(&args).env("MJBX_FORCE_PANIC_FOR_TEST", "1").current_dir(&d).output().unwrap();
@@ -682,6 +694,7 @@ fn a_forced_panic_exits_4_with_one_line_and_no_stdout() {
         assert!(o.stdout.is_empty(), "{args:?}: nothing may reach stdout");
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("mjbx: internal error"), "{err}");
+        assert_eq!(err.trim().lines().count(), 1, "one stderr line: {err}");
     }
     // the hook is inert without the variable
     assert_eq!(code(&run(&["selftest", "extra"], &d)), 2);
@@ -724,11 +737,18 @@ fn import_rec_writes_the_model_ranges_and_x01_measures_them() {
     let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
     assert_eq!(side["joint_ranges"], serde_json::json!({"knee": [-1.0, 1.5], "hip": [-0.5, 0.5]}));
     assert_eq!(side["import"]["joint_ranges"]["written"], serde_json::json!(["hip", "knee"]));
-    // the clip and the model it came from agree: X01 PASS, measured over both hinges
+    assert!(side["import"]["joint_ranges"]["model_sha256"].as_str().is_some_and(|h| h.len() == 64), "{side}");
+    // the clip ranges were copied from this very model: comparing them with it measures nothing, so X01 is NOTM, never PASS
     let (c, doc) = x01(&d, "model.xml");
+    assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
+    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 0, "total": 2}));
+    assert!(doc["gates"][0]["detail"]["not_measured"].to_string().contains("copied from this model"), "{doc}");
+    // another model file with the same ranges is a real comparison
+    fs::write(d.join("copy.xml"), format!("<!-- another file -->{RANGE_MODEL}")).unwrap();
+    let (c, doc) = x01(&d, "copy.xml");
     assert_eq!((c, doc["gates"][0]["status"].as_str()), (0, Some("PASS")), "{doc}");
     assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 2, "total": 2}));
-    // another rig: the ranges differ, so X01 is a FAIL (the check is not a copy of the import)
+    // another model with a different range: FAIL
     fs::write(d.join("other.xml"), RANGE_MODEL.replace("-1 1.5", "-1 1.6")).unwrap();
     let (c, doc) = x01(&d, "other.xml");
     assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("FAIL")), "{doc}");
@@ -743,7 +763,12 @@ fn import_rec_without_a_range_to_write_leaves_x01_not_measured() {
     let side: Value = serde_json::from_slice(&fs::read(d.join("clip.json")).unwrap()).unwrap();
     assert_eq!(side["joint_ranges"], serde_json::json!({"knee": [-1.0, 1.5]}));
     assert_eq!(side["import"]["joint_ranges"]["unlimited"], serde_json::json!(["hip"]));
-    let (c, doc) = x01(&d, "model.xml");
+    fs::write(
+        d.join("copy.xml"),
+        format!("<!-- another file -->{}", RANGE_MODEL.replace("range='-0.5 0.5'", "limited='false'")),
+    )
+    .unwrap();
+    let (c, doc) = x01(&d, "copy.xml");
     assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
     assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 1, "total": 2}));
     // --joints (no model): no range at all, X01 NOTM, no joint_ranges key

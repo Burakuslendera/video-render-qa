@@ -377,3 +377,125 @@ fn import_ranges_from_a_model_are_exact_and_what_cannot_be_read_is_recorded_not_
     );
     assert!(!cf.meta_extra.contains_key("joint_ranges"));
 }
+
+// ---------------------------------------------------------------------------------------------- round 1 of the audit
+
+/// A fixture whose sidecar ranges were copied from `fx.model` by import-rec (the note carries the model hash).
+fn imported_from_model() -> Fx {
+    let mut fx = Fx::good();
+    fx.cf.meta_extra.insert("import".into(), json!({"source": "match-rec"}));
+    mjbx_io::rec::add_joint_ranges_from_mjcf(&mut fx.cf, &fx.model.clone());
+    fx
+}
+
+fn x01_gap(d: &GateDoc) -> String {
+    gate(d, "X01").detail.get("not_measured").map(ToString::to_string).unwrap_or_default()
+}
+
+#[test]
+fn x01_ranges_copied_from_the_model_are_not_compared_with_that_model() {
+    // BLOCKER-1: import-rec copies the model's ranges into the sidecar; the same model read again can only agree
+    let mut fx = imported_from_model();
+    fx.drop.push("scene");
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(st(&d, "X01"), Status::Notm, "{:?}", gate(&d, "X01").detail);
+    assert_eq!(cov(&d, "X01"), (0, 4));
+    assert!(x01_gap(&d).contains("copied from this model"), "{}", x01_gap(&d));
+    assert_eq!(d.exit_code(), 1);
+    // the sidecar does not say which model (hash missing, hand-edited or older): the same gap
+    let mut fx = imported_from_model();
+    fx.drop.push("scene");
+    fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"].as_object_mut().unwrap().remove("model_sha256");
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Notm, (0, 4)), "{:?}", gate(&d, "X01").detail);
+    // a hash of some other file: the model given is not the import source, compared for real
+    let mut fx = imported_from_model();
+    fx.drop.push("scene");
+    fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"]["model_sha256"] = json!("0".repeat(64));
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Pass, (4, 4)), "{:?}", gate(&d, "X01").detail);
+    // the scene leg is a real comparison and stays: scene present, model the import source: PASS from the scene only
+    let fx = imported_from_model();
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Pass, (4, 4)), "{:?}", gate(&d, "X01").detail);
+    // ...and it can FAIL while the model leg is a gap
+    let mut fx = imported_from_model();
+    set_bone(&mut fx, "hip", "range_rad", json!([-1.0, 1.1]));
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
+}
+
+#[test]
+fn x01_another_model_is_compared_with_the_imported_ranges() {
+    let other = |m: &str| format!("<!-- another file -->{m}");
+    let mut fx = imported_from_model();
+    fx.drop.push("scene");
+    fx.model = other(&fx.model);
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(
+        (st(&d, "X01"), cov(&d, "X01")),
+        (Status::Pass, (4, 4)),
+        "same ranges, other file: {:?}",
+        gate(&d, "X01").detail
+    );
+    let mut fx = imported_from_model();
+    fx.drop.push("scene");
+    fx.model = fx.model.replace("name=\"elbow\" range=\"-1.5 1.5\"", "name=\"elbow\" range=\"-1.5 1.6\"");
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
+}
+
+#[test]
+fn x01_a_scene_range_beyond_32_rad_is_a_fail_not_hidden_by_float32() {
+    let exact = [-37.123456789, 36.987654321];
+    let s = through_f32(exact, 0.0);
+    assert!((s[0] - exact[0]).abs() > mjbx_io::check::RANGE_TOL, "the case must really exceed the tolerance");
+    let mut fx = Fx::good();
+    fx.drop.push("model");
+    fx.cf.meta_extra.insert(
+        "joints".into(),
+        json!({"elbow": {"qposadr": 7, "range_rad": [-1.5, 1.5]}, "hip": {"qposadr": 8, "range_rad": exact},
+               "knee": {"qposadr": 9, "range_rad": [-1.0, 1.0]}, "wrist": {"qposadr": 10, "range_rad": [-1.2, 1.2]}}),
+    );
+    set_bone(&mut fx, "hip", "range_rad", json!(s));
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
+}
+
+#[test]
+fn x04_records_the_claimed_start_even_when_it_matches() {
+    let mut fx = sim_clip();
+    fx.frame_start_arg = Some(1);
+    let d = fx.run(&["X04"]).unwrap();
+    assert_eq!(gate(&d, "X04").detail["scene_frame_start_claimed"], 1);
+    fx.frame_start_arg = Some(7);
+    let d = fx.run(&["X04"]).unwrap();
+    assert_eq!(gate(&d, "X04").detail["scene_frame_start_claimed"], 7);
+}
+
+#[test]
+fn x09_a_decimal_clip_rate_on_an_ntsc_scene_is_a_warning_never_a_silent_pass() {
+    // the clip stores 29.97 (Snapped, 1e-6 relative from 30000/1001), the scene is 30 / 1.001
+    for (stored, scene_fps, clip) in
+        [(29.97, 30u32, Fps::NTSC30), (23.976, 24, Fps::NTSC24), (24.975, 25, Fps::new(25000, 1001).unwrap())]
+    {
+        let mut fx = Fx::good();
+        set_rate(&mut fx, clip, scene_fps, 1.001);
+        fx.cf.clip.fps_stored = stored;
+        fx.cf.clip.t = (0..N).map(|i| i as f64 / stored).collect();
+        let d = x09(&fx);
+        assert_eq!(st(&d, "X09"), Status::Warn, "{stored}: {:?}", gate(&d, "X09").detail);
+        assert_eq!(gate(&d, "X09").detail["clip_rate_spelling"], "Snapped");
+        assert!(gate(&d, "X09").detail["warnings"].to_string().contains("decimal"));
+        assert_eq!(d.exit_code(), 0);
+    }
+    // the exact f64 of the fraction is Ntsc and passes
+    let mut fx = Fx::good();
+    set_rate(&mut fx, Fps::NTSC30, 30, 1.001);
+    let d = x09(&fx);
+    assert_eq!((st(&d, "X09"), gate(&d, "X09").detail["clip_rate_spelling"].clone()), (Status::Pass, json!("Ntsc")));
+    // a different rate is still a FAIL/NOTM, whatever the spelling
+    let mut fx = Fx::good();
+    set_rate(&mut fx, Fps::NTSC30, 25, 1.001);
+    assert_ne!(st(&x09(&fx), "X09"), Status::Pass);
+}

@@ -30,6 +30,8 @@ pub(crate) struct Ctx {
     has_sidecar: bool,
     sidecar: Map<String, Value>,
     model: Option<Model>,
+    /// sha256 of the `--model` bytes.
+    model_sha: Option<String>,
     given_digest: Option<Given>,
     scene: Option<Scene>,
     com: Option<Vec<[f64; 3]>>,
@@ -191,6 +193,7 @@ impl Ctx {
             npz_sha: sha256_hex(npz.bytes),
             has_sidecar: sc.is_some(),
             sidecar,
+            model_sha: inp.model.as_ref().map(|m| sha256_hex(m.bytes)),
             model,
             given_digest,
             scene,
@@ -285,6 +288,19 @@ fn why_no_sidecar(c: &Ctx) -> &'static str {
 
 // ---------------------------------------------------------------------------------------------- X01
 
+/// True when the sidecar ranges were copied from an MJCF model by `import-rec` and the model given to the check is that
+/// model (same sha256) or the sidecar does not name it: then the comparison has one source and one reader, so it is a gap.
+fn model_is_the_import_source(c: &Ctx) -> bool {
+    let Some(note) = c.sidecar.get("import").and_then(|i| i.get("joint_ranges")) else { return false };
+    if note.get("source").and_then(Value::as_str) != Some("model") {
+        return false;
+    }
+    match (note.get("model_sha256").and_then(Value::as_str), &c.model_sha) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 fn x01(c: &Ctx) -> Tally {
     let mut t = Tally::new("clip range_rad equals the rig range, |delta| <= 1e-6 rad, for every hinge");
     let hinges: Vec<&String> = c.cf.clip.joints.keys().collect();
@@ -314,6 +330,15 @@ fn x01(c: &Ctx) -> Tally {
         let mut gap = Vec::new();
         for (src, found) in [("model", model), ("scene", scene)] {
             let Some(found) = found else { continue };
+            if src == "model" && model_is_the_import_source(c) {
+                // one source, one reader: no comparison. With a scene the scene leg decides; without one, a gap.
+                if c.scene.is_none() {
+                    gap.push(format!(
+                        "{h}: the clip ranges were copied from this model by import-rec (or the sidecar does not say which model); comparing them with it measures nothing, give --scene or another model"
+                    ));
+                }
+                continue;
+            }
             match found {
                 None => fail.push(format!("{h}: the {src} has no such joint")),
                 Some(None) if src == "model" => {
@@ -525,6 +550,7 @@ fn x04(c: &Ctx) -> Tally {
     };
     t.note("scene_frame_start_source", json!(source));
     if let Some(m) = claimed {
+        t.note("scene_frame_start_claimed", json!(m));
         if m == info.frame_start {
             t.ok(1);
         } else {
@@ -1018,6 +1044,9 @@ fn x08(c: &Ctx) -> Tally {
 
 // ---------------------------------------------------------------------------------------------- X09
 
+const SCENE_ODD: &str = "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)";
+const CLIP_DECIMAL: &str = "the rates match, but the clip stores its rate as a decimal (snapped to the exact fraction, up to 1e-5 relative away)";
+
 fn x09(c: &Ctx) -> Tally {
     let mut t = Tally::new(
         "frame_map_old equals frame_map_new; scene fps / fps_base times scene_density equals the clip frame rate",
@@ -1041,6 +1070,11 @@ fn x09(c: &Ctx) -> Tally {
         Ok((f, spelling)) => {
             let approx = spelling.needs_report();
             t.note("scene_rate_spelling", json!(format!("{spelling:?}")));
+            // The clip's own spelling of its rate: a decimal (29.97, 24.975) is 1e-6 relative away from the exact fraction it
+            // was snapped to, so "the rates match" is true only up to that drift. Never a silent PASS: WARN.
+            let clip_spelling = Fps::classify_f64(c.cf.clip.fps_stored).ok().map(|(_, k)| k);
+            t.note("clip_rate_spelling", json!(clip_spelling.map(|k| format!("{k:?}"))));
+            let clip_report = clip_spelling.is_some_and(|k| k.needs_report() && !approx);
             t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
             t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
             let clip = c.cf.clip.fps;
@@ -1050,8 +1084,8 @@ fn x09(c: &Ctx) -> Tally {
             };
             match (c.density, same(1)) {
                 (None, true) => {
-                    if approx {
-                        t.warn(1, "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)");
+                    if approx || clip_report {
+                        t.warn(1, if clip_report { CLIP_DECIMAL } else { SCENE_ODD });
                     } else {
                         t.ok(1);
                     }
@@ -1081,8 +1115,8 @@ fn x09(c: &Ctx) -> Tally {
                                 clip.den()
                             ),
                         );
-                    } else if approx {
-                        t.warn(1, "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)");
+                    } else if approx || clip_report {
+                        t.warn(1, if clip_report { CLIP_DECIMAL } else { SCENE_ODD });
                     } else {
                         t.ok(1);
                     }

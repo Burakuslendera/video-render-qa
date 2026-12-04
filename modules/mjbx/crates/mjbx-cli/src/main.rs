@@ -316,6 +316,9 @@ fn cmd_check(args: &[String]) -> Result<i32, Fail> {
                 Fail::Usage(format!("--scene-frame-start {v:?} is not a whole number (negative allowed)"))
             })?),
         };
+    if scene_frame_start.is_some() && (!checks.is_empty() && !checks.iter().any(|c| c == "X04") || scene.is_none()) {
+        eprintln!("mjbx: --scene-frame-start only matters to gate X04, and X04 needs --scene: it was not used");
+    }
     let input = CheckInput {
         npz: Some(NamedBytes { name: &npz_name, bytes: &bytes }),
         sidecar: named(n_side.as_deref(), &side),
@@ -582,9 +585,9 @@ fn cmd_import_rec(args: &[String]) -> Result<i32, Fail> {
 }
 
 fn run(argv: Vec<String>) -> i32 {
-    // test hook, compiled into debug builds only (a release binary has no such switch): the CLI-level test that a panic
-    // anywhere below exits 4 needs a panic, and no real path panics
-    #[cfg(debug_assertions)]
+    // test hook, compiled in only with the cargo feature `test-hooks` (off by default, so no binary of a normal build, debug or
+    // release, has the switch): the CLI-level test that a panic anywhere below exits 4 needs a panic, and no real path panics
+    #[cfg(feature = "test-hooks")]
     if std::env::var_os("MJBX_FORCE_PANIC_FOR_TEST").is_some() {
         panic!("forced panic (MJBX_FORCE_PANIC_FOR_TEST)");
     }
@@ -624,21 +627,35 @@ fn run(argv: Vec<String>) -> i32 {
     }
 }
 
-/// Run `f` and turn its result into the process exit code: a panic is an internal error (exit 4, a one line message,
-/// nothing else on stdout), and so is a code that does not fit a process status. No path of the program is known to
-/// panic, so the contract is tested through this function and, in a debug build, through the whole binary
-/// (`MJBX_FORCE_PANIC_FOR_TEST`, see `run`).
+/// Run `f` and turn its result into the process exit code: a panic is an internal error (exit 4; the one stderr line comes from
+/// the panic hook `main` installs; nothing on stdout), and so is a code that does not fit a process status. No path of the program is known to
+/// panic, so the contract is tested through this function and through the whole binary
+/// (`MJBX_FORCE_PANIC_FOR_TEST`, see `run`, with `--features test-hooks`).
 fn guarded<F: FnOnce() -> i32 + std::panic::UnwindSafe>(f: F) -> u8 {
     match std::panic::catch_unwind(f) {
         Ok(code) => u8::try_from(code).unwrap_or(4),
-        Err(_) => {
-            eprintln!("mjbx: internal error");
-            4
-        }
+        Err(_) => 4,
     }
 }
 
 fn main() -> ExitCode {
+    // a panic prints exactly one line on stderr (message and place), then `guarded` turns it into exit 4
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map_or(String::new(), |l| {
+            format!(
+                " ({}:{})",
+                std::path::Path::new(l.file()).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned()),
+                l.line()
+            )
+        });
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        eprintln!("mjbx: internal error: {}{place}", msg.replace(['\n', '\r'], " "));
+    }));
     let argv: Vec<String> = std::env::args().skip(1).collect();
     ExitCode::from(guarded(|| run(argv)))
 }
