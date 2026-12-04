@@ -122,18 +122,44 @@ def machine_record(args, interval: float = 1.0):
 
 # ---------------------------------------------------------------- ffmpeg
 
+def _configured_ffmpeg() -> str | None:
+    """$RENDER_QA_FFMPEG or [paths] ffmpeg from the config file (a program name or a file path), else None."""
+    v = config.get("paths", "ffmpeg", "RENDER_QA_FFMPEG")
+    if v is None or not str(v).strip():
+        return None
+    v = str(v).strip()
+    found = shutil.which(v) or (v if Path(v).is_file() else None)
+    if not found:
+        raise SystemExit(f"RENDER_QA_FFMPEG / paths.ffmpeg points to a missing program: {v}")
+    return found
+
+
 def ffmpeg_path() -> str:
-    y = shutil.which("ffmpeg")
+    """ffmpeg executable: $RENDER_QA_FFMPEG or [paths] ffmpeg if set, else ffmpeg on PATH."""
+    y = _configured_ffmpeg() or shutil.which("ffmpeg")
     if not y:
         raise SystemExit("ffmpeg not found on PATH")
     return y
 
 
 def ffprobe_path() -> str:
+    """ffprobe executable: next to a configured ffmpeg when there is one there, else ffprobe on PATH."""
+    cfg = _configured_ffmpeg()
+    if cfg:
+        for name in ("ffprobe.exe", "ffprobe"):
+            sib = Path(cfg).with_name(name)
+            if sib.is_file():
+                return str(sib)
     y = shutil.which("ffprobe")
     if not y:
         raise SystemExit("ffprobe not found on PATH")
     return y
+
+
+def ffmpeg_version() -> str:
+    """First line of `ffmpeg -version` (recorded in measurement results; the decode chain affects the numbers)."""
+    r = subprocess.run([ffmpeg_path(), "-version"], capture_output=True, text=True, check=False)
+    return (r.stdout.splitlines() or ["unknown"])[0].strip()
 
 
 def video_info(path, count: bool = False) -> dict:

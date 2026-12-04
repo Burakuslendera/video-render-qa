@@ -12,6 +12,9 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
+| `flicker-scan` | tile-based flicker scan of a video or image directory: single-frame pops with their extent (tiles, share of the frame, bounding box), global luma zigzags, static floor, tile shimmer |
+| `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
+| `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
@@ -25,6 +28,27 @@ All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
 Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md).
+
+## Flicker, shimmer and frame difference
+
+`flicker-scan`, `grid-shimmer` and `frame-diff` decode through ffmpeg (no OpenCV): the program is `RENDER_QA_FFMPEG`,
+then `paths.ffmpeg` in the config file, then `ffmpeg` on `PATH`. Every JSON result carries the tool version in the
+envelope and the ffmpeg version line in `data.ffmpeg`. Sources are a video or a directory of consecutively numbered
+images (a gap, a mixed prefix or a mixed digit width is refused, because ffmpeg would end the sequence at the gap).
+
+- `flicker-scan SOURCE [--start S --duration S --tile 30 --width 960 --height 540]`: frames are grey and
+  area-downscaled to the analysis size. A single-frame pop is a tile whose difference to both neighbours exceeds
+  `--spike-min` while the neighbours agree (`--spike-ratio`); each event gives its frame, the tiles hit, the share of
+  the frame and the bounding box. Frame numbers are absolute (the `--start` offset is added). PASS needs at most
+  `--max-events` pop and global-pop events (default 0); `--info` reports only. Blind spots: a flash of two or more
+  frames is not a pop; drift is not flicker; features much smaller than a tile barely move the tile mean.
+- `grid-shimmer SOURCE [--z 0.3 0.6 --bg-std 10 --max-rate N]`: the shimmer rate at three viewing sizes (each tile
+  is 60x60 px of a 1080p frame). Result INFO without `--max-rate`; a size with no background tile gives a null rate
+  and NOTM (exit 1), never 0.
+- `frame-diff A B [--max-diff 0 --min-psnr dB --heatmap FILE.png]`: two single frames (`file.png`, `dir@N`,
+  `video@N`) or two sequences (two videos or two image directories, paired by position). Identical frames have PSNR
+  `null` and `identical: true`. A sequence of another length is a FAIL, not a prefix match. The heatmap is black where
+  equal and reaches white at `--heatmap-scale` (default 32) channel levels; for a sequence it shows the worst frame.
 
 ## Envelope
 
