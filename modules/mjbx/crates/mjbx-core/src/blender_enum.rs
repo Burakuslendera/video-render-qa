@@ -152,14 +152,24 @@ impl EnumProp {
 }
 
 /// Round an `f64` to the `f32` Blender stores for `co` and handle coordinates (the single place the
-/// bridge narrows). Errors on non-finite input and on a magnitude `f32` cannot hold.
+/// bridge narrows). Errors on non-finite input and on a magnitude `f32` cannot hold
+/// ([`CoreError::Range`]). The rounding error is not reported here; use [`to_blender_f32_checked`] when
+/// the caller budgets it.
 pub fn to_blender_f32(x: f64) -> Result<f32> {
+    to_blender_f32_checked(x).map(|(f, _)| f)
+}
+
+/// Like [`to_blender_f32`], and also returns the quantization error `|x - f64::from(f)|` in the units of
+/// `x` (exact: both operands are `f64`, and the difference of an `f64` and its nearest `f32` is
+/// representable). `verify` records the maximum of this over every written `co` and budgets it in
+/// position units (`v_max * dt` for a frame axis), so the error is never left implicit.
+pub fn to_blender_f32_checked(x: f64) -> Result<(f32, f64)> {
     if !x.is_finite() {
         return Err(CoreError::NonFinite("keyframe value".into()));
     }
     let f = x as f32;
     if f.is_infinite() {
-        return Err(CoreError::TimeRange(format!("{x} does not fit in f32")));
+        return Err(CoreError::Range(format!("{x} does not fit in f32")));
     }
-    Ok(f)
+    Ok((f, (x - f64::from(f)).abs()))
 }

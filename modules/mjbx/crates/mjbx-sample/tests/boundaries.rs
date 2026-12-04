@@ -377,3 +377,50 @@ fn span_start_near_usize_max_is_a_bad_span_not_an_overflow() {
         assert!(matches!(err(&r), SampleError::BadSpan(_)), "k0 = {k0}: {:?}", sample(&r).err());
     }
 }
+
+#[test]
+fn span_overlap_counts_the_shared_boundary_sample() {
+    // [10, 29] and [29, 48]: sample 29 belongs to both on channel 7 -> refused
+    let mut r = base();
+    r.strict_spans = vec![span(10, 20, Some(vec![7])), span(29, 20, Some(vec![7]))];
+    r.strict_spans[1].label = "t".into();
+    assert!(matches!(err(&r), SampleError::BadSpan(_)), "{:?}", sample(&r).err());
+    // the other order of the list
+    r.strict_spans.reverse();
+    assert!(matches!(err(&r), SampleError::BadSpan(_)));
+    // [10, 29] and [30, 49] touch without sharing a sample: accepted
+    let mut r = base();
+    r.strict_spans = vec![span(10, 20, Some(vec![7])), span(30, 20, Some(vec![7]))];
+    r.strict_spans[1].label = "t".into();
+    assert!(sample(&r).is_ok(), "{:?}", sample(&r).err());
+    // sharing a sample on different channels is fine
+    let mut r = base();
+    r.strict_spans = vec![span(10, 20, Some(vec![7])), span(29, 20, Some(vec![8]))];
+    r.strict_spans[1].label = "t".into();
+    assert!(sample(&r).is_ok(), "{:?}", sample(&r).err());
+}
+
+#[test]
+fn a_phase_event_on_tick_zero_is_refused() {
+    // the stance flags cannot change at sample 0 (there is no sample -1): an event there names no change
+    let all = |t0_event: bool| {
+        let mut v = vec![
+            EventIn { kind: "takeoff:foot_left".into(), t_sim: 110.0 / 600.0 },
+            EventIn { kind: "takeoff:foot_right".into(), t_sim: 110.0 / 600.0 },
+            EventIn { kind: "touchdown:foot_left".into(), t_sim: 170.0 / 600.0 },
+            EventIn { kind: "touchdown:foot_right".into(), t_sim: 170.0 / 600.0 },
+        ];
+        if t0_event {
+            v[0].t_sim = 0.0; // = t0
+        }
+        v
+    };
+    let mut r = request(12, TangentRule::Pchip);
+    r.phase_events = Some(all(false));
+    assert!(sample(&r).is_ok());
+    r.phase_events = Some(all(true));
+    assert!(matches!(err(&r), SampleError::PhaseMismatch(_)), "{:?}", sample(&r).err());
+    // a touchdown at tick 0 on a request that starts with both feet down is just as impossible
+    r.phase_events = Some(vec![EventIn { kind: "touchdown:foot_left".into(), t_sim: 0.0 }; 4]);
+    assert!(matches!(err(&r), SampleError::PhaseMismatch(_)));
+}

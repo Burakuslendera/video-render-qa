@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use mjbx_core::quat::{self, Quat};
-use mjbx_core::time::{self, Fps, Tick};
+use mjbx_core::time::{self, Fps, RateSpelling, Tick};
 use serde_json::Value;
 
 const TOL: f64 = 1e-12;
@@ -373,6 +373,19 @@ fn blender_fps_252_pairs_match_golden() {
             (want_num, want_den, want_approx),
             "pair {i}: fps={fps} fps_base={fps_base}"
         );
+        // the classified entry point gives the same fraction, and a kind that follows the fraction itself (the
+        // golden `approx` flag keeps its legacy meaning "not one of the 4 known rates")
+        let (cf, kind) = Fps::classify_blender(fps, fps_base).unwrap();
+        assert_eq!(cf, got_fps, "pair {i}");
+        let exact_ntsc = want_den != 1 && (want_num as u64 * 1001) % (want_den as u64 * 1000) == 0;
+        let want_kind = if want_den == 1 {
+            RateSpelling::Integer
+        } else if exact_ntsc {
+            RateSpelling::Ntsc
+        } else {
+            RateSpelling::Approx
+        };
+        assert_eq!(kind, want_kind, "pair {i}: fps={fps} fps_base={fps_base}");
     }
 
     let error_cases = d["error_cases"].as_array().expect("error_cases array");

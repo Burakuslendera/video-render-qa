@@ -152,6 +152,11 @@ sidecars compare equal: `null` (for `site`, `events`, `model_digest`, `synthetic
 numbers. Keys the reader does not interpret are kept verbatim. `mjbx upgrade` lists the keys the canonical
 form dropped or rewrote (`sidecar_keys_normalised`), so nothing is lost silently.
 
+`frames` (and `contact_frame`) are the opposite: whole JSON integers, strictly. `"frames": 331.0` is refused
+with a message that names the key (`sidecar key 'frames' must be a whole number written without a decimal
+point`), it is not accepted and normalised. A count has no unit that could be written two ways, and accepting
+`331.0` would let a producer's float formatting bug (`frames` computed as `n / 1`) pass unseen.
+
 ### Writer contract (byte-deterministic output)
 
 For one input the writer produces the same bytes on every run and every host of the same platform:

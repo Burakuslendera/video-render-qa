@@ -141,6 +141,20 @@ nodes with `qvel` as the tangent. `strict_mask[k]` marks samples inside a strict
 the clip's own, to round-off); a producer that does not know its strict spans omits the field. Both optional;
 absence means "unknown", not "none".
 
+**`mjbx-sample` and the tracker adapter mark different things.** The two differ on hold padding and on span
+edges (D3 audit, keys46 r1: 174 versus 72 marked samples, of which 90 are padding keys and 12 phase ticks):
+
+| producer | marks | does not mark |
+|---|---|---|
+| tracker adapter (C1) | source keys inside the clip's own range | hold padding, strict-span edges |
+| `mjbx-sample` | every request key that lies on the grid (`key_t`, hold-padding keys included; `meta.pad_s` tells how many seconds each side), and every phase tick | strict-span edge knots |
+
+A consumer that needs only authored keys subtracts the first `pad_s.pre` and the last `pad_s.post` seconds; the span
+edges are `strict_mask` run boundaries (and `strict_spans` of the request). The SH09 check of `ref_backend`
+(`_request_knots`) takes the knots from the REQUEST and requires `key_mask` to contain every on-grid request key and
+at most one extra entry per contact change, so marking the span edges in `key_mask` would raise that check to FAIL:
+the mask is kept as is and the difference is documented here.
+
 ## Metadata
 
 `meta` is a JSON-able dict: string keys only (validate rejects other key types rather than let JSON rename

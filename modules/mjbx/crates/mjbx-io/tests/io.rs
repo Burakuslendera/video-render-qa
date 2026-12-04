@@ -1047,3 +1047,33 @@ fn import_rec_refuses_a_malformed_events_file_instead_of_dropping_events() {
     assert_eq!(cf.meta_extra["import"]["events"], "imported", "an empty list is a statement, unlike no file");
     assert_eq!(rep.events_kept, 0);
 }
+
+// mjbx check follow-up (#67 item 8): the reader, not only the writer, refuses a non-finite root value, so a
+// non-finite forward kinematics in `check` can only come from finite inputs that overflow.
+#[test]
+fn the_reader_refuses_non_finite_root_and_joint_values() {
+    let cf = rev2();
+    let (npz, js) = write_clip(&cf).unwrap();
+    let arrays = read_npz(&npz, &lim()).unwrap();
+    let targets: Vec<String> = arrays
+        .keys()
+        .filter(|k| matches!(k.as_str(), "root_pos" | "root_quat" | "t") || k.starts_with("q_"))
+        .cloned()
+        .collect();
+    assert!(targets.len() >= 4, "{targets:?}");
+    for key in &targets {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut a = arrays.clone();
+            let src = &a[key];
+            let mut v = src.f64s().unwrap();
+            v[1] = bad;
+            let shape = src.shape.clone();
+            a.insert(key.clone(), NpyArray::from_f64(&shape, &v).unwrap());
+            let bytes = write_npz(&a).unwrap();
+            let r = read_clip(&bytes, Some(js.as_bytes()), &lim());
+            assert!(r.is_err(), "{key} = {bad} was accepted by the reader");
+        }
+    }
+    // the unmodified arrays still read (the loop above did not fail for another reason)
+    assert!(read_clip(&write_npz(&arrays).unwrap(), Some(js.as_bytes()), &lim()).is_ok());
+}
