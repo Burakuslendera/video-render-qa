@@ -667,6 +667,15 @@ fn check_scene_frame_start_is_compared_with_the_scene_and_never_a_pass() {
         assert_eq!(c, 2, "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
         assert!(o.stdout.is_empty(), "{bad:?}");
     }
+    // the option is given but X04 does not run (or there is no scene): a note on stderr, the exit code is the gate's
+    let note = "--scene-frame-start only matters to gate X04";
+    let o = run(&["check", "c.npz", "--checks", "X09", "--scene", "scene.json", "--scene-frame-start", "5"], &d);
+    assert!(String::from_utf8_lossy(&o.stderr).contains(note), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run(&["check", "c.npz", "--checks", "X04", "--scene-frame-start", "5"], &d);
+    assert!(String::from_utf8_lossy(&o.stderr).contains(note), "{}", String::from_utf8_lossy(&o.stderr));
+    // used: no note
+    let (_, _, o) = x04(&["--scene-frame-start", "1"]);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(note), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(code(&run(&["check", "c.npz", "--scene-frame-start"], &d)), 2);
     assert_eq!(code(&run(&["check", "c.npz", "--scene-frame-start", "1", "--scene-frame-start", "1"], &d)), 2);
 }
@@ -742,12 +751,16 @@ fn import_rec_writes_the_model_ranges_and_x01_measures_them() {
     let (c, doc) = x01(&d, "model.xml");
     assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
     assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 0, "total": 2}));
-    assert!(doc["gates"][0]["detail"]["not_measured"].to_string().contains("copied from this model"), "{doc}");
-    // another model file with the same ranges is a real comparison
-    fs::write(d.join("copy.xml"), format!("<!-- another file -->{RANGE_MODEL}")).unwrap();
-    let (c, doc) = x01(&d, "copy.xml");
-    assert_eq!((c, doc["gates"][0]["status"].as_str()), (0, Some("PASS")), "{doc}");
-    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 2, "total": 2}));
+    assert!(doc["gates"][0]["detail"]["not_measured"].to_string().contains("copied from an MJCF model"), "{doc}");
+    // a copy of the import model (a comment added, or CRLF line ends) agrees by construction: NOTM too, never PASS
+    for (name, text) in
+        [("copy.xml", format!("<!-- another file -->{RANGE_MODEL}")), ("crlf.xml", RANGE_MODEL.replace('\n', "\r\n"))]
+    {
+        fs::write(d.join(name), text).unwrap();
+        let (c, doc) = x01(&d, name);
+        assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{name}: {doc}");
+        assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 0, "total": 2}));
+    }
     // another model with a different range: FAIL
     fs::write(d.join("other.xml"), RANGE_MODEL.replace("-1 1.5", "-1 1.6")).unwrap();
     let (c, doc) = x01(&d, "other.xml");
@@ -770,7 +783,7 @@ fn import_rec_without_a_range_to_write_leaves_x01_not_measured() {
     .unwrap();
     let (c, doc) = x01(&d, "copy.xml");
     assert_eq!((c, doc["gates"][0]["status"].as_str()), (1, Some("NOTM")), "{doc}");
-    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 1, "total": 2}));
+    assert_eq!(doc["gates"][0]["detail"]["coverage"], serde_json::json!({"compared": 0, "total": 2}));
     // --joints (no model): no range at all, X01 NOTM, no joint_ranges key
     let d = import_dir("import-joints", RANGE_MODEL);
     import(&d, &["--joints", "knee,hip"]);

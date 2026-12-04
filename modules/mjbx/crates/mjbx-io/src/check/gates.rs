@@ -30,8 +30,6 @@ pub(crate) struct Ctx {
     has_sidecar: bool,
     sidecar: Map<String, Value>,
     model: Option<Model>,
-    /// sha256 of the `--model` bytes.
-    model_sha: Option<String>,
     given_digest: Option<Given>,
     scene: Option<Scene>,
     com: Option<Vec<[f64; 3]>>,
@@ -193,7 +191,6 @@ impl Ctx {
             npz_sha: sha256_hex(npz.bytes),
             has_sidecar: sc.is_some(),
             sidecar,
-            model_sha: inp.model.as_ref().map(|m| sha256_hex(m.bytes)),
             model,
             given_digest,
             scene,
@@ -288,17 +285,19 @@ fn why_no_sidecar(c: &Ctx) -> &'static str {
 
 // ---------------------------------------------------------------------------------------------- X01
 
-/// True when the sidecar ranges were copied from an MJCF model by `import-rec` and the model given to the check is that
-/// model (same sha256) or the sidecar does not name it: then the comparison has one source and one reader, so it is a gap.
-fn model_is_the_import_source(c: &Ctx) -> bool {
-    let Some(note) = c.sidecar.get("import").and_then(|i| i.get("joint_ranges")) else { return false };
-    if note.get("source").and_then(Value::as_str) != Some("model") {
-        return false;
-    }
-    match (note.get("model_sha256").and_then(Value::as_str), &c.model_sha) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
+/// True when the sidecar ranges are the table `import-rec` copied from an MJCF model: the import note says `source = "model"`
+/// and no exporter has written the rig's ranges over it (`mjbx-blender finish` copies the `import` block and then writes the
+/// rig's own `joint_ranges`, and marks the sidecar with `exporter`). For such ranges an agreeing MJCF is the file they came
+/// from, or a copy of it: it is no evidence about the rig. A difference is still a FAIL; only the agreement stops counting.
+fn ranges_are_the_import_copy(c: &Ctx) -> bool {
+    let from_model = c
+        .sidecar
+        .get("import")
+        .and_then(|i| i.get("joint_ranges"))
+        .and_then(|n| n.get("source"))
+        .and_then(Value::as_str)
+        == Some("model");
+    from_model && !c.sidecar.contains_key("exporter")
 }
 
 fn x01(c: &Ctx) -> Tally {
@@ -328,17 +327,10 @@ fn x01(c: &Ctx) -> Tally {
         };
         let mut fail = Vec::new();
         let mut gap = Vec::new();
+        let mut evidence = false; // an agreeing leg that is not the import copy compared with its own source
+        let copy = ranges_are_the_import_copy(c);
         for (src, found) in [("model", model), ("scene", scene)] {
             let Some(found) = found else { continue };
-            if src == "model" && model_is_the_import_source(c) {
-                // one source, one reader: no comparison. With a scene the scene leg decides; without one, a gap.
-                if c.scene.is_none() {
-                    gap.push(format!(
-                        "{h}: the clip ranges were copied from this model by import-rec (or the sidecar does not say which model); comparing them with it measures nothing, give --scene or another model"
-                    ));
-                }
-                continue;
-            }
             match found {
                 None => fail.push(format!("{h}: the {src} has no such joint")),
                 Some(None) if src == "model" => {
@@ -350,6 +342,8 @@ fn x01(c: &Ctx) -> Tally {
                     t.value(d);
                     if d > RANGE_TOL {
                         fail.push(format!("{h}: clip {clip_r:?} vs {src} {r:?} differ by {d:.3e} rad"));
+                    } else if !(src == "model" && copy) {
+                        evidence = true;
                     }
                 }
             }
@@ -358,8 +352,15 @@ fn x01(c: &Ctx) -> Tally {
             t.fail(1, fail.join("; "));
         } else if !gap.is_empty() {
             t.gap(1, gap.join("; "));
-        } else {
+        } else if evidence {
             t.ok(1);
+        } else {
+            t.gap(
+                1,
+                format!(
+                    "{h}: the clip ranges are the table import-rec copied from an MJCF model; an MJCF that agrees with them (this file or a copy of it) says nothing about the rig, give --scene"
+                ),
+            );
         }
     }
     t

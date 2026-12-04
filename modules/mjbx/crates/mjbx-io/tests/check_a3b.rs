@@ -396,32 +396,48 @@ fn x01_gap(d: &GateDoc) -> String {
 }
 
 #[test]
-fn x01_ranges_copied_from_the_model_are_not_compared_with_that_model() {
-    // BLOCKER-1: import-rec copies the model's ranges into the sidecar; the same model read again can only agree
-    let mut fx = imported_from_model();
-    fx.drop.push("scene");
-    let d = fx.run(&["X01"]).unwrap();
-    assert_eq!(st(&d, "X01"), Status::Notm, "{:?}", gate(&d, "X01").detail);
-    assert_eq!(cov(&d, "X01"), (0, 4));
-    assert!(x01_gap(&d).contains("copied from this model"), "{}", x01_gap(&d));
-    assert_eq!(d.exit_code(), 1);
-    // the sidecar does not say which model (hash missing, hand-edited or older): the same gap
-    let mut fx = imported_from_model();
-    fx.drop.push("scene");
-    fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"].as_object_mut().unwrap().remove("model_sha256");
-    let d = fx.run(&["X01"]).unwrap();
-    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Notm, (0, 4)), "{:?}", gate(&d, "X01").detail);
-    // a hash of some other file: the model given is not the import source, compared for real
-    let mut fx = imported_from_model();
-    fx.drop.push("scene");
-    fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"]["model_sha256"] = json!("0".repeat(64));
-    let d = fx.run(&["X01"]).unwrap();
-    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Pass, (4, 4)), "{:?}", gate(&d, "X01").detail);
-    // the scene leg is a real comparison and stays: scene present, model the import source: PASS from the scene only
+fn x01_ranges_copied_from_the_model_are_no_evidence_when_that_model_or_a_copy_of_it_agrees() {
+    // BLOCKER-1 (round 1) and MAJOR-R2-1: import-rec copies the model's ranges into the sidecar; the same model, a commented
+    // copy, a CRLF copy or a copy with a trailing space can only agree, so the agreement is a gap, never a PASS
+    type Variant = (&'static str, fn(&str) -> String);
+    let variants: [Variant; 4] = [
+        ("same bytes", |m| m.to_string()),
+        ("commented copy", |m| format!("<!-- another file -->{m}")),
+        ("CRLF copy", |m| m.replace('\n', "\r\n")),
+        ("trailing space", |m| format!("{m} ")),
+    ];
+    for (what, f) in variants {
+        let mut fx = imported_from_model();
+        fx.drop.push("scene");
+        fx.model = f(&fx.model);
+        let d = fx.run(&["X01"]).unwrap();
+        assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Notm, (0, 4)), "{what}: {:?}", gate(&d, "X01").detail);
+        assert!(x01_gap(&d).contains("copied from an MJCF model"), "{what}: {}", x01_gap(&d));
+        assert_eq!(d.exit_code(), 1);
+        // the hash is informational: missing, or of some other file, changes nothing
+        for hash in [None, Some(json!("0".repeat(64)))] {
+            let mut fx = imported_from_model();
+            fx.drop.push("scene");
+            fx.model = f(&fx.model);
+            let note = fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"].as_object_mut().unwrap();
+            match hash.clone() {
+                None => drop(note.remove("model_sha256")),
+                Some(h) => drop(note.insert("model_sha256".into(), h)),
+            }
+            let d = fx.run(&["X01"]).unwrap();
+            assert_eq!(
+                (st(&d, "X01"), cov(&d, "X01")),
+                (Status::Notm, (0, 4)),
+                "{what} {hash:?}: {:?}",
+                gate(&d, "X01").detail
+            );
+        }
+    }
+    // an agreeing scene is a real leg: PASS from the scene
     let fx = imported_from_model();
     let d = fx.run(&["X01"]).unwrap();
     assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Pass, (4, 4)), "{:?}", gate(&d, "X01").detail);
-    // ...and it can FAIL while the model leg is a gap
+    // ...and it can FAIL
     let mut fx = imported_from_model();
     set_bone(&mut fx, "hip", "range_rad", json!([-1.0, 1.1]));
     let d = fx.run(&["X01"]).unwrap();
@@ -429,23 +445,89 @@ fn x01_ranges_copied_from_the_model_are_not_compared_with_that_model() {
 }
 
 #[test]
-fn x01_another_model_is_compared_with_the_imported_ranges() {
-    let other = |m: &str| format!("<!-- another file -->{m}");
+fn x01_an_import_clip_with_a_disagreeing_model_is_a_fail_whatever_the_hash_says() {
+    for hash in [None, Some(json!("0".repeat(64)))] {
+        for with_scene in [false, true] {
+            let mut fx = imported_from_model();
+            if !with_scene {
+                fx.drop.push("scene");
+            }
+            fx.model = fx.model.replace("name=\"elbow\" range=\"-1.5 1.5\"", "name=\"elbow\" range=\"-1.5 1.6\"");
+            if let Some(h) = &hash {
+                fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"]["model_sha256"] = h.clone();
+            } else {
+                fx.cf.meta_extra.get_mut("import").unwrap()["joint_ranges"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("model_sha256");
+            }
+            let d = fx.run(&["X01"]).unwrap();
+            assert_eq!(st(&d, "X01"), Status::Fail, "{hash:?} scene={with_scene}: {:?}", gate(&d, "X01").detail);
+        }
+    }
+}
+
+#[test]
+fn x01_an_import_clip_checked_against_a_model_where_the_joint_is_unlimited_is_a_fail() {
     let mut fx = imported_from_model();
     fx.drop.push("scene");
-    fx.model = other(&fx.model);
-    let d = fx.run(&["X01"]).unwrap();
-    assert_eq!(
-        (st(&d, "X01"), cov(&d, "X01")),
-        (Status::Pass, (4, 4)),
-        "same ranges, other file: {:?}",
-        gate(&d, "X01").detail
-    );
-    let mut fx = imported_from_model();
-    fx.drop.push("scene");
-    fx.model = fx.model.replace("name=\"elbow\" range=\"-1.5 1.5\"", "name=\"elbow\" range=\"-1.5 1.6\"");
+    let unlimited = fx.model.replace("name=\"elbow\" range=\"-1.5 1.5\"", "name=\"elbow\"");
+    assert_ne!(unlimited, fx.model);
+    fx.model = unlimited;
     let d = fx.run(&["X01"]).unwrap();
     assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
+}
+
+/// An import-rec clip that Blender exported: the sidecar carries the rig's ranges (hip [-0.9, 1.0] here) and, copied from the
+/// source clip, the import note that says the ranges came from the MJCF (whose hip is [-1.0, 1.0]).
+fn exported_of_import(rig_hip: [f64; 2]) -> Fx {
+    let mut fx = imported_from_model();
+    fx.cf.meta_extra.insert("exporter".into(), json!("mjbx-blender"));
+    fx.cf.meta_extra.get_mut("joint_ranges").unwrap()["hip"] = json!(rig_hip);
+    set_bone(&mut fx, "hip", "range_rad", json!(rig_hip));
+    fx
+}
+
+#[test]
+fn x01_an_exported_clip_that_carries_an_import_note_still_compares_the_model() {
+    // BLOCKER-R2-1: the rig limit is wrong against the MJCF; the scene is that same rig, so only the model leg can see it
+    for with_scene in [true, false] {
+        let mut fx = exported_of_import([-0.9, 1.0]);
+        if !with_scene {
+            fx.drop.push("scene");
+        }
+        let d = fx.run(&["X01"]).unwrap();
+        assert_eq!(st(&d, "X01"), Status::Fail, "scene={with_scene}: {:?}", gate(&d, "X01").detail);
+        assert!(format!("{:?}", gate(&d, "X01").detail).contains("differ"), "{:?}", gate(&d, "X01").detail);
+    }
+    // the rig agrees with the MJCF: the model leg is a real comparison of the rig, with or without a scene
+    for with_scene in [true, false] {
+        let mut fx = exported_of_import([-1.0, 1.0]);
+        if !with_scene {
+            fx.drop.push("scene");
+        }
+        let d = fx.run(&["X01"]).unwrap();
+        assert_eq!(
+            (st(&d, "X01"), cov(&d, "X01")),
+            (Status::Pass, (4, 4)),
+            "scene={with_scene}: {:?}",
+            gate(&d, "X01").detail
+        );
+    }
+    // a model joint that is unlimited while the exported clip carries a range is a FAIL, copy note or not
+    let mut fx = exported_of_import([-1.0, 1.0]);
+    fx.drop.push("scene");
+    let unlimited = fx.model.replace("name=\"elbow\" range=\"-1.5 1.5\"", "name=\"elbow\"");
+    assert_ne!(unlimited, fx.model);
+    fx.model = unlimited;
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!(st(&d, "X01"), Status::Fail, "{:?}", gate(&d, "X01").detail);
+    // without the exporter key the same sidecar is an import copy: the model agreeing is a gap again
+    let mut fx = exported_of_import([-1.0, 1.0]);
+    fx.cf.meta_extra.remove("exporter");
+    fx.drop.push("scene");
+    let d = fx.run(&["X01"]).unwrap();
+    assert_eq!((st(&d, "X01"), cov(&d, "X01")), (Status::Notm, (0, 4)), "{:?}", gate(&d, "X01").detail);
 }
 
 #[test]
