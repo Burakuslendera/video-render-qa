@@ -86,7 +86,7 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
     then frozen, so its path does not depend on which other candidates share the call (a candidate that has
     converged is not moved by the slower ones). ``info`` holds ``iterations`` (the largest count), ``iterations_each``,
     ``failed`` (the normal equations of that candidate were not positive definite; its path is the input) and the
-    per-candidate ``converged`` / ``stalled`` flags.
+    per-candidate ``converged`` / ``stalled`` flags and ``cost`` (the objective of each candidate at the returned path).
 
     ``span (R, n)`` marks the samples of each candidate's own solve range (default: all). The acceleration and
     angular-momentum-rate rows only exist where their whole stencil lies inside it, as they would in a plan of that
@@ -212,4 +212,4 @@ def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, ma
     worst = np.where(okk, (viol - margin_m).max(-1), -np.inf).max(1)      # viol is against b - margin
     return x[..., :2], x[..., 2:], dict(iterations=it, iterations_each=n_it, max_violation_m=worst,
                                         converged=conv & ~stalled & ~failed, stalled=stalled, failed=failed,
-                                        active=int((hinge > 0).sum()))
+                                        active=int((hinge > 0).sum()), cost=f)

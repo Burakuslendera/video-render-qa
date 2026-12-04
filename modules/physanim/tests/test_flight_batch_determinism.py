@@ -220,3 +220,92 @@ def test_toy_solo_solve_matches_a_pinned_result(world):
     assert r.residuals["merit"] == pytest.approx(722964363.3449516, rel=1e-8)
     assert float(r.q.sum()) == pytest.approx(780.4019210480192, rel=1e-8)
     assert float(np.abs(r.q).sum()) == pytest.approx(1789.64335008731, rel=1e-8)
+
+
+def test_planner_cost_and_path_do_not_depend_on_the_window_width():
+    """The same plan in a narrow window and padded with samples of another candidate (fixed, outside ``span``) gives a
+    bit-identical path and objective: the objective is summed exactly (``rowsum``), whatever the array length."""
+    rng = np.random.default_rng(3)
+    n, off, pad_n, h, M = 40, 12, 64, 1 / 600, 60.0
+    hull = np.array([[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]])
+    c_own = np.cumsum(rng.normal(0.0, 0.004, (n, 2)), axis=0)
+    L_own = rng.normal(0.0, 1.0, (n, 2))
+
+    def build(width, o):
+        c0 = np.zeros((1, width, 2)); L0 = np.zeros((1, width, 2))
+        c0[0, o:o + n], L0[0, o:o + n] = c_own, L_own
+        c0[0, :o] = 5.0 + rng.normal(0.0, 1.0, (o, 2)); c0[0, o + n:] = -5.0     # other candidate's samples
+        z = np.full((1, width), 0.9); Fz = np.full((1, width), M * 9.81)
+        hulls = [[hull] * width]
+        N, b, has = centroidal.half_planes(hulls, n_max=8)
+        ok = has.copy()
+        ok[0, :o + 1] = False; ok[0, o + n - 1:] = False                  # own end samples are not anchors
+        fixed = np.ones((1, width), bool); fixed[0, o + 1:o + n - 1] = False
+        span = np.zeros((1, width), bool); span[0, o:o + n] = True
+        zero = np.zeros((1, width), bool)
+        return centroidal.plan(c0, L0, z, Fz, ok, N, b, zero, zero, fixed, h=h, mass=M, span=span)
+    c1, L1, i1 = build(n, 0)
+    c2, L2, i2 = build(pad_n, off)
+    assert i1["active"] > 0                                               # the CoP rows are in play
+    assert np.array_equal(c1[0], c2[0, off:off + n]) and np.array_equal(L1[0], L2[0, off:off + n])
+    assert i1["cost"][0] == i2["cost"][0]
+
+
+def _problem_and_state(m, cfg, cands):
+    from physanim.flight import solver as S
+    from physanim.flight.phases import flights, windows
+    st = S._setup(m, cfg)
+    n = cands[0].q.shape[0]
+    pad = int(round(cfg.pad_s * 600))
+    fls = [flights(c.flags, cfg.min_air_samples) for c in cands]
+    wins = [windows(f, n, pad, cfg.edge) for f in fls]
+    pb = S._problem(st, cands, cfg, fls, wins, list(range(len(cands))))
+    return st, pb
+
+
+def test_row_costs_at_a_disturbed_motion_do_not_depend_on_the_batch_window(world):
+    """``rows.evaluate`` at a motion away from the input (prior, jerk and every row group cost something) gives the
+    same costs for a candidate alone and next to candidates with other windows."""
+    from physanim.flight import rows
+    m, cfg, cands, _ = world
+    n = cands[0].q.shape[0]
+    noise = np.random.default_rng(5).normal(0.0, 2e-3, (n, m.nq))
+    noise[:, :7] = 0.0                                                    # hinges only: the quaternion stays unit
+
+    def costs(sel):
+        st, pb = _problem_and_state(m, cfg, [cands[i] for i in sel])
+        Q = pb.Q0.copy()
+        for b in range(len(sel)):
+            idx = np.nonzero(pb.free[b])[0] + pb.lo
+            Q[b, idx] = Q[b, idx] + noise[idx]
+        z = np.zeros((len(sel), pb.nW, 3))
+        ev = rows.evaluate(st, cfg, pb, list(range(len(sel))), Q, z, z.copy(), cfg.groups)
+        return ev
+    solo = [costs([i]) for i in range(3)]
+    both = costs([0, 1, 2])
+    for i in range(3):
+        for k in solo[i].parts:
+            assert solo[i].parts[k][0] == both.parts[k][i], k
+        assert solo[i].merit[0] == both.merit[i]
+        assert solo[i].parts["prior"][0] > 0.0 and solo[i].parts["jerk"][0] > 0.0
+
+
+def test_half_plane_arrays_have_a_fixed_width(world, monkeypatch):
+    """The planner's half-plane arrays are as wide as the most vertices a hull of the flagged sole points can have,
+    not the widest hull of the batch, so the reductions over the vertex axis add the same terms in any batch."""
+    from physanim.flight import solver as S
+    m, cfg, cands, _ = world
+    widths = []
+    real = S.half_planes
+
+    def spy(hulls, n_max=None):
+        N, b, has = real(hulls, n_max=n_max)
+        widths.append(N.shape[2])
+        return N, b, has
+    monkeypatch.setattr(S, "half_planes", spy)
+    cfg1 = dataclasses.replace(cfg, max_iter=1, final_iter=1, cxy_rounds=1)
+    solve_batch(m, [cands[0]], cfg1)
+    solve_batch(m, cands, cfg1)
+    st = S._setup(m, cfg)
+    want = len(st.feet) * max(8 * len(f.geoms) for f in st.feet)
+    assert widths and set(widths) == {want}
