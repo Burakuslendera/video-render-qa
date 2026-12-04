@@ -1,2 +1,14 @@
 #!/bin/sh
-exec node "$(git rev-parse --show-toplevel)/tools/leak-guard/leak-guard.mjs" pre-commit
+top="$(git rev-parse --show-toplevel)"
+node "$top/tools/leak-guard/leak-guard.mjs" pre-commit || exit 1
+
+# external-code guard (docs/EXTERNAL_CODE.md): standard library only, any Python 3.9+ will do.
+# Set EXTERNAL_CODE_GUARD_PYTHON to pick the interpreter. No interpreter is an error, never a silent skip.
+for cand in "$EXTERNAL_CODE_GUARD_PYTHON" python3 python "py -3"; do
+  [ -n "$cand" ] || continue
+  if $cand -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >/dev/null 2>&1; then
+    exec $cand -I "$top/modules/mjbx/tools/external_code_guard.py"
+  fi
+done
+echo "external-code guard: no usable Python found (set EXTERNAL_CODE_GUARD_PYTHON); commit blocked." >&2
+exit 1

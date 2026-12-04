@@ -10,3 +10,4 @@ renders/
 .leak-guard.local
 .pytest_cache/
 *.writing
+.hypothesis/

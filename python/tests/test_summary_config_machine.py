@@ -169,12 +169,13 @@ def test_process_classification(name, cmd, kind):
     assert machine.classify(name, cmd) == kind
 
 
-def test_machine_idle_does_not_count_itself_as_a_render():
+def test_machine_idle_does_not_count_itself_as_a_render(fake_process_table):
     d = machine.machine_state(interval=0.1)
     assert all(r["pid"] != os.getpid() for r in d["render_processes"]), d["render_processes"]
+    assert [r["pid"] for r in d["render_processes"]] == [41001]      # the fake blender -b is counted, we are not
 
 
-def test_machine_idle_treats_an_unreadable_lock_as_held(tmp_path):
+def test_machine_idle_treats_an_unreadable_lock_as_held(tmp_path, fake_process_table):
     from render_qa.common import OWNER_FILE, gpu_lock_dir
     lock = gpu_lock_dir()
     lock.mkdir(parents=True)
@@ -184,7 +185,7 @@ def test_machine_idle_treats_an_unreadable_lock_as_held(tmp_path):
     assert any("GPU lock is held" in b for b in d["blockers"])
 
 
-def test_machine_idle_reports_lock_state(tmp_path):
+def test_machine_idle_reports_lock_state(tmp_path, fake_process_table):
     from render_qa.common import OWNER_FILE, gpu_lock_dir
     lock = gpu_lock_dir()
     lock.mkdir(parents=True)
@@ -199,3 +200,12 @@ def test_machine_idle_reports_lock_state(tmp_path):
     z = json.loads(out.read_text(encoding="utf-8"))
     assert z["tool"] == "machine-idle" and rc == (0 if z["machine"]["idle"] else 1)
     assert os.path.isdir(lock)  # machine-idle never removes anything
+
+
+@pytest.mark.slow
+def test_machine_state_on_the_real_process_table_is_consistent():
+    """The one test that walks the real process table (8-30 s on Windows). Run with `pytest -m slow`."""
+    d = machine.machine_state(interval=0.1)
+    assert all(r["pid"] != os.getpid() for r in d["render_processes"]), d["render_processes"]
+    assert isinstance(d["idle"], bool) and d["load_label"] in ("clean", "noisy", "unknown")
+    assert d["idle"] == (not d["blockers"] and not d["unknown"])      # idle is true only with no blocker, nothing unknown

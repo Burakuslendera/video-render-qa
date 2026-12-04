@@ -344,12 +344,14 @@ def test_the_stage_runs_the_file_that_was_measured(proj, capsys):
 
 
 def test_package_change_in_the_stage_environment_changes_the_key(proj, capsys, monkeypatch):
-    seen = {"v": "hash-1"}
+    seen = {"v": "1" * 64}
     monkeypatch.setattr(keying, "python_probe", lambda exe, env=None: (seen["v"], [], []))
+    # the simulated upgrade is also what the independent recount (B5, #58) must see
+    monkeypatch.setattr(keying, "fresh_dist_hash", lambda exe, env=None: seen["v"])
     proj.write(single(proj))
     assert proj.run(capsys)[0] == 0
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "CACHE"}
-    seen["v"] = "hash-2"                                               # a package was upgraded in the stage venv
+    seen["v"] = "2" * 64                                               # a package was upgraded in the stage venv
     assert proj.run(capsys)[0] == 0 and proj.statuses() == {"s1": "PASS"}
     rec = json.loads((proj.root / ".pipeline" / "stages" / "s1" / "run.json").read_text(encoding="utf-8"))
     assert any(k.startswith("pydists/") for k in rec["implicit"])

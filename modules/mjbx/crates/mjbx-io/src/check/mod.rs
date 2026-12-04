@@ -89,6 +89,12 @@ pub struct CheckInput<'a> {
     pub bin_json: Option<NamedBytes<'a>>,
     /// The result of `frame_metrics.py axis`.
     pub axis_test: Option<NamedBytes<'a>>,
+    /// The frame the scene starts at, as the person who applied the clip says it (`--scene-frame-start`). A clip made by
+    /// the Blender exporter says it in the sidecar (`scene_frame_start`); a sim clip applied to Blender has no such key
+    /// (the apply-time start is not recorded in the clip), so X04 would not compare the scene start at all. When both
+    /// are present they must agree (else X04 FAIL); the number is a claim compared with the scene's own `frame_start`,
+    /// it unlocks nothing else (stance flags stay NOTM).
+    pub scene_frame_start: Option<i64>,
     /// A synthetic clip is a WARN instead of a FAIL.
     pub allow_synthetic: bool,
     /// Gates to run, by id; empty means all ten.

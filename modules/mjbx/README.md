@@ -40,7 +40,7 @@ mjbx sample   <request.json> [--out <sampled.json>] [--overwrite]       mjbx-sam
 ```
 
 `mjbx sample` (package D9) runs `mjbx-sample` on one request file and writes the same JSON as the `sample_json`
-example. Exit 0 written, 1 the sampler refused the request (message on stderr, nothing written), 2 usage, 3 I/O, 4 internal error (a panic caught at the boundary; none is known). The
+example. Exit 0 written, 1 the sampler refused the request (message on stderr, nothing written), 2 usage, 3 I/O, 4 internal error (a panic caught at the boundary; none is known). A panic prints one stderr line. The whole-binary test of that exit code needs a panic, so it uses the cargo feature `test-hooks` (off by default; `cargo test -p mjbx-cli --features test-hooks`, with its own `--target-dir`: the run leaves a hooked `mjbx` in `target/debug`); a build without the feature, debug or release, has no such switch (a test checks the binary). The
 Python side (`physanim.ref_backend`, `PHYSANIM_REF_BACKEND=shadow`) calls it through `MJBX_BIN`, one function that the
 PyO3 wheel (package D6) will replace; see `modules/physanim/docs/REF_BACKEND.md`.
 
@@ -108,7 +108,7 @@ recorded MuJoCo velocities and no FC bound the Hermite reconstruction is the bes
 ```
 mjbx check <clip.npz> [--sidecar <file>] [--model <model.xml>] [--model-digest <digest.json>] [--scene <scene.json>]
            [--com <com.npy>] [--source <rec.npz>] [--bin <x.sha8.bin>] [--bin-json <file>] [--axis-test <result.json>]
-           [--allow-synthetic] [--checks X01,X05] [--out <report.json>] [--overwrite]
+           [--allow-synthetic] [--scene-frame-start <n>] [--checks X01,X05] [--out <report.json>] [--overwrite]
 ```
 
 Gates X01 to X10 as one `gate-result/1` document. A gate that cannot compare something is NOTM, never PASS;
@@ -149,7 +149,16 @@ clip math:
 | `bridge.py` | locates `mjbx-blender` via `--bin` or `MJBX_BLENDER_BIN`, executes subcommands, and parses `gate-result/1` output |
 | `scene_probe.py` | read-only scene serializer emitting plain-JSON `mjbx-scene/1` dictionaries (actions via `strip.channelbag(slot)`, bones, constraints) without making decisions |
 
-Single-source rule (R1): all `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
+Single-source rule (R1), enforced by a lint, not a proof (`blender/tests/r1_gate.py`, an `ast` scan run by
+`test_r1_gate.py` over `modules/` and `python/`): it follows aliases, parameters, containers, `getattr` spellings and
+keyframe stores, and reports what it cannot follow (`eval`/`exec`, `__import__`, `importlib`, computed `setattr`/`globals()`
+writes, star imports) as findings; its docstring lists what it does not cover (objects handed in from another module,
+reflection that never spells the names). Not followed yet either (follow-up): keyframe writes through `enumerate`/`zip`/
+`reversed`/`list(...)[i]` over `keyframe_points`; a collection returned by a helper, built in a comprehension, passed as a
+default argument or `**kwargs`; `bpy.ops.graph.paste`/`bake_keys`/`interpolation_type`, `bpy.ops.action.paste`,
+`bpy.ops.pose.paste`, `FCurve.convert_to_keyframes`, `fc.modifiers.new`; `from operator import attrgetter as x`. The two
+deliberate fault-injection writes in `archive_export.py` are allowlisted by path, line, exact line text and count; the four
+reviewed non-Blender files by the count of each unfollowable construct. All `fcurves` creation, runtime enum lookup, and keyframe write-order logic lives
 only in `modules/mjbx/blender/mjbx_blender/fcurves.py`. Likewise, `apply_clip.py`, `export_clip.py`, and
 `rig.py` live only in `modules/mjbx/blender/mjbx_blender/`; the scripts under `modules/physanim/blender/`
 (`apply_clip.py`, `export_clip.py`, `build_rig.py`) are thin wrappers that delegate to `mjbx_blender`.
@@ -158,6 +167,16 @@ Running the bridge tests and regressions: `bridge.py` resolves the binary strict
 `MJBX_BLENDER_BIN` (no `PATH` search and no hardcoded fallback), and tests launch Blender headless via
 `render_qa.blender_run` (`blender -b --factory-startup`) using `RENDER_QA_BLENDER`. Without
 `RENDER_QA_BLENDER`, Blender tests skip; with Blender configured but `MJBX_BLENDER_BIN` missing, they fail.
+
+Exit codes: a plain `blender -b <file> -P script.py` **exits 0 when the script raises** (measured on Blender 5.3: plain
+run 0, with `--python-exit-code 1` it is 1, `sys.exit(3)` gives 3). Run the scripts through `blender-run`
+(`render_qa.blender_run`), which passes `-b --factory-startup -noaudio --python-exit-code 1`, or give
+`--python-exit-code 1` yourself; every usage line in the module docstrings does. Independently of that, the entry
+points `apply_clip.py`, `export_clip.py` and `archive_export.py` end the process with exit code 1 on any failure
+themselves (`bridge.exit_nonzero_on_error`), so a caller that checks only the exit code of the documented command
+cannot miss a FAIL (tested: `blender/tests/test_b6_deferred.py`). `rig.py`, `decimate_bench.py` and `gltf_import_check.py`
+do the same. A failure *before* the decorator exists (the file does not compile, `import bpy` fails, a package import
+fails) cannot be caught by it: only `--python-exit-code 1` (or `blender-run`) turns that into a non-zero exit.
 
 ```
 cargo build -p mjbx-blender
@@ -194,22 +213,26 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   "the slice does not exist", not "measured fine".
 - Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `IP03`), so `DT` measures
   the transfer and not the declared clamp.
-- Sparse keys (`apply_clip --stride k`, `k > 1`) on a moving clip fail `DT01` and are refused (owner decision: they
-  stay refused until the sparse-mode analysis is done). No low-rate preview path is recommended: a lower-rate clip
-  is measured against its own ticks, not against the 600 Hz source, so it would only move the unmeasured error
-  somewhere else. Such a path may be offered only once it is measured against the 600 Hz source.
+- Dense-mode sparse keys (`apply_clip --stride k`, `k > 1`, no `--mode adaptive`) on a moving clip fail `DT01` and
+  are refused: dense mode has no WARN band and its gate is every tick. The sparse mode the owner allowed on 2 December
+  (every render frame within 1 mm against the 600 Hz source, no permanent WARN) is `apply_clip --mode adaptive`
+  (package D7, below): it is measured against the 600 Hz source by `AT01`. A plain low-rate clip is not a preview path:
+  it is measured against its own ticks, not against the 600 Hz source.
 - `export_clip` is measured twice: the exported clip against Blender's world positions (`DT01`-`DT03`, as for an
   import) and against the keyed source pose, which comes from `fcurve.evaluate` at the planned frames and not from
   the same `frame_set` the exporter read (`transfer-source ...` line, `<work>/source_check/`). The second one is
-  what catches a mistimed read, which the first cannot see. Per run on the P2 clip (7,501 ticks): about 0.25 s for
-  the F-curve pose and about 0.9 s for both measurements together, on top of the `frame_set` sampling.
-- `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`),
-  so a PASS there shows they agree with each other, not that the runs equal an independent source.
+  what catches a mistimed read, which the first cannot see. A channel the rig expects to be animated (root position
+  and quaternion, the Euler x of every hinge) that has no F-curve, or one with no keys, stops the run and is named
+  with the count (`transfer.missing_channels`); the pose bone's current value is never used as the source truth. Per
+  run on the P2 clip (7,501 ticks) the cost is in the B6 measurement table below, on top of the `frame_set` sampling.
+- `mjbx check` `X04` on a D5 export compares two readers of the same stored stance runs (`scene_probe` and `finish`):
+  agreement is `NOTM` there (never `PASS`), a difference is a `FAIL`; X04 can report only `FAIL` or `NOTM` until a reader of
+  an independent flag source exists (CHECK.md), so a whole-document `mjbx check` that includes X04 exits 1. `X03` (`model_digest`) has no producer and is `NOTM` on every clip the bridge makes.
 - Every rig geom and site must be in the scene: a missing one stops the run and is named.
 - A failed run leaves no output that looks current: `<out>.stale` (`.npz`, `.json`, `.blend`) holds the file of an
   earlier run.
 - An export keeps the source clip's `import` block (`rec_sha256`, ...) and writes `clip_npz_sha256`, so `mjbx check`
-  `X02` can measure. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
+  `X02` can measure; `mjbx import-rec` writes `clip_npz_sha256` too, and `joint_ranges` from its `--model`. Foot flags the source never measured (`import.foot_contact_flags = "none"`) are not turned into
   "no contact": the sidecar says `foot_contact_known: false`, `E05` is WARN and `scene_probe` emits no `flags`.
 
 Notes on the numbers (P2 clip, Blender 5.3.0):
@@ -231,6 +254,25 @@ Transfer mode policy:
   all ticks on the same P2 clip) is **not a pipeline mode**: those numbers come from the real-data test, and
   `apply_clip` refuses sparse keys on a moving clip because `DT01` fails. Refused until the sparse-mode analysis
   (owner decision); error-bounded sparse key reduction is the opt-in adaptive mode of package D7 (below).
+
+Export cost on the P2 clip (7,501 ticks, 22 objects, Blender 5.3.0 on Windows; package B6, issue 71 items 5 and 9;
+one machine under memory pressure, so read the spread, not a single value):
+
+| phase | cold (first call in a fresh Blender process, 3 processes) | warm (same process, repeated) |
+| --- | --- | --- |
+| `fcurve_pose` (`source_pose_seconds`) | 0.24, 0.26, 0.27 s (first export: 0.24, 0.25, 0.29 s) | 0.26 to 0.55 s over 5 calls |
+| `frame_set` sampling of the exporter (pose and world positions) | 2.58, 2.63, 2.71 s | 2.56, 2.67 s |
+| both transfer measurements (`transfer_seconds`) | 1.27, 1.33, 1.50 s | 1.22 s (4.5 to 11.5 s in two later repeats under load) |
+| whole `export_clip` | 5.5 to 5.9 s | 5.6 s (16 and 43 s in two later repeats under load) |
+
+The 2.49 s `source_pose_s` seen once in the clean-clone check is not a cold-start cost: the same call took 2.53 s
+once in a third repeat of the same process while the machine was swapping, and 0.24 to 0.29 s in all three cold
+processes. The cheaper variant (F-curve pose everywhere, `frame_set` on about 10 percent of the ticks) saves about
+2.3 s of 5.6 s, and its pose is numerically the same as `frame_set` (F-curve forward kinematics against `frame_set`
+world positions: max 0.0102 mm over all 7,501 ticks), but it is **not adopted**: a fault on one tick is seen with
+probability 0.10 by every 10th tick, on 3 consecutive ticks 0.30, on 5 ticks 0.50, on 9 ticks 0.90 (full coverage:
+1.0 each), and a sub-frame mistimed read measures 324.8 mm on all ticks, 179.9 mm on every 10th tick and 0.0088 mm
+(not seen at all) on every 20th tick. Full `frame_set` coverage stays.
 
 ### Adaptive key reduction and the glTF preview (package D7)
 
@@ -332,15 +374,102 @@ The bridge runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Ble
 1. **Security.** The `mcp-for-blender` server opens a socket without authentication and executes arbitrary Python
    sent to it. Anything that can reach the port runs code as the user. A batch pipeline that touches clips and
    `.blend` files must not hold such a door open.
-2. **It does not start headless.** The server add-on does not start under `blender -b` (its `addon.py` returns early
-   when `bpy.app.background` is true), and every bridge run is `blender -b --factory-startup`.
+2. **It does not start headless.** The server add-on does not start under `blender -b` (per the F4g web survey, its `addon.py` returns early
+   when `bpy.app.background` is true; not checked against the code), and every bridge run is `blender -b --factory-startup`.
 3. **Replacement.** Scene inspection is done by `scene_probe.py`, which is read-only, has no socket, runs inside the
    same headless Blender run and prints plain JSON.
+
+No code from `mcp-for-blender` is imported. Its other pieces (scene info, viewport screenshot, asset download,
+code execution) were checked against real needs in package F4g-2: none matched (scene info is `scene_probe.py`; the others
+need a GUI, a network or arbitrary code). If a piece is ever taken, the permanent rules in
+[docs/EXTERNAL_CODE.md](../../docs/EXTERNAL_CODE.md) apply (no socket or server, no code execution, `blender -b` only,
+licence + source + version in `docs/external_code.json`, own tests and mutation tests, optimisation only when measured,
+asset download off); `tools/external_code_guard.py` enforces them (`python -I modules/mjbx/tools/external_code_guard.py`).
 
 Also, numeric planning, clamping, quaternion continuity and export finishing stay in deterministic, limit-checked
 Rust (`f64`, `#![forbid(unsafe_code)]`) rather than ad-hoc RPC calls, and the single-source F-curve write order
 (`fcurves.py`) with exact float32 readback gates (`mjbx-blender verify-apply`) enforces write fidelity before a
 `.blend` is saved.
+
+### Sanitizers, Miri, the PyO3 boundary and fuzzing (package D8)
+
+Evidence is separate from the verdict. The runners record raw facts (`d8-evidence/1`) and decide nothing; every
+verdict is made by `tools/d8_gate_report.py`, which merges them into one `gate-result/1` document (gates `QA01` to
+`QA08`, see `docs/GATE_RESULT.md`). A missing input, a runtime that is not installed, a selfcheck that did not run or
+a tool that did not see its deliberate bug is `NOTM` (exit 1), never `PASS`.
+
+| Gate | What | Runner |
+|---|---|---|
+| QA01/QA02 | AddressSanitizer on Windows MSVC (nightly): selfcheck of heap, stack and use-after-free, then the workspace | `tools/d8_san.py asan-win` |
+| QA03 | AddressSanitizer + LeakSanitizer on Linux: the same classes plus a leak | `tools/d8_san.py asan-linux` |
+| QA04 | Valgrind memcheck on Linux: heap, use-after-free and a definite leak, then the workspace | `tools/d8_san.py valgrind` |
+| QA05 | Miri on `mjbx-core` only (pure Rust; a crate with a `links` key or a `-sys` dependency is refused), with a test-count floor | `tools/d8_san.py miri` |
+| QA06 | PyO3 boundary: 100 000 calls per call shape (success and error paths) grow the private memory by at most 1 MiB (a Theil-Sen slope, not a two-point difference) and change no reference count | `tools/pyo3_rss_gate.py` |
+| QA07 | libFuzzer, 10 minutes per target, 0 crashes, ooms and timeouts; a planted-bug target proves the harness catches a crash | `fuzz/run_fuzz.py` |
+| QA08 | roll-up of QA01 to QA07 | `tools/d8_gate_report.py` |
+
+```
+# Windows: ASan and Miri (devTools env first); the profile guard judges the user profile before and after
+python -I tools/d8_san.py asan-win --out <ev>/asan-win
+python -I tools/d8_san.py miri     --out <ev>/miri
+# PyO3: build the wheel (maturin, see package D6), stamp it with the commit, unpack it, point the gate at both
+python -I tools/d8_prov.py stamp-wheel --wheel <whl>
+python -I tools/pyo3_rss_gate.py --module-dir <unpacked wheel> --wheel <whl> --out <ev>/pyo3.json
+# Linux (the agent-owned VM; the shared rules are below). The copy has no .git: d8_prov.py describes the committed
+# tree before the copy (`write-source`) and the runners on the VM re-hash every file against it.
+python3 -I tools/d8_san.py asan-linux --out <ev>/asan-linux
+python3 -I tools/d8_san.py valgrind   --out <ev>/valgrind
+python3 fuzz/run_fuzz.py --out <ev>/fuzz --seconds 600 --corpus <seeds> --dict fuzz/dictionaries/edge_numbers.dict
+# the verdict (--expect-head defaults to HEAD of the checkout; the evidence must have been produced at that commit)
+python -I tools/d8_gate_report.py --out gate.json --asan-win <ev>/asan-win --asan-linux <ev>/asan-linux     --valgrind <ev>/valgrind --miri <ev>/miri --pyo3 <ev>/pyo3.json --fuzz <ev>/fuzz
+```
+
+Linux runs need a CPU that valgrind can use: start the VM with `-cpu host` (on a generic virtual CPU valgrind can
+stop with SIGILL; this was not reproduced here, the VM runs fine, and `d8_san.py` records that as a failed preflight, i.e. `NOTM`). On Arch the glibc and
+`glibc-debug` packages must be the same version, or valgrind refuses to start (memcmp redirection). The fuzz
+workspace (`fuzz/`) has its own `Cargo.lock` and `unsafe_code = "forbid"`; the targets are built by `cargo fuzz` with
+debug assertions and overflow checks on. `fuzz/examples/seed_gen.rs` and `fuzz/seed_corpus.py` write the seed corpus
+from the real writers and the repository fixtures; `fuzz/examples/probe_overflow.rs` is the hand probe of the
+overflow and recursion candidates (see `crates/mjbx-io/tests/check_d8_hardening.rs` for what it found).
+
+Evidence is bound to what it measured. Every record carries the git head, the tree id of `modules/mjbx`, a dirty flag and
+a `verified` flag for a copy without `.git`; the check kind and platform; the tool versions; the exact argv and the
+relevant environment (`RUSTFLAGS`, the cargo runner, `ASAN_OPTIONS`, `MIRIFLAGS`) of every step; and the sha256 of every
+log. A PyO3 record also carries the sha256 of the wheel and of the head it was built from. `d8_gate_report.py` makes the
+gates NOTM for: another head or tree, a dirty or unverified tree, another platform or check kind, a command of the wrong
+shape (no `--workspace`, another crate under Miri, no `-dict`, `-timeout=0`, `-max_total_time` below 600, no sanitizer
+flag), a log that changed or lies outside its directory, and a wheel that is not the stamped one. A change to any file of
+`modules/mjbx` (this README included) changes the tree id, so the evidence must be collected again at the final commit.
+The Rust tests also include fixtures of `modules/physanim` and `modules/motion_archive`; the dirty flag and the
+`.d8_source.json` file list cover those two directories as well (their tree ids are not part of the recorded tree id).
+The evidence is not signed: it guards against accidents (a stale copy, another commit, a wrong command), not against
+someone who edits the record and its log hashes consistently.
+
+How QA06 decides (the same rule is in `pyo3_rss_gate.py` and `d8_gate_report.py`): every shape runs in 3 separate
+interpreters; each run records the resident set and the private bytes at 21 points (after the warm-up and after each 5 000
+calls, each time after `gc.collect()`). The report takes the Theil-Sen slope (the median of all pair slopes) of the private
+bytes over the whole run (limit: 1 MiB per 100 000 calls, 10.49 B/call) and over its second half (limit 5.24 B/call, the
+plan's 256 KiB per 50 000 calls); a run is "over" when either slope is. A shape FAILs only when all 3 runs are over (the
+repetition rule of CPython's `regrtest -R`); 1 or 2 runs over is NOT MEASURED, never PASS. The resident set is recorded
+for information only: the working set is trimmed under memory pressure. The two-point deltas (`rss_delta`,
+`private_delta`, second-half deltas) stay in the record for information. Four harness selfchecks run 3 times each and are
+required: a leak of 16 B/call (`malloc` without `free`; the allocator's chunk makes it about 35 B/call) and a leak of
+exactly 12 B/call (one more page committed each time the calls have used the pages taken; both must FAIL in all 3 runs), a leaked
+reference (the count must change), and a noise shape that takes and returns 1 MiB on every call and holds 900 KiB for
+13 000 calls at a time (the memory jumps between two levels, as the allocator does for the 221 KB result of
+`sample_json.ok_large`; it must PASS, or the gate is NOT MEASURED because it false-alarms). A level shift in the middle
+of the second half of one run is read as a slope by an 11-point Theil-Sen, so such a run counts as over; this is what the
+3 repetitions are for.
+
+Limits that are known and recorded, not hidden: 1 MiB over 100 000 calls is about 10 bytes per call, so a smaller
+leak is not detectable by the PyO3 gate (its selfchecks inject a leak of about 35 B/call and one of exactly 12 B/call; the
+measured slopes are in the evidence); the `InternalError` path of
+`sample_json` has no shape of its own (no request panics the sampler today; `_selftest_panic` builds the same exception
+class); Valgrind does not follow child processes (`--trace-children` is off: the 32 summarised processes are test
+executables and the CLI tests' own children run outside memcheck, recorded as `valgrind_trace_children: false`); the fuzz
+selfcheck has a 300 s limit and found its planted bug after about 113 s; libFuzzer found none of the
+overflow and recursion bugs of the probe within minutes, so a clean fuzz run is evidence about the reached code, not a
+proof.
 
 ## Commands
 

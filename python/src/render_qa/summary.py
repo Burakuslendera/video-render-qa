@@ -7,7 +7,8 @@ import json
 import sys
 from pathlib import Path
 
-from .common import RESULT_FAIL, RESULT_INFO, RESULT_PASS, font, utf8_stdout
+from .common import RESULT_FAIL, RESULT_INFO, RESULT_NOTM, RESULT_PASS, RESULT_WARN, font, utf8_stdout
+from .config import guard as _config_guard
 
 NOT_MEASURED = "not measured"
 
@@ -36,22 +37,34 @@ def collect(paths: list[str], skipped: list[dict] | None = None) -> list[dict]:
             records.append({"file": str(f), "tool": d["tool"], "groups": [str(g) for g in d.get("groups") or []],
                             "result": d["result"], "summary": d.get("summary", ""),
                             "criterion": d.get("criterion", ""), "time": d.get("measured_at", ""),
-                            "machine_idle": None if (not m or m.get("skipped")) else m.get("idle")})
+                            "machine_idle": None if (not m or m.get("skipped")) else m.get("idle"),
+                            "gpu_watch": ((d.get("data") or {}).get("machine_load") or {}).get("gpu")})
     return records
 
 
+COUNTED = (RESULT_PASS, RESULT_FAIL, RESULT_NOTM, RESULT_WARN)
+
+
 def group_status(records: list[dict], expected: list[str] | None = None) -> dict[str, dict]:
+    """Per group: FAIL > NOTM > WARN > PASS (a NOTM or WARN record is never hidden by a PASS next to it);
+    'not measured' when the group has no counted record at all."""
     names = list(dict.fromkeys(list(expected or []) + sorted({g for r in records for g in r["groups"]})))
     out = {}
     for g in names:
-        rel = [r for r in records if g in r["groups"] and r["result"] in (RESULT_PASS, RESULT_FAIL)]
+        rel = [r for r in records if g in r["groups"] and r["result"] in COUNTED]
+        n = {k: sum(1 for r in rel if r["result"] == k) for k in COUNTED}
         if not rel:
             s = NOT_MEASURED
-        elif any(r["result"] == RESULT_FAIL for r in rel):
+        elif n[RESULT_FAIL]:
             s = RESULT_FAIL
+        elif n[RESULT_NOTM]:
+            s = RESULT_NOTM
+        elif n[RESULT_WARN]:
+            s = RESULT_WARN
         else:
             s = RESULT_PASS
-        out[g] = {"status": s, "measurements": len(rel), "failed": sum(1 for r in rel if r["result"] == RESULT_FAIL)}
+        out[g] = {"status": s, "measurements": len(rel), "failed": n[RESULT_FAIL], "notm": n[RESULT_NOTM],
+                  "warn": n[RESULT_WARN]}
     return out
 
 
@@ -71,18 +84,21 @@ def markdown(records: list[dict], title: str, include_info: bool, expected: list
         lines += [f"Skipped {len(skipped)} file(s) that are not measurements:", ""]
         lines += [f"- `{md_escape(k['file'])}`: {md_escape(k['reason'])}" for k in skipped] + [""]
     if st:
-        lines += ["## Groups", "", "| Group | Status | Measurements | FAIL |", "| --- | --- | --- | --- |"]
+        lines += ["## Groups", "", "| Group | Status | Measurements | FAIL | NOTM | WARN |",
+                  "| --- | --- | --- | --- | --- | --- |"]
         for g, v in st.items():
-            lines.append(f"| {md_escape(g)} | **{v['status']}** | {v['measurements']} | {v['failed']} |")
+            lines.append(f"| {md_escape(g)} | **{v['status']}** | {v['measurements']} | {v['failed']} | "
+                         f"{v['notm']} | {v['warn']} |")
         lines.append("")
-    lines += ["## Measurements", "", "| Groups | Tool | Result | Summary | Criterion | Machine idle | File |",
-              "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines += ["## Measurements", "", "| Groups | Tool | Result | Summary | Criterion | Machine idle | GPU watch | File |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in sorted(records, key=_order):
         if not include_info and r["result"] == RESULT_INFO:
             continue
         mi = {True: "yes", False: "NO", None: "-"}[r["machine_idle"]]
         lines.append(f"| {md_escape(','.join(r['groups'])) or '-'} | {r['tool']} | **{r['result']}** | "
-                     f"{md_escape(r['summary'])} | {md_escape(r['criterion'])} | {mi} | `{Path(r['file']).name}` |")
+                     f"{md_escape(r['summary'])} | {md_escape(r['criterion'])} | {mi} | {r.get('gpu_watch') or '-'} | "
+                     f"`{Path(r['file']).name}` |")
     return "\n".join(lines) + "\n"
 
 
@@ -118,7 +134,7 @@ def draw_png(records: list[dict], title: str, path: str, include_info: bool, exp
     dr.text((60, y), "Groups", font=font(24, True), fill=INK)
     y += 44
     for g, v in st.items():
-        color = ACCENT if v["status"] == RESULT_FAIL else INK
+        color = ACCENT if v["status"] in (RESULT_FAIL, RESULT_NOTM) else INK
         dr.text((60, y), f"{g[:34]:<36} {v['status']:<14} {v['measurements']} measurement(s)", font=f, fill=color)
         y += 30
     y += 30
@@ -133,7 +149,7 @@ def draw_png(records: list[dict], title: str, path: str, include_info: bool, exp
         h = max(2, len(rows)) * row_h + 14
         if i % 2 == 0:
             dr.rectangle([60, y - 4, W - 60, y + h - 6], fill=STRIPE)
-        color = ACCENT if r["result"] == RESULT_FAIL else INK
+        color = ACCENT if r["result"] in (RESULT_FAIL, RESULT_NOTM) else INK
         x = 60
         dr.text((x, y), ",".join(r["groups"])[:16] or "-", font=f, fill=INK)
         x += cols[0][1]
@@ -148,11 +164,12 @@ def draw_png(records: list[dict], title: str, path: str, include_info: bool, exp
     im.save(path)
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(prog="summary",
                                  description="Collects measurement JSON files into one Markdown table "
-                                             "(status per group, PASS/FAIL).")
+                                             "(status per group, FAIL > NOTM > WARN > PASS).")
     ap.add_argument("inputs", nargs="+", help="JSON files or directories (recursive)")
     ap.add_argument("--output", "-o", help="Markdown output (stdout if omitted)")
     ap.add_argument("--png", help="also render the table as PNG")
@@ -180,7 +197,13 @@ def main(argv=None):
         Path(a.json).write_text(json.dumps({"records": recs, "groups": group_status(recs, a.expect),
                                             "skipped": skipped}, ensure_ascii=False, indent=2), encoding="utf-8")
     if a.strict:
-        bad = [g for g, v in group_status(recs, a.expect).items() if v["status"] != RESULT_PASS]
+        st = group_status(recs, a.expect)
+        # same convention as gate-result/1: WARN passes the stage (exit 0) but is named; FAIL, NOTM and
+        # "not measured" do not pass
+        bad = [g for g, v in st.items() if v["status"] not in (RESULT_PASS, RESULT_WARN)]
+        warned = [g for g, v in st.items() if v["status"] == RESULT_WARN]
+        if warned:
+            print(f"[summary] strict: WARN (measured with a caveat, exit 0): {', '.join(warned)}", file=sys.stderr)
         problems = [f"group(s) not PASS: {', '.join(bad)}"] if bad else []
         if not recs:
             problems.append("no measurement found")

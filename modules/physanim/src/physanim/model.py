@@ -6,6 +6,7 @@ joints (welded) are fine. Ball and slide joints are rejected (clip rev 1 has no 
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,7 +179,8 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
 # limited precision (~1e-6 relative): timestep, contact solref, mass, inertia, limits all move. The digest
 # collects the compiled arrays that decide the simulation so two models can be compared field by field.
 #
-# Covered: option (timestep, gravity, integrator, cone, disableflags), body tree + mass + inertia + frames,
+# Covered: option (every numeric field of mjOption: timestep, gravity, integrator, cone, solver and its
+# iterations/tolerances, impratio, noslip, enable/disable flags, the override values), body tree + mass + inertia + frames,
 # joints/dofs (type, range, axis, stiffness, damping, armature, frictionloss, limit solref/solimp, margin,
 # spring reference), geoms (type, size, pose, friction, solref/solimp/solmix, margin, gap, condim, priority,
 # contype/conaffinity), actuators (transmission, gear, gain/bias, ctrl/force range and limits, count),
@@ -187,7 +189,7 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
 # meshes' vertex data, keyframes, plugins, contact exclusions/pairs.
 
 DIGEST_FORMAT = "physanim-model-digest"
-DIGEST_REV = 1
+DIGEST_REV = 1                           # not bumped: Reference600.validate checks meta.model_digest.rev against it
 DIGEST_ATOL = 1e-12
 DIGEST_RTOL = 1e-9
 DIGEST_TOL = 1e-9                        # old absolute tolerance name, kept for importers
@@ -201,14 +203,17 @@ _FLOAT_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat", "body_p
                  "actuator_gear", "actuator_gainprm", "actuator_biasprm", "actuator_dynprm",
                  "actuator_ctrlrange", "actuator_forcerange",
                  "eq_data", "site_pos", "site_quat")
-_OPT_FLOATS = ("timestep", "gravity")
+_OPT_FLOATS = ("timestep", "gravity", "impratio", "tolerance", "noslip_tolerance", "ccd_tolerance", "ls_tolerance",
+               "sleep_tolerance", "density", "viscosity", "wind", "magnetic", "o_margin", "o_solref", "o_solimp",
+               "o_friction")
 _QUAT_FIELDS = ("body_iquat", "body_quat", "geom_quat", "site_quat")      # q and -q are the same rotation
 _EXACT_FIELDS = ("body_parentid", "body_jntnum", "body_geomnum", "jnt_type", "jnt_limited", "jnt_bodyid",
                  "geom_type", "geom_bodyid", "geom_contype", "geom_conaffinity", "geom_condim", "geom_priority",
                  "actuator_trntype", "actuator_trnid", "actuator_dyntype", "actuator_gaintype",
                  "actuator_biastype", "actuator_ctrllimited", "actuator_forcelimited",
                  "eq_type", "eq_obj1id", "eq_obj2id", "site_bodyid")
-_OPT_EXACT = ("integrator", "cone", "disableflags")
+_OPT_EXACT = ("integrator", "cone", "disableflags", "enableflags", "disableactuator", "solver", "jacobian",
+              "iterations", "noslip_iterations", "ccd_iterations", "ls_iterations", "sdf_iterations", "sdf_initpoints")
 _SIZE_FIELDS = ("nq", "nv", "nu", "neq", "nbody", "njnt", "ngeom", "nsite")
 _NAME_KINDS = (("body", "nbody"), ("joint", "njnt"), ("geom", "ngeom"), ("actuator", "nu"), ("site", "nsite"))
 
@@ -271,16 +276,31 @@ def _arr_from_json(v, dtype):
 
 
 def digest_to_json(dg: dict) -> str:
-    """JSON text of a digest (exact float round trip; NaN/inf are written as NaN/Infinity tokens)."""
-    return json.dumps(dict(format=dg["format"], rev=dg["rev"], mujoco=dg["mujoco"],
-                           floats={k: _arr_to_json(v) for k, v in dg["floats"].items()},
-                           exact={k: _arr_to_json(v) for k, v in dg["exact"].items()},
-                           names={k: list(v) for k, v in dg["names"].items()}), sort_keys=True)
+    """Strict JSON text of a digest (exact float round trip). A NaN/inf value is not JSON (serde_json in mjbx rejects
+    the tokens), so it raises ``ModelError`` instead of writing a document that the other side cannot read."""
+    try:
+        return json.dumps(dict(format=dg["format"], rev=dg["rev"], mujoco=dg["mujoco"],
+                               floats={k: _arr_to_json(v) for k, v in dg["floats"].items()},
+                               exact={k: _arr_to_json(v) for k, v in dg["exact"].items()},
+                               names={k: list(v) for k, v in dg["names"].items()}), sort_keys=True, allow_nan=False)
+    except ValueError as e:
+        raise ModelError(f"digest has a non-finite value, which is not valid JSON: {e}") from e
+
+
+def _finite_float(tok):
+    v = float(tok)
+    if not math.isfinite(v):
+        raise ModelError(f"digest JSON number {tok} is not finite")
+    return v
+
+
+def _reject_constant(tok):
+    raise ModelError(f"digest JSON contains {tok}, which is not valid JSON")
 
 
 def digest_from_json(text_or_obj) -> dict:
     """Digest dict from ``digest_to_json`` text (or the parsed object). Arrays come back as numpy arrays."""
-    o = json.loads(text_or_obj) if isinstance(text_or_obj, (str, bytes)) else text_or_obj
+    o = json.loads(text_or_obj, parse_constant=_reject_constant, parse_float=_finite_float) if isinstance(text_or_obj, (str, bytes)) else text_or_obj
     if not isinstance(o, dict) or o.get("format") != DIGEST_FORMAT:
         raise ModelError(f"not a {DIGEST_FORMAT} document")
     return dict(format=o["format"], rev=o.get("rev"), mujoco=o.get("mujoco", ""),
@@ -293,7 +313,8 @@ def compare_digests(a: dict, b: dict, atol: float = DIGEST_ATOL, rtol: float = D
     """Per-field comparison. An element differs when ``|d| > atol + rtol * max(|x|, |y|)`` 
     (atol = 1e-12, rtol = 1e-9).
 
-    Returns ``{ok, atol, rtol, fields: {key: max_abs_delta}, failures: [..], mujoco: (a, b)}``. Structural
+    Returns ``{ok, atol, rtol, fields: {key: max_abs_delta}, failures: [..], warnings: [..], mujoco: (a, b)}``.
+    ``warnings`` lists a MuJoCo version mismatch (not a failure: the digest is tolerance based). Structural
     problems (missing/extra field, shape, names, integer fields, rev, NaN/inf) are failures with delta inf; a
     missing field never raises. Quaternions are compared up to sign.
     """
@@ -336,7 +357,10 @@ def compare_digests(a: dict, b: dict, atol: float = DIGEST_ATOL, rtol: float = D
                 bad = diff > atol + rtol * np.maximum(np.abs(x), np.abs(y))
                 if bad.any():
                     failures.append(f"{f}: max|delta|={fields[f]:.3e} exceeds {atol:.0e} + {rtol:.0e}*|x|")
-    return dict(ok=not failures, atol=atol, rtol=rtol, fields=fields, failures=failures,
+    warnings = []
+    if a.get("mujoco") != b.get("mujoco"):
+        warnings.append(f"MuJoCo version differs: {a.get('mujoco')!r} vs {b.get('mujoco')!r}")
+    return dict(ok=not failures, atol=atol, rtol=rtol, fields=fields, failures=failures, warnings=warnings,
                 mujoco=(a.get("mujoco"), b.get("mujoco")))
 
 

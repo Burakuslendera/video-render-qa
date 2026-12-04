@@ -213,6 +213,15 @@ pub struct SceneFlags {
     pub foot_contact_left: Vec<bool>,
     /// Right foot.
     pub foot_contact_right: Vec<bool>,
+    /// Where the flags come from: `"stored_runs"` (the stance runs the importer stored on the rig, which is also what
+    /// the exporter reads: the same data), `"independent"` (a source that is not the exporter's input). Absent: not
+    /// stated, which is treated as not independent.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// sha256 of the independent flag source when `origin` is `"independent"`: X04 trusts that word only when this
+    /// hash equals the hash of the `--source` it was given. Nothing writes it today.
+    #[serde(default)]
+    pub source_sha256: Option<String>,
 }
 
 /// Scene settings.

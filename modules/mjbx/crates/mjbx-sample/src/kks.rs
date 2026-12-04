@@ -164,4 +164,21 @@ mod tests {
         let q1 = Quat::new(0.0, 0.0, 0.0, 1.0);
         assert_eq!(geodesic_rate(q0, q1, 0.1, 4), Err(SampleError::AntipodalAmbiguous { index: 4 }));
     }
+
+    #[test]
+    fn piece_with_an_ambiguous_middle_rotation_is_refused() {
+        // q0 == q1, so geodesic_rate is happy (identity); the end rates alone make the middle rotation
+        // exp(-b1) exp(-b3) a half turn: b1 = b3 = (pi/4 - delta, 0, 0) gives a scalar part sin(2 delta)
+        let h = 1.0 / 30.0;
+        let piece = |delta: f64| {
+            let w = 6.0 * (std::f64::consts::FRAC_PI_4 - delta) / h;
+            KksPiece::new(0.0, h, Quat::IDENTITY, Quat::IDENTITY, [w, 0.0, 0.0], [w, 0.0, 0.0], 7)
+        };
+        assert_eq!(piece(0.0).unwrap_err(), SampleError::AntipodalAmbiguous { index: 7 });
+        // 2 delta = 2e-7 < ANTIPODAL_TOL is refused, 2 delta = 2e-6 > ANTIPODAL_TOL is accepted
+        assert_eq!(piece(1e-7).unwrap_err(), SampleError::AntipodalAmbiguous { index: 7 });
+        assert!(piece(1e-6).is_ok());
+        // far from a half turn: fine
+        assert!(piece(0.3).is_ok());
+    }
 }

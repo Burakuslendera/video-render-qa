@@ -126,9 +126,17 @@ class RunResult:
     def run_row(self, label: str, why: list[str]) -> dict | None:
         """The run-level row: any label other than ``final`` is a WARN in the gate document, with the reasons,
         so that whoever reads gate-result/1 (an outer pipeline, CI) cannot take a preliminary or partial run for
-        a final PASS. (failed / incomplete are already FAIL / NOTM rows.)"""
-        if label in ("final", "failed", "incomplete"):
+        a final PASS. ``failed`` already has a FAIL row. ``incomplete`` has a NOTM row from a stage, except when the
+        run was interrupted after every stage had a result: then the run itself gets a NOTM row (a run that was
+        cut short is never a PASS or an exit 0)."""
+        if label in ("final", "failed"):
             return None
+        if label == "incomplete":
+            if any(g["status"] in (gates.NOTM, gates.FAIL) for g in self._stage_rows()):
+                return None
+            detail = "incomplete: " + "; ".join(why)
+            return gates.make_gate(f"PL{len(self.stages) + 1:02d}", "run", gates.NOTM, None, None, mask(detail),
+                                   {"status": label, "cached": False, "detail": mask(detail)})
         detail = f"{label}: " + "; ".join(why)
         return gates.make_gate(f"PL{len(self.stages) + 1:02d}", "run", gates.WARN, None, None, mask(detail),
                                {"status": label, "cached": False, "detail": mask(detail)})
@@ -279,7 +287,12 @@ def summarize_gates(doc: Mapping) -> dict:
                     lessons.append(x.strip())
         if g["status"] in (gates.FAIL, gates.NOTM, gates.WARN) and len(worst) < 3:
             v = g.get("value")
-            worst.append(f"{g['id']} {g['status']}" + (f" value={v}" if v is not None else "")
+            nf = (g.get("detail") or {}).get("nonfinite")     # a non-finite measurement is value null + detail.nonfinite
+            tokens = ",".join(str(t) if k == "value" else f"{k}={t}" for k, t in nf.items()) if isinstance(nf, dict) and nf else None
+            shown = f" value={v}" if v is not None else (f" value={tokens}" if tokens else "")
+            if v is not None and tokens:
+                shown += f" nonfinite {tokens}"
+            worst.append(f"{g['id']} {g['status']}" + shown
                          + (f" ({g['threshold']})" if g.get("threshold") else ""))
     return {"overall": gates.overall(doc), "counts": counts, "worst": worst, "lessons": ", ".join(lessons)}
 
@@ -301,6 +314,7 @@ class Runner:
         self._salt_v: str | None = None
         self._up_drift: dict[str, list[str]] = {}
         self._cov: dict[str, dict[str, str]] = {}
+        self._fresh: dict[tuple, str | None] = {}
         self.roots = [r for r in (provenance.git_root(manifest.repo),
                                   provenance.git_root(manifest.studio_repo) if manifest.studio_repo else None) if r]
         self.exclude: list[Path] = [self.sdir, *[p for s in manifest.stages for p in s.outputs.values()]]
@@ -444,11 +458,26 @@ class Runner:
         cov.update(keying.record_evidence(rec, stage, argv, slice_, obs))     # read from what collect hashed
         if not rec["cacheable"]:
             reasons = [*reasons, "not inside a git repository with a readable source tree: results are never cached"]
-        expect = keying.expectations(stage, argv, exe, env, self.m.base, list(slice_), ignore,
-                                     keying.merged(self.m.tools, stage.tools), len(rec["repos"]))
+        with contextlib.chdir(self.m.base):             # relative tokens are judged from the stage directory
+            expect = keying.expectations(stage, argv, exe, env, self.m.base, list(slice_), ignore,
+                                         keying.merged(self.m.tools, stage.tools), len(rec["repos"]))
+            bound = {"implicit": implicit, "rec": rec, "slice": slice_, "exe": exe, "roots": self.roots,
+                     "inputs": self._file_names("in", stage.inputs), "tools": keying.merged(self.m.tools, stage.tools),
+                     "tokens": keying.path_tokens(argv), "argv": argv, "root": self.m.base,
+                     "fresh_pydists": lambda: self._fresh_dist(exe, env)}
         expect["tool_versions"] = bool(tools)
-        keying.assert_coverage(cov, reasons, expect)    # marks must match the work done: on every path
+        keying.assert_coverage(cov, reasons, expect, bound)   # marks must match the work done and the key: every path
         return rec, reasons
+
+    def _fresh_dist(self, exe: str | None, env: Mapping[str, str]) -> str | None:
+        """The installed-packages hash of ``exe`` asked once more (once per interpreter and run), so that the
+        key made by the probe is recomputed, not trusted."""
+        if exe is None:
+            return None
+        ck = (exe, env.get("PYTHONUSERBASE", ""), env.get("PYTHONNOUSERSITE", ""), env.get("PYTHONHOME", ""))
+        if ck not in self._fresh:
+            self._fresh[ck] = keying.fresh_dist_hash(exe, env)
+        return self._fresh[ck]
 
     def _run_json(self, stage: Stage) -> Path:
         return self.sdir / "stages" / stage.name / "run.json"
@@ -702,7 +731,10 @@ class Runner:
                 for s in self.m.stages:
                     if s.name not in done:
                         results.append(StageResult(s.name, "BLOCKED", detail="run interrupted"))
-                self._finish(RunResult(self.m, results, started, time.monotonic() - t0, True, selection))
+                cut = RunResult(self.m, results, started, time.monotonic() - t0, True, selection, self.o.dry_run)
+                if not self.o.dry_run:
+                    cut.assert_gate()        # the same invariant as a normal end: a cut-short run is never a PASS
+                self._finish(cut)
                 raise
         res = RunResult(self.m, results, started, time.monotonic() - t0, interrupted, selection, self.o.dry_run)
         if not self.o.dry_run:

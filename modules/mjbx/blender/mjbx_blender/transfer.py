@@ -13,9 +13,11 @@ The two position tables go to ``mjbx-blender check-transfer`` which owns the thr
 0.02 mm) and prints the numeric value of every applicable gate. A transfer that cannot be measured is an error here,
 never a pass.
 """
+import ast
 import json
 import math
 import os
+import re
 
 import numpy as np
 
@@ -225,54 +227,114 @@ def measure_apply(exe, work, scene, desc, clip_npz, head):
     return doc
 
 
-def _fcurve_lookup(arm):
-    """``{(data_path, index): fcurve}`` of the action keyed on ``arm`` (layered action, its slot's channelbags)."""
+_POSE_PATH = re.compile(r"""^pose\.bones\[(?P<q>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\]\.(?P<prop>\w+)$""")
+
+
+def pose_path(bone, prop):
+    """The ``data_path`` Blender animates for a pose-bone property: double quotes, a quote or backslash in the name
+    escaped."""
+    q = bone.replace("\\", "\\\\").replace('"', '\\"')
+    return f'pose.bones["{q}"].{prop}'
+
+
+def canonical_path(path):
+    """``path`` with a pose-bone path respelled with double quotes; any other path is returned unchanged. Used only to
+    *name* a mis-spelt curve: measured on Blender 5.3, a curve whose path is ``pose.bones['root'].location`` (single
+    quotes) is not evaluated at all, so it is not an animated channel and the lookup stays an exact text match."""
+    m = _POSE_PATH.match(path)
+    if m is None:
+        return path
+    try:
+        bone = ast.literal_eval(m.group("q"))
+    except (ValueError, SyntaxError):
+        return path
+    return pose_path(bone, m.group("prop"))
+
+
+def _bags(arm):
     ad = arm.animation_data
     if ad is None or ad.action is None or ad.action_slot is None:
         raise bridge.BridgeError("transfer check: the rig has no keyed action to take the source pose from")
-    found = {}
     for layer in ad.action.layers:
         for strip in layer.strips:
             if strip.type != "KEYFRAME":
                 continue
             bag = strip.channelbag(ad.action_slot)
-            if bag is None:
-                continue
-            for fc in bag.fcurves:
-                found[(fc.data_path, int(fc.array_index))] = fc
-    return found
+            if bag is not None:
+                yield bag
+
+
+def _fcurve_lookup(arm):
+    """``{(data_path, index): fcurve}`` of the action keyed on ``arm`` (layered action, its slot's channelbags), by the
+    exact path text Blender evaluates."""
+    return {(fc.data_path, int(fc.array_index)): fc for bag in _bags(arm) for fc in bag.fcurves}
+
+
+def _misspelt(arm):
+    """``{(double-quoted path, index)}`` of the curves whose path text is another spelling of a pose-bone path."""
+    return {(canonical_path(fc.data_path), int(fc.array_index)) for bag in _bags(arm) for fc in bag.fcurves
+            if canonical_path(fc.data_path) != fc.data_path}
+
+
+def expected_channels(joint_order):
+    """``[(bone, property, index)]`` the rig description expects to be animated: the root position (3), the root
+    quaternion (4) and the Euler x of every hinge. This is the set ``mjbx-blender plan`` keys on import (one F-curve
+    per entry) and the only channels the exporter reads."""
+    return ([("root", "location", i) for i in range(3)] + [("root", "rotation_quaternion", i) for i in range(4)]
+            + [(j, "rotation_euler", 0) for j in joint_order])
+
+
+def missing_channels(arm, joint_order):
+    """The expected channels (``expected_channels``) with no F-curve, or an F-curve with no keys, in the action keyed
+    on ``arm``: ``[(bone, property, index, reason)]``, empty when every one is animated."""
+    curves = _fcurve_lookup(arm)
+    misspelt = _misspelt(arm)
+    out = []
+    for bone, prop, i in expected_channels(joint_order):
+        fc = curves.get((pose_path(bone, prop), i))
+        if fc is None and (pose_path(bone, prop), i) in misspelt:
+            out.append((bone, prop, i, "no F-curve; one exists with a single-quoted data path, which Blender does not "
+                                       "evaluate"))
+        elif fc is None:
+            out.append((bone, prop, i, "no F-curve"))
+        elif len(fc.keyframe_points) == 0:
+            out.append((bone, prop, i, "F-curve has no keys"))
+    return out
 
 
 def fcurve_pose(arm, desc, frames, joint_order):
     """The pose of the keyed action at ``frames``, from ``fcurve.evaluate`` only (no ``frame_set``, no depsgraph).
 
     Returns ``(root_pos, root_quat, hinge)`` in the form ``fk_truth`` takes: a hinge value is the keyed Euler x
-    plus the hinge rest (``qpos0``), clamped to the joint range as the import and the export do. A channel with no
-    F-curve keeps the value the pose bone holds. This is what the exporter is measured against: it does not depend on
-    when the exporter read the pose, so a mistimed read shows.
+    plus the hinge rest (``qpos0``), clamped to the joint range as the import and the export do. This is what the
+    exporter is measured against: it does not depend on when the exporter read the pose, so a mistimed read shows.
+
+    A channel the rig description expects to be animated (``expected_channels``) that has no F-curve, or an F-curve
+    with no keys, raises ``BridgeError`` naming every such channel and their count: the pose bone's current value
+    would otherwise feed the clip and the source truth alike, and the check could not see it. (Euler y and z of a
+    hinge are never read, so a missing curve there is not a channel.)
     """
+    missing = missing_channels(arm, joint_order)
+    if missing:
+        shown = ", ".join(f"{b}.{p}[{i}] ({why})" for b, p, i, why in missing[:8])
+        more = f" and {len(missing) - 8} more" if len(missing) > 8 else ""
+        raise bridge.BridgeError(
+            f"source pose: {len(missing)} of {len(expected_channels(joint_order))} channels the rig expects to be "
+            f"animated have no usable F-curve: {shown}{more}")
     curves = _fcurve_lookup(arm)
     frames = np.asarray(frames, float)
-    bones = arm.pose.bones
 
-    def channel(bone, prop, size, idx_attr=None):
-        out = np.empty((len(frames), size))
-        for i in range(size):
-            fc = curves.get((f'pose.bones["{bone}"].{prop}', i))
-            if fc is None:
-                out[:, i] = float(getattr(bones[bone], prop)[i])
-            else:
-                out[:, i] = [fc.evaluate(float(f)) for f in frames]
-        return out
+    def values(bone, prop, index):
+        fc = curves[(pose_path(bone, prop), index)]
+        return np.array([fc.evaluate(float(f)) for f in frames])
     joints = {j["name"]: j for j in desc["joints"]}
-    root_pos = channel("root", "location", 3)
-    root_quat = channel("root", "rotation_quaternion", 4)
+    root_pos = np.stack([values("root", "location", i) for i in range(3)], axis=1)
+    root_quat = np.stack([values("root", "rotation_quaternion", i) for i in range(4)], axis=1)
     hinge = {}
     for name in joint_order:
         j = joints[name]
         q0 = float(j.get("qpos0") or 0.0)
-        v = channel(name, "rotation_euler", 3)[:, 0] + q0
-        hinge[name] = np.clip(v, j["range"][0], j["range"][1])
+        hinge[name] = np.clip(values(name, "rotation_euler", 0) + q0, j["range"][0], j["range"][1])
     return root_pos, root_quat, hinge
 
 

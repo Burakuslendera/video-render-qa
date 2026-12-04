@@ -42,6 +42,8 @@ import platform
 import re
 import subprocess
 import sys
+import threading
+import uuid
 from importlib import metadata as _md
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -49,6 +51,7 @@ from typing import Any, Mapping, Sequence
 from . import __version__, gates
 from .blender_run import kill_tree
 from .winjob import popen_in_job
+from .config import guard as _config_guard
 
 SCHEMA = "run-provenance/1"
 TOOL = "provenance"
@@ -189,14 +192,32 @@ def _abs_string(v: str) -> str | None:
     return None
 
 
+def _canon(p: str) -> str:
+    """One spelling of a path for the key (#46 item 4): symlinks, 8.3 short names and ``..`` resolved with
+    ``os.path.realpath``, forward slashes, and the whole path case-folded on Windows. Two spellings of one file
+    get one key; a spurious miss between spellings is gone, and nothing distinct is merged (realpath, not a
+    lexical ``..`` collapse, so ``a/../b`` is not taken for ``b`` when ``a`` is a link)."""
+    r = os.path.realpath(p).replace("\\", "/")
+    if len(r) > 1:
+        r = r.rstrip("/") or "/"
+    return r.casefold() if sys.platform == "win32" else r
+
+
 def _key_value(v: str, root: Path | None) -> str:
     s = _abs_string(v)
     if s is None:
-        return v
+        # a relative path-like token (``./a/../b``, ``sub\x``, an existing relative file) is keyed like an absolute
+        # one: resolved against the working directory, then made root-relative. ``~...`` stays as written.
+        if v.startswith("~") or not _is_real_path(v):
+            return v
+        s = v
+    s = _canon(s)
     if root is not None:
-        r = str(root).replace("\\", "/").rstrip("/")
-        if _norm(s).startswith(_norm(r) + "/"):
-            return s[len(r) + 1:]
+        r = _canon(str(root))
+        if s == r:
+            return "."
+        if s.startswith(r.rstrip("/") + "/"):
+            return s[len(r.rstrip("/")) + 1:]
     return "abs:" + s
 
 
@@ -600,10 +621,13 @@ def write(path: str | Path, rec: Mapping[str, Any]) -> None:
     validate_record(rec)
     text = json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
     p = Path(path)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    # unique per call (pid, thread, random): two threads or two calls on one path never share a temp file
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:12]}.tmp")
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())        # the content is on disk before the rename makes it the record
         tmp.replace(p)
     finally:
         tmp.unlink(missing_ok=True)
@@ -801,6 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:

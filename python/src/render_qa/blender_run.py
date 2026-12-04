@@ -42,6 +42,7 @@ from . import config
 from .common import RESULT_FAIL, RESULT_PASS, envelope, utf8_stdout, write_json
 from .proctree import tree_records
 from .winjob import popen_in_job
+from .config import guard as _config_guard
 
 ENV_VAR = "RENDER_QA_BLENDER"
 LEGACY_ENV_VAR = "PHYSANIM_BLENDER"
@@ -264,6 +265,7 @@ def _failure(a, rc: int, summary: str) -> int:
     return rc
 
 
+@_config_guard
 def main(argv=None) -> int:
     utf8_stdout()
     argv = list(sys.argv[1:] if argv is None else argv)

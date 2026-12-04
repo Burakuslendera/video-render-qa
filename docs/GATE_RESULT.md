@@ -16,11 +16,11 @@ gates, physanim feasibility). Code: `python/src/render_qa/gates.py` (standard li
 | --- | --- | --- |
 | `schema` | string | exactly `gate-result/1` |
 | `tool`, `tool_version` | string | non-empty |
-| `inputs` | object | file name to hash string (sha256 hex; `gates.sha256_file`) |
+| `inputs` | object | file name to hash string: non-empty, no control characters. A sha256 hex digest (`gates.sha256_file`) is the convention and is enforced by `strict` (below); some producers record other tokens |
 | `gates[].id` | string | `^[A-Z]{1,3}[0-9]{2,3}$`, unique inside the document |
-| `gates[].name` | string | non-empty, English |
+| `gates[].name` | string | non-empty, no control characters; English by convention, printable ASCII is enforced by `strict` (below) |
 | `gates[].status` | string | `PASS`, `FAIL`, `WARN`, `SKIP`, `NOTM`, `INFO` |
-| `gates[].value` | any JSON | measured value; no NaN or Infinity (strict JSON) |
+| `gates[].value` | any JSON | measured value; no NaN or Infinity (strict JSON), nested at most `gates.MAX_DEPTH` (64) levels. A non-finite measurement is `null` plus `detail.nonfinite` (below) |
 | `gates[].threshold` | string or null | the rule as text, for example `<= 1e-9` |
 | `gates[].lesson` | string or null | free tag, for example `R7,B12` |
 | `gates[].detail` | object | extra data; optional |
@@ -29,6 +29,31 @@ gates, physanim feasibility). Code: `python/src/render_qa/gates.py` (standard li
 typo cannot hide a field.
 
 `NOTM` means the gate applies but could not be measured. It is never a pass.
+
+### Field rules and `strict`
+
+The default validator (`gates.validation_errors(doc)`, `gates.validate`, the writer) and
+[`gate-result-1.schema.json`](gate-result-1.schema.json) check the same rules (one test runs the same fixtures through
+both). Two rules are opt-in because existing producers record other tokens: `strict=True` (CLI `--strict`) requires every
+`inputs` value to match `^[0-9a-f]{64}$` and every gate name to be printable ASCII. Not expressible in JSON Schema and
+checked only by `gates`: duplicate gate ids and the nesting depth cap. Patterns follow ECMA-262; a Python `re` based
+schema engine treats `$` as matching before a final newline, so use `fullmatch` or an ECMA engine.
+
+### Non-finite measured values
+
+Strict JSON has no NaN or Infinity, and a value that could not be measured never passes. The rule has two parts.
+
+- **Status.** A non-finite measurement on a counted row is `NOTM`: `gates.from_audit_row` turns a `PASS` or `WARN` row with
+  a non-finite value into `NOTM` and keeps the producer's status in `detail.audit_status`. `FAIL`, `INFO`, `SKIP` and
+  `NOTM` rows keep their status. `overall` adds a defence: a `PASS` or `WARN` gate whose `detail` has a non-empty
+  `nonfinite` or `non_finite_value` counts as `NOTM`, whoever wrote it. The Rust writer (`mjbx-io`) follows the same
+  status rule.
+- **Representation (the two writers differ; both are valid).** The Python mapping writes `value: null` and
+  `detail.nonfinite`, an object that names each place and token (`{"value": "NaN"}`, `{"value[1]": "-Infinity"}`,
+  `{"value.p95": "Infinity"}`). It used to write the strings `"NaN"` / `"Infinity"` into `value` (a type change). The Rust
+  writer omits `value` and writes `detail.non_finite_value`. Unifying the key name is a follow-up; consumers read either.
+
+The pipeline summary (`summarize_gates`) prints `value=NaN` for such a row.
 
 ## Identifier namespaces
 
@@ -40,9 +65,11 @@ typo cannot hide a field.
 | `V01`-`V10` | `mjbx verify` (clip file checks, package D2) |
 | `T01`-`T12` | `mjbx selftest` (the checker's own negative cases, package D2) |
 | `S01`-`S07` | `render_qa.screen_gates` |
+| `RS01`-`RS02` | `resource-sampler` (`gate-result.json` next to `measurement.json`; table below) |
 | `IP01`-`IP06` | `mjbx-blender plan` (import plan, package D5; not `P01`-`P06`, which are `render_qa.provenance`) |
 | `P01`-`P06` | `render_qa.provenance` |
 | `F01`-`F07` | physanim feasibility (`modules/physanim`); `F07` is the WARN-only flagged-sole penetration gate (below) |
+| `WK01`-`WK03` | `physanim.walk_gates` (package F4h): stance foot slide, no flight phase, loop over a full stride pair; rules and pre-registered thresholds in `modules/physanim/docs/WALK_GATES.md` |
 | `W01`-`W13` | `mjbx-blender verify-apply` (what Blender holds after the write; `W01`-`W10` package D5, `W11`-`W13` adaptive plan, package D7) |
 | `SP01` | `mjbx-blender export-plan` (sample frames; not `S01`, which is `render_qa.screen_gates`) |
 | `E01`-`E08` | `mjbx-blender finish` (export gates, package D5) |
@@ -55,22 +82,29 @@ typo cannot hide a field.
 | `AR01`-`AR41` | `motion-archive` (`modules/motion_archive`); table below |
 | `AD01`-`AD08` | `motion-archive doctor` |
 | `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |
+| `QA01`-`QA08` | `modules/mjbx/tools/d8_gate_report.py` (package D8): `QA01` Windows ASan selfcheck (heap, stack, use-after-free), `QA02` Windows ASan workspace run, `QA03` Linux ASan and LSan (selfcheck incl. a leak, workspace), `QA04` Linux Valgrind, `QA05` Miri on a pure-Rust crate, `QA06` PyO3 boundary growth (100 000 calls per call shape, at most 1 MiB, refcount drift 0), `QA07` fuzzing (10 minutes per target), `QA08` all of them. A runtime that is missing, a selfcheck that did not run, or a test count below its floor is `NOTM`, never `PASS`; a tool that does not report its own deliberate bug is `FAIL` |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 
 ## F07: flagged sole penetration (WARN only)
 
-`F07` (`physanim.flight.measure.f07`) judges the number that a candidate's `run.json` records as
-`stance_penetration.output`: the deepest flagged (stance) sole below the floor over the judged span.
+`F07` (`physanim.flight.measure.f07`) is computed inside `measure()` from the same sole-height arrays as F01-F03:
+the deepest flagged (stance) sole below the floor over the judged span. The generator records the same number as
+`stance_penetration.output` in `run.json`; a test pins the two as equal. `measure()` never reads `run.json`.
 
 | Input | Status |
 | --- | --- |
 | `max_m` <= 5 mm (F03's own tolerance; exactly 5 mm passes) | `PASS` |
 | `max_m` > 5 mm | `WARN` (never `FAIL`) |
-| record null or missing (no flagged sample in the span, arrays not measurable, an older `run.json` without the field), `max_m` missing, not a finite number or negative | `NOTM` (never `PASS`) |
+| record null or missing (no flagged sample in the span, or the arrays could not be measured), `max_m` missing, not a finite number or negative | `NOTM` (never `PASS`) |
 
 Precedence is the one of `overall`: a `WARN` makes the overall verdict `WARN` (not a clean `PASS`, exit code 0
 unless another gate is `FAIL` or `NOTM`), a `NOTM` makes it `NOTM`. The F01-F06 thresholds are unchanged.
+
+Legacy gate documents are not re-judged. A `gates.json` written before F07 existed has no `F07` row. `measure()`
+and its own accounting require the row, but the readers of a finished document (`render_qa.gates`, the Rust
+reader, `motion_archive`) do not require any particular id, so such a document still reads as `PASS` when its other
+rows pass. Re-run `measure()` on the stored reference to get an `F07` row; do not treat a missing row as measured.
 
 ## Exit codes (all tools)
 
@@ -85,17 +119,70 @@ unless another gate is `FAIL` or `NOTM`), a `NOTM` makes it `NOTM`. The F01-F06 
 `gates.exit_code(doc)` returns 0 or 1, and is 0 exactly when `overall(doc)` is PASS or WARN. Not measured is never a
 pass: this matches the studio audit, which exits 1 for a FAIL or a NOT MEASURED result. The other codes belong to each
 tool's own error handling.
+
+`exit_code` is **stricter than the studio audit** in one case: a result with no gate that counts (an empty list, or only
+SKIP and INFO) is NOTM here, exit 1, while the audit calls such a run PASS, exit 0.
+
+An unknown status never passes. `overall` and `exit_code` accept unvalidated documents; a gate whose status is not one of
+the six words (or a legacy word), is missing, is not a string, or a gate that is not an object, counts as NOTM, never as
+"ignore". A FAIL elsewhere still wins. A malformed file read through `loads`/`read` raises `GateError` (a tool exits 3,
+never 4): invalid JSON, NaN or Infinity, a duplicate key (a second `status` must not overrule the first), nesting that
+exhausts the parser (`RecursionError`), bytes that are not UTF-8.
 `gates.overall(doc)` gives one verdict: FAIL, else NOTM (any NOTM, or nothing measured), else WARN, else PASS.
+
+## resource-sampler gates (`RS01`, `RS02`)
+
+`resource-sampler` writes `gate-result.json` (gate-result/1) next to its backward compatible `measurement.json`
+(same verdict in `result`, the same record in `data.machine_load`). The document has closed keys, so the load
+record lives in **`RS01.detail.machine_load`**, never on the top level.
+
+| Gate | Meaning | Status |
+| --- | --- | --- |
+| `RS01` | the machine was clean before **and during** the run (`value` is the label `clean`, `noisy` or `unknown`) | `PASS` for `clean`; `NOTM` for `noisy` or `unknown`; `WARN` for the same two with `--allow-busy` |
+| `RS02` | the command exited 0 and a render phase was measured (2+ frame events) | `PASS`; `FAIL` (non-zero exit or no frame event); `NOTM` (ran, but phase split not measured, e.g. one frame event); `SKIP` (command not started) |
+
+| Situation | RS01 | RS02 | Verdict | Exit |
+| --- | --- | --- | --- | --- |
+| clean machine, command ok | PASS | PASS | PASS | 0 |
+| noisy or unknown before the run, no `--allow-busy` (command not started) | NOTM | SKIP | NOTM | 1 |
+| clean before, noisy or unwatched during the run, no `--allow-busy` | NOTM | PASS | NOTM | 1 |
+| noisy or unknown, `--allow-busy`, command ok | WARN | PASS | WARN | 0 (the exit code of WARN above) |
+| `--no-machine` | NOTM (WARN with `--allow-busy`) | | NOTM / WARN | 1 / 0 |
+| a single frame event (no render phase measured) | PASS | NOTM | NOTM | 1 |
+| the command crashed or no frame events, any machine state | any | FAIL | FAIL | 1 |
+
+A dirty machine is never a FAIL and a crash is never a NOTM. `machine_load` holds `label`, `allow_busy`, `reasons`
+(what was noisy), `telemetry_gaps` (what could not be observed), `gpu_watched`, the `thresholds` used, the
+`before` window and the `during` statistics (external CPU, external GPU, RAM). Details and the reasons for the limits:
+[CONFIG.md](CONFIG.md), section "Machine load".
 
 ## Reading and writing
 
 - Writer (`gates.dumps`, `gates.write`): validates first, emits ASCII-only JSON, English statuses only.
   Writing is atomic (temp file, then rename) and always uses LF line endings.
 - Reader (`gates.loads`, `gates.read`; a UTF-8 BOM is accepted): first maps legacy verdict strings to English, then validates.
+  Duplicate keys, NaN/Infinity and over-deep nesting raise `GateError`.
+- `gates.write` names its temp file per call (pid, thread id, random suffix) and retries a Windows `PermissionError` on the
+  rename a few times, so concurrent writers of one path all succeed (the last rename wins).
 - Legacy strings are read and never written. They are the Turkish words for passed / failed / not measured
   (`GE\u00c7T\u0130`, `KALDI`, `\u00d6L\u00c7\u00dcLMED\u0130` in unicode escapes), their ASCII-folded forms, and the audit
   report verdict wordings `NOT MEASURED` and `PASS (warnings)`. The table is `gates.LEGACY_STATUS`; the
   source and tests use unicode escapes so the files stay ASCII.
+- The status text is NFC-normalised before the lookup, so a decomposed (NFD) legacy word maps like the precomposed one.
+  Only ASCII space, tab, CR and LF are stripped around the word; other padding (NBSP, U+3000, U+2028, U+0085, the C0 separators) raises. Nothing else is folded: lower case, a cedilla letter with an ASCII-I ending (`GE\u00c7TI`), an ASCII C with a dotted I,
+  full-width letters and trailing junk all raise `GateError`. Guessing could turn a failure into a pass.
+
+## Command line and schema
+
+```
+python -m render_qa.gates validate FILE [--strict] [--legacy]
+```
+
+Exit 0 valid, 1 readable but invalid (errors on stderr), 2 usage error, 3 unreadable (missing, not UTF-8, not strict JSON,
+duplicate key, nested too deeply). `--strict` adds the opt-in rules above; `--legacy` also accepts the legacy status words
+(the reader form). The JSON Schema [`gate-result-1.schema.json`](gate-result-1.schema.json) lets a non-Python producer
+(`mjbx check`, a JS board builder) check its output in CI; it accepts and rejects the same fixtures as
+`validation_errors` (`python/tests/test_gates_hardening.py`).
 
 ## Studio audit mapping
 
@@ -107,12 +194,29 @@ tool's own error handling.
 | `id` | `id` |
 | `check` | `name` |
 | `status` | `status` (legacy strings mapped) |
-| `value` | `value` (numpy values become plain numbers; NaN or Infinity become the strings `"NaN"`, `"Infinity"`, `"-Infinity"`) |
+| `value` | `value` (numpy values become plain numbers; NaN or Infinity become `null` plus `detail.nonfinite` and a `PASS`/`WARN` row becomes `NOTM`, see above) |
 | `threshold` (the `threshold` argument of `Report.add`) | `threshold` as text |
 | `lesson` (the `lesson` argument, after the lesson-table lookup) | `lesson` as text |
 | `note` | `detail.note` when non-empty |
+| `addon` (add-on module tag) | `detail.addon` |
 
-The audit itself is not changed by this module.
+### Add-on rows and the audit exit code
+
+The studio audit tags rows that come from add-on modules (`C33`-`C36`) with `"addon": "<module>"`. In `report-only` mode
+(the default) such rows are shown but excluded from the audit verdict and exit code; `enforce` counts them. A gate result
+that listed them as ordinary gates would disagree with the audit exit code. `gates.from_audit_report` therefore reads the
+mode recorded in the audit: `audit.json["addons"]["mode"]` or `report.enforce_addons`. The `addons_mode` argument supplies it only when the input records none; an argument that disagrees with a recorded mode, and an `addons` block that is not an object, raise `GateError`.
+
+| Mode | Tagged add-on rows become |
+| --- | --- |
+| `enforce` | ordinary gates (counted) |
+| `report-only`, `off` | `INFO` gates with `detail.report_only_status` (the audit's own status), visible but never counted |
+| any other value | `GateError` |
+| unknown (a bare row list without `addons_mode`, or no `addons` block) | ordinary gates (counted): the stricter reading |
+
+With a mode, `overall` of the result equals the audit exit code, except in the documented stricter case above (nothing
+that counts was measured). An unknown row status is a `GateError` in every mode. The audit itself is not changed by this
+module.
 
 ## Motion archive gates (`AR`)
 

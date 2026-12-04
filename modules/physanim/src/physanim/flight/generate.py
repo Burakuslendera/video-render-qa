@@ -275,7 +275,8 @@ def perturb(
     a :class:`PhaseError` is raised (``run_batch`` records it as the candidate's error, the candidate is then not
     measured). ``report`` (optional dict) receives what was actually applied: ``warp`` (see
     :func:`build_time_warp`), ``clamp`` (joint-limit clamp cells and largest excess per joint, per stage),
-    ``crouch`` (effective stance weight statistics) and ``arm`` (effective delay statistics).
+    ``crouch`` (effective stance weight statistics) and ``arm`` (effective delay statistics). ``warp`` also holds
+    ``min_arm_dtau`` next to ``min_dtau``: the smallest step of the arm time map (``None`` when the arm is not delayed).
     """
     rep = report if report is not None else {}
     fl0_arr = base.contact_flags
@@ -297,6 +298,7 @@ def perturb(
     # Root A: C2 time-warp base trajectory, mid-stance flags, and stance foot targets
     rep["warp"] = {}
     tau = build_time_warp(base.n, fl0, fl1, wins1, edge=edge, inset=inset, report=rep["warp"])
+    rep["warp"]["min_arm_dtau"] = None          # set by the arm delay below (smallest step of the arm time map)
     rep["clamp"] = {"resample": {}, "crouch": {}, "arm": {}}
     q_warped = resample_q(m, base.q, tau, clamp_limits=True, stats=rep["clamp"]["resample"])
     flags = warp_stance_flags(fl0_arr, flags, fl0, fl1, wins1, tau, edge=edge, inset=inset)
@@ -334,7 +336,7 @@ def perturb(
     if p.arm_phase != 0 and arm_dofs:
         ww_a = window_envelope(base.n, wins1, arm_blend, edge=edge, inset=inset)
         q = delay_arm_dofs(m, base.q, q, tau, ww_a, arm_dofs, p.arm_phase, clamp_limits=True,
-                           stats=rep["clamp"]["arm"])
+                           stats=rep["clamp"]["arm"], report=rep["warp"])
         rep["arm"] = {"blend": int(arm_blend), "max_delay_samples": float(abs(p.arm_phase) * ww_a.max()),
                       "samples_full_delay": int((ww_a >= 0.99).sum())}
 

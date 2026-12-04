@@ -23,6 +23,7 @@ import numpy as np
 from . import config
 from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, machine_record, read_input_json,
                      utf8_stdout, write_json)
+from .config import guard as _config_guard
 
 POSITION_KEYS = ("position", "pos", "p", "x")
 SAMPLE_KEYS = {"samples", "trajectory", "ball", "path"}
@@ -210,6 +211,7 @@ def _scene_time(k: dict) -> float:
     raise SystemExit(f"frame {k.get('frame', '?')}: no scene_time / sceneTime / t field")
 
 
+@_config_guard
 def main(argv=None):
     utf8_stdout()
     ap = argparse.ArgumentParser(

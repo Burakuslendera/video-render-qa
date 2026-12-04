@@ -93,9 +93,9 @@ fn x04_a_dense_bake_passes_with_the_frame_count_of_the_scene_grid() {
     let mut fx = Fx::good();
     dense2(&mut fx);
     let d = fx.run(&["X04"]).unwrap();
-    assert_eq!(st(&d, "X04"), Status::Pass, "{:?}", gate(&d, "X04").detail);
-    // frame count, start, and 16 flags per foot
-    assert_eq!(cov(&d, "X04"), (2 + 2 * 16, 2 + 2 * 16));
+    // X04 has no independent flag source reader: the frame count and start are measured, the 32 flags are not
+    assert_eq!(st(&d, "X04"), Status::Notm, "{:?}", gate(&d, "X04").detail);
+    assert_eq!(cov(&d, "X04"), (2, 2 + 2 * 16));
     assert_eq!(gate(&d, "X04").detail["scene_density"], json!(2));
 }
 

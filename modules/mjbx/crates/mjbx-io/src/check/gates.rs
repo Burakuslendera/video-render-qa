@@ -38,6 +38,8 @@ pub(crate) struct Ctx {
     bin_json: Option<Value>,
     axis: Option<Value>,
     allow_synthetic: bool,
+    /// `--scene-frame-start`: the scene start frame the caller states for a clip whose sidecar has no `scene_frame_start`.
+    frame_start_arg: Option<i64>,
     /// Scene frames per clip step: the clip runs at `density` times the scene rate (`scene_density`).
     density: Option<u64>,
 }
@@ -198,6 +200,7 @@ impl Ctx {
             bin_json,
             axis,
             allow_synthetic: inp.allow_synthetic,
+            frame_start_arg: inp.scene_frame_start,
             density,
         })
     }
@@ -267,7 +270,7 @@ fn density_of(c: &Ctx, s: &Scene) -> Density {
     if let Some(d) = c.density {
         return Density::Known(d);
     }
-    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+    match Fps::classify_blender(s.scene.fps, s.scene.fps_base) {
         Ok((f, _)) if f == c.cf.clip.fps => Density::Known(1),
         Ok(_) => Density::Unknown(
             "the clip rate differs from the scene rate and the sidecar has no scene_density to explain it".into(),
@@ -281,6 +284,21 @@ fn why_no_sidecar(c: &Ctx) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------------------------- X01
+
+/// True when the sidecar ranges are the table `import-rec` copied from an MJCF model: the import note says `source = "model"`
+/// and no exporter has written the rig's ranges over it (`mjbx-blender finish` copies the `import` block and then writes the
+/// rig's own `joint_ranges`, and marks the sidecar with `exporter`). For such ranges an agreeing MJCF is the file they came
+/// from, or a copy of it: it is no evidence about the rig. A difference is still a FAIL; only the agreement stops counting.
+fn ranges_are_the_import_copy(c: &Ctx) -> bool {
+    let from_model = c
+        .sidecar
+        .get("import")
+        .and_then(|i| i.get("joint_ranges"))
+        .and_then(|n| n.get("source"))
+        .and_then(Value::as_str)
+        == Some("model");
+    from_model && !c.sidecar.contains_key("exporter")
+}
 
 fn x01(c: &Ctx) -> Tally {
     let mut t = Tally::new("clip range_rad equals the rig range, |delta| <= 1e-6 rad, for every hinge");
@@ -309,6 +327,8 @@ fn x01(c: &Ctx) -> Tally {
         };
         let mut fail = Vec::new();
         let mut gap = Vec::new();
+        let mut evidence = false; // an agreeing leg that is not the import copy compared with its own source
+        let copy = ranges_are_the_import_copy(c);
         for (src, found) in [("model", model), ("scene", scene)] {
             let Some(found) = found else { continue };
             match found {
@@ -322,6 +342,8 @@ fn x01(c: &Ctx) -> Tally {
                     t.value(d);
                     if d > RANGE_TOL {
                         fail.push(format!("{h}: clip {clip_r:?} vs {src} {r:?} differ by {d:.3e} rad"));
+                    } else if !(src == "model" && copy) {
+                        evidence = true;
                     }
                 }
             }
@@ -330,8 +352,15 @@ fn x01(c: &Ctx) -> Tally {
             t.fail(1, fail.join("; "));
         } else if !gap.is_empty() {
             t.gap(1, gap.join("; "));
-        } else {
+        } else if evidence {
             t.ok(1);
+        } else {
+            t.gap(
+                1,
+                format!(
+                    "{h}: the clip ranges are the table import-rec copied from an MJCF model; an MJCF that agrees with them (this file or a copy of it) says nothing about the rig, give --scene"
+                ),
+            );
         }
     }
     t
@@ -495,18 +524,39 @@ fn x04(c: &Ctx) -> Tally {
             );
         }
     }
-    match meta_start {
-        None => t.gap(
-            1,
-            format!("the sidecar has no scene_frame_start: {}, so the scene start was not compared", why_no_sidecar(c)),
-        ),
-        Some(v) => match v.as_i64() {
-            Some(m) if m == info.frame_start => t.ok(1),
-            Some(m) => {
-                t.fail(1, format!("scene_frame_start of the sidecar is {m}, the scene starts at {}", info.frame_start))
-            }
-            None => t.fail(1, "scene_frame_start of the sidecar is not an integer"),
-        },
+    // the claimed start: the sidecar (a clip made by the Blender exporter) and/or `--scene-frame-start` (a sim clip applied to
+    // Blender, whose apply-time start is in no file). Two claims must agree; one claim is compared with the scene.
+    let side = meta_start.map(Value::as_i64);
+    let (claimed, source) = match (side, c.frame_start_arg) {
+        (None, None) => {
+            t.gap(
+                1,
+                format!(
+                    "the sidecar has no scene_frame_start and --scene-frame-start was not given: {}, so the scene start was not compared",
+                    why_no_sidecar(c)
+                ),
+            );
+            (None, "none")
+        }
+        (Some(None), _) => {
+            t.fail(1, "scene_frame_start of the sidecar is not an integer");
+            (None, "sidecar")
+        }
+        (Some(Some(m)), Some(a)) if m != a => {
+            t.fail(1, format!("scene_frame_start of the sidecar is {m}, --scene-frame-start says {a}"));
+            (None, "sidecar and --scene-frame-start")
+        }
+        (Some(Some(m)), _) => (Some(m), "sidecar"),
+        (None, Some(a)) => (Some(a), "--scene-frame-start"),
+    };
+    t.note("scene_frame_start_source", json!(source));
+    if let Some(m) = claimed {
+        t.note("scene_frame_start_claimed", json!(m));
+        if m == info.frame_start {
+            t.ok(1);
+        } else {
+            t.fail(1, format!("scene_frame_start of the {source} is {m}, the scene starts at {}", info.frame_start));
+        }
     }
     // flags are per scene frame: one unit per scene frame and foot
     let m = expected.and_then(|e| u64::try_from(e).ok()).unwrap_or(n);
@@ -518,6 +568,21 @@ fn x04(c: &Ctx) -> Tally {
         t.gap(2 * m, "the stance flags cannot be placed on clip frames: the scene frame count is not known");
         return t;
     }
+    // A clip made by the Blender exporter (`mjbx-blender finish`) takes its flags from the stance runs stored on the
+    // rig, and the scene reader reads the same runs back: two readers of the same stored runs. A difference is still
+    // a FAIL (one of the readers is wrong), but agreement only shows that the readers agree, so it is not measured
+    // evidence (NOTM), never a PASS.
+    // Fail safe (B6 audit round 2): X04 has no reader of an independent flag source, so agreement of the scene flags
+    // with the clip flags is never a measurement, whatever the scene or the sidecar say. `origin = independent` and
+    // `source_sha256` only bind a claim to some file, not the flags to that file, so they unlock nothing. A difference
+    // and a flag-count mismatch are still FAIL. A real reader (load the independent source, place its flags on the
+    // scene frames, compare) is the follow-up.
+    let exported = c.sidecar.contains_key("exporter")
+        || c.sidecar.contains_key("scene_frame_start")
+        || c.sidecar.contains_key("scene_density");
+    let stored = f.origin.as_deref() == Some("stored_runs");
+    t.note("flags_origin", json!(f.origin));
+    t.note("flags_from_export_or_stored_runs", json!(exported || stored));
     for (name, scene_f, clip_all) in [
         ("foot_contact_left", &f.foot_contact_left, &c.cf.clip.foot_contact_left),
         ("foot_contact_right", &f.foot_contact_right, &c.cf.clip.foot_contact_right),
@@ -534,7 +599,17 @@ fn x04(c: &Ctx) -> Tally {
         }
         let diff = scene_f.iter().zip(clip_f).filter(|(a, b)| a != b).count();
         if diff == 0 {
-            t.ok(m);
+            t.gap(
+                m,
+                format!(
+                    "{name}: {}",
+                    concat!(
+                        "no independent flag source reader; see follow-up: the scene flags are the stance runs the ",
+                        "exporter read (or are not read from an independent source), so agreement is not an ",
+                        "independent check"
+                    )
+                ),
+            );
         } else {
             let shift = (-3i64..=3).filter(|s| *s != 0).find(|s| shifted_equal(scene_f, clip_f, *s));
             t.note(&format!("{name}_shift_frames"), json!(shift));
@@ -970,6 +1045,9 @@ fn x08(c: &Ctx) -> Tally {
 
 // ---------------------------------------------------------------------------------------------- X09
 
+const SCENE_ODD: &str = "the rate matches but is neither a whole number nor an exact NTSC fraction (k * 1000 / 1001)";
+const CLIP_DECIMAL: &str = "the rates match, but the clip stores its rate as a decimal (snapped to the exact fraction, up to 1e-5 relative away)";
+
 fn x09(c: &Ctx) -> Tally {
     let mut t = Tally::new(
         "frame_map_old equals frame_map_new; scene fps / fps_base times scene_density equals the clip frame rate",
@@ -985,9 +1063,19 @@ fn x09(c: &Ctx) -> Tally {
         }
         _ => t.gap(1, "the scene does not report frame_map_old and frame_map_new"),
     }
-    match Fps::from_blender(s.scene.fps, s.scene.fps_base) {
+    // A rate Blender cannot give (a base below 1e-4, a pair that overflows) is a FAIL, never a PASS. A rate that is neither
+    // a whole number nor an exact NTSC fraction (`RateSpelling::needs_report`) matches but is worth a WARN; 25/1.001,
+    // 48/1.001 and 50/1.001 are exact NTSC fractions and are not reported (the legacy flag reported them).
+    match Fps::classify_blender(s.scene.fps, s.scene.fps_base) {
         Err(e) => t.fail(1, format!("scene fps {} / fps_base {}: {e}", s.scene.fps, s.scene.fps_base)),
-        Ok((f, approx)) => {
+        Ok((f, spelling)) => {
+            let approx = spelling.needs_report();
+            t.note("scene_rate_spelling", json!(format!("{spelling:?}")));
+            // The clip's own spelling of its rate: a decimal (29.97, 24.975) is 1e-6 relative away from the exact fraction it
+            // was snapped to, so "the rates match" is true only up to that drift. Never a silent PASS: WARN.
+            let clip_spelling = Fps::classify_f64(c.cf.clip.fps_stored).ok().map(|(_, k)| k);
+            t.note("clip_rate_spelling", json!(clip_spelling.map(|k| format!("{k:?}"))));
+            let clip_report = clip_spelling.is_some_and(|k| k.needs_report() && !approx);
             t.note("scene_rate", json!({"num": f.num(), "den": f.den()}));
             t.note("clip_rate", json!({"num": c.cf.clip.fps.num(), "den": c.cf.clip.fps.den()}));
             let clip = c.cf.clip.fps;
@@ -997,8 +1085,8 @@ fn x09(c: &Ctx) -> Tally {
             };
             match (c.density, same(1)) {
                 (None, true) => {
-                    if approx {
-                        t.warn(1, "the rate matches but is not one of the standard rates");
+                    if approx || clip_report {
+                        t.warn(1, if clip_report { CLIP_DECIMAL } else { SCENE_ODD });
                     } else {
                         t.ok(1);
                     }
@@ -1028,8 +1116,8 @@ fn x09(c: &Ctx) -> Tally {
                                 clip.den()
                             ),
                         );
-                    } else if approx {
-                        t.warn(1, "the rate matches but is not one of the standard rates");
+                    } else if approx || clip_report {
+                        t.warn(1, if clip_report { CLIP_DECIMAL } else { SCENE_ODD });
                     } else {
                         t.ok(1);
                     }

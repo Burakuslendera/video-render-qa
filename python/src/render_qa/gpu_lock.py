@@ -100,40 +100,79 @@ def read_lock_owner(lock: Path | None = None):
     return UNREADABLE
 
 
-def _record_alive(rec: dict) -> bool:
+ALIVE, DEAD, UNKNOWN = "alive", "dead", "unknown"
+
+
+def _record_state(rec) -> str:
+    """Liveness of the process a record names: ALIVE, DEAD or UNKNOWN.
+    DEAD only when nothing can be that process: a pid that cannot name a process (<= 0, bool, not a number),
+    no such process, a start time that is a number and differs, a zombie. UNKNOWN when the operating system
+    could not be asked (an unexpected OSError / ValueError from psutil). The lock breaker treats UNKNOWN as held
+    (a lock is never broken on a guess); ownership (`held_by_ancestor`) accepts only ALIVE."""
     import psutil
+    if not isinstance(rec, dict):
+        return DEAD
     try:
+        if isinstance(rec["pid"], bool):
+            return DEAD
         pid = int(rec["pid"])
-    except (KeyError, TypeError, ValueError):
-        return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return DEAD
+    if pid <= 0:
+        return DEAD               # no process has this pid: a malformed record, never an exception
     try:
         p = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return False
+        return DEAD
     except psutil.AccessDenied:
-        return True
+        return ALIVE
+    except (ValueError, OverflowError, OSError):
+        return UNKNOWN
     try:
         ct = p.create_time()
-        if rec.get("create_time") is not None and abs(ct - float(rec["create_time"])) > 1.0:
-            return False  # the pid now belongs to another process
+        try:
+            rec_ct = None if rec.get("create_time") is None else float(rec["create_time"])
+            if rec_ct is not None and rec_ct != rec_ct:
+                rec_ct = None     # NaN
+        except (TypeError, ValueError, OverflowError):
+            rec_ct = None         # a start time that is not a number cannot be compared: the pid decides
+        if rec_ct is not None and abs(ct - rec_ct) > 1.0:
+            return DEAD           # the pid now belongs to another process
     except psutil.NoSuchProcess:
-        return False
+        return DEAD
     except psutil.AccessDenied:
         # start time hidden (other user / system process): fall back to the process name
         try:
             name = p.name()
             if rec.get("name") and name.lower() != str(rec["name"]).lower():
-                return False
+                return DEAD
         except psutil.NoSuchProcess:
-            return False
+            return DEAD
         except psutil.AccessDenied:
             pass
+        except (OSError, ValueError):
+            return UNKNOWN
+    except (OSError, ValueError):
+        return UNKNOWN
     try:
-        return p.status() != psutil.STATUS_ZOMBIE
+        return DEAD if p.status() == psutil.STATUS_ZOMBIE else ALIVE
     except psutil.NoSuchProcess:
-        return False
+        return DEAD
     except psutil.AccessDenied:
-        return True
+        return ALIVE
+    except (OSError, ValueError):
+        return UNKNOWN
+
+
+def _record_alive(rec) -> bool:
+    """True only when the record's process is measured to be running (UNKNOWN is not)."""
+    return _record_state(rec) == ALIVE
+
+
+def _tree(owner) -> list:
+    """The recorded process tree of an owner record; anything that is not a list is no tree."""
+    t = owner.get("tree") if isinstance(owner, dict) else None
+    return t if isinstance(t, list) else []
 
 
 def descends_from(owner: dict) -> bool:
@@ -142,17 +181,17 @@ def descends_from(owner: dict) -> bool:
     time never matches).
     A nonce copied out of the world-readable owner file by an unrelated process does not pass this."""
     import psutil
-    targets = [r for r in [owner, *(owner.get("tree") or [])] if isinstance(r, dict) and "pid" in r]
+    targets = [r for r in [owner, *_tree(owner)] if isinstance(r, dict) and "pid" in r]
     try:
         parents = psutil.Process().parents()
-    except psutil.Error:
+    except (psutil.Error, OSError, ValueError):
         return False
     for par in parents:
         for rec in targets:
             try:
-                if int(rec["pid"]) != par.pid:
+                if isinstance(rec["pid"], bool) or int(rec["pid"]) != par.pid:
                     continue
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             ct = rec.get("create_time")
             if ct is None:
@@ -160,7 +199,7 @@ def descends_from(owner: dict) -> bool:
             try:
                 if abs(par.create_time() - float(ct)) <= 1.0:
                     return True
-            except (psutil.Error, TypeError, ValueError):
+            except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
                 continue
     return False
 
@@ -193,12 +232,13 @@ def held_by_ancestor(lock: Path | None = None, *, require_ancestor: bool = True)
 
 
 def alive_holders(owner: dict) -> list[str]:
-    """Descriptions of the owner process and recorded tree processes that are still running."""
+    """Descriptions of the owner process and recorded tree processes that are still running or whose state could
+    not be measured (the breaker treats those as held)."""
     out = []
-    if "pid" in owner and _record_alive(owner):
+    if "pid" in owner and _record_state(owner) != DEAD:      # unknown counts as held: never break on a guess
         out.append(f"holder pid {owner['pid']}")
-    for rec in owner.get("tree") or []:
-        if isinstance(rec, dict) and _record_alive(rec):
+    for rec in _tree(owner):
+        if isinstance(rec, dict) and _record_state(rec) != DEAD:
             out.append(f"{rec.get('name', 'process')} pid {rec.get('pid')}")
     return out
 
@@ -444,6 +484,17 @@ def _exit_on_termination_signals():
                 pass
 
 
+def _created_identity(lock: Path):
+    """Identity of the directory we just created, or None if it cannot be read. A few quick retries: a stat that
+    fails right after mkdir is usually transient (a scanner holds the folder). None means the lock is not written."""
+    for i in range(5):
+        try:
+            return _dir_identity(lock)
+        except OSError:
+            time.sleep(0.02 * (i + 1))
+    return None
+
+
 def _ensure_parent(lock: Path) -> None:
     """Create the folder that holds the lock. A parent that cannot be created (a file in the way, no permission,
     a drive that is not there) stops the run: with the lock opted in, running without it is never the fallback."""
@@ -510,10 +561,7 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                         if not lock.is_dir():     # unmeasurable never passes: a lock that cannot be verified is not held
                             raise LockSetupError(f"the GPU lock folder {lock} does not exist after it was created")
                         created = True
-                        try:
-                            created_id = _dir_identity(lock)
-                        except OSError:
-                            created_id = None
+                        created_id = _created_identity(lock)
                         break
                     except FileExistsError:
                         seen = read_lock_owner(lock)
@@ -550,20 +598,30 @@ def gpu_lock(owner: str, wait_s: float = 30.0, max_s: float = 3600.0, enabled: b
                             last_why = why
                         # a lock that was just created gets its owner file within moments: look again soon.
                         # A holder-note-only lock is a settled foreign lock: normal poll interval.
-                        time.sleep(min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s)
+                        nap = min(wait_s, 0.2) if seen == {} and not _has_holder_note(lock) else wait_s
+                        time.sleep(max(0.0, min(nap, start + max_s - time.time())))   # never sleep past max_s
                 record = {"token": token, "owner": owner, **process_record(), "acquired_at": _now_iso(), "tree": []}
                 with _mutex(lock):
                     # the directory may have been taken for abandoned and replaced while we were stalled
+                    # Without a known identity of the directory we created, nothing proves it is still ours (a foreign
+                    # holder-note-only lock may have replaced it): never write into it. A holder note means a
+                    # foreign writer. release_gpu_lock applies the same rule when it removes an ownerless directory.
                     try:
-                        mine = (created_id is None or _dir_identity(lock) == created_id) and read_lock_owner(lock) == {}
+                        mine = (created_id is not None and _dir_identity(lock) == created_id
+                                and read_lock_owner(lock) == {} and not _has_holder_note(lock))
                     except OSError:
                         mine = False
                     if mine:
                         _write_owner(lock, record)  # first: a kill before the note leaves a breakable lock
                         _write_holder_note(lock, record)
                 if not mine:
-                    print("[lock] our fresh lock directory was replaced before we wrote the owner; starting over",
-                          file=sys.stderr, flush=True)
+                    if created_id is None:
+                        print("[lock] could not read the identity of our fresh lock directory, so nothing was written; "
+                              f"the empty directory is reclaimed after {STALE_NO_OWNER_S:.0f} s; starting over",
+                              file=sys.stderr, flush=True)
+                    else:
+                        print("[lock] our fresh lock directory was replaced before we wrote the owner; starting over",
+                              file=sys.stderr, flush=True)
                     created = False
                     created_id = None
                     continue

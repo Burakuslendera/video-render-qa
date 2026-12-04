@@ -8,7 +8,7 @@ Gates (namespace F = flight solver; C33 / C35 are the studio audit add-ons, meas
   inverse-dynamics root wrench) lies more than 0.02 m outside the hull of the flagged soles. Limit 5 %.
 * ``F03`` unflagged sole height: lowest point of an unflagged foot's sole capsules. Limit >= -5 mm.
 * ``F07`` flagged sole penetration (C6a-W, WARN only): deepest flagged (stance) sole below the floor over the judged
-  span, the ``stance_penetration`` number of ``run.json``. Deeper than F03's own 5 mm tolerance is WARN, never FAIL;
+  span (the generator records the same number as ``stance_penetration`` in ``run.json``; ``measure`` never reads it). Deeper than F03's own 5 mm tolerance is WARN, never FAIL;
   not measurable (null, missing, not finite) is NOTM, never PASS. F01-F06 limits are not touched.
 * ``F04`` solver converged (equality residuals within tolerance and the iteration settled) and its own
   whole-output plausibility check passed. Not converged, diverged, stalled or implausible is FAIL, never PASS;
@@ -314,7 +314,7 @@ def stance_pen_of(arr) -> dict | None:
 
 
 def f07(pen) -> dict:
-    """Gate F07 from a ``stance_penetration`` record (``run.json``): WARN when the deepest flagged sole is more
+    """Gate F07 from a ``stance_penetration`` record (``{max_m, sample, foot}``, as ``stance_pen_of`` builds it): WARN when the deepest flagged sole is more
     than ``STANCE_WARN_M`` below the floor, PASS when it is not, NOTM when the record is null, missing, malformed
     or not finite. Never FAIL, never PASS without a measured value."""
     thr = f"<= {STANCE_WARN_M} m below the floor (WARN above; never FAIL)"

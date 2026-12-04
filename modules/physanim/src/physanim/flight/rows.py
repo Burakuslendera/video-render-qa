@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from .kin import diff_pos, fd_vel_acc, quat_conj, quat_log, quat_mul, sample_kinematics
+from .kin import diff_pos, fd_vel_acc, quat_conj, quat_log, quat_mul, rowsum, sample_kinematics
 
 H = 1.0 / 600.0
 P_BAND = 4
@@ -37,6 +37,7 @@ class Problem:
     com0: np.ndarray | None = None      # (Bc, K, 3) CoM of the input motion (kinematics index), "edge" rows
     cxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal CoM path (stage 1), tracked by "cxy" rows
     Lxy_tgt: np.ndarray | None = None   # (Bc, nW, 2) planned horizontal angular momentum about the CoM
+    own: np.ndarray | None = None       # (Bc, nW) samples of the candidate's own solve range (its windows, edges included)
 
     @property
     def nW(self) -> int:
@@ -62,7 +63,7 @@ class Eval:
 def _add(A, rhs, cost, blocks, w, r, k0):
     offs = sorted(blocks)
     K = r.shape[1]
-    cost += 0.5 * np.einsum("bkr,bkr->b", w, r * r)
+    cost += 0.5 * rowsum(w * (r * r))
     for o1 in offs:
         J1w = blocks[o1] * w[..., None]
         sl1 = slice(k0 + o1, k0 + o1 + K)
@@ -97,13 +98,14 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
     finite &= np.isfinite(L).all(axis=(1, 2)) & np.isfinite(V).all(axis=(1, 2))
     dev = diff_pos(pb.Q0[idx, lo:lo + nW], Qr[:, lo:lo + nW], 1.0)[..., st.sel]
     fr = pb.free[idx]
+    own = pb.own[idx] if pb.own is not None else np.ones_like(fr)
     sig = st.sigma
     ii = np.arange(nvs)
     # prior (fixed samples get a huge weight: they do not move)
     wpri = np.where(fr[..., None], 1.0 / sig ** 2, FIXED_W)
     A[:, :, 0, ii, ii] += wpri
     rhs -= wpri * dev
-    parts["prior"] += 0.5 * np.einsum("bki,bki->b", np.where(fr[..., None], wpri, 0.0), dev * dev)
+    parts["prior"] += 0.5 * rowsum(np.where(fr[..., None], wpri, 0.0) * (dev * dev))
     # jerk on the deviation, stencil -1..2, cut at flag edges
     if "jerk" in groups:
         cj = {-1: -1.0, 0: 3.0, 1: -3.0, 2: 1.0}
@@ -111,6 +113,9 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
         # a stencil with at least one free sample: the stencils that reach into the fixed edge samples tie the
         # free motion to them (without them the deviation could step at the window boundary in one sample)
         inside = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1] | fr[:, ks + 2]
+        # a row exists only where its whole stencil lies in the candidate's own range (as in a solo solve, whose
+        # window is that range), so that no row reaches a fixed sample outside it: batch independence for any edge
+        inside &= own[:, ks - 1] & own[:, ks + 2]
         # the cut at a flag edge applies to the root translation only, and to the one stencil that carries an
         # acceleration step (contact force on / off), so that a one-sample impulse is not free; rotation and
         # hinges stay smooth, else single-sample joint kinks appear whose analytic CoM acceleration (mj_inverse)
@@ -120,7 +125,7 @@ def evaluate(st, cfg, pb: Problem, idx: list[int], Q: np.ndarray, mu_c: np.ndarr
         js = np.r_[[cfg.jerk_lin_mps3] * 3, [cfg.jerk_ang_rps3] * (nvs - 3)] * H ** 3
         wj = jok.astype(float) / js ** 2
         rj = sum(cj[o] * dev[:, ks + o] for o in cj)
-        parts["jerk"] += 0.5 * np.einsum("bki,bki->b", wj, rj * rj)
+        parts["jerk"] += 0.5 * rowsum(wj * (rj * rj))
         for o1 in cj:
             rhs[:, ks + o1] -= cj[o1] * wj * rj
             for o2 in cj:
@@ -210,6 +215,7 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
     Fn = len(st.feet)
     lo, nW = pb.lo, pb.nW
     fr = pb.free[idx]
+    own = pb.own[idx] if pb.own is not None else np.ones_like(fr)
     stance = pb.stance[idx]
     flags = pb.flags[idx]
     M = st.mass
@@ -227,6 +233,8 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
     # the fixed edge samples (stencil free, fixed, fixed) carries the force of the step into them, and without
     # its row a pull there was free (fast lane: -1.5 .. -3.6 BW on the sample hi-2)
     anyfree = fr[:, ks - 1] | fr[:, ks] | fr[:, ks + 1]
+    # anchors 2 .. n-3 of the candidate's own range only (the solo anchor range), see the jerk rows
+    anyfree &= own[:, ks - 2] & own[:, ks + 2]
     ok = stance[:, ks] & anyfree
     s_f = 1.0 / (cfg.fz_scale_bw * bw)
     xf = np.where(ok, (cfg.fz_min_bw * bw - F[..., 2]) * s_f, np.nan)[..., None]
@@ -351,7 +359,7 @@ def _stance(st, cfg, pb, idx, kins, com, Jc, Hm, L, Qr, A, rhs, parts, groups):
         if q_.hulls is not None:
             continue
         v = np.where(np.isfinite(q_.x), np.maximum(q_.x, 0.0), 0.0)
-        parts[q_.name] += 0.5 * np.einsum("bkr,bkr->b", v, v)
+        parts[q_.name] += 0.5 * rowsum(v * v)
     return zcount, cop_frac, ineqs
 
 

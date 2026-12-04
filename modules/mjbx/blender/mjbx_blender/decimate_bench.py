@@ -1,6 +1,6 @@
 """Compare adaptive key reduction (R11) with Blender's own Graph Editor Decimate on one clip (package D7).
 
-    blender -b --factory-startup -P decimate_bench.py -- <rig.json> <clip.npz> <work_dir> <out.json>
+    blender -b --factory-startup --python-exit-code 1 -P decimate_bench.py -- <rig.json> <clip.npz> <work_dir> <out.json>
         [--ratios 0.1,0.2] [--margins 0.0001,0.0005] [--eps-mm 1.0] [--pin-tick N] [--allow-unknown-contacts]
 
 Steps, all in one Blender process: key the dense clip once (one key per tick, saved to ``dense.blend``); key the clip
@@ -23,11 +23,11 @@ import bpy  # noqa: E402
 
 if __package__:  # imported: as the installed extension (bl_ext.<repo>.mjbx) or as the mjbx_blender package
     from . import apply_clip as ac
-    from . import transfer
+    from . import bridge, transfer
 else:  # run as a script: blender -P decimate_bench.py
     sys.path.insert(0, os.path.dirname(HERE))
     from mjbx_blender import apply_clip as ac  # noqa: E402
-    from mjbx_blender import transfer  # noqa: E402
+    from mjbx_blender import bridge, transfer  # noqa: E402
 
 
 def _graph_override():
@@ -99,6 +99,7 @@ def measure(arm, scene, desc, clip_npz, start, pin_ticks):
     return out
 
 
+@bridge.exit_nonzero_on_error
 def main(argv):
     pos = [a for a in argv if not a.startswith("--")][:4]
     opt = {}

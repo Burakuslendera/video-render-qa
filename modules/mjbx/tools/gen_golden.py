@@ -143,7 +143,20 @@ doc = {"format": "mjbx-core-golden", "rev": 1, "numpy": np.__version__,
        "numpy_reference": ["log", "exp", "angle", "slerp"], "repo_head_when_generated": sha, "cases": cases}
 
 
+def keep_head_when_unchanged(path, d):
+    """Regeneration must be idempotent: `repo_head_when_generated` moves with every commit, so when the file on
+    disk has the same content apart from that field, keep its recorded head instead of the current one."""
+    try:
+        old = json.loads(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return d
+    if isinstance(old, dict) and {**old, "repo_head_when_generated": None} == {**d, "repo_head_when_generated": None}:
+        return {**d, "repo_head_when_generated": old["repo_head_when_generated"]}
+    return d
+
+
 def write(path, d):
+    d = keep_head_when_unchanged(path, d)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(d, indent=None, separators=(",", ":"), ensure_ascii=True) + "\n"
     path.write_text(text, encoding="ascii", newline="\n")

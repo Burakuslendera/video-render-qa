@@ -216,7 +216,7 @@ pub fn series(com: &[V3]) -> Result<Series, String> {
 /// An `Err` is input that cannot be measured at all (the Python `KinkError`); callers report NOTM.
 pub fn com_accel_kink(com: &[V3], flags: &[bool], feet: usize) -> Result<KinkResult, String> {
     let n = com.len();
-    if feet == 0 || flags.len() != n * feet {
+    if feet == 0 || n.checked_mul(feet) != Some(flags.len()) {
         return Err(format!("contact flags hold {} values, expected {n} rows of {feet} feet", flags.len()));
     }
     let Series { r, rr, dv, spike: sp, .. } = series(com)?;

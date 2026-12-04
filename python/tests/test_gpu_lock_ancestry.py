@@ -42,7 +42,7 @@ HOLDER = textwrap.dedent('''
     with gl.gpu_lock("holder [{nonce}]", wait_s=0.05):
         env = dict(os.environ, STUDIO_GPU_LOCK_HELD=os.path.abspath(str(gl.gpu_lock_dir())) + "|{nonce}")
         r = subprocess.run([sys.executable, "-c", pathlib.Path(child_code).read_text()], env=env,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=90)
         pathlib.Path(child_out).write_text(r.stdout.strip() + "|" + r.stderr.strip()[-300:])
         pathlib.Path(up).write_text("up")
         while os.path.exists(stop):
@@ -83,7 +83,11 @@ def holder(tmp_path, fake, monkeypatch):
         yield child_out.read_text(), fake
     finally:
         stop.unlink(missing_ok=True)
-        p.communicate(timeout=60)
+        try:
+            p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:       # a hung child must not leave an orphan that holds a lock
+            p.kill()
+            p.communicate(timeout=30)
 
 
 def _sibling(tmp_path, fake, nonce, max_wait):
@@ -113,7 +117,9 @@ def test_sibling_with_the_same_environment_waits_and_exits_75(holder, tmp_path):
     before = len(fake_.calls())
     r, dt = _sibling(tmp_path, fake_, NONCE, max_wait=3)
     assert r.stdout.split()[0] == "75", r.stdout + r.stderr
-    assert 3.0 <= dt < 30 and len(fake_.calls()) == before             # it waited the full --max-wait, Blender not started
+    # it waited the full --max-wait (3 s); measured about 4.7 s with interpreter start. 12 s leaves room for a loaded
+    # machine and still fails if the wait were not bounded by --max-wait
+    assert 3.0 <= dt < 12 and len(fake_.calls()) == before             # Blender not started
 
 
 # ------------------------------------------------------------------ A0.3 wrong / copied nonce
@@ -475,3 +481,142 @@ def test_gpu_run_sibling_with_a_copied_held_variable_waits_and_exits_75(holder, 
     assert r.returncode == 75, r.stdout + r.stderr
     assert not marker.exists() and "held by a parent process" not in r.stderr
     assert time.monotonic() - t0 >= 2.0
+
+
+# ------------------------------------------------------------------ B1 / #66: malformed records fail closed WITHOUT raising
+
+@pytest.mark.parametrize("extra", [
+    {"pid": -5},                       # psutil.Process(-5) raises ValueError
+    {"pid": 0},
+    {"create_time": "x"},              # float("x") raises ValueError in the liveness check
+    {"create_time": [1]},
+    {"pid": True},                     # a bool is not a pid
+], ids=lambda e: ",".join(f"{k}={v!r}" for k, v in e.items()))
+def test_malformed_owner_record_is_not_inherited(monkeypatch, extra):
+    _write_owner(_parent_rec(**extra))
+    _env(monkeypatch)
+    assert gl.held_by_ancestor() is False                                 # no exception, caller waits normally
+
+
+def test_malformed_tree_entry_does_not_raise(monkeypatch):
+    _write_owner(_parent_rec(tree=[{"pid": -1, "create_time": "x"}, "junk", {"pid": "a"}]))
+    _env(monkeypatch)
+    assert gl.held_by_ancestor() is True                                  # the valid owner still counts
+    assert gl.alive_holders({"pid": 1, "tree": [{"pid": -1}, {"pid": 5, "create_time": "x"}]}) is not None
+
+
+def test_parents_raises_unexpected_oserror(parent_holds, monkeypatch):
+    def boom(self):
+        raise OSError("handle table unreadable")
+    monkeypatch.setattr(psutil.Process, "parents", boom)
+    assert gl.held_by_ancestor() is False
+
+
+def test_ancestor_create_time_oserror_is_not_inherited(parent_holds, monkeypatch):
+    class Odd:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def create_time(self):
+            raise OSError("handle gone")
+    parent_pid = psutil.Process().parent().pid
+    monkeypatch.setattr(psutil.Process, "parents", lambda self: [Odd(parent_pid)])
+    assert gl.held_by_ancestor() is False
+
+
+def test_record_alive_rejects_non_positive_and_bool_pids_without_asking_the_os(monkeypatch):
+    asked = []
+    real = psutil.Process
+
+    def spy(pid=None):
+        asked.append(pid)
+        return real(pid)
+    monkeypatch.setattr(psutil, "Process", spy)
+    for bad in (0, -5, True, False, "x", None, 1e400):
+        assert gl._record_alive({"pid": bad}) is False
+    assert asked == []                                   # none of them reached psutil
+
+
+# ------------------------------------------------------------------ B1 round 1: liveness is dead / alive / unknown
+
+def _live_owner(**extra):
+    """owner.json of a really running process (this one), as a holder would have written it."""
+    rec = {"token": "live-token", "owner": "live holder", **gl.process_record(), "tree": [], **extra}
+    _write_owner(rec)
+    return rec
+
+
+def _inject(monkeypatch, where):
+    me = os.getpid()
+    real_proc = psutil.Process
+    if where == "ctor":
+        def ctor(pid=None):
+            if pid == me:
+                raise OSError("injected: process handle")
+            return real_proc(pid)
+        monkeypatch.setattr(psutil, "Process", ctor)
+    elif where == "create_time":
+        monkeypatch.setattr(real_proc, "create_time", lambda self: (_ for _ in ()).throw(OSError("injected")))
+    elif where == "status":
+        monkeypatch.setattr(real_proc, "status", lambda self: (_ for _ in ()).throw(OSError("injected")))
+    elif where == "name":
+        def denied(self):
+            raise psutil.AccessDenied(self.pid)
+        monkeypatch.setattr(real_proc, "create_time", denied)
+        monkeypatch.setattr(real_proc, "name", lambda self: (_ for _ in ()).throw(OSError("injected")))
+    elif where == "value":
+        def bad(pid=None):
+            if pid == me:
+                raise ValueError("injected")
+            return real_proc(pid)
+        monkeypatch.setattr(psutil, "Process", bad)
+
+
+@pytest.mark.parametrize("where", ["ctor", "create_time", "status", "name", "value"])
+def test_psutil_oserror_on_a_live_owner_never_makes_the_lock_breakable(monkeypatch, where):
+    _live_owner()
+    _inject(monkeypatch, where)
+    stale, why = gl.lock_is_stale()
+    assert stale is False and why.startswith("held"), (stale, why)
+    with pytest.raises(SystemExit):                              # a second job waits, then gives up: no overlap
+        with gl.gpu_lock("second", wait_s=0.05, max_s=0.5):
+            pytest.fail("the live holder's lock must not be broken")
+    assert json.loads((gl.gpu_lock_dir() / "owner.json").read_text(encoding="utf-8"))["token"] == "live-token"
+
+
+def test_unknown_liveness_is_not_ownership(parent_holds, monkeypatch):
+    assert gl.held_by_ancestor() is True                          # positive control
+    monkeypatch.setattr(psutil.Process, "status", lambda self: (_ for _ in ()).throw(OSError("injected")))
+    assert gl._record_state(_parent_rec()) == gl.UNKNOWN
+    assert gl.held_by_ancestor() is False                         # unknown is held for the breaker, not ours
+
+
+@pytest.mark.parametrize("ct", ["x", [1], float("nan"), None, {}])
+def test_live_pid_with_an_unreadable_start_time_stays_held_for_the_breaker(ct):
+    _live_owner(create_time=ct)
+    stale, why = gl.lock_is_stale()
+    assert stale is False and why.startswith("held"), (stale, why)
+
+
+def test_dead_states_are_still_dead():
+    assert gl._record_state({"pid": -5}) == gl.DEAD
+    assert gl._record_state("junk") == gl.DEAD
+    me = {"pid": os.getpid(), "create_time": 1.0}                 # numeric and different: the pid was reused
+    assert gl._record_state(me) == gl.DEAD
+    assert gl._record_state(gl.process_record()) == gl.ALIVE
+
+
+@pytest.mark.parametrize("tree", [5, True, 1.5, "abc", {"pid": 1}, [5, None, "x"]])
+def test_malformed_tree_never_raises(monkeypatch, tree):
+    _write_owner(_parent_rec(tree=tree))
+    _env(monkeypatch)
+    assert isinstance(gl.held_by_ancestor(), bool)                # the owner record itself is fine
+    assert isinstance(gl.lock_is_stale()[0], bool)
+    assert isinstance(gl.alive_holders(_parent_rec(tree=tree)), list)
+
+
+@pytest.mark.parametrize("where", ["ctor", "create_time", "status", "name", "value"])
+def test_record_state_is_unknown_when_the_os_cannot_be_asked(monkeypatch, where):
+    rec = _live_owner()
+    _inject(monkeypatch, where)
+    assert gl._record_state(rec) == gl.UNKNOWN

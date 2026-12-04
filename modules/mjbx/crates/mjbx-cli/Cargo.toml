@@ -18,5 +18,10 @@ mjbx-sample = { path = "../mjbx-sample" }
 same-file = "1.0.6"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
+[features]
+# Off by default. Compiles in the switch MJBX_FORCE_PANIC_FOR_TEST (a panic at the start of `run`) so the test that a panic
+# exits 4 can run the whole binary: `cargo test -p mjbx-cli --features test-hooks`. A binary built without it has no such switch. Use a separate --target-dir for that run: it leaves a hooked mjbx in target/debug.
+test-hooks = []
+
 [lints]
 workspace = true

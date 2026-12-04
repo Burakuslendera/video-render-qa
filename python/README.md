@@ -1,7 +1,8 @@
 # render-qa (Python tools)
 
 Measurement tools for code-generated video. Every tool writes the same JSON envelope and exits with
-`0` = PASS (or INFO) and `1` = FAIL.
+`0` = PASS (or INFO) and `1` = FAIL. `resource-sampler` also has `NOTM` (machine noisy or unverifiable, exit 1) and
+`WARN` (`--allow-busy`, exit 0) and writes a gate-result/1 file, see below.
 
 | Command | What it checks |
 | --- | --- |
@@ -29,7 +30,7 @@ Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the 
 ```json
 {
   "tool": "frame-hash.compare", "version": "0.1.0", "measured_at": "2026-01-01T12:00:00+00:00",
-  "command": ["..."], "groups": ["determinism"], "result": "PASS | FAIL | INFO",
+  "command": ["..."], "groups": ["determinism"], "result": "PASS | FAIL | INFO (resource-sampler also NOTM | WARN)",
   "summary": "one line", "criterion": "what PASS means",
   "machine": { "machine-idle record" },
   "data": { "tool specific" }
@@ -39,8 +40,26 @@ Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the 
 Common flags (all tools except `summary`, `machine-idle` and `resource-sampler`): `-o/--output FILE`
 (stdout if omitted), `--group NAME` (repeatable; `summary` groups by it), `--no-machine` (skip the
 machine-idle record). `resource-sampler` writes several files and takes `-d/--output-dir DIR` instead of
-`-o` (`measurement.json`, `samples.csv`, `log.txt`, optional `memory.png`); it accepts `--group` and
-`--no-machine`. `machine-idle` takes `-o`; `summary` takes `-o` for the Markdown output.
+`-o` (`measurement.json`, `samples.csv`, `log.txt`, optional `memory.png`); it accepts `--group`, `--allow-busy` and
+`--no-machine`. `machine-idle` takes `-o` (and `--samples N`, `--no-gpu`); `summary` takes `-o` for the Markdown output.
+
+## resource-sampler and a busy machine
+
+`resource-sampler` checks the machine before the run (a 2 x 1 s window) and watches the CPU, GPU and RAM load of
+other processes during it. A noisy machine, or one whose load cannot be verified (unreadable GPU telemetry,
+`--no-machine`), is never a PASS:
+
+- without `--allow-busy`: result `NOTM`, exit 1; when the problem is known before the run the command is **not started**;
+- with `--allow-busy`: the command runs and the result is `WARN` (exit 0, the gate-result/1 convention for WARN);
+  `machine_load.label` says `noisy` or `unknown`;
+- a command that crashes (non-zero exit, no frame events) stays `FAIL`, apart from the machine state; a single
+  frame event (no measured render phase) is `NOTM`;
+- `--no-gpu` stops only the tree's GPU sampling: on a machine with a GPU an unwatched GPU is `unknown`;
+
+Files in `--output-dir`: `measurement.json` (envelope, backward compatible, `data.machine_load`), `gate-result.json`
+(gate-result/1: `RS01` machine load, `RS02` command), `samples.csv` (with the external load columns), `log.txt`,
+`memory.png`. Limits and reasons: [../docs/CONFIG.md](../docs/CONFIG.md), "Machine load"; gates:
+[../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
 
 ## gpu-run
 
@@ -80,4 +99,7 @@ uv run --offline pytest      # pytest comes from the dev dependency group
 ```
 
 Without uv, run `.venv/Scripts/python -m pytest` (Windows) or `.venv/bin/python -m pytest`.
+This is the quick per-project venv. Reported results come from the shared dev venv built from the lock files:
+[docs/TESTING.md](../docs/TESTING.md). Tests marked `slow` (the real process table) are not run by default; use
+`pytest -m slow`.
 `ffmpeg`/`ffprobe` must be on `PATH` for video inputs. Tests only use synthetic data generated at run time.

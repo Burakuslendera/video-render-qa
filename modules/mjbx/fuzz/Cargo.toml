@@ -1,0 +1,91 @@
+# Fuzz workspace of package D8. Its own workspace and lockfile: it never touches modules/mjbx/Cargo.lock and is
+# not a member of the main workspace (cargo-fuzz needs nightly; the main workspace builds on stable).
+# Every target calls library functions directly. None wraps its call in catch_unwind: a panic is a finding.
+[workspace]
+
+[package]
+name = "mjbx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mjbx-core = { path = "../crates/mjbx-core" }
+mjbx-io = { path = "../crates/mjbx-io" }
+mjbx-sample = { path = "../crates/mjbx-sample" }
+mjbx-blender = { path = "../crates/mjbx-blender" }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fuzz_npy"
+path = "fuzz_targets/fuzz_npy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_npz_clip"
+path = "fuzz_targets/fuzz_npz_clip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mjcf_xml"
+path = "fuzz_targets/fuzz_mjcf_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_scene_digest"
+path = "fuzz_targets/fuzz_scene_digest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sample_request"
+path = "fuzz_targets/fuzz_sample_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_blender_schemas"
+path = "fuzz_targets/fuzz_blender_schemas.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_core_primitives"
+path = "fuzz_targets/fuzz_core_primitives.rs"
+test = false
+doc = false
+bench = false
+
+[[example]]
+name = "seed_gen"
+path = "examples/seed_gen.rs"
+
+[[bin]]
+name = "fuzz_selfcheck"
+path = "fuzz_targets/fuzz_selfcheck.rs"
+test = false
+doc = false
+bench = false
+
+[[example]]
+name = "probe_overflow"
+path = "examples/probe_overflow.rs"

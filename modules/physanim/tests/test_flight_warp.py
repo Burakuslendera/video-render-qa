@@ -816,3 +816,36 @@ def test_max_delay_samples_is_unsigned_for_either_sign_of_arm_phase(model):
                   report=rep)
         out[a] = rep["arm"]["max_delay_samples"]
     assert out[12] > 0.0 and out[-12] == out[12]
+
+
+def test_min_arm_dtau_is_recorded_next_to_min_dtau_and_matches_an_independent_computation(model):
+    """``rep["warp"]["min_arm_dtau"]`` is the smallest step of the arm time map ``tau(t - a ww(t))`` (issue 74 item 6):
+    recomputed here from ``tau`` and the envelope, and ``None`` without an arm delay. (A delay that raises writes no
+    run.json record; the error message carries the number.)"""
+    Q, flags, base = _rich_base(model)
+    n = base.n
+    for arm in (12, -12, 30):
+        rep: dict = {}
+        q, fl, _ = G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, arm), crouch_dofs=("knee_r",),
+                             arm_dofs=("shoulder",), report=rep)
+        fl0, fl1 = flights(base.contact_flags), flights(fl)
+        wins = windows(fl1, n, 90, 3)
+        tau = W.build_time_warp(n, fl0, fl1, wins, edge=3, inset=2)
+        ww = W.window_envelope(n, wins, 80, edge=3, inset=2)
+        t = np.arange(n, dtype=float)
+        raw = CubicSpline(t, tau)(np.clip(t - arm * ww, 0.0, n - 1.0))
+        assert rep["warp"]["min_arm_dtau"] == pytest.approx(float(np.diff(raw).min()), abs=1e-12)
+        assert 0.0 < rep["warp"]["min_arm_dtau"] < 1.0 and rep["warp"]["min_dtau"] > 0.0
+    larger = {}
+    for arm in (6, 30):
+        rep = {}
+        G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, arm), crouch_dofs=("knee_r",), arm_dofs=("shoulder",),
+                  report=rep)
+        larger[arm] = rep["warp"]["min_arm_dtau"]
+    assert larger[30] < larger[6] < 1.0            # a longer delay leaves a smaller step
+    rep0: dict = {}
+    G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, 0), crouch_dofs=("knee_r",), arm_dofs=("shoulder",), report=rep0)
+    assert rep0["warp"]["min_arm_dtau"] is None and rep0["arm"] is None
+    rep1: dict = {}
+    G.perturb(model, base, G.Perturbation(10, 0.9, 1.0, 12), crouch_dofs=("knee_r",), arm_dofs=(), report=rep1)
+    assert rep1["warp"]["min_arm_dtau"] is None          # no arm hinge: no delay applied

@@ -26,7 +26,9 @@ marked optional may be absent or `null`; the gate that needs it then reports NOT
     "frame_current": 1,
     "frame_map_old": 100, "frame_map_new": 100,       render.frame_map_old / _new; both or neither
     "flags": {"foot_contact_left": [true, ...],       stance flags per exported frame, equal lengths
-              "foot_contact_right": [false, ...]}
+              "foot_contact_right": [false, ...],
+              "origin": "stored_runs"}                  optional: where the flags come from ("stored_runs" or
+                                                       "independent"); see X04 in CHECK.md
   },
   "markers": [{"name": "m", "frame": 1}],          *
   "armatures": [                                   *
@@ -99,6 +101,10 @@ escapes `\` and `"` with a backslash.
 
 ## What D5 must emit (changes relative to the current `scene_to_dict`)
 
+Update (A3 part 2): all three fields below are emitted today by `blender/mjbx_blender/scene_probe.py` (`_bones` writes `qpos0` and
+`range_rad`, `_flags` writes `scene.flags` with `origin = stored_runs`); `test_bridge.py::test_scene_probe_carries_qpos0_range_rad_and_flags`
+checks them against MuJoCo on Blender 5.3.0. The text below is kept as the specification they follow.
+
 The current output of `scene_to_dict` is read as it is (checked on a real Blender 5.3 scene with a 31 hinge
 rig: `tests/fixtures/scene_probe_real.json`). To make X01, X04, X05 and X06 measurable the reader needs three
 more fields that Blender can provide:
@@ -111,7 +117,10 @@ more fields that Blender can provide:
    whose `lock_rotation` entry is false); `null` when the bone has no such constraint.
 3. `scene.flags` (`foot_contact_left`, `foot_contact_right`: one boolean per frame from `frame_start` to
    `frame_end`). The stance flags of the scene; omit it (or `null`) when the rig does not carry them, then X04
-   reports the flag comparison as not measured.
+   reports the flag comparison as not measured. `scene.flags.origin` (optional) says where they come from:
+   `stored_runs` (what `scene_probe` writes: the stance runs the importer stored on the rig, the same data the
+   exporter reads) or `independent` (reserved). X04 reports only FAIL (a difference) or NOTM (agreement) today,
+   whatever `origin` or `source_sha256` say, because it has no reader of an independent flag source (CHECK.md).
 
 Everything else stays as it is. `data_path` must remain `fcurve.data_path` unmodified, and the writer must not
 add keys that are not in this document without a change to `scene.rs` first.

@@ -112,7 +112,47 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   the pose of the stance sample it continues.
 - Every input is boundary-checked: finite, unit root quaternion, bool flags of the right shape, closed flights,
   config numbers finite and in range. A bad input raises `SolveError` before anything is solved.
-- A failed block factorisation (planner or LM step) makes the candidates of that chunk `diverged`, never `ok`.
+- A failed block factorisation (planner or LM step) makes that candidate `diverged`, never `ok`; the other
+  candidates of the chunk are solved on (`band.solve_each` falls back to one system at a time only after the batch
+  was rejected); the history of the candidate gets a `failed` entry (`plan` or `lm`).
+- **A candidate's result does not depend on the other candidates of its batch** (issue 74 item 5): the same input
+  gives a bit-identical `q`, status, iteration count, residuals and `qvel` / `qacc` alone, in any order, in any chunk
+  size (`batch_chunk`) and next to candidates with other windows, for any `edge` >= 2: a row exists only where
+  its whole stencil lies in the candidate's own range (`tests/test_flight_batch_determinism.py`).
+  The couplings that were removed, found by comparing the normal equations of one candidate solved alone and in a
+  pair step by step (on main the first difference was 3.7e-12 in `q` on the toy jump):
+  1. the merit (cost) was summed with `einsum` over the batch window; the order of that sum depends on the window
+     length and alignment, so its last bits changed with the batch and a comparison of merits (accepted step,
+     settled) could flip. The costs now use `kin.rowsum`, the exactly rounded sum (`math.fsum`);
+  2. the planner (`centroidal.plan`) had acceleration and angular-momentum-rate rows over the whole batch window,
+     so samples that belong to another candidate were coupled to this candidate's samples (through 1e12-weighted
+     fixed blocks). Those rows now exist only where their stencil lies inside the candidate's own solve range
+     (`span`), as in a plan of that range alone;
+  3. the planner iterated every candidate until the slowest converged (a converged one kept moving); each
+     candidate is now frozen at its own convergence, stall or failed factorisation;
+  4. the active-set rounds of the linear subproblem ran until no candidate of the chunk grew its set. For the
+     one-sided sets of the default groups this does not change a finished candidate's step (same active set, same
+     matrix; measured: restoring the shared rounds changed nothing on the toy candidates), only the recorded
+     round count, and the CoP-hull linearisation point it would also update belongs to a row set no group
+     produces. Each candidate now keeps the step of the round in which its own set stopped growing and is
+     counted on its own;
+  5. one failed factorisation rejected the whole chunk (planner and LM step);
+  6. `integrate_pos` renormalised the root quaternion of every sample of the batch window, also of samples outside
+     the candidate's own windows, so the output differed from the input there by about 1e-16 (now only the
+     samples the candidate may move are integrated);
+  7. the half-plane arrays of the planner were as wide as the widest hull of the batch (fixed width now), the
+     iteration counter was the loop's (now the candidate's own count, as in a solve of it alone), and `windows`,
+     `qvel`, `qacc` covered the batch window (now the candidate's own range).
+  Which of these were measured as the cause on the toy: the exactly rounded sum in the row groups, the planner span
+  mask, the window-integration mask, the windows / qvel / qacc range, the loop counter and the failure isolation (each
+  one, put back, changes a result bit). The fixed half-plane width is protected by a test of the width itself; the
+  exactly rounded sum of the planner objective is protected by a narrow-versus-padded plan test (alignment dependent
+  `ndarray.sum`). The exactly rounded prior cost is defensive: with a sequential `einsum` the zero padding of a wider
+  window does not change the sum, and no input was found that makes the plain sum differ.
+  `compute_s` and `wall_share_s` are timings and are not part of this statement. The statement is for one machine
+  and one numpy / BLAS build; results of different builds can differ in the last bits (thread count of the BLAS
+  library does not matter at toy sizes: three toy candidates solved with 1, 2 and 8 OpenBLAS threads give the
+  same SHA-256 of all output `q`).
 
 ### Generator and sweep (motion-archive contract, AKIS section 4)
 
@@ -530,6 +570,67 @@ observation on 60 candidates of one clip, not a proof.
   19, 19 and 59 to 4, 8 and 24. No candidate is FAIL because of F07 and none is NOTM.
 - keys46 r1, the reference: `solve_batch` with the config as given is not touched; the solved `q` is bit-identical to 07c75d0
   (max difference 0.0) and the perturbation identity is exact.
+
+## Measurements after PR #69 (issue #74 items 2 - 5; fast lane sets 0 - 3, keys46 r1, CPU)
+
+Measured at the head of this change (main c33d5c1 plus this PR; 85 commits after PR #69's merge 07c75d0, among them the
+stance-contact work C6a), `fast_lane_params(20, seed)` for seeds 0 - 3, the generator's own pad rule (0.23 s).
+Solver status over the 80 candidates: 79 `ok`, 1 `not_converged` (set 2 index 2, F02 9.33 %, not on the issue's list).
+
+- **Item 2, F06 limit reference** (all of F01 - F06, C33, C35 PASS; F07 is WARN-only and not counted; per set 0 / 1 / 2 / 3):
+  limit from the candidate's own input 20 / 20 / 19 / 20 = **79**; from the unperturbed base clip 18 / 17 / 19 / 18 =
+  **72**; from the input the generator of main before PR #69 (e24c838) makes for the same parameters 20 / 20 / 19 / 20
+  = **79**. At PR #69 the same three counts were 26 / 20 / 25 (own / base / main input). The reference is still the
+  owner's decision in #53 item 2; this only reports the counts. With F07 required to PASS as well the head has 9 + 7 +
+  8 + 11 = 35 candidates.
+- **Items 3 and 4, F02 of the listed candidates** (percent of stance samples with the CoP more than 20 mm out of the
+  support polygon; limit 5; pre69 = e24c838, pr69 = 07c75d0 as in the issue, head = this change):
+
+  | candidate | pre69 | pr69 | head |
+  | --- | ---: | ---: | ---: |
+  | set 0 seed 1 | 2.36 (implausible) | 5.28 | 3.53 |
+  | set 0 seed 12 | 2.09 (implausible) | 5.21 | 4.25 |
+  | set 1 seed 3 | 3.84 (not converged) | 6.06 | 3.08 |
+  | set 2 seed 3 | 3.06 | 8.42 | 2.32 |
+  | set 2 seed 10 | 5.29 | 5.32 (not converged) | 4.19 |
+  | set 2 seed 15 | 1.83 | 10.06 | 1.55 |
+  | set 2 seed 19 | 2.87 (implausible) | 11.29 | 2.18 |
+  | set 3 seed 13 | 1.86 | 2.36 | 3.01 |
+  | set 3 seed 14 | 3.25 | 5.51 | 2.19 |
+  | set 3 seed 19 | 3.64 | 6.96 | 1.85 |
+
+  The pr69 column reproduces the issue's numbers (set 2 seed 19 11.29, set 3 seed 13 2.36, set 3 seed 19 6.96).
+  At the head every listed candidate passes F02, and every one except set 3 seed 13 is below its pre69 value where the
+  pre69 candidate was `ok`; set 3 seed 13 is 3.01 against 1.86 (both pass). The regressions of PR #69 are therefore
+  not present at the head; they were not traced to one change (85 commits lie between).
+- **Item 3, arm delay and F02** (head, one candidate solved alone with the arm delay and with `arm_phase` 0;
+  angular-momentum rate about the CoM from `H(q) v`, arms alone versus the whole body). F02: set 2 seed 19 2.18 %
+  (25 of 1146 samples) with the delay, 1.56 % (18 of 1154) without; set 3 seed 13 3.01 % (34 of 1128) against
+  2.74 % (31 of 1130). The CoP shift the arms alone cause, `Ld_arm / Fz`, at the stance samples with the CoP out:
+
+  | candidate | run | outside samples | mean shift mm | median shift mm | n >= 20 mm | median Fz BW |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: |
+  | set 2 seed 19 | delay 16 | 25 | 25.6 | 5.6 | 9 | 0.55 |
+  | set 2 seed 19 | no delay | 18 | 27.9 | 25.0 | 10 | 0.54 |
+  | set 3 seed 13 | delay -17 | 34 | 25.1 | 10.8 | 11 | 0.83 |
+  | set 3 seed 13 | no delay | 31 | 18.2 | 7.7 | 7 | 1.13 |
+
+  The arms contribute about 20 - 28 mm at the low-force samples in both runs (the with-delay mean is carried by a few
+  samples: medians 5.6 and 10.8 mm), so this trace does not show why the delay adds 7 and 3 outside samples. The
+  cause of the delay's effect on F02 is not established at the head, and the +6.9 point effect seen at PR #69 does
+  not reproduce (the head effect is +0.6 and +0.3 points). Peak horizontal angular-momentum rate of the arms is
+  131 - 137 N m of 898 - 994 N m for the whole body; the arm peak acceleration is 294 -> 358 rad/s^2 (set 2 seed 19).
+- **Item 5, batch dependence**: the issue's F02 5.19 % / 5.48 % spread for set 0 seed 1 was not reproduced, and its
+  cause is not established. At 07c75d0 (PR #69's merge) the candidate has F02 5.2783 % alone and 5.2783 % in a batch of
+  four (neither is 5.19 or 5.48); a batch of 5 and a batch of 7 (the 4-worker and 3-worker cuts) were started but
+  killed unfinished after about an hour because the machine was starved, so other cuts at that commit are untested. On main
+  (c33d5c1, without this change) the candidate has F02 3.5262206 % alone and in each of four batch compositions
+  (max |dq| 1.6e-8 / 3.6e-8); the head lane run (with this change, one batched run) gives 3.5262206 % as well, so
+  the change does not move this result. A solo-versus-batch check of the real model with the change is not done. The spread may have come from a different index, config or commit than the ones
+  re-run here. What was measured and fixed is the batch dependence of the solver itself (toy model: one candidate
+  differed by 3.4e-12 before, 0.0 after; see the batch API section above), which is bit-identical across batch
+  compositions after the change.
+
 
 ## Follow-ups
 

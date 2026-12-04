@@ -2,7 +2,7 @@
 
 Usage (inside Blender, normally through ``render_qa.blender_run``)::
 
-    blender -b --factory-startup -P apply_clip.py -- <rig.json> <clip.npz> <out.blend>
+    blender -b --factory-startup --python-exit-code 1 -P apply_clip.py -- <rig.json> <clip.npz> <out.blend>
         [--scene-fps F] [--frame-start N] [--stride K] [--name NAME] [--work DIR] [--bin EXE]
         [--mode dense|adaptive] [--eps-mm E] [--no-dense-fallback] [--allow-unknown-contacts]
         [--motion-blur off | --motion-blur on --motion-blur-shutter S --motion-blur-position START|CENTER|END]
@@ -10,7 +10,7 @@ Usage (inside Blender, normally through ``render_qa.blender_run``)::
 The clip is a ``physanim-clip`` rev 1 or rev 2 ``.npz`` (its ``.json`` sidecar is read when present). The
 numbers come from ``mjbx-blender plan``; this script writes them, in the fixed order, reads every curve back
 and lets ``mjbx-blender verify-apply`` compare. Any gate that is not PASS/WARN/INFO/SKIP stops the script
-(non-zero exit) before the .blend is saved. The dense transfer gates DT01-DT03 are measured on every run
+(non-zero exit: ``main()`` ends the process with code 1 itself) before the .blend is saved. The dense transfer gates DT01-DT03 are measured on every run
 (``transfer.py``) and their numeric values are printed and written to ``<work>/transfer_gates.json``. The key table JSON input of the old ``apply_clip.py`` is gone.
 """
 import json
@@ -207,6 +207,7 @@ def _cli_motion_blur(opt):
             "position": opt.get("motion-blur-position")}
 
 
+@bridge.exit_nonzero_on_error
 def main(argv=None):
     pos, opt, flg = bridge.split_options(bridge.script_args(argv or sys.argv),
                                        {"scene-fps", "frame-start", "stride", "name", "work", "bin", "mode", "eps-mm", "motion-blur",

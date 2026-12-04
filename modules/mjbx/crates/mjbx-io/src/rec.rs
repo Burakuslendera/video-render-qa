@@ -302,6 +302,49 @@ fn qvel_check(clip: Clip) -> Result<Clip> {
     Ok(clip)
 }
 
+/// Write the joint ranges of the MJCF model into the sidecar of an imported clip, so that gate X01 of `mjbx check` can
+/// compare them with the rig (#67 item 5).
+///
+/// The key is `joint_ranges` (name to `[lo, hi]` in radians, the form the Blender exporter writes and X01 reads).
+/// A hinge with no range in the model (unlimited, or `limited="false"`) gets no entry: X01 then says the clip carries no
+/// range for it (NOTM), which is true. The outcome is recorded in `import.joint_ranges` (`source`, the hinges
+/// written and the hinges left out). A model the range reader cannot parse writes nothing and records why
+/// (`import.joint_ranges.error`), never a partial table; a hinge name of the clip that the model does not define is
+/// listed in `missing` and gets no entry. Nothing is guessed.
+pub fn add_joint_ranges_from_mjcf(cf: &mut ClipFile, xml: &str) {
+    use crate::check::mjcf::Model;
+    let mut note = serde_json::Map::new();
+    // `mjbx check` X01 compares these ranges with a rig only when the rig is not this very model
+    note.insert("model_sha256".into(), json!(sha256_hex(xml.as_bytes())));
+    match Model::parse(xml) {
+        Err(e) => {
+            note.insert("error".into(), json!(e));
+        }
+        Ok(model) => {
+            let (mut ranges, mut unlimited, mut missing) = (serde_json::Map::new(), Vec::new(), Vec::new());
+            for name in cf.clip.joints.keys() {
+                match model.hinge(name).map(|h| h.range) {
+                    None => missing.push(name.clone()),
+                    Some(None) => unlimited.push(name.clone()),
+                    Some(Some(r)) => {
+                        ranges.insert(name.clone(), json!([r[0], r[1]]));
+                    }
+                }
+            }
+            note.insert("source".into(), json!("model"));
+            note.insert("written".into(), json!(ranges.keys().collect::<Vec<_>>()));
+            note.insert("unlimited".into(), json!(unlimited));
+            note.insert("missing".into(), json!(missing));
+            if !ranges.is_empty() {
+                cf.meta_extra.insert("joint_ranges".to_string(), serde_json::Value::Object(ranges));
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(i)) = cf.meta_extra.get_mut("import") {
+        i.insert("joint_ranges".into(), serde_json::Value::Object(note));
+    }
+}
+
 /// Hinge names of an MJCF model in document order (MuJoCo's joint order), root free joint excluded.
 ///
 /// This is a tag scanner, not an XML parser: it understands comments, CDATA, quoted attributes and element

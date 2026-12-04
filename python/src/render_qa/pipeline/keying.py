@@ -157,12 +157,20 @@ def digest_of(*parts: object) -> str:
     return h.hexdigest()[:24]
 
 
-def assert_coverage(cov: Mapping[str, Mapping], reasons: Sequence[str], expect: Mapping | None = None) -> None:
+def assert_coverage(cov: Mapping[str, Mapping], reasons: Sequence[str], expect: Mapping | None = None,
+                    bound: Mapping | None = None) -> None:
     """Invariant checked at the end of every key evaluation. Every category must carry the evidence of the work
     that was done (a keyed one: a digest and at least one item; an absent one: the existence check; an observed
     one: the names) and, with ``expect`` (facts computed independently of the probes), the evidence must fit
     the stage: a python program is never "absent", node dependencies that exist are never "keyed" with 0 files,
-    observable variables are never "observed" as an empty list. Raises AssertionError (exit 4)."""
+    observable variables are never "observed" as an empty list.
+
+    With ``bound`` (what the key was really made of: ``implicit``, the provenance record ``rec``, the env slice,
+    the declared inputs, the program, see ``bound_facts``) the evidence is also tied to the key material (#58):
+    every keyed digest is recomputed from ``implicit`` and compared, the node file count and the input and
+    environment hashes are recomputed without the helpers that made them, and the record's digest must really
+    change when any part of the key changes. Evidence that is well formed but not the key's is an error.
+    Raises AssertionError (exit 4)."""
     problems: list[str] = []
     for c in CATEGORIES:
         if c not in cov:
@@ -218,6 +226,10 @@ def assert_coverage(cov: Mapping[str, Mapping], reasons: Sequence[str], expect: 
         problems.append("env_other: observable variables exist but fewer were captured")
     if ex.get("tool_versions") and st("tool_versions") != "keyed":
         problems.append("tool_versions: the tool versions were not keyed")
+    if ex.get("node_files") is not None and st("node_deps") == "keyed" and n("node_deps") != ex["node_files"]:
+        problems.append(f"node_deps: {n('node_deps')} files hashed but {ex['node_files']} exist")
+    if bound is not None:
+        problems.extend(bound_problems(cov, bound, ex))
     if problems:
         raise AssertionError("input coverage broken: " + "; ".join(problems))
 
@@ -247,14 +259,190 @@ def record_evidence(rec: Mapping, stage: Stage, argv: Sequence[str], slice_: Map
 def expectations(stage: Stage, argv: Sequence[str], exe: str | None, env: Mapping[str, str], base: Path,
                  keyed_names: Sequence[str], ignore: Sequence[str], tools: Sequence[str], repos: int) -> dict:
     """Facts about the stage that do not come from the probes, for ``assert_coverage`` to hold them to."""
+    node = uses_node(exe, argv)
+    dirs, files, sigs = node_modules_census(argv, base) if node else (0, 0, [])
     return {"python": exe is not None and is_python(exe), "program": exe is not None,
-            "node_dirs": bool(uses_node(exe, argv)) and bool(find_node_dirs(argv, base)),
+            "node_dirs": bool(node) and dirs > 0, "node_dir_count": dirs if node else None,
+            "node_files": files if node else None, "node_sigs": sigs if node else None,
             "tools": len(set(tools)), "tokens": len(set(path_tokens(argv))),
             "pythonpath": len([e for e in env.get("PYTHONPATH", "").split(os.pathsep) if e]),
             "inputs": len(stage.inputs), "argv": len(argv), "repos": repos,
             "declared_env": len([k for k in stage.env if _upper(k) in {_upper(x) for x in env}]),
             "observable": len(observable_names(env, keyed_names, ignore)),
             "tool_versions": True}
+
+
+def node_modules_census(argv: Sequence[str], base: Path) -> tuple[int, int, list[str]]:
+    """``(directories, files, signatures)`` of the node_modules a node program would resolve, found and counted
+    WITHOUT ``find_node_dirs`` and ``node_modules_stats``: upwards from the stage directory and from the
+    directory of every script argument; a file is every entry that is not a directory (links are not followed);
+    a signature is the sha256 over the sorted ``relative name|size|mtime_ns`` lines of one directory. This is the
+    independent recount that ``assert_coverage`` holds the node probe to."""
+    starts = [os.path.abspath(str(base))]
+    for a in argv[1:]:
+        a = str(a)
+        if a.lower().endswith(NODE_SCRIPT_SUFFIXES):
+            starts.append(os.path.dirname(os.path.abspath(os.path.join(str(base), os.path.expanduser(a)))))
+    seen: set[str] = set()
+    sigs: list[str] = []
+    files = 0
+    for cur in starts:
+        while True:
+            cand = os.path.join(cur, "node_modules")
+            key = os.path.normcase(os.path.realpath(cand))
+            if os.path.isdir(cand) and key not in seen:
+                seen.add(key)
+                lines: list[str] = []
+                todo = [cand]
+                while todo and files <= NODE_MAX_FILES:
+                    d = todo.pop()
+                    try:
+                        with os.scandir(d) as it:
+                            for e in it:
+                                if e.is_dir(follow_symlinks=False):
+                                    todo.append(e.path)
+                                else:
+                                    st = e.stat(follow_symlinks=False)
+                                    lines.append(f"{os.path.relpath(e.path, cand)}|{st.st_size}|{st.st_mtime_ns}")
+                                    files += 1
+                    except OSError:
+                        files = NODE_MAX_FILES + 1          # unreadable: the probe says uncacheable, not keyed
+                lines.sort()
+                sigs.append(hashlib.sha256("".join(x + "\n" for x in lines).encode("utf-8", "surrogateescape")).hexdigest())
+            up = os.path.dirname(cur)
+            if up == cur:
+                break
+            cur = up
+    return len(seen), files, sigs
+
+
+def plain_sha256(path: str | Path, limit: int = 32 * 1024 * 1024) -> str | None:
+    """sha256 of a file read here with hashlib alone (not ``gates.sha256_file``); ``None`` when the file is
+    larger than ``limit`` (then only the shape of its recorded hash can be checked)."""
+    p = Path(path)
+    if p.stat().st_size > limit:
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def plain_env_hash(env: Mapping[str, str | None]) -> str:
+    """The environment hash re-implemented from its definition (sorted JSON of ``{NAME: value or None}``)."""
+    items = {str(k): (None if v is None else str(v)) for k, v in env.items()}
+    return hashlib.sha256(json.dumps(items, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def bound_problems(cov: Mapping[str, Mapping], bound: Mapping, ex: Mapping) -> list[str]:
+    """Tie the coverage evidence to the key material (see ``assert_coverage``). ``bound`` has ``implicit``
+    (what went into the key), ``rec`` (the provenance record), ``slice`` (the env slice), ``inputs`` (record
+    name -> file), ``exe``, ``roots``, ``tools`` (declared tool names) and ``tokens`` (path-like arguments)."""
+    out: list[str] = []
+    imp: Mapping[str, str] = bound["implicit"]
+    rec: Mapping = bound["rec"]
+
+    def e(c: str) -> Mapping:
+        v = cov.get(c)
+        return v if isinstance(v, Mapping) else {}
+
+    def keyed(c: str) -> bool:
+        return e(c).get("status") == "keyed"
+
+    for k, v in imp.items():
+        if not isinstance(v, str) or not v.strip():
+            out.append(f"implicit[{k}]: an empty key value")
+    # the record carries exactly the implicit key the probes made, and its digest depends on every part of it
+    if {str(k): str(v) for k, v in imp.items()} != dict(rec.get("implicit") or {}):
+        out.append("implicit: the record does not carry the implicit key the probes made")
+    base = provenance.digest(rec)
+    if base != rec.get("digest"):
+        out.append("digest: the record's digest is not the digest of its content")
+    for part, other in (("inputs", {**(rec.get("inputs") or {}), "~probe": "0"}),
+                        ("command_sha256", "~probe"), ("env_sha256", "~probe"), ("tools", {**(rec.get("tools") or {}), "~probe": "0"}),
+                        ("implicit", {**(rec.get("implicit") or {}), "~probe": "0"})):
+        if provenance.digest({**rec, part: other}) == base:
+            out.append(f"digest: changing {part} does not change the digest, so it is not part of the key")
+    # python interpreter and installed packages
+    exe = bound.get("exe")
+    if exe is not None and ex.get("python"):
+        name = "pydists/" + Path(exe).name.lower()
+        for c in ("interpreter", "packages"):
+            if keyed(c) and not (imp.get(name) and imp[name] == e(c).get("digest") and _HEX64.fullmatch(imp[name])):
+                out.append(f"{c}: the implicit key {name} is missing, empty or not the evidence digest")
+        fresh = bound.get("fresh_pydists")
+        if fresh is not None and keyed("packages") and imp.get(name):
+            now = fresh()
+            if now is not None and now != imp[name]:
+                out.append(f"packages: the implicit key {name} is not the hash of the installed packages now")
+    # the program itself
+    if exe is not None and keyed("program"):
+        key = "exe/" + Path(exe).name.lower()
+        if key in imp:
+            real = plain_sha256(exe)
+            if imp[key] != e("program").get("digest") or (real is not None and imp[key] != real):
+                out.append("program: the implicit key does not match the evidence or the file's content")
+        elif not any(provenance._rel_posix(r, Path(exe)) is not None for r in bound.get("roots", ())):
+            out.append("program: neither hashed nor inside a repository's source tree")
+    # declared tools
+    if keyed("tools"):
+        vals = [imp.get("tool/" + t) for t in dict.fromkeys(bound.get("tools", ()))]
+        if any(not v for v in vals):
+            out.append("tools: a declared tool has no implicit key")
+        elif e("tools").get("digest") != digest_of(*vals) or int(e("tools").get("items") or 0) != len(vals):
+            out.append("tools: the evidence is not the digest of the implicit tool keys")
+    # node_modules
+    if keyed("node_deps"):
+        vals = [v for k, v in imp.items() if k.startswith("node/")]
+        if (ex.get("node_dir_count") is not None and len(vals) != ex["node_dir_count"]) or not vals or any(not _HEX64.fullmatch(v) for v in vals):
+            out.append("node_deps: the implicit node/ keys are missing, empty or not one per node_modules directory")
+        elif e("node_deps").get("digest") != digest_of(*vals):
+            out.append("node_deps: the evidence is not the digest of the implicit node/ keys")
+        elif ex.get("node_sigs") is not None and sorted(vals) != sorted(ex["node_sigs"]):
+            out.append("node_deps: the implicit node/ keys are not the hashes of the node_modules directories now")
+    # path tokens and code paths: the digest is recomputed from the tokens and the implicit keys
+    if keyed("path_tokens"):
+        toks = list(dict.fromkeys(bound.get("tokens", ())))
+        d = digest_of(*toks, *[v for k, v in sorted(imp.items()) if k.startswith(("dir/", "file/"))])
+        if e("path_tokens").get("digest") != d or int(e("path_tokens").get("items") or 0) != len(toks):
+            out.append("path_tokens: the evidence is not the digest of the tokens and the implicit dir/ file/ keys")
+    # environment slice
+    want = plain_env_hash(bound["slice"])
+    if rec.get("env_sha256") != want:
+        out.append("env_declared: the record's env_sha256 is not the hash of the keyed environment slice")
+    if keyed("env_declared") and e("env_declared").get("digest") != want:
+        out.append("env_declared: the evidence is not the hash of the keyed environment slice")
+    if provenance.env_fingerprint({**bound["slice"], "~probe": "0"}) == rec.get("env_sha256"):
+        out.append("env_declared: the environment hash does not depend on the environment")
+    # declared inputs
+    seen: dict[str, tuple[int, str]] = {}
+    for nm, path in bound.get("inputs", {}).items():
+        key = provenance.normalize_name(nm)
+        got = (rec.get("inputs") or {}).get(key)
+        try:
+            real = plain_sha256(path)
+            size = Path(path).stat().st_size
+        except OSError:
+            out.append(f"inputs: {key} cannot be read to check its hash")
+            continue
+        if not isinstance(got, str) or not _HEX64.fullmatch(got) or (real is not None and got != real):
+            out.append(f"inputs: the recorded hash of {key} is not the hash of the file")
+        if got in seen and seen[got][0] != size:
+            out.append(f"inputs: {key} and another input differ in size but share one hash")
+        seen[got] = (size, key)
+    if keyed("inputs") and e("inputs").get("digest") != digest_of(sorted((rec.get("inputs") or {}).items())):
+        out.append("inputs: the evidence is not the digest of the recorded input hashes")
+    # command
+    argv = bound.get("argv")
+    if argv:
+        if provenance.command_key([*argv, "--probe-token"], bound.get("root"), verbatim=True) == rec.get("command_sha256"):
+            out.append("command: the command hash does not depend on the command")
+    return out
 
 
 def expand(stage: Stage, *, outputs: Mapping[str, Path]) -> list[str]:
@@ -436,6 +624,18 @@ def python_probe(exe: str, env: Mapping[str, str] | None = None) -> tuple[str, l
                 v = url2pathname(unquote(u.path)) if not u.netloc else v
             extra.append(v)
     return hashlib.sha256(r.stdout).hexdigest(), extra, unkeyed
+
+
+def fresh_dist_hash(exe: str, env: Mapping[str, str] | None = None) -> str | None:
+    """The hash ``python_probe`` returns, asked again here with its own subprocess call (not through
+    ``python_probe``), for ``assert_coverage`` to compare against. ``None`` when the interpreter cannot be asked."""
+    penv = {k: v for k, v in (os.environ if env is None else env).items() if k.upper() != "PYTHONPATH"}
+    try:
+        r = subprocess.run([exe, "-c", DIST_SCRIPT], capture_output=True, timeout=PROBE_TIMEOUT, env=penv,
+                           cwd=tempfile.gettempdir())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return hashlib.sha256(r.stdout).hexdigest() if r.returncode == 0 else None
 
 
 def python_distributions(exe: str) -> str:

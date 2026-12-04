@@ -47,12 +47,15 @@ removed).
 2. the environment variable `RENDER_QA_GPU_LOCK`, else
 3. `paths.gpu_lock` in `render-qa.toml`.
 
+A `render-qa.toml` that is not valid TOML (or cannot be read) is **exit 3** with one line on stderr and nothing run, for every tool; the file is never skipped and defaults are never used instead.
+
 A blank value (empty or only spaces) counts as not set. A `paths.gpu_lock` that is not a string is an error
 (exit 3), never silently "no lock". The first hit wins. Relative paths: see above.
 
 **Tools that take a flag.** `blender-run --gpu-lock` and `resource-sampler --gpu-lock` mean "I want the lock": they
-need a folder from (2) or (3) and exit 3 without one (Blender / the measured command did not run, a FAIL
-envelope is written); without the flag they run unlocked. `seek-parity` and `pipeline-run` (`lock = "gpu"` stages)
+need a folder from (2) or (3) and exit 3 without one (nothing runs). `blender-run` writes a FAIL envelope
+for that case when given `-o`; `resource-sampler` writes no `measurement.json` (and no `gate-result.json`) at all,
+it only prints the reason on stderr. Without the flag they run unlocked. `seek-parity` and `pipeline-run` (`lock = "gpu"` stages)
 take the lock only when a folder is set; `seek-parity --no-lock` switches it off even then. `gpu-run` with no folder
 runs its commands unlocked and prints one calm line saying so; exit codes, 127 and the tracked process tree are
 the same as with the lock.
@@ -78,11 +81,63 @@ a recorded warning (for scenes that print no adapter); it never excuses software
 `data.adapters` (per call) and `data.gl_check`. A scene that is not channel-studio must print the line itself, for example
 `console.log('GL_ADAPTER ' + <unmasked renderer>)` once per canvas.
 
+**Machine load (resource-sampler).** A noisy machine never passes silently.
+
+| Situation | Result | Exit | Command started |
+| --- | --- | --- | --- |
+| clean before and during the run | `PASS` | 0 | yes |
+| noisy or unknown before the run, no `--allow-busy` | `NOTM` | 1 | **no** |
+| clean before, noisy or unwatched during the run, no `--allow-busy` | `NOTM` | 1 | yes (result is NOTM) |
+| noisy or unknown, with `--allow-busy` | `WARN` | 0 (gate-result/1: WARN is exit 0) | yes |
+| `--no-machine` (label `unknown`) | `NOTM`, with `--allow-busy` `WARN` | 1 / 0 | no / yes |
+| command exits non-zero or yields no frame events | `FAIL` (whatever the machine did) | 1 | yes |
+
+`summary --strict` follows the same convention: `WARN` passes (and is named on stderr), `FAIL`, `NOTM` and
+"not measured" do not. The record is `data.machine_load` in `measurement.json` and `RS01.detail.machine_load` in
+`gate-result.json` (see [GATE_RESULT.md](GATE_RESULT.md)); `samples.csv` has `cpu_external_pct`,
+`ext_gpu_engine_pct`, `ext_gpu_vram_mb`, `ram_used_pct`, `ram_available_mb`, `ram_external_mb` per sample. Label
+`noisy` beats `unknown` (a known-busy machine is busy whatever else is missing).
+
+The limits were written down before any run was looked at ("pre-registered") and are the `LOAD_*` / `PRE_*`
+constants of `render_qa.machine`; the record's `thresholds` repeats them:
+
+| Limit | Value | Reason |
+| --- | --- | --- |
+| external CPU, % of all cores | > 20 | unchanged from `machine-idle`; not loosened. The before-check reads a 2 x 1 s window and the **worst** reading counts, so it is never looser than the old single reading |
+| external GPU engine use, % | > 20 | unchanged limit. What is measured, exactly: per adapter and engine type (3D, Copy, VideoDecode, Compute_0 ...) the processes outside the measured tree are summed (capped at 100) and the busiest type counts; when nvidia-smi's system wide `utilization.gpu` is readable, the value is at least that reading minus the tree's own busiest engine type, so a load split over several types is not under-counted. Without PDH (Linux) the outside load cannot be separated |
+| RAM | > 90% used or < 2048 MB available | paging distorts timings; system wide, because pressure from any source (also the measured tree) does |
+| during the run | time-weighted mean above the limit, or above it for 2 s in a row (and 2+ samples) | one spike (an antivirus scan tick) is recorded but does not decide; a sustained load does. RAM pressure: more than half the run, or 2 s in a row |
+| coverage | watched time / command time >= 0.9, and at least one full sample | the CPU and PDH baselines are reset when the command starts, so the first row covers no command time and is not judged; the last, partial interval is measured, and the tree's CPU in it comes from the Windows job object's accounting (user + kernel time of every process the job held, also the ones that already ended). Without a job (`--no-job`, non-Windows, or the job could not be read) the tree counts as 0 in that interval, so the external share can only be over-, never under-estimated (toward NOTM). A command too short to be watched is `unknown`, never clean |
+| unknown | GPU unreadable, PDH failed or missing while the GPU is watched, GPU not watched (`--no-gpu`) on a machine not shown to be GPU-less, coverage too low, no sample taken, `--no-machine`, machine check raised | an unreadable or unwatched value is never read as 0% |
+
+`--no-gpu` only stops the sampling of the measured tree (nvidia-smi reader, PDH tree columns). The machine's GPU is
+still read before the run, so a busy GPU stays a blocker. During the run an unwatched GPU is `unknown` (NOTM, WARN with
+`--allow-busy`), unless the absence of a GPU is itself measured: nvidia-smi is missing or lists none AND the adapter
+list is empty (Windows DXGI without the Basic Render Driver; Linux a `/sys/class/drm` that exists but has no `card*`). A DXGI enumeration error other than "no more adapters", or a Linux box without `/sys/class/drm`, is `unknown`, not "no adapter". Then the label can be
+`clean` and the record says `gpu: absent` with the evidence (`during.gpu_presence`). Every summary line says
+`GPU watch watched | absent | not watched`, and the `summary` table has a "GPU watch" column.
+
+The phase split is its own gate: RS02 is `PASS` only with a measured render phase (two or more frame events, so
+`render_s` > 0 and `ms_per_frame` set). A single frame event, or none that give a phase, is `NOTM` ("phase split not
+measured"); a failed command or no frame event at all is `FAIL`.
+
+Known limits: a short-lived process in the measured tree that starts and ends between two samples is missing from
+the tree's CPU, and a process seen for the first time reports 0 CPU once; both push CPU into the "external" share,
+so a render that spawns many short ffmpeg/Chrome helpers can read noisier than it is (a false NOTM, the safe
+direction). `summary --strict` treats `WARN` like gate-result/1 does (exit 0) and names the WARN groups on stderr;
+`FAIL`, `NOTM` and "not measured" fail it.
+
+Reference: a quiet RTX class desktop idles at about 0% GPU and a few hundred MB of VRAM; VRAM and the list of compute
+processes are recorded but are not limits, because an idle desktop lists many graphics processes there. On Linux the
+per-process split of GPU load is not available (no PDH): with the GPU watched the label is `unknown` there, and the
+result NOTM, unless `--allow-busy` is given (the result is then WARN) or no GPU is present.
+
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under
 concurrent load: the JSON of `blender-run` and `seek-parity` records `gpu_lock_mode` (`held`, `inherited` or `off`),
 the machine record has `gpu_lock_folder` (null = no lock opted in) and the GPU utilisation before the run
-(`resource-sampler` also flags `[machine was NOT idle]`), and a `pipeline-run` stage that ran unlocked carries a
+(`resource-sampler` also watches the CPU, GPU and RAM load of other processes during the run and records it as
+`machine_load`, see "Machine load" below), and a `pipeline-run` stage that ran unlocked carries a
 note. Absence of the lock is not evidence of a quiet machine: when timing matters, opt in to the lock or check
 that nothing else runs.
 

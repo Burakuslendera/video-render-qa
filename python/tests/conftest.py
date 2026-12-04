@@ -69,3 +69,80 @@ def write_sequence(directory: Path, n: int, prefix="frame-", start=0, **png_kwar
 
 def read_envelope(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+CLEAN_STATE = {"time": "t", "idle": True, "load_label": "clean", "blockers": [], "unknown": [], "cpu_pct": 1.0,
+               "cpu_mean_pct": 1.0, "cpu_samples": [1.0, 1.0], "cpu_cores": 16, "ram_used_pct": 40.0,
+               "ram_free_mb": 20000, "gpu": {}, "gpu_readable": True, "gpu_utilization_peak_pct": 0.0,
+               "gpu_util_samples": [0.0, 0.0], "gpu_processes": [], "gpu_lock": None, "gpu_lock_folder": None,
+               "gpu_lock_config_error": None, "render_processes": [], "blender_gui": [], "game_processes": [],
+               "busy_processes": [], "sample_interval_s": 1.0, "sample_count": 2}
+
+
+ABSENT = {"present": False, "evidence": ["nvidia-smi not found", "DXGI lists no GPU adapter"]}
+PRESENT = {"present": True, "evidence": ["nvidia-smi lists a GPU"]}
+
+
+class FakeVm:
+    def __init__(self, total_gb=32.0, available_gb=20.0, percent=37.5):
+        self.total, self.available, self.percent = int(total_gb * 2**30), int(available_gb * 2**30), percent
+
+
+@pytest.fixture
+def quiet_machine(monkeypatch):
+    """A deterministic quiet machine: the before-check reports clean, system CPU 1%, plenty of RAM.
+    Tests change `state` / `vm` / `cpu` in place to simulate load."""
+    from render_qa import machine
+    import psutil
+    box = type("Box", (), {})()
+    box.state = dict(CLEAN_STATE)
+    box.cpu = lambda: 1.0
+    box.vm = FakeVm()
+    box.calls = []
+    # by default the machine has no GPU (measured: absent), so a test may run with --no-gpu and still be clean;
+    # tests about an unwatched GPU set `box.presence = PRESENT`
+    box.presence = ABSENT
+
+    def fake_state(interval=1.0, exclude_pids=None, *, samples=1, read_gpu=True):
+        box.calls.append({"interval": interval, "samples": samples, "read_gpu": read_gpu})
+        return dict(box.state)
+    monkeypatch.setattr(machine, "machine_state", fake_state)
+    monkeypatch.setattr(machine, "gpu_presence", lambda: box.presence)
+    monkeypatch.setattr(psutil, "cpu_percent", lambda *a, **k: box.cpu())
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: box.vm)
+    return box
+
+
+class FakeProc:
+    """A stand-in for a psutil.Process as machine_state reads it: pid, info, cpu_percent(), cmdline()."""
+
+    def __init__(self, pid, name, cmdline=(), cpu=0.0, exe=""):
+        self.pid, self._cmd, self._cpu = pid, list(cmdline), cpu
+        self.info = {"pid": pid, "name": name, "exe": exe}
+
+    def cpu_percent(self, interval=None):
+        return self._cpu
+
+    def cmdline(self):
+        return list(self._cmd)
+
+
+@pytest.fixture
+def fake_process_table(monkeypatch):
+    """machine_state reads the process table through psutil.process_iter. On Windows the real table costs 8-30 s per
+    call (protected processes fall back to slow lookups), so unit tests use this fixed one. It also holds the test
+    process itself as a python render script, which machine_state must leave out. The one test of the real table is
+    marked `slow` (see docs/TESTING.md)."""
+    import psutil
+    table = [FakeProc(0, "System Idle Process"), FakeProc(4, "System"),
+             FakeProc(os.getpid(), "python.exe", ["python", "render_scene.py"], cpu=50.0),
+             FakeProc(41001, "blender.exe", ["blender", "-b", "x.blend"], cpu=30.0),
+             FakeProc(41002, "explorer.exe", cpu=0.1)]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None, ad_value=None: iter(list(table)))
+    # the GPU reads start nvidia-smi three times (about 0.3 s): a machine without a readable GPU, measured absent
+    from render_qa import machine
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": "fake: no GPU reader in unit tests"})
+    monkeypatch.setattr(machine, "_open_pdh", lambda: None)
+    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None, percpu=False: 2.0)   # no real sampling wait
+    monkeypatch.setattr(machine, "gpu_presence", lambda: ABSENT)
+    return table

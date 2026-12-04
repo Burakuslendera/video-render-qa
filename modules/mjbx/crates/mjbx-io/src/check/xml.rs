@@ -25,6 +25,10 @@ impl Element {
     }
 }
 
+/// Deepest element nesting accepted. Real MJCF is a dozen levels deep; the cap keeps the recursive drop of the
+/// tree (and any recursive walker) away from the stack limit on hostile input.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parse a document into its root element.
 pub fn parse_xml(xml: &str) -> Result<Element, String> {
     let b = xml.as_bytes();
@@ -50,10 +54,13 @@ pub fn parse_xml(xml: &str) -> Result<Element, String> {
             continue;
         }
         if rest.starts_with("<!") {
-            if rest.contains('[') && rest.find('[') < rest.find('>') {
+            // one scan to the first '>'; a '[' before it opens an internal subset (a second scan of the whole
+            // rest per declaration made many `<!x>` declarations quadratic)
+            let end = rest.find('>').ok_or("unterminated declaration")?;
+            if rest[..end].contains('[') {
                 return Err("a DOCTYPE with an internal subset is not supported".into());
             }
-            i += rest.find('>').ok_or("unterminated declaration")? + 1;
+            i += end + 1;
             continue;
         }
         let mut j = i + 1;
@@ -110,6 +117,9 @@ pub fn parse_xml(xml: &str) -> Result<Element, String> {
                 }
             }
         } else {
+            if stack.len() >= MAX_DEPTH {
+                return Err(format!("elements nested deeper than {MAX_DEPTH} levels"));
+            }
             stack.push(e);
         }
     }

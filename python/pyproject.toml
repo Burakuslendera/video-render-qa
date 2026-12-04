@@ -34,6 +34,11 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "strict_coverage: keeps the real 0.9 watch-coverage floor (the default relaxes it so scheduling cannot flip other tests)",
+    "slow: walks the real process table (8-30 s on Windows); not run by default, use `pytest -m slow`",
+]
+addopts = "-m 'not slow'"
 
 [dependency-groups]
 dev = [

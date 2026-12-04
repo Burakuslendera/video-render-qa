@@ -5,3 +5,4 @@ blender/mjbx_blender/wheels/
 *.whl
 *.zip
 __pycache__/
+.d8_source.json

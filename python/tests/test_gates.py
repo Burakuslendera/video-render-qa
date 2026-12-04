@@ -143,7 +143,7 @@ def test_audit_report_mapping():
     assert g["C09"]["detail"] == {"note": "short by 0.5 s"}
     assert g["C24"]["lesson"] is None
     assert g["C12"]["value"] == [1.5, 2.5] and g["C12"]["threshold"] == "10.0"
-    assert g["C13"]["value"] == "NaN"
+    assert g["C13"]["value"] is None and g["C13"]["detail"] == {"nonfinite": {"value": "NaN"}}   # #17: null + detail
     assert [g[i]["status"] for i in ("C14", "C15", "C16")] == ["PASS", "FAIL", "NOTM"]
     assert gates.exit_code(doc) == gates.EXIT_FAIL
     gates.loads(gates.dumps(doc))                                 # still valid after a round trip
