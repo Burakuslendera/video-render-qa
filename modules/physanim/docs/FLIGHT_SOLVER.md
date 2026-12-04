@@ -112,7 +112,36 @@ results = solve_batch(model, [Candidate(q=q, flags=flags, q_feet=q_ref), ...], c
   the pose of the stance sample it continues.
 - Every input is boundary-checked: finite, unit root quaternion, bool flags of the right shape, closed flights,
   config numbers finite and in range. A bad input raises `SolveError` before anything is solved.
-- A failed block factorisation (planner or LM step) makes the candidates of that chunk `diverged`, never `ok`.
+- A failed block factorisation (planner or LM step) makes that candidate `diverged`, never `ok`; the other
+  candidates of the chunk are solved on (`band.solve_each` falls back to one system at a time only after the batch
+  was rejected).
+- **A candidate's result does not depend on the other candidates of its batch** (issue 74 item 5): the same input
+  gives a bit-identical `q`, status, iteration count, residuals and `qvel` / `qacc` alone, in any order, in any chunk
+  size (`batch_chunk`) and next to candidates with other windows (`tests/test_flight_batch_determinism.py`).
+  The couplings that were removed, found by comparing the normal equations of one candidate solved alone and in a
+  pair step by step (on main the first difference was 3.7e-12 in `q` on the toy jump):
+  1. the merit (cost) was summed with `einsum` over the batch window; the order of that sum depends on the window
+     length and alignment, so its last bits changed with the batch and a comparison of merits (accepted step,
+     settled) could flip. The costs now use `kin.rowsum`, the exactly rounded sum (`math.fsum`);
+  2. the planner (`centroidal.plan`) had acceleration and angular-momentum-rate rows over the whole batch window,
+     so samples that belong to another candidate were coupled to this candidate's samples (through 1e12-weighted
+     fixed blocks). Those rows now exist only where their stencil lies inside the candidate's own solve range
+     (`span`), as in a plan of that range alone;
+  3. the planner iterated every candidate until the slowest converged (a converged one kept moving); each
+     candidate is now frozen at its own convergence, stall or failed factorisation;
+  4. the active-set rounds of the linear subproblem ran until no candidate of the chunk grew its set, and the
+     CoP linearisation point of the others was updated meanwhile; each candidate now keeps the step of the round
+     in which its own set stopped growing;
+  5. one failed factorisation rejected the whole chunk (planner and LM step);
+  6. `integrate_pos` renormalised the root quaternion of every sample of the batch window, also of samples outside
+     the candidate's own windows, so the output differed from the input there by about 1e-16 (now only the
+     samples the candidate may move are integrated);
+  7. the half-plane arrays of the planner were as wide as the widest hull of the batch (fixed width now), the
+     iteration counter was the loop's (now the candidate's own count, as in a solve of it alone), and `windows`,
+     `qvel`, `qacc` covered the batch window (now the candidate's own range).
+  `compute_s` and `wall_share_s` are timings and are not part of this statement. The statement is for one machine
+  and one numpy / BLAS build; results of different builds can differ in the last bits (thread count of the BLAS
+  library was not found to matter for these sizes, see the measurement below).
 
 ### Generator and sweep (motion-archive contract, AKIS section 4)
 

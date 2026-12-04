@@ -39,9 +39,9 @@ def _same(a, b):
     assert np.array_equal(a.q, b.q), float(np.abs(a.q - b.q).max())
     assert np.array_equal(a.qvel, b.qvel) and np.array_equal(a.qacc, b.qacc)
     assert a.windows == b.windows and a.flights == b.flights and a.clip_rad == b.clip_rad
-    for k in ("com_accel_err_mps2", "L_step_err_nms"):
+    for k in ("com_accel_err_mps2", "L_step_err_nms", "merit", "parts"):
         assert a.residuals[k] == b.residuals[k]
-    keys = ("it", "round", "acc", "alpha", "inner", "mu_update", "best_round", "plan_iter", "plan_conv")
+    keys = ("it", "round", "acc", "alpha", "inner", "mu_update", "best_round", "plan_iter", "plan_conv", "merit", "lam")
     ha = [{k: h[k] for k in keys if k in h} for h in a.history]
     hb = [{k: h[k] for k in keys if k in h} for h in b.history]
     assert ha == hb
@@ -64,6 +64,15 @@ def test_result_does_not_depend_on_chunking(world):
 
 def test_windows_and_motion_outside_own_window_are_the_candidates_own(world):
     m, cfg, cands, solo = world
+    # root quaternions that are unit only to 1e-9 (like a real clip): normalising one changes its last bits, so a
+    # solver that integrates samples it must not move would show it
+    scaled = []
+    for c in cands:
+        q = c.q.copy()
+        q[:, 3:7] *= 1.0 + 1e-9
+        scaled.append(Candidate(q=q, flags=c.flags, q_feet=c.q_feet))
+    cands = scaled
+    cfg = dataclasses.replace(cfg, max_iter=2, final_iter=2, cxy_rounds=1)
     res = solve_batch(m, cands, cfg)
     wins = [r.windows[0] for r in res]
     assert len(set(wins)) == len(wins), "the toy candidates must have different windows for this test"
@@ -132,7 +141,7 @@ def test_band_solve_each_isolates_a_bad_system():
         band.solve(A, rhs)
 
 
-def test_plan_freezes_a_candidate_when_it_is_done(world):
+def test_plan_freezes_a_candidate_when_it_is_done():
     """A candidate that converged is not moved by the slower ones: planning it alone or with a hard neighbour gives
     the same path."""
     n, h, M = 40, 1 / 600, 60.0
@@ -157,3 +166,14 @@ def test_plan_freezes_a_candidate_when_it_is_done(world):
     assert i_both["iterations_each"][0] == i_alone["iterations_each"][0]
     assert i_both["iterations_each"][1] > i_both["iterations_each"][0]
     assert np.array_equal(c_both[0], c_alone[0]) and np.array_equal(L_both[0], L_alone[0])
+
+
+def test_cop_rows_linearisation_is_per_candidate(world):
+    """The CoP row group linearises at the predicted CoP, which the active-set rounds update: with it on, a
+    candidate that needs fewer rounds than its neighbour must not be re-linearised by the neighbour's rounds."""
+    m, cfg, cands, _ = world
+    cfg2 = dataclasses.replace(cfg, groups=cfg.groups + ("zmp",), max_iter=3, final_iter=3, cxy_rounds=1)
+    solo = [solve_batch(m, [c], cfg2)[0] for c in cands[:2]]
+    both = solve_batch(m, cands[:2], cfg2)
+    for r, s in zip(both, solo):
+        _same(r, s)
