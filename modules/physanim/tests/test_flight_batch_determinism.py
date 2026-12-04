@@ -204,3 +204,19 @@ def test_zmp_group_result_is_per_candidate(world):
     both = solve_batch(m, cands[:2], cfg2)
     for r, s in zip(both, solo):
         _same(r, s)
+
+
+def test_toy_solo_solve_matches_a_pinned_result(world):
+    """Golden values of one short toy solve (2 LM iterations, 1 round): a change that moves every result the same way
+    (so that solo and batch still agree) fails here. Update the numbers deliberately; they are from one machine and
+    one numpy / BLAS build, hence the tolerance."""
+    m, _, _, _ = world
+    cfg = SolverConfig(feet=feet(), max_iter=2, final_iter=2, cxy_rounds=1)
+    base = reference(m, *jump(m))
+    q, fl, qf = G.perturb(m, base, G.Perturbation(*PERTS[0]), crouch_dofs=("knee_r", "knee_l"), arm_dofs=("shoulder",),
+                          min_air=cfg.min_air_samples, pad=int(round(0.2 * 600)), edge=cfg.edge, feet=feet())
+    r = solve_batch(m, [Candidate(q=q, flags=fl, q_feet=qf)], cfg)[0]
+    assert (r.status, r.iterations) == ("not_converged", 2)
+    assert r.residuals["merit"] == pytest.approx(722964363.3449516, rel=1e-8)
+    assert float(r.q.sum()) == pytest.approx(780.4019210480192, rel=1e-8)
+    assert float(np.abs(r.q).sum()) == pytest.approx(1789.64335008731, rel=1e-8)
