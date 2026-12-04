@@ -23,6 +23,17 @@ from physanim.spline import resample_free_root
 MAIN_DENSE_SHA256 = "7c80ccab29897fb11fe36f5e4db86abad80942c51117aa14f25c7036adfebda4"
 MAIN_REPORT_SHA256 = "84a7f0c261262dba96347d0300391b23ace85d1aa6b816bb0ea7733952005923"
 
+# The dense arrays are float output of scipy's spline solve (LAPACK from the bundled OpenBLAS), whose last bits depend on
+# the CPU kernel the runner picks. Measured (package CI-120): ubuntu-latest, numpy 2.4.6 / scipy 1.17.1, against the
+# Windows run that produced the pin: q differs by <= 3.3e-16, v by <= 1.4e-14, a by <= 6.1e-13 (about 2e-14 of the
+# array's largest magnitude); ts and key_index are bit-equal; the report hash is equal. The byte hash therefore stays
+# the exact check on the platform it was pinned on (EXACT_HASH_PLATFORMS); everywhere else every dense array is
+# compared with the stored reference (golden/ref_default_dense.npz, written on that platform) to
+# DENSE_TOL_OF_SCALE of the array's largest magnitude, 500x above the measured noise and 1e5x below a 1e-6 change.
+EXACT_HASH_PLATFORMS = ("win32",)
+DENSE_REF = Path(__file__).resolve().parent / "golden" / "ref_default_dense.npz"
+DENSE_TOL_OF_SCALE = 1e-11
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -191,8 +202,69 @@ def _run_probe(env_value, monkeypatch):
 @pytest.mark.parametrize("val", [None, "", "py"])
 def test_default_path_is_byte_equal_to_main(val, monkeypatch):
     got = _run_probe(val, monkeypatch)
-    assert got["dense_sha256"] == MAIN_DENSE_SHA256
+    # the report is rounded values; it was equal on every platform measured, so it stays an exact check everywhere
     assert got["report_sha256"] == MAIN_REPORT_SHA256
+    if sys.platform in EXACT_HASH_PLATFORMS:
+        assert got["dense_sha256"] == MAIN_DENSE_SHA256
+    # on every platform (also where the byte hash is checked): the arrays against the stored reference
+    bad = dense_mismatches(PROBE.dense(), load_dense_reference())
+    assert not bad, bad
+
+
+def load_dense_reference():
+    """The stored reference arrays; a missing file is a failure, never a skip or a pass."""
+    assert DENSE_REF.is_file(), f"missing reference {DENSE_REF}: the default-path check cannot run"
+    with np.load(DENSE_REF) as z:
+        return {k: z[k] for k in ("ts", "q", "v", "a", "key_index")}
+
+
+def dense_mismatches(d, ref, tol=DENSE_TOL_OF_SCALE):
+    """Messages for every array of ``d`` (a ``Dense``) that differs from ``ref``: ts and key_index exactly, q, v and a
+    by at most ``tol`` times the array's largest magnitude. An empty list means equal."""
+    out = []
+    for k in ("ts", "q", "v", "a", "key_index"):
+        x, r = np.asarray(getattr(d, k)), ref[k]
+        if x.shape != r.shape or x.dtype != r.dtype:
+            out.append(f"{k}: shape/dtype {x.shape}/{x.dtype} != {r.shape}/{r.dtype}")
+        elif not np.all(np.isfinite(x)):
+            out.append(f"{k}: not finite")
+        elif k in ("ts", "key_index"):
+            if not np.array_equal(x, r):
+                out.append(f"{k}: not equal")
+        else:
+            lim = tol * float(np.abs(r).max())
+            worst = float(np.abs(x - r).max())
+            if not worst <= lim:
+                out.append(f"{k}: max abs diff {worst:.3e} > {lim:.3e}")
+    return out
+
+
+def test_dense_reference_accepts_last_bit_noise_and_rejects_a_real_change():
+    ref = load_dense_reference()
+    d = PROBE.dense()
+    assert dense_mismatches(d, ref) == []
+    rng = np.random.default_rng(0)
+    noisy = copy.deepcopy(d)
+    for k in ("q", "v", "a"):       # relative noise of 1e-14 per element, ~50x the measured platform noise
+        arr = getattr(noisy, k)
+        arr *= 1.0 + 1e-14 * rng.standard_normal(arr.shape)
+    assert dense_mismatches(noisy, ref) == []
+    for k in ("q", "v", "a"):
+        for rel in (1e-6, 1e-9):    # a realistic change of one value in the middle of the array
+            bad = copy.deepcopy(d)
+            arr = getattr(bad, k)
+            i, j = arr.shape[0] // 2, 3
+            arr[i, j] += rel * max(abs(arr[i, j]), 1.0) if k != "q" else rel
+            assert dense_mismatches(bad, ref), (k, rel)
+    shifted = copy.deepcopy(d)
+    shifted.key_index[5] += 1
+    assert dense_mismatches(shifted, ref)
+
+
+def test_missing_dense_reference_is_a_failure(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "DENSE_REF", Path("no-such-dir") / "ref.npz")
+    with pytest.raises(AssertionError, match="cannot run"):
+        load_dense_reference()
 
 
 @pytest.mark.parametrize("val", [None, "", "py"])
