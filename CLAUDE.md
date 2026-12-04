@@ -10,3 +10,6 @@
   private material instead.
 - The maintainer keeps a separate record of every change outside this repository;
   report each change (what, why, commit hash) back to the orchestrating session.
+- Code from other projects follows `docs/EXTERNAL_CODE.md` (no socket or server, no code execution, `blender -b`
+  only, registry entry with licence, source and version, own tests and mutation tests). Do not fetch it without the
+  maintainer's approval; run `modules/mjbx/tools/external_code_guard.py`.

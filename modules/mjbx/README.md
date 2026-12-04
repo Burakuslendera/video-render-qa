@@ -374,10 +374,17 @@ The bridge runs a deterministic Rust CLI (`mjbx-blender`) plus thin headless Ble
 1. **Security.** The `mcp-for-blender` server opens a socket without authentication and executes arbitrary Python
    sent to it. Anything that can reach the port runs code as the user. A batch pipeline that touches clips and
    `.blend` files must not hold such a door open.
-2. **It does not start headless.** The server add-on does not start under `blender -b` (its `addon.py` returns early
-   when `bpy.app.background` is true), and every bridge run is `blender -b --factory-startup`.
+2. **It does not start headless.** The server add-on does not start under `blender -b` (per the F4g web survey, its `addon.py` returns early
+   when `bpy.app.background` is true; not checked against the code), and every bridge run is `blender -b --factory-startup`.
 3. **Replacement.** Scene inspection is done by `scene_probe.py`, which is read-only, has no socket, runs inside the
    same headless Blender run and prints plain JSON.
+
+No code from `mcp-for-blender` is imported. Its other pieces (scene info, viewport screenshot, asset download,
+code execution) were checked against real needs in package F4g-2: none matched (scene info is `scene_probe.py`; the others
+need a GUI, a network or arbitrary code). If a piece is ever taken, the permanent rules in
+[docs/EXTERNAL_CODE.md](../../docs/EXTERNAL_CODE.md) apply (no socket or server, no code execution, `blender -b` only,
+licence + source + version in `docs/external_code.json`, own tests and mutation tests, optimisation only when measured,
+asset download off); `tools/external_code_guard.py` enforces them (`python -I modules/mjbx/tools/external_code_guard.py`).
 
 Also, numeric planning, clamping, quaternion continuity and export finishing stay in deterministic, limit-checked
 Rust (`f64`, `#![forbid(unsafe_code)]`) rather than ad-hoc RPC calls, and the single-source F-curve write order
