@@ -65,6 +65,9 @@ fn x09_exact_ntsc_rates_pass_and_only_a_non_ntsc_fraction_warns() {
     let d = x09(&fx);
     assert_eq!(st(&d, "X09"), Status::Warn, "{:?}", gate(&d, "X09").detail);
     assert_eq!(gate(&d, "X09").detail["scene_rate_spelling"], "Approx");
+    // the reason names the scene rate, not the clip's decimal spelling (the clip of an odd scene rate is a decimal too)
+    let w = gate(&d, "X09").detail["warnings"].to_string();
+    assert!(w.contains("neither a whole number") && !w.contains("clip stores its rate"), "{w}");
     assert_eq!(d.exit_code(), 0);
     // 30 / 1.002: the clip matches the scene, still a rate nobody uses: WARN
     let mut fx = Fx::good();
