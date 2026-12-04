@@ -338,6 +338,10 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
     f = arc.fold()
     _select_conflict(f, video, slot)
     if arc.cfg.human_mode == "terminal":
+        import sys as _sys
+        if not human._interactive(_sys.stdin if stdin is None else stdin,
+                                  _sys.stdout if stdout is None else stdout):      # a non-interactive call is a usage refusal before any grid measuring
+            raise human.ConfirmationRefused("terminal confirmation needs an interactive terminal (stdin and stdout)")
         pv = _pick_preview_terminal(f, video, slot, preview_ref)
         _require_verified(pv)
         _require_grid_matches(arc, pv)
