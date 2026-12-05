@@ -1,0 +1,475 @@
+{
+ "schema": "insert3d/1",
+ "fps": 30,
+ "frames": 48,
+ "width": 256,
+ "height": 256,
+ "framePrefix": "f",
+ "frameDigits": 3,
+ "frameExtension": ".png",
+ "alpha": "straight",
+ "fileFormat": "PNG",
+ "colorMode": "RGBA",
+ "colorDepth": 8,
+ "filmTransparent": true,
+ "engine": "CYCLES",
+ "device": "CPU",
+ "samples": 32,
+ "seed": 7,
+ "adaptiveSampling": false,
+ "animatedSeed": false,
+ "denoise": false,
+ "dither": 0.0,
+ "temporalBlurOff": true,
+ "outputColorManagement": "FOLLOW_SCENE",
+ "viewTransform": "Standard",
+ "look": "None",
+ "exposure": 0.0,
+ "gamma": 1.0,
+ "curveMapping": false,
+ "displayDevice": "sRGB",
+ "blender": {
+  "version": "5.3.0",
+  "buildDate": "2026-11-10",
+  "buildHash": "02f0899d78e3"
+ },
+ "coverage": {
+  "perFrame": [
+   {
+    "alphaShare": 0.229339599609375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229217529296875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2291107177734375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229278564453125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229339599609375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2293243408203125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229248046875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229248046875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229156494140625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2291107177734375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.22930908203125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229278564453125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229339599609375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229217529296875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292022705078125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229248046875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229156494140625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292022705078125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.22930908203125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2293853759765625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.22930908203125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2290802001953125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292022705078125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229217529296875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292938232421875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229217529296875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229278564453125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229248046875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292327880859375,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292022705078125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229278564453125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229156494140625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292022705078125,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292938232421875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.229217529296875,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   },
+   {
+    "alphaShare": 0.2292633056640625,
+    "bboxPx": [
+     15,
+     7,
+     236,
+     244
+    ]
+   }
+  ],
+  "maxShare": 0.2293853759765625,
+  "meanShare": 0.22924359639485678
+ },
+ "note": "unit fixture"
+}

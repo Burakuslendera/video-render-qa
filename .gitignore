@@ -11,3 +11,5 @@ renders/
 .pytest_cache/
 *.writing
 .hypothesis/
+!modules/remotion-kit/test/fixtures/**/*.png
+!modules/remotion-kit/test/segments/**/*.png

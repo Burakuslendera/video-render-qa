@@ -16,6 +16,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
 | `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
 | `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
+| `insert-check` | checks a Blender insert (PNG RGBA frames plus `insert.json`) against the pinned colour and determinism contract of the 3D bridge: manifest values, frame rate and count, 8-bit RGBA files of the manifest size, no text chunks; reports the covered area per frame as information |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |

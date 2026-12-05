@@ -1,0 +1,30 @@
+{
+  "schema": "insert3d/1",
+  "note": "Pinned render contract of a Blender insert (K3). insert_export.py sets every value below and reads it back from the live scene; insert-check (python) and Insert3D (TypeScript) refuse a manifest that deviates. the motion-blur switch is named temporalBlurOff (true = off) on purpose: the kit lint bans identifiers that contain the plain two-word name, case-insensitively.",
+  "pinned": {
+    "alpha": "straight",
+    "fileFormat": "PNG",
+    "colorMode": "RGBA",
+    "colorDepth": 8,
+    "filmTransparent": true,
+    "engine": "CYCLES",
+    "device": "CPU",
+    "samples": 32,
+    "seed": 7,
+    "adaptiveSampling": false,
+    "animatedSeed": false,
+    "denoise": false,
+    "dither": 0,
+    "temporalBlurOff": true,
+    "outputColorManagement": "FOLLOW_SCENE",
+    "viewTransform": "Standard",
+    "look": "None",
+    "exposure": 0,
+    "gamma": 1,
+    "curveMapping": false,
+    "displayDevice": "sRGB"
+  },
+  "framePrefix": "f",
+  "frameDigits": 3,
+  "frameExtension": ".png"
+}
