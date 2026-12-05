@@ -20,6 +20,23 @@ The kit has its own lockfile. Versions are the studio's: remotion 4.0.547, react
 Tests that drive a real Remotion CLI or browser need a Chrome headless shell: set `KIT_BROWSER_EXECUTABLE`
 to its path, otherwise those tests are skipped with a stated reason (everything else still runs).
 
+## Core
+
+- **Motion instances.** `createMotion(tokens?)` returns a frozen instance (`ease`, `prog`, `msToFrames`, `camera`,
+  `parallax`, `items`). Tokens are merged over neutral defaults (CSS ease-in-out curves, round durations, drift off);
+  there is no module level table. Control points that would overshoot are rejected. Measured values belong to the
+  consuming project. Components read the instance from `MotionProvider`/`useMotion()`.
+- **Camera path.** `compilePath(stations, steps, durationInFrames, motion)` builds a track; every segment faster than
+  `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
+- **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
+  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. `punchZoom` (zoom != 1) is not
+  compatible with the notebook grid, which assumes zoom 1.
+- **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
+  unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
+  a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
+  (`validateNotebookTheme`, `assertNotebookTheme`); it needs no loader and runs under plain `node --test`.
+- **Entries.** `.` is browser safe; `./config`, `./lint` and `./validate` are Node only.
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,

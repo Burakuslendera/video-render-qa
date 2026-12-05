@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { applyStyleKitConfig, collectBundleProblems, concurrencyFromArgv, StyleKitLintPlugin } from '../src/index.js';
+import { applyStyleKitConfig, collectBundleProblems, concurrencyFromArgv, StyleKitLintPlugin } from '../src/config.js';
 
 const fixtures = path.join(import.meta.dirname, 'fixtures');
 

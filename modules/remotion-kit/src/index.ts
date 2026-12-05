@@ -1,3 +1,19 @@
-export { applyStyleKitConfig, StyleKitLintPlugin, collectBundleProblems, concurrencyFromArgv, DEFAULT_LINT_DIRS } from './config.js';
-export type { RemotionConfigLike, StyleKitConfigOptions } from './config.js';
-export const KIT_NAME = '@video-render-qa/remotion-kit';
+// Browser-safe entry. The Node-only config helper is the separate entry `@video-render-qa/remotion-kit/config`.
+export * from './contracts.js';
+export { createMotion, defaultMotion, bezier, prog } from './motion/create.js';
+export type { Motion } from './motion/create.js';
+export { defaultMotionTokens } from './motion/tokens.js';
+export type { MotionTokens, DeepPartial, Bezier, MoveTokens } from './motion/tokens.js';
+export { MotionProvider, useMotion } from './motion/MotionProvider.js';
+export { compilePath } from './motion/path.js';
+export type { CompilePathOptions } from './motion/path.js';
+
+export { World, Layer, useCamera } from './world/World.js';
+export { snapTranslate } from './world/snap.js';
+export { layerTransform, depthOf } from './world/layerMath.js';
+export type { LayerTransform } from './world/layerMath.js';
+
+export type { NotebookTheme, NotebookMode, CursorTheme, ShadowSteps, SceneMode, BlendMode } from './theme/types.js';
+export { defaultNotebookTheme } from './theme/default.js';
+export { NotebookThemeProvider, useNotebookTheme, modeOf, shadowRgba } from './theme/ThemeProvider.js';
+export { parseColor, hexToRgb, rgbaOf, luminance, contrastRatio, contrastText } from './theme/color.js';

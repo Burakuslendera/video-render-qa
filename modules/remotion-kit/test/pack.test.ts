@@ -16,7 +16,7 @@ test('npm pack builds dist, ships the declared files and the exports resolve ins
     assert.equal(packed.status, 0, packed.stderr);
     const info = JSON.parse(packed.stdout.slice(packed.stdout.indexOf('[')))[0];
     const files: string[] = info.files.map((f: { path: string }) => f.path);
-    for (const needed of ['package.json', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/config.js', 'dist/config.d.ts', 'tools/lint-banned-motion.mjs', 'tools/lint-banned-motion.d.mts', 'tools/kit-lint.mjs']) {
+    for (const needed of ['package.json', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/config.js', 'dist/config.d.ts', 'tools/lint-banned-motion.mjs', 'tools/lint-banned-motion.d.mts', 'tools/kit-lint.mjs', 'schema/validate.mjs', 'schema/validate.d.mts', 'schema/notebook-theme.schema.json']) {
       assert.ok(files.includes(needed), `tarball lacks ${needed}`);
     }
     assert.ok(!files.some((f) => f.startsWith('src/') || f.startsWith('test/') || f.startsWith('node_modules/')), 'tarball must not contain sources, tests or node_modules');

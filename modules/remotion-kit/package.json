@@ -9,6 +9,7 @@
   "files": [
     "dist",
     "tools",
+    "schema",
     "assets",
     "README.md"
   ],
@@ -25,6 +26,11 @@
       "types": "./tools/lint-banned-motion.d.mts",
       "import": "./tools/lint-banned-motion.mjs"
     },
+    "./validate": {
+      "types": "./schema/validate.d.mts",
+      "import": "./schema/validate.mjs"
+    },
+    "./theme.schema.json": "./schema/notebook-theme.schema.json",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -38,7 +44,7 @@
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "node tools/kit-lint.mjs src test/compositions assets",
-    "test": "npm run lint && npm run typecheck && node --import tsx --test \"test/**/*.test.ts\"",
+    "test": "npm run lint && npm run typecheck && node --import tsx --test \"test/**/*.test.ts\" \"test/**/*.test.mjs\"",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "peerDependencies": {

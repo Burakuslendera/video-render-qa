@@ -1,0 +1,133 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "notebook-theme.schema.json",
+  "title": "NotebookTheme",
+  "description": "Theme of the notebook components. Top level and modes are strict; scene specific keys live in `extras`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["font", "grid", "inkStroke", "arrow", "shape", "modes", "cursor"],
+  "properties": {
+    "font": { "type": "string", "minLength": 1 },
+    "grid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minor", "major", "line", "fadeFloor"],
+      "properties": {
+        "minor": { "type": "number", "exclusiveMinimum": 0 },
+        "major": { "type": "number", "exclusiveMinimum": 0 },
+        "line": { "type": "number", "exclusiveMinimum": 0 },
+        "fadeFloor": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "inkStroke": { "type": "number", "exclusiveMinimum": 0 },
+    "arrow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["len", "halfW", "gap"],
+      "properties": {
+        "len": { "type": "number", "exclusiveMinimum": 0 },
+        "halfW": { "type": "number", "exclusiveMinimum": 0 },
+        "gap": { "type": "number", "minimum": 0 },
+        "openFrames": { "type": "integer", "minimum": 6 }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chamfer", "shadowSteps", "lift", "stackStep", "darkShadowGain"],
+      "properties": {
+        "chamfer": { "type": "number", "minimum": 0 },
+        "shadowSteps": { "$ref": "#/definitions/steps" },
+        "lift": { "$ref": "#/definitions/steps" },
+        "stackStep": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+        "darkShadowGain": { "type": "number", "minimum": 0 }
+      }
+    },
+    "modes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["light", "dark"],
+      "properties": {
+        "light": { "$ref": "#/definitions/mode" },
+        "dark": { "$ref": "#/definitions/mode" }
+      }
+    },
+    "cursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fill", "stroke", "size", "carrySize", "handFill", "handStroke", "handShade"],
+      "properties": {
+        "fill": { "type": "string", "minLength": 1 },
+        "stroke": { "type": "string", "minLength": 1 },
+        "size": { "type": "number", "exclusiveMinimum": 0 },
+        "carrySize": { "type": "number", "exclusiveMinimum": 0 },
+        "handFill": { "type": "string", "minLength": 1 },
+        "handStroke": { "type": "string", "minLength": 1 },
+        "handShade": { "type": "string", "minLength": 1 },
+        "shapes": { "type": "object" },
+        "press": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["down", "hold", "up", "depth"],
+          "properties": {
+            "down": { "type": "integer", "minimum": 0 },
+            "hold": { "type": "integer", "minimum": 0 },
+            "up": { "type": "integer", "minimum": 0 },
+            "depth": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "handScale": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "maxSpeed": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "motion": { "type": "object" },
+    "extras": { "type": "object" }
+  },
+  "definitions": {
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": { "type": "number", "minimum": 0 }
+      }
+    },
+    "mode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paper", "card", "recess", "stackTone", "gridInk", "gridAlpha", "gridMajorAlpha", "ink", "inkSoft",
+        "marginRule", "signal", "marker", "markerOpacity", "markerBlend", "shadowRgb", "edgeLight", "capWash",
+        "dotFill", "grain", "grainBlend", "grainBase"
+      ],
+      "properties": {
+        "paper": { "type": "string", "minLength": 1 },
+        "card": { "type": "string", "minLength": 1 },
+        "recess": { "type": "string", "minLength": 1 },
+        "stackTone": { "type": "string", "minLength": 1 },
+        "gridInk": { "type": "string", "minLength": 1 },
+        "gridAlpha": { "type": "number", "minimum": 0, "maximum": 1 },
+        "gridMajorAlpha": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ink": { "type": "string", "minLength": 1 },
+        "inkSoft": { "type": "string", "minLength": 1 },
+        "marginRule": { "type": "string", "minLength": 1 },
+        "signal": { "type": "string", "minLength": 1 },
+        "marker": { "type": "string", "minLength": 1 },
+        "markerOpacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "markerBlend": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "soft-light", "hard-light", "darken", "lighten"] },
+        "shadowRgb": { "type": "string", "pattern": "^\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*$" },
+        "edgeLight": { "type": "string", "minLength": 1 },
+        "capWash": { "type": "string", "minLength": 1 },
+        "dotFill": { "type": "string", "minLength": 1 },
+        "grain": { "type": "number", "minimum": 0 },
+        "grainBlend": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "soft-light", "hard-light", "darken", "lighten"] },
+        "grainBase": { "type": "string", "minLength": 1 },
+        "extras": { "type": "object" }
+      }
+    }
+  }
+}
