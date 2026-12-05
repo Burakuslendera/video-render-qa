@@ -1,0 +1,70 @@
+{
+  "name": "@video-render-qa/remotion-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Neutral Remotion component kit: motion, theme, notebook surface, type, per-frame layout guards, 2.5D depth, ink and cursor.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "tools",
+    "assets",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./lint": {
+      "types": "./tools/lint-banned-motion.d.mts",
+      "import": "./tools/lint-banned-motion.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "kit-lint": "./tools/kit-lint.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "node tools/kit-lint.mjs src test/compositions assets",
+    "test": "npm run lint && npm run typecheck && node --import tsx --test \"test/**/*.test.ts\"",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "peerDependencies": {
+    "@react-three/fiber": "9.8.2",
+    "@remotion/layout-utils": "4.0.547",
+    "@remotion/three": "4.0.547",
+    "react": ">=19.2.0 <19.4",
+    "react-dom": ">=19.2.0 <19.4",
+    "remotion": "4.0.547",
+    "three": ">=0.187.0 <0.188.0"
+  },
+  "devDependencies": {
+    "@react-three/fiber": "9.8.2",
+    "@remotion/bundler": "4.0.547",
+    "@remotion/cli": "4.0.547",
+    "@remotion/layout-utils": "4.0.547",
+    "@remotion/renderer": "4.0.547",
+    "@remotion/three": "4.0.547",
+    "@types/node": "22.10.2",
+    "@types/react": "19.2.7",
+    "@types/three": "0.187.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.547",
+    "three": "0.187.0",
+    "tsx": "4.19.2",
+    "typescript": "5.9.3"
+  }
+}
