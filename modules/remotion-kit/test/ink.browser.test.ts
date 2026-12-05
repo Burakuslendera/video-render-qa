@@ -71,6 +71,8 @@ test('K-E3 slide: with InkArrow head and stem stay one line while the target sli
       assert.ok(Math.abs(m.left - (SLIDE.x0 - STROKE / 2)) <= 3, `new, frame ${f}: starts at ${m.left}`);
       // the line ends at the tip: not before it (a gap) and not beyond it (a poking cap or a detached head)
       assert.ok(m.right >= tipAt(f) - 1.5 && m.right <= tipAt(f) + STROKE / 2 + 1.5, `new, frame ${f}: ends at ${m.right}, tip ${tipAt(f).toFixed(1)}`);
+      // a fully open head ends in its point: the stem's round cap must not poke out beyond it (the cap would add STROKE / 2)
+      if (f >= SLIDE.visibleFrom + 10) assert.ok(m.right <= tipAt(f) + 1, `new, frame ${f}: stem cap pokes out of the head tip (ends at ${m.right}, tip ${tipAt(f).toFixed(1)})`);
       // no head before the target exists, including the frame it appears
       if (f <= SLIDE.visibleFrom) assert.ok(m.tall <= stemOnly + 1, `new, frame ${f}: a head ${m.tall} px tall shows before the target`);
     });
