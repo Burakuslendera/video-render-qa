@@ -54,19 +54,23 @@ or unpadded; a `%` in a path is fine.
   on each side, so a flash at the start of `--start` is seen; only events that touch the window are reported.
   A pop counts toward the verdict only when its tile MAD is above `--verdict-min-mad` (default 3.0 grey levels);
   weaker pops stay in the JSON (`spikes_top`, `spike_count`) as information, and `spike_counted` is the number that
-  counted. Measured on 36 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, 4 noise seeds): the strongest
-  weak pop is MAD 2.23 (a single tile). Flashes of +5 grey levels or more that are found give MAD 5 or more, strong
-  ones 35 to 61. A flash of +3 grey levels gives MAD 2.0 to 3.4 on encoded clips, so it is not reliably separable
-  from grain, and a flash of +1.5 grey levels is information only (it no longer fails the verdict). Flash events of
-  2 to `--max-flash-frames` frames are not floored: none appeared on the clean clips.
-  Motion limit: a moving object is tolerated up to about one tile per distinct pose (false events start at about 1.3
-  tiles per pose, measured with 10 and 20 px objects and holds of 2 and 3 frames). For k-frame holds or 3:2 content
-  that is roughly 1/k tile per output frame, so a small, fast object in held content can fail. The 3x3
-  neighbourhood is kept on purpose.
+  counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
+  weak pop is MAD 1.84 (1 to 8 tiles); heavy grain (sigma 5, crf 23) reaches 2.55, so the margin is small there.
+  Flashes of about +4 grey levels or more that are found give MAD about 4 or more, strong ones 35 to 61.
+  Trade-off: a single-frame pop's tile MAD is about amplitude x share of the tile covered. On grain-free renders,
+  single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6 to 10 px at 1080p) now PASS; larger sparkles
+  and pops of about +4 or more still FAIL. For grain-free renders use `--verdict-min-mad 1.0` (the old behaviour); it
+  is not safe for grainy encodes. The floor applies to single-frame pops only: flash events of 2 to
+  `--max-flash-frames` frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3 still FAILs.
+  Motion limit: smooth motion on ones is limited by the single-frame test (no neighbourhood tolerance): a small
+  object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large one (radius 40 px) from about
+  30 px per frame (1 tile). Held content (holds of 2 and 3, 3:2 pulldown) is tolerated up to about 1.33 tiles per
+  pose; false events start at about 1.5 tiles per pose. The 3x3 neighbourhood is kept on purpose.
   Blind spots: a flash longer than the limit; a flash on the very first or last frames of the whole clip (no frame
-  before or after to compare); a flash on, or within one tile of, moving content is not found (there is no motion
-  compensation); drift is not flicker; features much smaller than a tile barely move the tile mean. Variable frame
-  rate is not supported: frame numbers assume the container's constant rate.
+  before or after to compare); a flash on the moving object itself or on its path may be missed (there is no motion
+  compensation; flashes in tiles next to the path were still found); drift is not flicker; features much smaller
+  than a tile barely move the tile mean. Variable frame rate is not supported: frame numbers assume the container's
+  constant rate.
 - `grid-shimmer SOURCE [--z 0.3 0.6 --bg-std 10 --max-rate N]`: the shimmer rate at three viewing sizes (each tile
   is 60x60 px of a 1080p frame). Result INFO without `--max-rate`; a size with no background tile gives a null rate
   and NOTM (exit 1), never 0.

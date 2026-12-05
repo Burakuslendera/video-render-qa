@@ -390,3 +390,61 @@ def test_clean_grainy_encode_passes_and_real_flashes_fail(tmp_path):
         p.stdin.close()
         assert p.wait() == 0
         assert flicker_scan.main([str(bad), "--no-machine", "-o", str(res)]) == 1, length
+
+
+def _cli_dir(tmp_path, frames, name="seq"):
+    from PIL import Image
+    d = tmp_path / name
+    d.mkdir()
+    for i, g in enumerate(frames):
+        Image.fromarray(g).save(d / f"element-{i:03d}.png")
+    return d
+
+
+def _cli(d, tmp_path, *extra):
+    out = tmp_path / "o.json"
+    rc = flicker_scan.main([str(d), "--fps", "30", "--width", str(W), "--height", str(H), "--tile", str(TS),
+                            "--no-machine", "-o", str(out), *extra])
+    return rc, read_envelope(out)["data"]
+
+
+@needs_ffmpeg
+def test_cli_local_single_frame_pop_above_the_floor_fails_without_a_global_spike(tmp_path):
+    # one tile at +8: tile MAD 8 (above the 3.0 floor), mean luma shifts by about 0.1 (below the global-spike limit)
+    d = _cli_dir(tmp_path, flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=8))
+    rc, data = _cli(d, tmp_path)
+    assert data["gspike_frames"] == [] and data["flash_count"] == 0
+    assert data["spike_counted"] == 1
+    assert rc == 1
+
+
+@needs_ffmpeg
+def test_cli_local_single_frame_pop_below_the_floor_passes(tmp_path):
+    d = _cli_dir(tmp_path, flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=2))
+    rc, data = _cli(d, tmp_path)
+    assert data["spike_count"] == 1 and data["spike_counted"] == 0
+    assert data["gspike_frames"] == [] and data["flash_count"] == 0
+    assert rc == 0
+
+
+@needs_ffmpeg
+def test_cli_verdict_min_mad_is_passed_through_to_the_scan(tmp_path):
+    d = _cli_dir(tmp_path, flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=2))
+    rc, data = _cli(d, tmp_path, "--verdict-min-mad", "1.0")
+    assert data["spike_counted"] == 1 and rc == 1
+    assert data["thresholds"]["verdict_min_spike_mad"] == 1.0
+    rc, data = _cli(d, tmp_path, "--verdict-min-mad", "20")
+    assert data["spike_counted"] == 0 and rc == 0
+    strong = _cli_dir(tmp_path, flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=8), "strong")
+    assert _cli(strong, tmp_path, "--verdict-min-mad", "20")[0] == 0
+
+
+@needs_ffmpeg
+def test_the_verdict_floor_is_not_applied_to_two_frame_flashes(tmp_path):
+    frames = flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=2, length=2)    # weak 2-frame flash
+    r = run(frames)
+    assert r["flash_count"] == 1 and r["flashes_top"][0]["max_mad"] < 3.0
+    assert r["spike_counted"] == 0
+    rc, data = _cli(_cli_dir(tmp_path, frames), tmp_path)
+    assert data["flash_count"] == 1 and data["spike_counted"] == 0
+    assert rc == 1

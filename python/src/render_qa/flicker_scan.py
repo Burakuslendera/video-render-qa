@@ -19,19 +19,26 @@ square tiles (default 30 px). Per tile and frame the scanner measures:
 
 Verdict floor: a single-frame pop counts toward the verdict only above --verdict-min-mad (default 3.0 grey levels
 of tile MAD); weaker pops stay in the result as information (spike_count, spikes_top; spike_counted is the number
-that counted). Measured: on 36 clean grainy x264 clips (grain sigma 1-3, crf 18-28, 4 noise seeds) the strongest
-weak pop is MAD 2.23; flashes of +5 grey levels or more that are found give 5 or more (strong flashes 35-61). A
-flash of +3 grey levels gives MAD 2.0 to 3.4 on encoded clips and is not reliably separable from grain; +1.5 is
-information only.
+that counted). Measured: on 54 clean grainy x264 clips (grain sigma 1-3, crf 18-28, several scenes) the strongest
+weak pop is MAD 1.84 (1-8 tiles); flashes of about +4 grey levels or more that are found give about 4 or more (strong
+flashes 35-61). Heavy grain (sigma 5, crf 23) reaches MAD 2.55, so the margin to 3.0 is small there.
+Trade-off: the tile MAD of a single-frame pop is about amplitude x share of the tile covered. On grain-free renders,
+single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6-10 px at 1080p, 3-5 analysis px) now PASS;
+sparkles of 6 analysis px and larger, and pops of about +4 or more, still FAIL. Use --verdict-min-mad 1.0 (the old
+behaviour) for grain-free renders; it is not safe for grainy encodes. The floor applies to single-frame pops only:
+flash events of 2 to --max-flash-frames frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3
+still FAILs.
 
-Motion limit: a moving object is tolerated up to about one tile per distinct pose (measured: false events start
-at about 1.3 tiles per pose). For content with k-frame holds or 3:2 pulldown this is roughly 1/k tile per output
-frame, so a small, fast object in held content can fail. The 3x3 neighbourhood is kept on purpose.
+Motion limit: smooth motion on ones (every frame is a new pose) is limited by the single-frame test, which has no
+neighbourhood tolerance: a small object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large
+one (radius 40 px) from about 30 px per frame (1 tile). Held content (holds of 2 and 3 frames, 3:2 pulldown) is
+tolerated up to about 1.33 tiles per pose; false events start at about 1.5 tiles per pose. The 3x3 neighbourhood is
+kept on purpose.
 
 Blind spots: a flash longer than --max-flash-frames; a flash on the first or last frames of the clip (no frame to
-compare with); a flash on, or within one tile of, moving content (there is no motion compensation); slow drift;
-features much smaller than a tile only move the tile mean slightly. Variable frame rate is not supported: frame
-numbers assume the container's constant rate.
+compare with); a flash on the moving object itself or on its path may be missed (there is no motion compensation;
+flashes in tiles next to the path were still found); slow drift; features much smaller than a tile only move the
+tile mean slightly. Variable frame rate is not supported: frame numbers assume the container's constant rate.
 
 Exit code: 0 = PASS or INFO, 1 = FAIL (more counted pop, flash or global-spike events than --max-events).
 """
