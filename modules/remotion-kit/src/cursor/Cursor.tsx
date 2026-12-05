@@ -90,6 +90,14 @@ export function handSize(cursor: Pick<CursorTheme, 'handScale'>, kind: HandKind,
   return size * (cursor.handScale?.[kind] ?? 1);
 }
 
+/**
+ * Pointer size in px (T06): the theme `size` (or the `size` prop) normally; while a tile is carried, `carrySize`
+ * (theme, or the `carrySize` prop). The K-S7a hand ratios are defined at the base size and apply at either size.
+ */
+export function pointerSize(cursor: Pick<CursorTheme, 'size' | 'carrySize'>, o: { size?: number; carrying?: boolean; carrySize?: number } = {}): number {
+  return o.carrying ? (o.carrySize ?? cursor.carrySize) : (o.size ?? cursor.size);
+}
+
 /** Scale applied to a hand artwork: its drawn height is `handSize(...)`, whatever the artwork's own height `art.h`. */
 export function handArtScale(cursor: Pick<CursorTheme, 'handScale'>, kind: HandKind, size: number, art: Pick<HandArt, 'h'>): number {
   return handSize(cursor, kind, size) / art.h;
@@ -131,6 +139,10 @@ export interface CursorProps {
   hands?: HandSet;
   /** pointer height in px (incl. outline); default `theme.cursor.size` */
   size?: number;
+  /** a tile is attached to the cursor: the pointer is drawn at `carrySize` instead of `size` (T06) */
+  carrying?: boolean;
+  /** pointer height while carrying; default `theme.cursor.carrySize` */
+  carrySize?: number;
   ring?: boolean;
   /** linear opacity ramp (frames) at the first keyframe; 0 = pops in */
   fadeIn?: number;
@@ -145,7 +157,7 @@ export interface CursorProps {
   onWarn?: (message: string) => void;
 }
 
-export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape = 'arrow', shapes, hands, size, ring = true, fadeIn = 0, press, fill, stroke, ringColor, maxSpeed, onWarn }) => {
+export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape = 'arrow', shapes, hands, size, carrying = false, carrySize, ring = true, fadeIn = 0, press, fill, stroke, ringColor, maxSpeed, onWarn }) => {
   const f = useCurrentFrame();
   const m = useMotion();
   const theme = useNotebookTheme();
@@ -169,7 +181,7 @@ export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape
   const registry: Record<string, CursorShapeDef> = { ...BUILTIN_SHAPES, ...((c.shapes ?? {}) as Record<string, CursorShapeDef>), ...(shapes ?? {}) };
   const sh = registry[shape];
   if (!sh) throw new Error(`cursor: unknown shape "${shape}" (registered: ${Object.keys(registry).join(', ')})`);
-  const px = size ?? c.size;
+  const px = pointerSize(c, { size, carrying, carrySize });
   const hand = kind !== 'arrow' && hands ? hands[kind] : undefined;
   const k = hand ? handArtScale(c, kind as HandKind, px, hand) : px / sh.h;
   const op = fadeIn > 0 ? prog(f, path[0].frame, fadeIn) : 1;

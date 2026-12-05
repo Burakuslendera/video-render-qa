@@ -253,3 +253,23 @@ test('K-S7b: the Cursor warns once about a jump (theme limit or the prop), and s
   assert.equal((await run({ jump: true, limit: 100 })).length, 1);
   assert.deepEqual(await run({ jump: false }), []);
 });
+
+test('T06: while carrying, the hand is drawn at carrySize (x the artwork normalisation); with nothing carried carrySize has no effect', { skip: browserSkip }, async () => {
+  const ground = hexRgb(HAND_SIZES.ground);
+  const grabHeight = async (props: Record<string, unknown>) => {
+    const img = decodePng((await renderFrameShared('HandSizes', 0, props)).png);
+    const b = inkBox(img, ground, [0, 0, 0], { x0: HAND_SIZES.cell, y0: 0, x1: 2 * HAND_SIZES.cell, y1: 500 });
+    assert.ok(b);
+    return b.y1 - b.y0;
+  };
+  const ones = { open: 1, grab: 1, point: 1 };
+  const carried = await grabHeight({ handScale: ones, carrying: true, carrySize: 150 });
+  assert.ok(Math.abs(carried - 150) <= 1.5, `carried grab ${carried}`);
+  const idle = await grabHeight({ handScale: ones, carrying: false, carrySize: 150 });
+  assert.ok(Math.abs(idle - HAND_SIZES.size) <= 3, `not carrying: ${idle}`);
+  // the K-S7a ratio at the base size is unchanged; while carrying the ratio is applied to carrySize
+  const base = await grabHeight({ handScale: { open: 1, grab: 0.5, point: 1 }, carrying: false, carrySize: 150 });
+  assert.ok(Math.abs(base - HAND_SIZES.size * 0.5) <= 1.5, `base ratio ${base}`);
+  const carriedRatio = await grabHeight({ handScale: { open: 1, grab: 0.5, point: 1 }, carrying: true, carrySize: 200 });
+  assert.ok(Math.abs(carriedRatio - 100) <= 1.5, `carried with ratio ${carriedRatio}`);
+});

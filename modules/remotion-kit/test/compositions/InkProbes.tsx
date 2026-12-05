@@ -82,16 +82,16 @@ export const CursorWarnProbe: React.FC<{ jump: boolean; limit?: number }> = ({ j
 const KINDS = ['open', 'grab', 'point'] as const;
 
 /** The three hands at size 300 on a mid-grey ground (white fill, black outline): their drawn heights are measured from pixels. */
-export const HandSizes: React.FC<{ handScale?: Record<string, number> }> = ({ handScale = { open: 1, grab: 1, point: 1 } }) => {
+export const HandSizes: React.FC<{ handScale?: Record<string, number>; carrying?: boolean; carrySize?: number }> = ({ handScale = { open: 1, grab: 1, point: 1 }, carrying = false, carrySize = 150 }) => {
   const theme = React.useMemo(
-    () => ({ ...defaultNotebookTheme, cursor: { ...defaultNotebookTheme.cursor, handFill: '#ffffff', handStroke: '#000000', handShade: '#000000', size: HAND_SIZES.size, handScale } }),
-    [handScale],
+    () => ({ ...defaultNotebookTheme, cursor: { ...defaultNotebookTheme.cursor, handFill: '#ffffff', handStroke: '#000000', handShade: '#000000', size: HAND_SIZES.size, carrySize, handScale } }),
+    [handScale, carrySize],
   );
   return (
     <NotebookThemeProvider theme={theme}>
       <AbsoluteFill style={{ background: HAND_SIZES.ground }}>
         {KINDS.map((k, i) => (
-          <Cursor key={k} states={[{ frame: 0, kind: k }]} hands={MAC27 as unknown as HandSet} path={[{ frame: 0, x: i * HAND_SIZES.cell + HAND_SIZES.cell / 2, y: HAND_SIZES.y }]} ring={false} />
+          <Cursor key={k} states={[{ frame: 0, kind: k }]} hands={MAC27 as unknown as HandSet} path={[{ frame: 0, x: i * HAND_SIZES.cell + HAND_SIZES.cell / 2, y: HAND_SIZES.y }]} ring={false} carrying={carrying} />
         ))}
       </AbsoluteFill>
     </NotebookThemeProvider>

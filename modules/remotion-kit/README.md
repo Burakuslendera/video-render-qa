@@ -123,8 +123,9 @@ optional hand artwork (`hands`, states open / grab / point), colours from the th
 is the pure form). **`handScale` is the ratio of DRAWN heights.** Each hand artwork is normalised by its own height
 (`HandArt.h`: 31, 22.57 and 31.54 units for the traced open, grab and point hands), so a hand is drawn `size *
 handScale[kind]` tall: with `handScale { open: 1, grab: 0.5 }` the fist is drawn half as tall as the open hand and the
-open hand is as tall as `size`. A test measures the rendered bounding boxes. `theme.cursor.carrySize` is a theme
-value for scenes; the `Cursor` does not read it (the carry size is the scene's choice of `size`).
+open hand is as tall as `size`. A test measures the rendered bounding boxes. `carrying` (a tile is attached) draws the pointer at
+`carrySize` (prop or `theme.cursor.carrySize`) instead of `size`; the hand ratios apply at either size, and
+`carrySize` has no effect while nothing is carried (T06).
 
 **Third party pointer artwork.** `assets/third_party/os-pointer/` holds traced OS pointer artwork (hands, arrow outline)
 with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it from

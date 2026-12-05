@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CURSOR_PRESS, createMotion, cursorAt, cursorSpeedViolations, defaultNotebookTheme, handArtScale, handSize, pressAt, stateAt, type CursorKey } from '../src/index.js';
+import { CURSOR_PRESS, createMotion, cursorAt, cursorSpeedViolations, defaultNotebookTheme, handArtScale, handSize, pointerSize, pressAt, stateAt, type CursorKey } from '../src/index.js';
 import { MAC27 } from '../assets/third_party/os-pointer/index.js';
 
 const m = createMotion();
@@ -80,4 +80,14 @@ test('K-S7a: a hand is scaled by its own artwork height, so the drawn height is 
   const drawnGrab = MAC27.grab.h * handArtScale(theme, 'grab', 24, MAC27.grab);
   const drawnOpen = MAC27.open.h * handArtScale(theme, 'open', 24, MAC27.open);
   assert.ok(Math.abs(drawnGrab / drawnOpen - 0.5) < 0.005);
+});
+
+test('T06: carrySize applies only while carrying; the base size otherwise', () => {
+  const c = { size: 24, carrySize: 48 };
+  assert.equal(pointerSize(c), 24);
+  assert.equal(pointerSize(c, { size: 30 }), 30);
+  assert.equal(pointerSize(c, { carrying: true }), 48);
+  assert.equal(pointerSize(c, { carrying: true, size: 30 }), 48);
+  assert.equal(pointerSize(c, { carrying: true, carrySize: 60 }), 60);
+  assert.equal(pointerSize(c, { carrying: false, carrySize: 60 }), 24, 'carrySize has no effect when nothing is carried');
 });
