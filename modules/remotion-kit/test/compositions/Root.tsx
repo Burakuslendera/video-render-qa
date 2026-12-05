@@ -3,6 +3,7 @@ import { Composition } from 'remotion';
 import { WorldProbe } from './WorldProbe.js';
 import { GridPan, GRID_PAN_DURATION } from './GridPan.js';
 import { BigSurface, GrainOnly, ScaleProbe } from './SurfaceProbes.js';
+import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
 
 export const Root: React.FC = () => (
   <>
@@ -11,5 +12,8 @@ export const Root: React.FC = () => (
     <Composition id="GrainOnly" component={GrainOnly} durationInFrames={60} fps={30} width={640} height={360} defaultProps={{ mode: 'light' as const }} />
     <Composition id="BigSurface" component={BigSurface} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ w: 8000, h: 7000 }} />
     <Composition id="ScaleProbe" component={ScaleProbe} durationInFrames={30} fps={30} width={640} height={360} />
+    <Composition id="HighlightProbe" component={HighlightProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'marker lands on glyphs', fontSize: 48 }} />
+    <Composition id="FitProbe" component={FitProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'short', maxW: 600, fontSize: 40 }} />
+    <Composition id="CoverageProbe" component={CoverageProbe} durationInFrames={5} fps={30} width={640} height={360} defaultProps={{ variant: 'latin' as const }} />
   </>
 );

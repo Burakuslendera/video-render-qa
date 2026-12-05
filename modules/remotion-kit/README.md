@@ -49,6 +49,21 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   pan of the neutral theme, `flicker-scan` reported 0 flashes, 0 pops and 0 zigzags, and `grid-shimmer` reported 0.0 events per 1000
   background tile-frames at 540p, 720p and 1080p (the machine was noisy during the run).
 
+## Type
+
+- `Highlighter` draws one rough marker band per text line (colour, opacity and blend from the theme mode; the blend matters on dark
+  paper, where multiply cannot lighten). `revealEdgeX` drives the band from a pointer instead of a timer, so a cursor drag paints it
+  under its tip. `HighlightedText` takes the word boxes from the real layout after `document.fonts.ready` (a measurement with the
+  fallback font reads 3-6 % narrow) and holds the render until then.
+- `FitText` shrinks a single line to a box width after fonts are ready and keeps the caller's font size whenever the text fits.
+- `useFonts(families, { requiredChars })` loads the faces and then compares `requiredChars` with the `unicode-range` of the loaded
+  faces of each family and weight; a gap fails the render (a subset without the locale's glyphs would fall back silently, and
+  `document.fonts.check` cannot tell).
+- `upper(text, locale)` maps case in code; CSS case transforms ignore the Turkish dotted capital I and are banned by the lint.
+- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease, no overshoot); durations come from
+  the motion instance. Measuring helpers (`textWidth`, `layoutLines`, `wordRects`) use `@remotion/layout-utils`; call them only after
+  fonts are ready.
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,

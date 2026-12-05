@@ -19,3 +19,5 @@ export { NotebookThemeProvider, useNotebookTheme, modeOf, shadowRgba } from './t
 export { parseColor, hexToRgb, rgbaOf, luminance, contrastRatio, contrastText } from './theme/color.js';
 
 export * from './surface/index.js';
+
+export * from './type/index.js';
