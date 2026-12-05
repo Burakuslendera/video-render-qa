@@ -1,0 +1,85 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseMjbxGlb, poseAt, leafWorld, timeAxisProblems, defaultMeshFor } from '../src/index.js';
+
+const seg = path.resolve(import.meta.dirname, 'segments');
+const load = (clip: string, fps = 30) => {
+  const b = fs.readFileSync(path.join(seg, clip, 'body.glb'));
+  return parseMjbxGlb(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, { fps });
+};
+const fk = (clip: string) => JSON.parse(fs.readFileSync(path.join(seg, clip, 'fk.json'), 'utf8')) as { names: string[]; pos: number[][][] };
+
+for (const clip of ['jump', 'fall']) {
+  test(`K3 pose accuracy (${clip}): every leaf at every sample equals the recorded FK position under (x,y,z)->(x,z,-y)`, async () => {
+    const rig = await load(clip);
+    const d = fk(clip);
+    assert.equal(rig.samples, d.pos.length);
+    let worst = 0;
+    for (let i = 0; i < rig.samples; i++) {
+      poseAt(rig, i);
+      d.names.forEach((name, k) => {
+        const w = leafWorld(rig, name);
+        const [x, y, z] = d.pos[i][k];
+        worst = Math.max(worst, Math.abs(w.x - x), Math.abs(w.y - z), Math.abs(w.z + y));
+      });
+    }
+    assert.ok(worst < 1e-4, `worst leaf error ${worst} m`);
+  });
+
+  test(`K3 order independence (${clip}): a pose depends on the index only`, async () => {
+    const rig = await load(clip);
+    const key = fk(clip).names[0];
+    const idx = [rig.samples - 1, 3, 0, 17 % rig.samples, 3];
+    const seen = new Map<number, number[]>();
+    for (const i of idx) {
+      poseAt(rig, i);
+      const v = leafWorld(rig, key).toArray();
+      const prev = seen.get(i);
+      if (prev) assert.deepEqual(v, prev);
+      else seen.set(i, v);
+    }
+  });
+}
+
+test('K3 refusals: a wrong frame rate, a fractional or out-of-range index', async () => {
+  await assert.rejects(() => load('jump', 24), /fps/);
+  await assert.rejects(() => load('jump', 0), /required/);
+  const rig = await load('jump');
+  assert.throws(() => poseAt(rig, 1.5), /outside/);
+  assert.throws(() => poseAt(rig, -1), /outside/);
+  assert.throws(() => poseAt(rig, rig.samples), /outside/);
+  assert.throws(() => leafWorld(rig, 'nope'), /no leaf/);
+});
+
+test('K3 time axis: uniform spacing and rate are checked', () => {
+  assert.deepEqual(timeAxisProblems([0, 1 / 30, 2 / 30], 30), []);
+  assert.ok(timeAxisProblems([0, 1 / 30, 3 / 30], 30).length > 0);
+  assert.ok(timeAxisProblems([0, 1 / 24], 30).length > 0);
+  assert.ok(timeAxisProblems([0], 30).length > 0);
+});
+
+test('K3 inPlace removes horizontal root travel and keeps the height; hidden leaves get no mesh', async () => {
+  const rig = await load('jump');
+  rig.rootHome.copy(rig.root.position);
+  const last = rig.samples - 1;
+  poseAt(rig, last, 'world');
+  const h = rig.root.position.z;
+  poseAt(rig, last, 'inPlace');
+  assert.equal(rig.root.position.x, rig.rootHome.x);
+  assert.equal(rig.root.position.y, rig.rootHome.y);
+  assert.equal(rig.root.position.z, h);
+  assert.equal(defaultMeshFor('racket_face'), null);
+  assert.ok(defaultMeshFor('torso'));
+});
+
+test('K3 control: comparing without the Z-up to Y-up map is rejected by the same measure', async () => {
+  const rig = await load('jump');
+  const d = fk('jump');
+  poseAt(rig, 30);
+  const k = d.names.indexOf('head');
+  const w = leafWorld(rig, 'head');
+  const [x, y, z] = d.pos[30][k];
+  assert.ok(Math.abs(w.y - y) > 0.05 || Math.abs(w.z - z) > 0.05, 'the unmapped comparison would not have been detected');
+});
