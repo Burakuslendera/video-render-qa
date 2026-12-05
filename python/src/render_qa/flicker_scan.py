@@ -17,11 +17,23 @@ square tiles (default 30 px). Per tile and frame the scanner measures:
 - shimmer: the tile standard deviation (and mean) zigzags between consecutive frames, counted at each
   threshold in --shimmer-z.
 
-Blind spots: a flash longer than --max-flash-frames is not found; a flash on the first or last frames of the clip
-has no frame to compare with; an object that jumps more than one tile per frame can look like a flash; slow drift is not flicker; the tiles are on the analysis grid, so features much smaller than a tile only move the
-tile mean slightly.
+Verdict floor: a single-frame pop counts toward the verdict only above --verdict-min-mad (default 3.0 grey levels
+of tile MAD); weaker pops stay in the result as information (spike_count, spikes_top; spike_counted is the number
+that counted). Measured: on 36 clean grainy x264 clips (grain sigma 1-3, crf 18-28, 4 noise seeds) the strongest
+weak pop is MAD 2.23; flashes of +5 grey levels or more that are found give 5 or more (strong flashes 35-61). A
+flash of +3 grey levels gives MAD 2.0 to 3.4 on encoded clips and is not reliably separable from grain; +1.5 is
+information only.
 
-Exit code: 0 = PASS or INFO, 1 = FAIL (more spike, flash or global-spike events than --max-events).
+Motion limit: a moving object is tolerated up to about one tile per distinct pose (measured: false events start
+at about 1.3 tiles per pose). For content with k-frame holds or 3:2 pulldown this is roughly 1/k tile per output
+frame, so a small, fast object in held content can fail. The 3x3 neighbourhood is kept on purpose.
+
+Blind spots: a flash longer than --max-flash-frames; a flash on the first or last frames of the clip (no frame to
+compare with); a flash on, or within one tile of, moving content (there is no motion compensation); slow drift;
+features much smaller than a tile only move the tile mean slightly. Variable frame rate is not supported: frame
+numbers assume the container's constant rate.
+
+Exit code: 0 = PASS or INFO, 1 = FAIL (more counted pop, flash or global-spike events than --max-events).
 """
 from __future__ import annotations
 
@@ -76,7 +88,8 @@ def flash_hits(seq: list, nxt, k: int, tile: int, spike_min: float, spike_ratio:
     - every flash frame differs from both a and c by more than spike_min (so a decaying flash counts, a held pose
       that matches a does not),
     - a and c agree: that difference (taken as the largest in the 3x3 tile neighbourhood, so an object that moved
-      into the next tile is not a return) is much smaller than the flash,
+      into the next tile is not a return) is much smaller than the flash. This tolerates about one tile of motion
+      per distinct pose, so for k-frame holds or 3:2 content roughly 1/k tile per output frame,
     - the entry is abrupt (the step into a is small) and the exit is abrupt (the step out of c is small), which
       rejects ramps, fades and bumps with a moving top."""
     if len(seq) < k + 2:
@@ -106,7 +119,7 @@ def _flash_event(hit, strength, ratio, first_frame: int, k: int, tile: int) -> d
 def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_FPS, frame_offset: int = 0,
          spike_min: float = 1.0, spike_ratio: float = 2.5, gspike_min: float = 0.5,
          shimmer_z: tuple[float, ...] = (0.75, 1.5), pop_z: float = 0.5, pop_fraction: float = 0.25,
-         max_flash_frames: int = 3, pre_roll: int = 0, window_frames: int | None = None,
+         max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD, pre_roll: int = 0, window_frames: int | None = None,
          series: bool = False) -> dict:
     """Analyse an iterable of grey frames (2-D arrays whose sides are multiples of `tile`).
 
@@ -184,13 +197,14 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
         "frames": nw, "fps": fps, "seconds": round(seconds, 3), "frame_offset": frame_offset,
         "context_frames": {"before": i0, "after": n - i1},
         "analysis": {"width": width, "height": height, "tile_px": tile, "tiles": int(tsd_a.shape[1] * tsd_a.shape[2])},
-        "thresholds": {"max_flash_frames": max_flash_frames, "spike_min_mad": spike_min, "spike_ratio": spike_ratio,
+        "thresholds": {"max_flash_frames": max_flash_frames, "verdict_min_spike_mad": verdict_min_mad, "spike_min_mad": spike_min, "spike_ratio": spike_ratio,
                        "gspike_min_luma_step": gspike_min, "shimmer_z": list(shimmer_z), "zigzag_skip": ZZ_SKIP},
     }
     gz = zigzag(lum_a, gspike_min)
     out["gspike_frames"] = [frame_offset + int(t) + 1 for t in np.nonzero(gz)[0]]
     out["spike_count"] = len(spikes)
     out["spike_strong"] = sum(1 for s in spikes if s["max_mad"] > STRONG_SPIKE_MAD)
+    out["spike_counted"] = sum(1 for s in spikes if s["max_mad"] > verdict_min_mad)    # only these count in the verdict
     out["spikes_top"] = sorted(spikes, key=lambda s: (-s["max_mad"], s["frame"]))[:20]
     out["spike_frames"] = [s["frame"] for s in spikes]
     out["flash_count"] = len(flashes)
@@ -256,8 +270,11 @@ def main(argv=None):
                     help="longest flash (frames) to look for besides single-frame pops; 1 turns the search off")
     ap.add_argument("--gspike-min", type=float, default=0.5, help="mean-luma step a global zigzag must exceed")
     ap.add_argument("--shimmer-z", type=float, nargs="+", default=[0.75, 1.5], help="tile std/mean zigzag thresholds")
+    ap.add_argument("--verdict-min-mad", type=float, default=STRONG_SPIKE_MAD,
+                    help="a single-frame pop counts toward the verdict only above this tile MAD (grey levels); weaker "
+                         "pops are listed in the result but are information only (grain in clean encodes reaches ~2)")
     ap.add_argument("--max-events", type=int, default=0,
-                    help="PASS only when spike + flash events + global spike frames are at most this many")
+                    help="PASS only when counted pops (above --verdict-min-mad) + flash events + global spike frames are at most this many")
     ap.add_argument("--info", action="store_true", help="report only: result INFO, exit 0 whatever is found")
     ap.add_argument("--series", action="store_true", help="include the per-frame diff and static-floor series")
     add_common_args(ap)
@@ -277,25 +294,25 @@ def main(argv=None):
         data = scan((f for _, f in gray_frames(x.source, x.width, x.height, fps=fps, start_s=ss,
                                                max_frames=limit)),
                     tile=x.tile, fps=fps, frame_offset=offset, spike_min=x.spike_min, spike_ratio=x.spike_ratio,
-                    gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series)
+                    gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, verdict_min_mad=x.verdict_min_mad, pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series)
     except (ValueError, RuntimeError) as e:
         raise SystemExit(f"flicker-scan: {e}")
     data["source"] = {"kind": kind, "name": Path(x.source).name, "window_start_s": x.start, "first_frame": offset,
                       "window_duration_s": x.duration or None}
     data["ffmpeg"] = ffmpeg_version()
 
-    events = data["spike_count"] + data["flash_count"] + len(data["gspike_frames"])
+    events = data["spike_counted"] + data["flash_count"] + len(data["gspike_frames"])
     if x.info:
         result = RESULT_INFO
     else:
         result = RESULT_PASS if events <= x.max_events else RESULT_FAIL
     worst = data["spikes_top"][0] if data["spikes_top"] else None
-    summary = (f"{data['frames']} frames: {data['spike_count']} single-frame pops ({data['spike_strong']} strong)"
+    summary = (f"{data['frames']} frames: {data['spike_count']} single-frame pops ({data['spike_counted']} above {x.verdict_min_mad} and counted)"
                + (f", worst at frame {worst['frame']} on {worst['tiles']} tiles ({worst['area_fraction']:.1%} of the frame)"
                   if worst else "")
                + f"; {data['flash_count']} flashes of 2-{x.max_flash_frames} frames; {len(data['gspike_frames'])} global luma zigzags; static floor max {data['static']['floor_max']}")
     z = envelope("flicker-scan", groups=x.group, result=result, summary=summary,
-                 criterion=f"spike + flash events + global spike frames <= {x.max_events}"
+                 criterion=f"pops above {x.verdict_min_mad} MAD + flash events + global spike frames <= {x.max_events}"
                            + (" (reported only, --info)" if x.info else ""),
                  machine=machine_record(x, 0.3), data=data)
     write_json(z, x.output)

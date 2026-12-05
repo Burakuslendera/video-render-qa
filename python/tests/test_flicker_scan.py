@@ -339,3 +339,54 @@ def test_fps_flag_must_agree_with_a_video(tmp_path):
 def test_max_flash_frames_must_be_positive(tmp_path):
     with pytest.raises(SystemExit, match="at least 1"):
         flicker_scan.main([str(tmp_path), "--max-flash-frames", "0", "--no-machine"])
+
+
+def test_weak_single_tile_pops_are_listed_but_do_not_count():
+    frames = flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=2)       # one tile, +2 grey levels
+    r = run(frames)
+    assert r["spike_count"] == 1 and r["spikes_top"][0]["max_mad"] < 3.0
+    assert r["spike_counted"] == 0
+    assert run(frames, verdict_min_mad=1.0)["spike_counted"] == 1
+    strong = run(flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=8))
+    assert strong["spike_counted"] == 1
+
+
+@needs_ffmpeg
+def test_clean_grainy_encode_passes_and_real_flashes_fail(tmp_path):
+    # measured on 36 clean encodes (grain 1-3, crf 18-28, 4 seeds): the largest weak pop is MAD 2.23; real flashes
+    # that are found give MAD 5 or more (strong ones 35+). The default verdict floor (3.0) sits between.
+    import subprocess
+    from render_qa.common import ffmpeg_path
+    w, h = 960, 540
+    yy, xx = np.mgrid[0:h, 0:w]
+    ground = 120 + 30 * np.sin(xx / 23) * np.cos(yy / 17)
+    rng = np.random.default_rng(int(3.0 * 10 + 18))
+    out = tmp_path / "clean.mp4"
+    p = subprocess.Popen([ffmpeg_path(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
+                          "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", str(out)],
+                         stdin=subprocess.PIPE)
+    for i in range(150):
+        f = np.where((xx - (60 + 4 * i) % w) ** 2 + (yy - 270) ** 2 < 50 ** 2, 40, ground)
+        p.stdin.write(np.clip(f + rng.normal(0, 3.0, (h, w)), 0, 255).astype(np.uint8).tobytes())
+    p.stdin.close()
+    assert p.wait() == 0
+    res = tmp_path / "o.json"
+    assert flicker_scan.main([str(out), "--no-machine", "-o", str(res)]) == 0
+    d = read_envelope(res)["data"]
+    assert d["spike_counted"] == 0 and d["flash_count"] == 0
+    assert max([s["max_mad"] for s in d["spikes_top"]] + [0]) < 3.0
+    # the same grain with a real one-frame flash and a real two-frame flash fails
+    rng = np.random.default_rng(7)
+    for length in (1, 2):
+        bad = tmp_path / f"bad{length}.mp4"
+        p = subprocess.Popen([ffmpeg_path(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s",
+                              f"{w}x{h}", "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                              str(bad)], stdin=subprocess.PIPE)
+        for i in range(60):
+            f = ground.copy()
+            if 30 <= i < 30 + length:
+                f[120:240, 300:480] += 50
+            p.stdin.write(np.clip(f + rng.normal(0, 3.0, (h, w)), 0, 255).astype(np.uint8).tobytes())
+        p.stdin.close()
+        assert p.wait() == 0
+        assert flicker_scan.main([str(bad), "--no-machine", "-o", str(res)]) == 1, length
