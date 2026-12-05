@@ -37,6 +37,18 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   (`validateNotebookTheme`, `assertNotebookTheme`); it needs no loader and runs under plain `node --test`.
 - **Entries.** `.` is browser safe; `./config`, `./lint` and `./validate` are Node only.
 
+## Surface
+
+- `NotebookGrid` rasterises the ground lines in screen space from the unsnapped camera (prefiltered, area-sampled lines), fades
+  the contrast with the grid's own screen speed down to the theme's `grid.fadeFloor`, and warns when the render scale is not 1.
+  Put it inside `World`, outside any `Layer`. Camera zoom is assumed to be 1 in holds (`punchZoom` is not compatible).
+- `ScreenGrain` is one static screen-space tile (no temporal change); never bake grain into moving layers.
+- `PaperGround` and the grid warn when a surface side exceeds 4096 px (an 8000x7000 layer took about 4 s per frame and crashed an encoder).
+- `chamferPolygon`, seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
+- `test/compositions/GridPan.tsx` is the synthetic pan fixture. Recorded as information (not a gate): on a 60 frame, 16 px/frame
+  pan of the neutral theme, `flicker-scan` reported 0 flashes, 0 pops and 0 zigzags, and `grid-shimmer` reported 0.0 events per 1000
+  background tile-frames at 540p, 720p and 1080p (the machine was noisy during the run).
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,

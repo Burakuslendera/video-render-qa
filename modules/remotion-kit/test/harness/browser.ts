@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { bundle } from '@remotion/bundler';
-import { renderStill, selectComposition } from '@remotion/renderer';
+import { renderFrames, renderStill, selectComposition } from '@remotion/renderer';
 
 /**
  * Browser harness for tests that need a real Chrome: bundles test/compositions once per process and renders
@@ -27,14 +27,17 @@ export function getBundle(): Promise<string> {
 export interface ProbeResult {
   /** console.log lines written by the composition (prefix `probe:` stripped) */
   logs: string[];
+  /** every console line (type + text), warnings included */
+  console: { type: string; text: string }[];
   png: Buffer;
 }
 
 /** Renders one frame of a test composition. Rejects with the composition's thrown error message. */
-export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}): Promise<ProbeResult> {
+async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1): Promise<ProbeResult> {
   const url = await getBundle();
   const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable });
   const logs: string[] = [];
+  const all: { type: string; text: string }[] = [];
   const dir = path.join(kitRoot, '.kit-test-out');
   fs.mkdirSync(dir, { recursive: true });
   const output = path.join(dir, `${id}-${frame}-${process.pid}.png`);
@@ -45,14 +48,49 @@ export async function renderFrame(id: string, frame: number, inputProps: Record<
     output,
     inputProps,
     browserExecutable,
+    scale,
     onBrowserLog: (log) => {
+      all.push({ type: log.type, text: log.text });
       if (log.text.startsWith('probe:')) logs.push(log.text.slice('probe:'.length));
     },
   });
   const png = fs.readFileSync(output);
   fs.rmSync(output, { force: true });
-  return { logs, png };
+  return { logs, console: all, png };
 }
 
 /** Parses the JSON payloads of `probe:` log lines. */
 export const probeJson = (logs: string[]): any[] => logs.map((l) => JSON.parse(l));
+
+/**
+ * Renders frames [from, to] of a composition into a PNG sequence in `dir` (element-N.png, N = frame number),
+ * serially (concurrency 1). Used for tool runs and hash checks.
+ */
+export async function renderSequence(id: string, dir: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<string[]> {
+  const url = await getBundle();
+  fs.rmSync(dir, { recursive: true, force: true });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable });
+  await renderFrames({
+    composition,
+    serveUrl: url,
+    imageFormat: 'png',
+    outputDir: dir,
+    frameRange: [from, to],
+    concurrency: 1,
+    inputProps,
+    browserExecutable,
+    onStart: () => undefined,
+    onFrameUpdate: () => undefined,
+  });
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.png')).sort().map((f) => path.join(dir, f));
+}
+
+/** Renders one frame; retries once when the browser page crashes (observed rarely after many renders in one process). */
+export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1): Promise<ProbeResult> {
+  try {
+    return await renderFrameOnce(id, frame, inputProps, scale);
+  } catch (e) {
+    if (!String((e as Error).message).includes('Page crashed')) throw e;
+    return renderFrameOnce(id, frame, inputProps, scale);
+  }
+}

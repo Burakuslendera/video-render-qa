@@ -17,3 +17,5 @@ export type { NotebookTheme, NotebookMode, CursorTheme, ShadowSteps, SceneMode, 
 export { defaultNotebookTheme } from './theme/default.js';
 export { NotebookThemeProvider, useNotebookTheme, modeOf, shadowRgba } from './theme/ThemeProvider.js';
 export { parseColor, hexToRgb, rgbaOf, luminance, contrastRatio, contrastText } from './theme/color.js';
+
+export * from './surface/index.js';
