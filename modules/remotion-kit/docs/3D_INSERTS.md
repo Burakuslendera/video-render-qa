@@ -151,3 +151,26 @@ whole timeline: 30 frames of 2D, a 61-frame 3D part, 30 frames of 2D (`both` add
 as a Blender insert (`Insert3D` at the integer offset (520, 280), scale 1) or the fall as a glTF body in a Stage (rect
 (340, 140, 760 x 480), 140 px per metre, eye height 2200 px, no eye offset, yaw 90 degrees). A flat stand-in block
 stands where the body appears and is shown in the 2D parts only.
+
+
+## What the QA checks (each has a negative control that must fail)
+
+| test | file | measure | negative control |
+|---|---|---|---|
+| (1) seek | `insert.browser.test.ts` | frame code of every insert frame equals `frame - from` | a one-frame shift |
+| (2) alpha | `insert.browser.test.ts`, `bridge-qa.browser.test.ts` | transparent mask exactly the background (in the test, and with `mask-diff` against the 2D layer rendered alone) | a carrier without alpha; the insert placed one pixel off or one frame late |
+| (3) colour | `insert.browser.test.ts` | the sRGB patch (200, 100, 50) within 1 level | the AgX fixture with the manifest check bypassed |
+| (4) refusals | `insert.test.ts`, `insert.browser.test.ts`, `test_insert_check.py` | fps, frame count, sizes, alpha, colour contract | one case per refusal |
+| (5) glTF | `mjbx.test.ts`, `bridge.browser.test.ts` | leaf positions equal the forward-kinematics truth (1e-5 m in three.js; within 1 px in the rendered frame) | the glb without the yup node; the truth of the next sample |
+| (6) determinism | `bridge-qa.browser.test.ts` | two runs hash identical; a render started inside the 3D part equals the full render | an `AnimationMixer` advanced per render |
+| (7) transitions | `bridge-qa.browser.test.ts` | `flicker-scan` finds no flash at either cut; `frame-diff` against the 2D layer alone changes only inside the 3D rectangle and only on the 3D frames | a late 3D part (diff leaves the slot); a 2D layer moved by one pixel; a one-frame blank inside the clip (`flicker-scan` reports a pop) |
+
+`flicker-scan` cannot see a whole scene that starts one frame late at a hard cut: both sides of the cut differ, so there is
+no pop. That shift is caught by `frame-diff` (a frame after the slot differs from the 2D layer) and by `mask-diff`; only a
+blank between two frames of the same moving body, as in a cut inside a clip, is a pop for `flicker-scan`.
+
+`mask-diff FRAMES REFERENCE INSERT --from N --x X --y Y` (`python/src/render_qa/mask_diff.py`) takes the rendered frames,
+the same composition rendered without the insert, and the insert's own frames: the transparent mask and everything outside the
+insert (and outside its frames) must equal the reference exactly; opaque pixels equal the insert, edge pixels the
+straight-alpha composite, within `--tol` (default 1). It has its own unit test with a control for each part
+(`python/tests/test_mask_diff.py`).
