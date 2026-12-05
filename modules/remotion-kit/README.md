@@ -191,4 +191,4 @@ or character imagery (also as asset file names), raster images without a sidecar
 
 ## 3D inserts
 
-`Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).
+`Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. `MjbxBody` puts a recorded physics clip, exported as glTF, into a `Stage` and poses it by frame number. `test/compositions/Bridge2D3D.tsx` shows both between 2D scenes, and `mask-diff` checks a placed insert against the 2D layer. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).
