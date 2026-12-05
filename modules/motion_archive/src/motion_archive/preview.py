@@ -884,8 +884,12 @@ def _keep_where_it_is_looked_for(arc: Archive, grid_path: Path) -> None:
     for src in [grid_path, *sorted(grid_path.parent.glob(grid_path.name + ".*.json")), Path(str(grid_path) + ".receipt.json")]:
         if src.is_file():
             tmp = home / f".{src.name}.{secrets.token_hex(4)}.partial"
-            shutil.copyfile(src, tmp)
-            replace_with_retry(tmp, home / src.name)
+            try:
+                shutil.copyfile(src, tmp)
+                replace_with_retry(tmp, home / src.name)
+            except BaseException:                              # a failed copy leaves no partial file behind
+                tmp.unlink(missing_ok=True)
+                raise
 
 
 def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict:
@@ -999,7 +1003,8 @@ def grid_status_for_choice(arc: Archive, preview_id: str) -> tuple[str, str]:
     """``(status, why)``: is the preview a decision rests on really what its event says? The local grid is measured
     again (file hash, cell order, drawn numbers and the motion id drawn in every cell, all against the event). FAIL
     when it does not match; NOTM when it cannot be measured here (the grid is not on this machine or cannot be
-    decoded); PASS or WARN otherwise. A select and a binding are written or accepted on PASS or WARN only."""
+    decoded, or the motion ids drawn in the cells could not be measured); PASS or WARN otherwise, and WARN only with the
+    drawn ids verified. A select and a binding are written or accepted on PASS or WARN only."""
     if os.environ.get(GRID_SKIP_ENV) == "1" and "pytest" in __import__("sys").modules:
         return "PASS", "test hook: not measured"
     try:
@@ -1007,6 +1012,12 @@ def grid_status_for_choice(arc: Archive, preview_id: str) -> tuple[str, str]:
     except Exception as e:                                     # never a silent pass
         return "NOTM", f"the grid could not be measured ({type(e).__name__})"
     det = g.get("detail") or {}
+    if g["status"] in ("PASS", "WARN") and (det.get("ids") or {}).get("status") != "PASS":
+        # the drawn motion id is the one measurement that does not rest on a receipt: without it (no font file here,
+        # templates that could not be made, two labels that look alike) the order only agrees with the receipt, which
+        # a forger rewrites. A choice is never accepted on that.
+        return "NOTM", ("the drawn motion ids could not be measured (is there a font file? see " + FONT_ENV + "); "
+                        "a choice is not accepted on a grid whose order nothing but a receipt vouches for")
     why = (det.get("bad") or [det.get("message")] or ["not measured"])
     return g["status"], "; ".join(str(x) for x in why if x)[:300] or g["status"]
 

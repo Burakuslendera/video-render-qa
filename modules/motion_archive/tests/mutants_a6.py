@@ -278,6 +278,13 @@ MUTANTS = [
      b("test_a6_a_preview_made_with_out_can_be_selected_bound_and_exported"), "a grid made with --out is not kept where select/bind/export look (Opus M1)", True),
     ("R08", "binding.py", '"WARN" if grid_warn else "PASS"', '"PASS"',
      b("test_a6_ar39_carries_a_warning_of_the_grid_measurement_it_is_not_a_bare_pass"), "AR39 drops the warning of a partly measured grid (Opus m6)", True),
+    ("R09", "preview.py", 'if g["status"] in ("PASS", "WARN") and (det.get("ids") or {}).get("status") != "PASS":', 'if False:',
+     b("test_a6_r2_n1_a_missing_font_never_lets_a_forged_permuted_preview_through"), "a choice is accepted although the drawn motion ids were not measured (Opus R2 N1)", True),
+    ("R10", "preview.py", 'for src in [grid_path, *sorted(grid_path.parent.glob(grid_path.name + ".*.json")), Path(str(grid_path) + ".receipt.json")]:',
+     'for src in [grid_path, Path(str(grid_path) + ".receipt.json")]:',
+     b("test_a6_a_preview_made_with_out_can_be_selected_bound_and_exported"), "the --out copy drops the cell receipts (Opus O21, m-B)", True),
+    ("R11", "preview.py", "                tmp.unlink(missing_ok=True)" + chr(10), "                pass" + chr(10),
+     w("test_a6_r2_n_b_a_failed_copy_into_the_pending_folder_leaves_no_partial_file"), "a failed --out copy leaves a .partial file in the pending folder (Opus n-B)", False),
 ]
 
 

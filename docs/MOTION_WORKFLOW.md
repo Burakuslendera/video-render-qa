@@ -122,16 +122,23 @@ effective preview (WARN when the grid file, which is local only, is not on this 
 one ffmpeg build. The grid video does not enter the archive; it stays in `archive/.pending/previews` (git-ignored). With `--out DIR` the
 grid, its receipt and its cell receipts are written to `DIR` and also kept in `archive/.pending/previews` under the same
 names (no path is recorded anywhere), because `select`, `stage bind`, `export --for-video`, `preview --recheck` and `verify`
-look for the grid there. A grid that was moved away or deleted is `NOTM` (not measured), never a pass.
+look for the grid there. The copy in `archive/.pending/previews` is the one that is measured, so it is the one to watch before
+choosing: the terminal `select` prints its path. A grid that was moved away or deleted is `NOTM` (not measured), never a pass.
 
 Every label of the grid (cell number, caption, motion id) is drawn with ONE font file, named in the ffmpeg filter
 (`drawtext` without a font file makes ffmpeg scan all system fonts through fontconfig in each process, which takes
 seconds per call and may pick another face on another machine). The file is `MOTION_ARCHIVE_FONT` when that variable is
 set, otherwise a fixed per-OS file (`arial.ttf` or `consola.ttf` in the Windows font folder, DejaVu Sans on Linux,
 Arial on macOS). When none exists the command stops with an error that names the variable. The receipt records the
-font's file name and sha256 (never its path). `preview --recheck` gives `WARN` when the receipt names another font than this
-machine uses, or no font at all (receipts of older builds), because the drawn labels are measured against templates drawn
-with this machine's font; the picture-based order measurement does not depend on the font.
+font's file name and sha256 (never its path). The drawn labels are measured against templates drawn with THIS machine's
+font, so the font matters for `preview --recheck`: a receipt of an older build that names no font gives `WARN` when the
+labels still verify; a grid that was drawn with another font than this machine uses is measured as `FAIL` (the labels do
+not match the templates; make a new preview or point `MOTION_ARCHIVE_FONT` at the font the grid was drawn with); with no
+font file on this machine the drawn labels and ids cannot be measured at all (`--recheck` shows `WARN`, "drawn numbers
+could not be measured"). The picture-based order measurement does not need the font, but without the drawn motion ids it
+only proves that the grid agrees with its receipt, and a receipt can be rewritten. Therefore `select`, `stage bind` and
+`export --for-video` accept a grid only when the drawn motion ids were measured and verified (PASS or WARN with the ids
+PASS); with no font file they give `NOTM` (nothing is written, AR39 is NOTM), never `WARN`.
 The `preview` event records the candidates in cell order, the grid hash, the camera hash, the per-cell display offsets,
 the per-cell export receipts and the render receipt.
 

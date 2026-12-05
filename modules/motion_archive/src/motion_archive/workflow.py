@@ -348,6 +348,8 @@ def record_select(arc: Archive, video: str, slot: str, *, preview_ref: str | Non
         cands = list(pv["candidates"])
         n = len(cands)
         out.say(f"preview {pv['event_id'][:8]}  grid {_grid_name(pv)}  (sha256 {pv['grid_sha256'][:8]})")
+        from . import preview as _preview
+        out.say(f"checked copy of the grid: {_preview.pending_home(arc) / _grid_name(pv)} (watch this one; a copy made with --out is not measured)")
         show_list(f, pv, out)
         _c, typed = _confirmation(arc, {}, prompt_text=(f"Type the number of the candidate to use in preview "
                                                         f"{pv['event_id'][:8]} (grid {_grid_name(pv)}) (1-{n}): "),

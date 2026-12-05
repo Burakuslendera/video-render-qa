@@ -597,6 +597,79 @@ def test_a6_m_a_log_mode_select_on_a_permuted_preview_is_refused_and_nothing_is_
     assert r.code == EXIT_FAIL and "NOTM" in r.err and len(env2.lines()) == before, r
 
 
+def test_a6_r2_n1_a_missing_font_never_lets_a_forged_permuted_preview_through(five, real_grid_checks, tmp_path, monkeypatch):
+    """Audit R2 N1: with no font file on the machine the drawn ids cannot be measured; the order then agreed with the
+    forged receipt and the result was WARN, so select recorded the wrong motion (exit 0) and bind passed with AR39 WARN.
+    A choice rests on PASS or on WARN with the drawn ids measured; anything else is NOTM."""
+    from conftest import Env
+    from render_qa import gates as rq_gates
+    base = tmp_path / "n1copy"
+    shutil.copytree(five["env"].base, base)
+    env2 = Env(base)
+    pv = five["pv"]
+    grid = grid_path(env2, pv)
+    order = [2, 0, 1, 3, 4]                                                       # the V3 forgery, done in place in the pending folder
+    perm = [pv["candidates"][i] for i in order]
+    cells = {k: Path(str(grid) + f".cell{k}.json").read_bytes() for k in range(1, 6)}
+    for newpos, old in enumerate(order, 1):
+        Path(str(grid) + f".cell{newpos}.json").write_bytes(cells[old + 1])
+    rp = Path(str(grid) + ".receipt.json")
+    doc = json.loads(rp.read_text(encoding="utf-8"))
+    doc["gates"][0]["detail"]["candidates"] = perm
+    rq_gates.write(rp, doc)
+    arc = open_archive(env2)
+    with arc.lock():
+        fake = arc.append("preview", {"order_verified": True, "video": pv["video"], "slot": "forged_nofont", "candidates": perm,
+                                      "grid_sha256": pv["grid_sha256"], "camera_sha256": pv["camera_sha256"],
+                                      "display_offsets": pv["display_offsets"],
+                                      "export_receipts": [hashlib.sha256(Path(str(grid) + f".cell{k}.json").read_bytes()).hexdigest() for k in range(1, 6)],
+                                      "render_receipt_sha256": hashlib.sha256(rp.read_bytes()).hexdigest()})
+    st, why = pvm.grid_status_for_choice(open_archive(env2), fake["event_id"])
+    assert st == "FAIL", (st, why)                                                # the font is there: the drawn ids show the forgery
+    monkeypatch.setenv(pvm.FONT_ENV, str(tmp_path / "no_such_font.ttf"))
+    g = pvm.recheck(open_archive(env2), fake["event_id"])
+    assert g["status"] != "FAIL" and not g["detail"]["bad"], g                    # the receipts agree with each other: the forgery is invisible without the ids
+    st, why = pvm.grid_status_for_choice(open_archive(env2), fake["event_id"])
+    assert st == "NOTM" and "drawn motion ids" in why, (st, why)
+    before = len(_events(env2, "select"))
+    out = FakeTTY()
+    r = env2.run("select", pv["video"], "forged_nofont", "--why", "cell two looks right", stdin=FakeTTY("2\n"), stdout=out)
+    assert r.code == EXIT_FAIL and "NOTM" in r.err and "nothing was written" in r.err, r
+    assert len(_events(env2, "select")) == before and "Type the number" not in out.getvalue()
+    arc = open_archive(env2)
+    with arc.lock():                                                              # a select that was written before (log) must not bind either
+        arc.append("select", {"video": pv["video"], "slot": "forged_nofont", "preview": fake["event_id"], "chosen": fake["candidates"][1],
+                              "rejected": [], "confirmation": human.terminal_confirmation("2", stdin=FakeTTY(), stdout=FakeTTY())})
+    p = tmp_path / "bind.json"
+    r = env2.run("stage", "bind", "--video", pv["video"], "--slot", "forged_nofont", "--out", tmp_path / "o", "--no-blend", "--json", p)
+    ar39 = [x for x in json.loads(p.read_text(encoding="utf-8"))["gates"] if x["id"] == "AR39"]
+    assert r.code == EXIT_FAIL and ar39 and ar39[0]["status"] == "NOTM", (r, ar39)
+    assert not (tmp_path / "o").exists() or not any((tmp_path / "o").iterdir())
+
+
+def test_a6_r2_m_c_a_real_grid_measured_with_another_font_is_a_fail_not_a_warn(five, real_grid_checks, monkeypatch):
+    """Audit R2 m-C: the docs say what is measured. The labels are matched against templates drawn with this machine's
+    font, so another existing font makes the honest grid FAIL (safe: never a pass, and never a WARN that a choice accepts)."""
+    arc = open_archive(five["env"])
+    pv = five["pv"]
+    assert pvm.recheck(arc, pv["event_id"])["status"] == "PASS"
+    here = pvm.font_info()["file"].lower()
+    winfonts = Path(os.environ.get("WINDIR", "")) / "Fonts"
+    other = [Path(p) for p in (winfonts / "consola.ttf", winfonts / "arial.ttf", winfonts / "cour.ttf",
+                               "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+             if Path(p).is_file() and Path(p).name.lower() != here]
+    if not other:
+        pytest.skip("no second font file on this machine")
+    monkeypatch.setenv(pvm.FONT_ENV, str(other[0]))
+    pvm._TEMPLATES.clear()
+    try:
+        g = pvm.recheck(arc, pv["event_id"])
+        assert g["status"] == "FAIL" and "another font" in g["detail"].get("font", ""), g
+        assert pvm.grid_status_for_choice(arc, pv["event_id"])[0] == "FAIL"
+    finally:
+        pvm._TEMPLATES.clear()                                                        # templates of the other font must not leak into other tests
+
+
 def test_a6_m_a_export_for_video_gives_notm_not_pass_when_the_grid_is_not_here(five, real_grid_checks, tmp_path):
     """Audit R1 m4: the NOTM branch of export --for-video (the bind test only covered stage bind)."""
     env, pv = five["env"], five["pv"]
@@ -642,12 +715,14 @@ def test_a6_a_preview_made_with_out_can_be_selected_bound_and_exported(tmp_path,
     pv = events(env, "preview")[0]
     assert (out / f"preview_{pv['grid_sha256'][:16]}.mp4").is_file()                   # where the person asked for it
     assert grid_path(env, pv).is_file() and Path(str(grid_path(env, pv)) + ".receipt.json").is_file()     # and where it is looked for
-    assert pvm.grid_status_for_choice(open_archive(env), pv["event_id"])[0] in ("PASS", "WARN")
+    assert Path(str(grid_path(env, pv)) + ".cell1.json").is_file()                      # the cell receipt was kept too (Opus R2 m-B)
+    st, why = pvm.grid_status_for_choice(open_archive(env), pv["event_id"])
+    assert st == "PASS", (st, why)                                                      # an honest grid with all its receipts is a PASS, not a WARN
     assert tty(env, "select", "vid", "jump", "--why", "only one available", typed="1").code == EXIT_OK
     p = env.work / "bind.json"
     r = env.run("stage", "bind", "--video", "vid", "--slot", "jump", "--out", env.work / "bound", "--no-blend", "--json", p)
     ar39 = [g for g in json.loads(p.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"][0]
-    assert r.code == EXIT_OK and ar39["status"] in ("PASS", "WARN"), (r, ar39)
+    assert r.code == EXIT_OK and ar39["status"] == "PASS", (r, ar39)
     r = env.run("export", mid, "--blender", "--for-video", "vid", "--slot", "jump", "--out", env.work / "s.blend", "--timeout", "600")
     assert r.code == EXIT_OK, r
     # a grid that was moved away is NOTM, never a pass

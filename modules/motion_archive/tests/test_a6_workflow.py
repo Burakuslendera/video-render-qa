@@ -1340,3 +1340,37 @@ def test_a6_grid_status_for_choice_is_notm_when_the_measurement_raises(pv, monke
     before = len(env.lines())
     r = tty(env, *select_args(), typed="1")
     assert r.code == EXIT_FAIL and "NOTM" in r.err and len(env.lines()) == before, r
+
+
+def test_a6_r2_n_b_a_failed_copy_into_the_pending_folder_leaves_no_partial_file(pv, tmp_path, monkeypatch):
+    """Audit R2 n-B: ``--out`` copies the grid into ``.pending/previews``; a copy that fails must clean up its own partial."""
+    env, _mids, _pvev = pv
+    arc = open_archive(env)
+    src = tmp_path / "elsewhere" / "preview_0123456789abcdef.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"x" * 100)
+    Path(str(src) + ".receipt.json").write_text("{}", encoding="utf-8")
+    real = shutil.copyfile
+    calls = []
+
+    def half(a, b, **k):
+        calls.append(b)
+        Path(b).write_bytes(b"x" * 10)                              # a partial file is on disk when the copy dies
+        raise OSError("disk full")
+
+    def partials():
+        return [p for p in pvm.pending_home(arc).glob("*") if p.name.endswith(".partial")]
+
+    monkeypatch.setattr(pvm.shutil, "copyfile", half)
+    with pytest.raises(OSError):
+        pvm._keep_where_it_is_looked_for(arc, src)
+    monkeypatch.setattr(pvm.shutil, "copyfile", real)
+    assert calls and not partials()
+
+    def locked(a, b, **k):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(pvm, "replace_with_retry", locked)
+    with pytest.raises(PermissionError):
+        pvm._keep_where_it_is_looked_for(arc, src)
+    assert not partials()
