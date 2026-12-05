@@ -11,6 +11,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test tools/leak-guard/"
+    "test": "node --test tools/leak-guard/",
+    "test:kit": "npm --prefix modules/remotion-kit ci && npm --prefix modules/remotion-kit test"
   }
 }

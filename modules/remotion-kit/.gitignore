@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.typecheck-lab/
+.kit-test-out/

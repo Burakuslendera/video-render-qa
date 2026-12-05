@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "outDir": "dist/assets/os-pointer",
+    "rootDir": "assets/third_party/os-pointer",
+    "sourceMap": false,
+    "types": []
+  },
+  "include": ["assets/third_party/os-pointer/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

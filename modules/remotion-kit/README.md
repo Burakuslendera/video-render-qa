@@ -1,0 +1,214 @@
+# remotion-kit
+
+Neutral Remotion component kit for code-generated video: motion instances and camera paths, a strict theme
+schema with a neutral default, the notebook surface, type tools, layout guards that run on every frame,
+2.5D depth, ink and a cursor. The kit holds components and mechanisms only; identity (themes, measured
+motion tokens, words) lives in the consuming project and is passed in as props.
+
+The Blender/mjbx 3D path of this repository is unaffected; this module is an addition.
+
+## Install and test
+
+```sh
+npm run test:kit                  # from the repository root: npm ci + lint + typecheck + tests in this module
+npm --prefix modules/remotion-kit run build   # dist/ (ESM + d.ts), also run by `prepack`
+```
+
+The kit has its own lockfile. Versions are the studio's: remotion 4.0.547, react 19.2, three 0.187,
+@react-three/fiber 9.8.2, typescript 5.9.3.
+
+Tests that drive a real Remotion CLI or browser need a Chrome headless shell: set `KIT_BROWSER_EXECUTABLE`
+to its path, otherwise those tests are skipped with a stated reason (everything else still runs).
+
+## Core
+
+- **Motion instances.** `createMotion(tokens?)` returns a frozen instance (`ease`, `prog`, `msToFrames`, `camera`,
+  `parallax`, `items`). Tokens are merged over neutral defaults (CSS ease-in-out curves, round durations, drift off);
+  there is no module level table. `createMotion` rejects bezier control ordinates outside 0..1 at run time (so a JSON easing
+  array cannot overshoot); the lint flags `cubic-bezier(...)` / `Easing.bezier(...)` overshoot written in source. Measured values belong to the
+  consuming project. Components read the instance from `MotionProvider`/`useMotion()`.
+- **Camera path.** `compilePath(stations, steps, durationInFrames, motion)` builds a track; every segment faster than
+  `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
+- **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
+  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. `punchZoom` (zoom != 1) is not
+  compatible with the notebook grid, which assumes zoom 1.
+- **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
+  unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
+  a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
+  (`validateNotebookTheme`, `assertNotebookTheme`); it needs no loader and runs under plain `node --test`.
+- **Entries.** `.` is browser safe; `./config`, `./lint` and `./validate` are Node only.
+
+## Surface
+
+- `NotebookGrid` rasterises the ground lines in screen space from the unsnapped camera (prefiltered, area-sampled lines), fades
+  the contrast with the grid's own screen speed down to the theme's `grid.fadeFloor`, and warns when the render scale is not 1.
+  Put it inside `World`, outside any `Layer`. Camera zoom is assumed to be 1 in holds (`punchZoom` is not compatible).
+- `ScreenGrain` is one static screen-space tile (no temporal change); never bake grain into moving layers.
+- `PaperGround` and the grid warn when a surface side exceeds 4096 px (an 8000x7000 layer took about 4 s per frame and crashed an encoder).
+- `chamferPolygon`, seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
+- `test/compositions/GridPan.tsx` is the synthetic pan fixture. Recorded as information (not a gate): on a 60 frame, 16 px/frame
+  pan of the neutral theme, `flicker-scan` reported 0 flashes, 0 pops and 0 zigzags, and `grid-shimmer` reported 0.0 events per 1000
+  background tile-frames at 540p, 720p and 1080p (the machine was noisy during the run).
+
+## Type
+
+- `Highlighter` draws one rough marker band per text line (colour, opacity and blend from the theme mode; the blend matters on dark
+  paper, where multiply cannot lighten). `revealEdgeX` drives the band from a pointer instead of a timer, so a cursor drag paints it
+  under its tip. `HighlightedText` takes the word boxes from the real layout after `document.fonts.ready` (a measurement with the
+  fallback font reads 3-6 % narrow) and holds the render until then.
+- `FitText` shrinks a single line to a box width after fonts are ready and keeps the caller's font size whenever the text fits.
+- `useFonts(families, { requiredChars })` loads the faces and then compares `requiredChars` with the `unicode-range` of the loaded
+  faces of each family and weight; a gap fails the render (a subset without the locale's glyphs would fall back silently, and
+  `document.fonts.check` cannot tell).
+- `upper(text, locale)` maps case in code; CSS case transforms ignore the Turkish dotted capital I and are banned by the lint.
+- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease, no overshoot); durations come from
+  the motion instance. Measuring helpers (`textWidth`, `layoutLines`, `wordRects`) use `@remotion/layout-utils`; call them only after
+  fonts are ready.
+
+## Guards
+
+Per-frame layout and style asserts. Every guard reads the frame, holds the render with one `delayRender` per frame, and checks the
+DOM after that frame's layout settled (the first frame also waits for `document.fonts.ready`), so a violation that starts at
+frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the guard, frame and element names) or `report`
+(one `[GUARD] {json}` console line per violation, the render completes); the input prop `guardMode` sets it for a whole render.
+
+| Guard | Marks it reads | Fails on |
+|---|---|---|
+| `OverflowGuard` | `data-card`, `data-fit`, `data-max-lines` | text outside its card, a fitted element wider than its box, more lines than `maxLines` |
+| `CollisionGuard` (`minGap`) | `data-label`, zones `data-hl` / `data-lit` / `data-protect` | overlap (2 px), crowding under `minGap`, a label over a capture region; invisible and fully clipped labels are ignored |
+| `TextFloorGuard` | text nodes, `data-capture-text-px` + `data-capture-src-w` | on-screen text below the floor (28 px), a capture whose source text is below it at its display scale |
+| `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
+| `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
+| `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
+| `StyleGuard` | computed styles | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives |
+
+Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
+is not interpreted.
+
+## Depth, ink and cursor
+
+**Depth (paper depth).** The page is the ground plane z = 0; raised sheets and recesses are real slabs drawn by small
+three.js canvases. `eyeFrom` / `useEye` build the eye from the world camera with the same `layerTransform` and
+`snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no 1920x1080 constant), so 3D
+anchors and DOM anchors of one world point agree at any size and during a zoom. `<Lift z>` prints DOM content on a
+surface at height z with the same projection.
+
+- `Stage` is one canvas for a page rect (or in screen space with `screen`). It is created with `flat` (no tone
+  mapping), `outputColorSpace = SRGBColorSpace` and `toneMapping = NoToneMapping` (`STAGE_COLOR`), so a theme colour on
+  an unlit or shader surface equals the theme colour in the frame (X6). Canvas sizes are rounded out to integers
+  (T20). `onGlContext(gl, renderer)` runs once per canvas. The kit materials (`paperMat`, `shadowMat`,
+  `occluderMat`, `flatMaterial`, `inkLineMaterial`, `toonMaterial`) set `toneMapped = false`.
+  A browser test reads the rendered pixels back and checks exact token colours.
+- `Board3D`, `SentenceBoard3D`, `FrameBoard3D` (a board with an opening) and `CarriedTile3D` take their colours from the
+  theme mode. `CarriedTile3D` requires `text` (the text colour): it never guesses one from the word.
+- The 3D type exports `PageRect` for the page rectangle (`Rect` is the guards' rectangle).
+
+**Ink.** `buildRoute(points, cornerRadius)` gives an orthogonal route with rounded corners. `InkRoute` draws it by
+trim path with the theme stroke and ink colour. With `head="arrow"` (or `InkArrow`, which is that with no origin dot)
+the stem and the head are ONE element with ONE opacity (`opacity` prop): `arrowParts` computes both from one
+arc length, the stem ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
+routes (K-E3). `targetVisibleFrom` is the frame at which the thing the arrow points at appears: up to that frame there
+is no head (the stem runs to the tip on its own), then the head opens over `theme.arrow.openFrames` with the same
+eased progress as the caret; the stem end follows the opening head, so the two never disagree about the tip. Build the
+route from the target's current position and pass `s` and `targetVisibleFrom`; do not draw a separate line and a
+separate head (the `ArrowSlide` fixture shows that pattern failing). `Caret` and `Underbrace` are trim-path marks; a
+caret opens, eased, over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the
+flat DOM paper and recess (`Slot`'s lower edge line is the mode's `edgeLight`).
+
+**Cursor.** Frame-pure pointer with a shape registry (`shapes`, `theme.cursor.shapes`; built-in neutral `arrow`),
+optional hand artwork (`hands`, states open / grab / point), colours from the theme (`fill`, `stroke`, `handFill`,
+`handStroke`, `handShade`), hand size = pointer size x `theme.cursor.handScale[kind]` (K-S7a), press from
+`theme.cursor.press` or the explicit `CURSOR_PRESS` default, and a speed report: a path whose tip moves faster than
+`theme.cursor.maxSpeed` px per frame logs one warning with the first and worst frame (K-S7b; `cursorSpeedViolations`
+is the pure form). **`handScale` is the ratio of DRAWN heights.** Each hand artwork is normalised by its own height
+(`HandArt.h`: 31, 22.57 and 31.54 units for the traced open, grab and point hands), so a hand is drawn `size *
+handScale[kind]` tall: with `handScale { open: 1, grab: 0.5 }` the fist is drawn half as tall as the open hand and the
+open hand is as tall as `size`. A test measures the rendered bounding boxes. `carrying` (a tile is attached) draws the pointer at
+`carrySize` (prop or `theme.cursor.carrySize`) instead of `size`; the hand ratios apply at either size, and
+`carrySize` has no effect while nothing is carried (T06).
+
+**Third party pointer artwork.** `assets/third_party/os-pointer/` holds traced OS pointer artwork (hands, arrow outline)
+with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it from
+`@video-render-qa/remotion-kit/os-pointer` and pass it to `Cursor` (`hands`, `shapes`). The licence is not reviewed;
+review it before any public release, or delete the folder (the built-in arrow remains).
+
+**Defect classes and where they are checked.** Edge clip, occluder and hidden word are guard cases
+(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts` (geometry) and `test/ink.browser.test.ts` (the `ArrowSlide`
+fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist ratio: `test/depth.browser.test.ts`
+(drawn bounding boxes of `HandSizes`) and `test/cursor.test.ts`. Cursor jump: `test/cursor.test.ts` and the browser
+warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
+`CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
+
+## Packing
+
+Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,
+`tools/`, `schema/`, `assets/` and this README only. The pack smoke test (`test/pack.test.ts`) checks that every export
+target is in the tarball and that the packed config entry imports.
+
+## Serial renders and the banned-motion lint on every render path
+
+In `remotion.config.ts`:
+
+```ts
+import {Config} from '@remotion/cli/config';
+import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
+
+applyStyleKitConfig(Config);   // concurrency 1 + banned-motion lint during bundling
+```
+
+The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when the bundle is built, so
+`npx remotion render` and `npx remotion still` fail before the first frame when a banned pattern is present.
+A `--concurrency` other than 1 on the command line also fails the bundle.
+
+Standalone: `node tools/kit-lint.mjs <dir|file>...` (exit 1 with findings). An exception is an
+inline `lint-allow: <rule-id>` comment on the same line and must be justified in review.
+
+## Banned-motion rules
+
+spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail,
+CSS blur filters, drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow),
+animated grain, bloom/chromatic aberration, CSS `text-transform` upper/lower case (locale-wrong for some
+languages; use the locale-aware helper), `Math.random` (breaks determinism; use the seeded generator), mascot
+or character imagery (also as asset file names), raster images without a sidecar `.json` (source, license).
+
+## Blind spots
+
+| What | Why it is not caught | What covers it |
+|---|---|---|
+| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles) |
+| `renderMedia()` or `renderStill()` called from your own script | the API does not read `remotion.config.ts` | pass `concurrency: 1` yourself and call the lint first; studio render scripts do |
+| A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
+| Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |
+| A lint-allow comment | by design | review |
+| Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
+| `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
+| Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
+| A `@font-face` without `unicode-range` | `useFonts` counts it as covering every code point, so a hand-written subset file without a range passes the glyph coverage check and still falls back | declare `unicode-range` on subset faces; review of the font files |
+| Colour format in a theme (`paper: "banana"`), a typo key in motion tokens (`camera.maxspeed`), an unknown ease token | the schema checks structure, not colour syntax or key spelling; `createMotion` checks only easing control points | the first render that uses the value fails or ignores it; review |
+| Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
+| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
+| `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
+
+## Decisions recorded in review
+
+- **Neutral defaults.** The default theme geometry (grid 40/200/2, ink 4, arrow 18/10/12, chamfer 34, shadow steps,
+  stack step) and the parallax 0.3/0.65/1/0 are round, plausible values chosen as defaults. They match what one
+  studio measured, by choice: a default has to be something, and the consuming project overrides every one of them.
+  Colours are neutral greys. Tests do not use any identity colour.
+- **`compilePath` and `drift: 'none'`.** After an explicit `{hold, drift: 'none'}`, the filler holds the path
+  inserts before a later move stay `none`. The lab turned them back into `push`. Intentional: an explicit choice is
+  kept (tested). Paths that rely on the lab behaviour write `drift: 'push'` explicitly.
+- **Easing accuracy.** The independent-reference check (`test/motion.test.ts`) allows 5e-5 in y, not `Object.is`:
+  the kit solver stops at 1e-6 in x, so bit equality with an exact solver is not attainable. Bit equality is
+  asserted between two kit instances (determinism).
+- **Paths.** The validator lives in `schema/validate.mjs` (not `src/theme/`) so it runs under plain node; the
+  default motion tokens are the TypeScript object `defaultMotionTokens` (not a `motion.default.json`).
+- **Slow machines.** The CLI end-to-end tests take their spawn timeout from `KIT_E2E_TIMEOUT_MS` (default 900000).
+- **Lab rule restored.** `asset-without-meta` (raster image without a sidecar `.json`) is enforced by the path lint.
+
+- **`Stage` frame hold.** `Stage` holds each frame until its canvas has the requested size and has rendered once. The
+  first-frame 300x150 buffer that motivated it could not be reproduced (the `StageBare` composition has no other hold;
+  with and without the hold every frame is byte-identical), so the hold is kept as a harmless guard, not as a proven
+  fix. The test only pins the outcome: right buffer and the same bytes whether frame 0 is a still or the first frame
+  of a sequence.

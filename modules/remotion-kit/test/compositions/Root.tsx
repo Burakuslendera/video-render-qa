@@ -1,0 +1,38 @@
+import React from 'react';
+import { Composition } from 'remotion';
+import { WorldProbe } from './WorldProbe.js';
+import { GridPan, GRID_PAN_DURATION } from './GridPan.js';
+import { BigSurface, GrainOnly, ScaleProbe } from './SurfaceProbes.js';
+import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
+import { A1Probe, CursorSheet, DepthScene, StageBare, StageProbe } from './DepthProbes.js';
+import { ArrowSlide, CaretProbe, CursorWarnProbe, HandSizes } from './InkProbes.js';
+import { HAND_SIZES } from './constants.js';
+import { SLIDE } from './slide.js';
+import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
+
+const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
+
+export const Root: React.FC = () => (
+  <>
+    <Composition id="WorldProbe" component={WorldProbe} durationInFrames={60} fps={30} width={1280} height={720} defaultProps={{ tokens: {} as Record<string, unknown> }} />
+    <Composition id="GridPan" component={GridPan} durationInFrames={GRID_PAN_DURATION} fps={30} width={1280} height={720} defaultProps={{ kind: 'still', mode: 'light' }} />
+    <Composition id="GrainOnly" component={GrainOnly} durationInFrames={60} fps={30} width={640} height={360} defaultProps={{ mode: 'light' as const }} />
+    <Composition id="BigSurface" component={BigSurface} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ w: 8000, h: 7000 }} />
+    <Composition id="ScaleProbe" component={ScaleProbe} durationInFrames={30} fps={30} width={640} height={360} />
+    <Composition id="HighlightProbe" component={HighlightProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'marker lands on glyphs', fontSize: 48, mode: undefined as 'light' | 'dark' | undefined }} />
+    <Composition id="FitProbe" component={FitProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'short', maxW: 600, fontSize: 40 }} />
+    <Composition id="CoverageProbe" component={CoverageProbe} durationInFrames={5} fps={30} width={640} height={360} defaultProps={{ variant: 'latin' as const }} />
+    <Composition id="GuardFixture" component={GuardFixture} durationInFrames={GUARD_FIXTURE_DURATION} fps={30} width={640} height={720} defaultProps={{ cases: ['clean'] as string[] }} />
+    <Composition id="StageProbe" component={StageProbe} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ variant: 'flat' as 'flat' | 'paper' | 'frac' | 'tone' | 'basic' | 'toon' | 'ink' }} />
+    <Composition id="StageBare" component={StageBare} durationInFrames={3} fps={30} width={640} height={360} />
+    <Composition id="DepthScene" component={DepthScene} durationInFrames={10} fps={30} width={1280} height={720} />
+    <Composition id="A1x1920" component={A1Probe} durationInFrames={11} fps={30} width={1920} height={1080} defaultProps={a1Props} />
+    <Composition id="A1x1280" component={A1Probe} durationInFrames={11} fps={30} width={1280} height={720} defaultProps={a1Props} />
+    <Composition id="A1x1080" component={A1Probe} durationInFrames={11} fps={30} width={1080} height={1920} defaultProps={a1Props} />
+    <Composition id="ArrowSlide" component={ArrowSlide} durationInFrames={SLIDE.frames} fps={30} width={SLIDE.w} height={SLIDE.h} defaultProps={{ variant: 'new' as 'old' | 'new' }} />
+    <Composition id="CaretProbe" component={CaretProbe} durationInFrames={20} fps={30} width={200} height={120} defaultProps={{ openFrames: undefined as number | undefined }} />
+    <Composition id="CursorWarnProbe" component={CursorWarnProbe} durationInFrames={5} fps={30} width={800} height={200} defaultProps={{ jump: true, limit: undefined as number | undefined }} />
+    <Composition id="HandSizes" component={HandSizes} durationInFrames={1} fps={30} width={HAND_SIZES.cell * 3} height={500} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
+    <Composition id="CursorSheet" component={CursorSheet} durationInFrames={1} fps={30} width={300} height={320} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
+  </>
+);
