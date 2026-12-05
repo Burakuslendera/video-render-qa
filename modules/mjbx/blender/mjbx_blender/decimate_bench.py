@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Compare adaptive key reduction (R11) with Blender's own Graph Editor Decimate on one clip (package D7).
 
     blender -b --factory-startup --python-exit-code 1 -P decimate_bench.py -- <rig.json> <clip.npz> <work_dir> <out.json>

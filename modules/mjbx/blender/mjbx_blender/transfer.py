@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The dense transfer measurement that every ``apply_clip`` and ``export_clip`` run makes (gates ``DT01``-``DT03``).
 
 What is compared, for every clip tick:

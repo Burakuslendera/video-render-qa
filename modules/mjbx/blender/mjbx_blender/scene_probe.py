@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Read the scene into a plain dictionary (``mjbx-scene/1``); nothing is decided here.
 
 This is the scene reader of the bridge (the plan's ``scene_probe`` / ``scene_to_dict``). It writes exactly the

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The one place that writes keyframes into an F-curve (Blender 5.x layered actions).
 
 Write order (measured in D0 and in the M3 finding: ``fc.update()`` recomputes AUTO and AUTO_CLAMPED handles,

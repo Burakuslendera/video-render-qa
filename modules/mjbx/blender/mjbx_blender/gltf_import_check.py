@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Import a preview ``.glb`` with Blender's own glTF importer and compare the leaf positions with forward kinematics
 (run inside Blender 5.x; package D7, gate ``GT04``).
 

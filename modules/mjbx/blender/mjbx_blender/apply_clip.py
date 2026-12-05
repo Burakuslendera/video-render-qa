@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Key a clip onto a fresh rig and save the .blend (run inside Blender 5.x). Single source of the importer.
 
 Usage (inside Blender, normally through ``render_qa.blender_run``)::
