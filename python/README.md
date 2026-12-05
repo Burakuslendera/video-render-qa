@@ -132,6 +132,14 @@ The commands inherit stdout and stderr. Exit code: the first non-zero exit code 
 could not be started, 2 for a usage error, 3 if the lock folder cannot be created (nothing ran), 75 if the lock
 was not acquired within `--max-wait`.
 
+**Job marker.** Every command of one gpu-run sees `RENDER_QA_JOB=<12 hex digits>` (new for each gpu-run, set also
+when no lock is used), and so does everything the command starts. A render script can refuse to run without it, so
+renders do not start from a plain shell where no process tree is tracked. Only gpu-run sets it, never by hand: a value
+inherited from outside is replaced for the commands and restored afterwards. On Windows the commands run in a
+kill-on-close job, so a process a command leaves behind (also a detached one) ends when gpu-run is done; with
+`--no-job`, or off Windows, only the descendants still linked to the command are ended. Why the processes stay behind in the first place is not
+measured; this is a mitigation.
+
 ## blender-run
 
 ```sh

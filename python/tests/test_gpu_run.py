@@ -1,6 +1,8 @@
 """gpu-run: commands run under the GPU lock, exit codes, release."""
 import json
+import os
 import sys
+import time
 
 import pytest
 
@@ -81,3 +83,115 @@ def test_usage_and_help(capsys):
     with pytest.raises(ValueError):
         split_commands(["a", "--next--"])
     assert split_commands(["a", "b", "--next--", "c"]) == [["a", "b"], ["c"]]
+
+
+# --- job marker (RENDER_QA_JOB) and the end of a detached grandchild ---------------------------------------
+
+JOB_ENV = "RENDER_QA_JOB"
+
+MARK_PROBE = r"""import os, sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    f.write(os.environ.get("RENDER_QA_JOB", "<unset>") + "\n")
+"""
+
+
+def mark_probe(tmp_path, out):
+    script = tmp_path / "mark_probe.py"
+    script.write_text(MARK_PROBE, encoding="utf-8")
+    return [PY, str(script), str(out)]
+
+
+def test_job_marker_is_set_per_run_and_restored(tmp_path, monkeypatch):
+    monkeypatch.delenv(JOB_ENV, raising=False)
+    out = tmp_path / "marks.txt"
+    assert main(["--", *mark_probe(tmp_path, out)]) == 0                 # no lock set: the marker is still there
+    assert main(["--", *mark_probe(tmp_path, out), "--next--", *mark_probe(tmp_path, out)]) == 0
+    a, b, c = out.read_text().split()
+    assert len(a) == 12 and int(a, 16) >= 0
+    assert b == c and a != b                                             # one id per gpu-run, new for each run
+    assert JOB_ENV not in os.environ                       # nothing leaks into the caller
+
+
+def test_job_marker_given_from_outside_is_replaced_then_restored(tmp_path, monkeypatch):
+    monkeypatch.setenv(JOB_ENV, "by-hand")
+    out = tmp_path / "marks.txt"
+    assert main(["--", *mark_probe(tmp_path, out)]) == 0
+    assert out.read_text().strip() != "by-hand"
+    assert os.environ[JOB_ENV] == "by-hand"
+
+
+GRANDCHILD = r"""import os, sys, time
+open(sys.argv[1], "w", encoding="utf-8").write(os.environ.get("RENDER_QA_JOB", "<unset>"))
+time.sleep(120)
+"""
+
+SPAWNER = r"""import os, subprocess, sys, time
+grand_py, mark_file, pid_file = sys.argv[1:4]
+flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP   # leaves the console and the group
+g = subprocess.Popen([sys.executable, grand_py, mark_file], creationflags=flags, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(pid_file, "w", encoding="utf-8").write(str(g.pid))
+for _ in range(100):                      # leave only when the grandchild has really started
+    if os.path.exists(mark_file) and os.path.getsize(mark_file) > 0:
+        break
+    time.sleep(0.1)
+"""
+
+
+def _alive(pid, created):
+    import psutil
+    try:
+        return psutil.Process(pid).create_time() == created
+    except psutil.Error:
+        return False
+
+
+WIN_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="the kill-on-close job object exists only on Windows; "
+                              "elsewhere gpu-run ends only the descendants still linked to the command")
+
+
+def _run_spawner(tmp_path, extra):
+    (tmp_path / "grand.py").write_text(GRANDCHILD, encoding="utf-8")
+    (tmp_path / "spawner.py").write_text(SPAWNER, encoding="utf-8")
+    mark_file, pid_file = tmp_path / "grand_mark.txt", tmp_path / "grand.pid"
+    rc = main([*extra, "--", PY, str(tmp_path / "spawner.py"), str(tmp_path / "grand.py"), str(mark_file),
+               str(pid_file)])
+    return rc, int(pid_file.read_text()), mark_file.read_text()
+
+
+def _gone(pid, wait_s=5.0):
+    import psutil
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        if not psutil.pid_exists(pid):
+            return True
+        time.sleep(0.1)
+    return not psutil.pid_exists(pid)
+
+
+@WIN_ONLY
+def test_detached_grandchild_is_gone_after_gpu_run_exits_and_saw_the_marker(tmp_path, monkeypatch):
+    import psutil
+    monkeypatch.delenv(JOB_ENV, raising=False)
+    rc, pid, seen = _run_spawner(tmp_path, [])
+    try:
+        assert rc == 0
+        assert seen not in ("", "<unset>")                  # the detached grandchild inherited the marker
+        assert _gone(pid), "the detached grandchild outlived gpu-run"
+    finally:
+        if psutil.pid_exists(pid):
+            psutil.Process(pid).kill()                       # never leave it behind
+
+
+@WIN_ONLY
+def test_negative_control_without_the_job_a_detached_orphan_survives(tmp_path, monkeypatch):
+    """Shows the test above can fail: with --no-job nothing links the orphaned grandchild to the command."""
+    import psutil
+    monkeypatch.delenv(JOB_ENV, raising=False)
+    rc, pid, seen = _run_spawner(tmp_path, ["--no-job"])
+    try:
+        assert rc == 0 and seen not in ("", "<unset>")      # the marker is set with or without the job
+        assert psutil.pid_exists(pid), "expected the orphan to survive without the job"
+    finally:
+        if psutil.pid_exists(pid):
+            psutil.Process(pid).kill()

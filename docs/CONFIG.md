@@ -24,6 +24,7 @@ Relative paths from environment variables and the defaults are resolved against 
 | Remotion project for seek-parity | `RENDER_QA_REMOTION_PROJECT` | `seek_parity.project` | `.` |
 | npx program for seek-parity | `RENDER_QA_NPX` | - | `npx.cmd` / `npx` on `PATH` |
 | ffmpeg program for the tools that decode video (ffprobe is taken from the same folder when it is there) | `RENDER_QA_FFMPEG` | `paths.ffmpeg` | `ffmpeg` on `PATH` |
+| Job marker (set by `gpu-run` for its commands; never set it by hand) | `RENDER_QA_JOB` | - | unset outside `gpu-run` |
 | Blender executable (blender-run) | `RENDER_QA_BLENDER` (`PHYSANIM_BLENDER` is also read) | `[blender] exe` | `blender` on `PATH` |
 | Remotion `--gl` | - | `seek_parity.gl` | `angle` |
 | Remotion `--chromium-flags` (JSON object) | `RENDER_QA_CHROMIUM_FLAGS` | `seek_parity.chromium_flags` (string or table) | `{"force_high_performance_gpu":true}` |
