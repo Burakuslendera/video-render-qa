@@ -138,7 +138,7 @@ renders do not start from a plain shell where no process tree is tracked. Only g
 inherited from outside is replaced for the commands and restored afterwards. On Windows the commands run in a
 kill-on-close job, so a process a command leaves behind (also a detached one) ends when gpu-run is done; with
 `--no-job`, or off Windows, only the descendants still linked to the command are ended. Why the processes stay behind in the first place is not
-measured; this is a mitigation.
+measured; this is a mitigation, see [../docs/REMOTION_RENDER_RULES.md](../docs/REMOTION_RENDER_RULES.md).
 
 ## blender-run
 
