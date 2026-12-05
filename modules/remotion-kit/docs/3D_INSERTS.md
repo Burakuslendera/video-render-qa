@@ -96,6 +96,22 @@ this: one pinned build is chosen outside this tool.
 `MJBX_BLENDER_BIN` (or `--mjbx-blender`), the physanim environment (`uv sync` in `modules/physanim`) and a Blender build.
 `modules/mjbx` and `modules/physanim` are read only for this work.
 
-Known findings recorded with the segments: `mjbx check` gate X06 (values inside the joint limits) FAILs on both recorded
-clips because the simulation passes the model's limits (soft constraints [T]); `import-rec` writes every foot flag false,
-so `physanim check` and the flight metrics are information only; the fall segment has foot slip (see its provenance).
+Known findings recorded with the segments (numbers in each `chain.json` and `PROVENANCE.md`):
+
+- **X06 FAIL is the recording's own excess, not a chain error.** MuJoCo joint limits are soft constraints, so the recorded
+  simulation leaves the model's declared ranges (jump: 3 joints, worst 0.149 rad; fall: 14 joints, worst 0.572 rad).
+  `clip.npz` holds the recorded values exactly (difference 0), and X06 reports exactly the excess of the raw recording
+  (each sample counted once per range source, 3 here, and the worst values equal within 1e-6 rad). `chain.json`
+  (`joint_range.x06_parity`) and a test check this, so a violation the chain itself creates still fails. No tolerance is
+  applied to the gate.
+- **The body and the insert show the range-clamped pose, not the recording.** `mjbx-blender plan` writes every hinge at
+  its range edge (gate IP03 WARN: jump 69 samples of 3 joints, fall 9,432 samples of 14 joints). The glTF body, `fk.npz`
+  and the Blender insert are that clamped pose; `chain.json` (`body_vs_recording`) holds the gap to the forward kinematics
+  of the unclamped recording. The import has no option to keep the recorded value and `modules/mjbx` is read only here, so
+  the clamp is documented and not removed.
+- `import-rec` writes every foot flag false, so `physanim check` and the flight metrics are information only; the fall
+  segment has foot slip (see its provenance).
+
+`Insert3D` also reads the PNG header of every frame it shows (8-bit colour type 6): a carrier without alpha is refused
+even when its manifest says RGBA. The manifest file is written with LF line ends and one line per frame of the covered
+area, so its hash does not depend on the platform.

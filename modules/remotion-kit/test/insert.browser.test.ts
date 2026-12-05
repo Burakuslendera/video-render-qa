@@ -93,7 +93,12 @@ test('K3 (2) alpha: the transparent mask is exactly the background on every inse
     edge = Math.max(edge, m.edgeMax);
   }
   assert.ok(edge <= 1, `edge pixels differ from the straight-alpha composite by ${edge} levels`);
-  const control = await renderInsertFrames('InsertProbe', 10, 10, props({ fixture: 'insert-unit-noalpha' }));
+  // the carrier without alpha has a manifest that says RGBA: the component refuses it by reading the colour type of the file
+  const refused = await renderInsertFrames('InsertProbe', 10, 10, props({ fixture: 'insert-unit-noalpha' }));
+  assert.match(refused.error ?? '', /Insert3D: frame 5: PNG colour type 2 has no straight alpha channel \(RGBA is 6\)/);
+  assert.equal(refused.frames.size, 0, 'no frame is produced from a carrier without alpha');
+  // with that check bypassed (picture only) the same carrier breaks the mask test: the measurement above is able to see it
+  const control = await renderInsertFrames('InsertProbe', 10, 10, props({ fixture: 'insert-unit-noalpha', mode: 'unchecked' }));
   assert.equal(control.error, null);
   assert.ok(measure(control.frames.get(10)!, source(5)).maskViolations > 1000, 'the control without alpha must break the mask test');
 });

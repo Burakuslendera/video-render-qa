@@ -49,6 +49,11 @@
    "step": "fk-json",
    "command": "fk_to_json fk.npz fk.json",
    "exit": 0
+  },
+  {
+   "step": "fidelity",
+   "command": "joint_range_report + body_vs_recording (numpy)",
+   "exit": 0
   }
  ],
  "check_gates": [
@@ -124,6 +129,142 @@
   }
  ],
  "check_exit": 1,
+ "joint_range": {
+  "samples": 1201,
+  "range_tolerance_rad": 1e-06,
+  "source": {
+   "shoulder2_right": {
+    "samples_out": 725,
+    "worst_excess_rad": 0.017122125472422756
+   },
+   "elbow_right": {
+    "samples_out": 508,
+    "worst_excess_rad": 0.01810416575983398
+   },
+   "shoulder2_left": {
+    "samples_out": 733,
+    "worst_excess_rad": 0.022899875747230958
+   },
+   "elbow_left": {
+    "samples_out": 494,
+    "worst_excess_rad": 0.06317047757963246
+   },
+   "hip_x_right": {
+    "samples_out": 575,
+    "worst_excess_rad": 0.01659284083930873
+   },
+   "hip_z_right": {
+    "samples_out": 863,
+    "worst_excess_rad": 0.18466112464271656
+   },
+   "hip_y_right": {
+    "samples_out": 541,
+    "worst_excess_rad": 0.06276979990905163
+   },
+   "knee_right": {
+    "samples_out": 582,
+    "worst_excess_rad": 0.06809646338758629
+   },
+   "ankle_y_right": {
+    "samples_out": 1038,
+    "worst_excess_rad": 0.47010980729735263
+   },
+   "hip_x_left": {
+    "samples_out": 588,
+    "worst_excess_rad": 0.025241431144448018
+   },
+   "hip_z_left": {
+    "samples_out": 814,
+    "worst_excess_rad": 0.14636818984345346
+   },
+   "hip_y_left": {
+    "samples_out": 416,
+    "worst_excess_rad": 0.05724901961481288
+   },
+   "knee_left": {
+    "samples_out": 517,
+    "worst_excess_rad": 0.0716466387419642
+   },
+   "ankle_y_left": {
+    "samples_out": 1038,
+    "worst_excess_rad": 0.5715548686376646
+   }
+  },
+  "chain_clip_vs_source_max_abs_diff_rad": 0.0,
+  "x06_parity": {
+   "ok": true,
+   "problems": [],
+   "range_sources": 3,
+   "worst_rad_raw": 0.5715548686376646,
+   "worst_rad_x06": 0.5715548805967405,
+   "tolerance_rad": 1e-06
+  },
+  "import_clamp": {
+   "gate": "IP03",
+   "status": "WARN",
+   "clamped_samples": {
+    "ankle_y_left": 1038,
+    "ankle_y_right": 1038,
+    "elbow_left": 494,
+    "elbow_right": 508,
+    "hip_x_left": 588,
+    "hip_x_right": 575,
+    "hip_y_left": 416,
+    "hip_y_right": 541,
+    "hip_z_left": 814,
+    "hip_z_right": 863,
+    "knee_left": 517,
+    "knee_right": 582,
+    "shoulder2_left": 733,
+    "shoulder2_right": 725
+   },
+   "clamped_total": 9432,
+   "max_excess_rad": {
+    "ankle_y_left": 0.5715548686376646,
+    "ankle_y_right": 0.47010980729735263,
+    "elbow_left": 0.06317047757963246,
+    "elbow_right": 0.01810416575983398,
+    "hip_x_left": 0.025241431144448018,
+    "hip_x_right": 0.01659284083930873,
+    "hip_y_left": 0.05724901961481288,
+    "hip_y_right": 0.06276979990905163,
+    "hip_z_left": 0.14636818984345346,
+    "hip_z_right": 0.18466112464271656,
+    "knee_left": 0.0716466387419642,
+    "knee_right": 0.06809646338758629,
+    "shoulder2_left": 0.022899875747230958,
+    "shoulder2_right": 0.017122125472422756
+   },
+   "equals_raw_recording": true,
+   "meaning": "every sample outside its range is written at the range edge: the glTF body and the Blender insert show that clamped pose, not the recorded value"
+  }
+ },
+ "body_vs_recording": {
+  "frames": 61,
+  "leaves": 22,
+  "worst_mm": 49.94613341768428,
+  "worst_leaf": "foot1_left",
+  "worst_frame": 41,
+  "frames_over_1mm": 52,
+  "foot_below_floor": {
+   "capsule_radius_m": 0.03024,
+   "tolerance_m": 0.001,
+   "frames_body": 22,
+   "frames_recording": 1
+  },
+  "foot_slip_body": {
+   "band_m": 0.03,
+   "pairs": 39,
+   "max_mm_per_frame": 25.860147379962836,
+   "p95_mm_per_frame": 13.002157476337203
+  },
+  "foot_slip_recording": {
+   "band_m": 0.03,
+   "pairs": 45,
+   "max_mm_per_frame": 22.257367674360037,
+   "p95_mm_per_frame": 10.69445783333479
+  }
+ },
  "foot_slip_fk": {
   "band_m": 0.03,
   "pairs": 39,

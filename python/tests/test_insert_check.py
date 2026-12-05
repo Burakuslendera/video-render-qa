@@ -11,7 +11,7 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from render_qa import blender_run, insert_check
-from render_qa.insert_check import FRAME_NAME, PINNED, SCHEMA, check_files, check_manifest, run
+from render_qa.insert_check import FRAME_NAME, PINNED, SCHEMA, _same, check_files, check_manifest, png_text_chunks, run
 
 REPO = Path(__file__).resolve().parents[2]
 KIT = REPO / "modules" / "remotion-kit"
@@ -75,6 +75,33 @@ def test_other_refusals(over, needle):
     assert bad and any(needle in b for b in bad)
 
 
+def test_blender_that_is_not_an_object_is_a_problem_not_a_traceback(tmp_path):
+    for v in ("5.3.0", 5, ["5.3.0"], None):
+        bad, _ = check_manifest(manifest(blender=v), fps=30, frames=3)
+        assert any("blender.version" in b for b in bad), repr(v)
+    write_frames(tmp_path, n=3)
+    (tmp_path / "insert.json").write_text(json.dumps(manifest(blender="5.3.0")), encoding="utf-8")
+    bad, _, data = run(tmp_path, fps=30, frames=3)
+    assert any("blender.version" in b for b in bad) and data["blender"] is None
+    (tmp_path / "insert.json").write_text("[]", encoding="utf-8")
+    bad, _, data = run(tmp_path)
+    assert bad and data["frames"] is None
+
+
+def test_bool_pins_are_compared_by_identity_numbers_by_value():
+    assert _same(True, True) and _same(False, False)
+    assert not _same(1, True) and not _same(0, False) and not _same(True, 1) and not _same(1.0, True)
+    assert _same(32, 32.0) and not _same(32, 33)          # JSON 32.0 is the number 32 (the TypeScript check agrees)
+    assert not _same("32", 32) and _same("Standard", "Standard")
+    bad, _ = check_manifest(manifest(filmTransparent=1), fps=30, frames=3)
+    assert bad and "filmTransparent" in bad[0]
+    bad, _ = check_manifest(manifest(denoise=0), fps=30, frames=3)
+    assert bad and "denoise" in bad[0]
+    assert check_manifest(manifest(samples=32.0), fps=30, frames=3) == ([], [])
+    bad, _ = check_manifest(manifest(samples="32"), fps=30, frames=3)
+    assert bad and "samples" in bad[0]
+
+
 def test_missing_field_and_non_object():
     m = manifest()
     del m["look"]
@@ -120,6 +147,38 @@ def test_text_chunks_fail_because_blender_writes_the_scene_path_there(tmp_path):
     write_frames(tmp_path, n=3, pnginfo=info)
     bad, _, _ = check_files(tmp_path, manifest())
     assert any("tEXt" in b for b in bad)
+
+
+def png_with_chunk(path: Path, kind: bytes, body: bytes):
+    """A valid 1-frame PNG with one more chunk of `kind` inserted before IEND."""
+    write_frames(path.parent, n=1)
+    raw = (path.parent / "f000.png").read_bytes()
+    end = raw.rindex(bytes(4) + b"IEND")
+    chunk = struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    path.write_bytes(raw[:end] + chunk + raw[end:])
+
+
+NUL = bytes(1)
+
+
+@pytest.mark.parametrize("kind,body", [(b"tEXt", b"File" + NUL + b"scene.blend"),
+                                       (b"zTXt", b"File" + NUL + NUL + b"x"),
+                                       (b"iTXt", b"File" + NUL * 5 + b"scene.blend"),
+                                       (b"tIME", bytes([7, 234, 12, 5, 1, 2, 3])),
+                                       (b"eXIf", b"MM" + NUL + b"*")])
+def test_every_text_bearing_chunk_kind_is_found_and_fails(tmp_path, kind, body):
+    f = tmp_path / "chunk" / "x.png"
+    f.parent.mkdir()
+    png_with_chunk(f, kind, body)
+    assert png_text_chunks(f) == [kind.decode()]
+    plain = tmp_path / "plain"
+    write_frames(plain, n=1)
+    assert png_text_chunks(plain / "f000.png") == []
+    d = tmp_path / "frames"
+    write_frames(d, n=3)
+    (d / "f001.png").write_bytes(f.read_bytes())
+    bad, _, _ = check_files(d, manifest())
+    assert any(kind.decode() in b for b in bad)
 
 
 def test_manifest_coverage_that_differs_from_the_files_is_a_warning(tmp_path):

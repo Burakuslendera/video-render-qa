@@ -1,6 +1,6 @@
-import React from 'react';
-import { Img, cancelRender, useCurrentFrame, useVideoConfig } from 'remotion';
-import { insertFrameName, insertProblems, insertWarnings } from './manifest.js';
+import React, { useEffect } from 'react';
+import { Img, cancelRender, useCurrentFrame, useDelayRender, useVideoConfig } from 'remotion';
+import { insertFrameName, insertProblems, insertWarnings, pngHeaderProblems } from './manifest.js';
 import type { InsertManifest } from './manifest.js';
 
 export interface Insert3DProps {
@@ -57,11 +57,33 @@ export const InsertFramesUnchecked: React.FC<FramesProps> = ({ manifest, src, x,
 };
 
 /**
+ * The frame file itself must be an 8-bit RGBA PNG: its first 26 bytes are read (inside a delayRender, so the frame waits
+ * for the answer) and a file of another colour type, such as RGB without alpha, stops the render. The manifest field
+ * `colorMode` is only a claim; this reads the file.
+ */
+function useFrameHeaderCheck(url: string, frame: number, enabled: boolean): void {
+  const { delayRender, continueRender } = useDelayRender();
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const h = delayRender(`Insert3D header of ${url}`);
+    fetch(url, { headers: { Range: 'bytes=0-25' } })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Insert3D: ${url} answered ${res.status}`);
+        const problems = pngHeaderProblems(new Uint8Array(await res.arrayBuffer()).subarray(0, 26), frame);
+        if (problems.length) throw new Error(`Insert3D: ${problems.join('; ')}`);
+        continueRender(h);
+      })
+      .catch((e) => cancelRender(e));
+    return undefined;
+  }, [url, frame, enabled, delayRender, continueRender]);
+}
+
+/**
  * Shows a Blender insert (PNG RGBA frames, straight alpha) frame by frame. Put it inside a `<Sequence from={..}
  * durationInFrames={manifest.frames}>`: the sequence-local frame number is the file number, so a cut is exact and
  * there is no decoder, no seek and no clock. The render stops when the manifest has another frame rate, another
  * frame count than the enclosing duration, a deviating colour or determinism setting (see schema/insert-contract.json),
- * a missing alpha channel, or a size that differs from the real file. 3D inserts carry no cursor and no notebook surface.
+ * a frame file that is not an 8-bit RGBA PNG (no alpha channel), or a size that differs from the real file. 3D inserts carry no cursor and no notebook surface.
  */
 export const Insert3D: React.FC<Insert3DProps> = ({ manifest, src, x = 0, y = 0, scale = 1, expectBlender }) => {
   const frame = useCurrentFrame();
@@ -72,6 +94,8 @@ export const Insert3D: React.FC<Insert3DProps> = ({ manifest, src, x = 0, y = 0,
     problems.push(`placement (${x}, ${y}) is not a whole pixel offset at scale 1`);
   }
   if (!(scale > 0)) problems.push(`scale ${scale} is not positive`);
+  const readable = problems.length === 0 && frame >= 0 && frame < manifest.frames;
+  useFrameHeaderCheck(readable ? join(src, insertFrameName(manifest, frame)) : '', frame, readable);
   if (problems.length) throw new Error(`Insert3D: ${problems.join('; ')}`);
   if (frame === 0) {
     for (const w of insertWarnings(manifest, ctx)) console.warn(`Insert3D: ${w}`);

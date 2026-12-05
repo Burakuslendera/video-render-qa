@@ -26,7 +26,7 @@ export interface MjbxRig {
   tracks: { node: THREE.Object3D; kind: 'position' | 'quaternion'; values: ArrayLike<number> }[];
   /** the animated root node (the node with a position track) */
   root: THREE.Object3D;
-  /** the animated root's resting position, used by `inPlace` */
+  /** where `inPlace` pins the root's horizontal position (x and y of the Z-up clip frame); the origin by default, set it to anchor elsewhere */
   rootHome: THREE.Vector3;
 }
 

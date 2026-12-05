@@ -33,7 +33,7 @@ The player model's capsule sizes are those of the DeepMind `humanoid.xml` (Apach
 7. `<bin>/mjbx-blender.exe export-gltf --rig '<w>\rig.json' --plan-dir '<w>\plan' --out '<w>\body.glb' --expected-out '<w>\fk.npz'`
 9. `uv run --project python blender-run --blend '<w>\clip.blend' --timeout 1800 -o '<w>\br_render.json' --quiet -- --python '<repo>\modules\remotion-kit\blender\insert_export.py' -- --out '<w>\insert' --width 240 --height 320 --fit front --margin 0.12 --emission --hide racket_face,racket_handle`
 
-Step 0 cut the record: steps 720..1920 of `qpos_J3`. Step 7 wrote `fk.json` from `fk.npz` (the arrays plus `fk_npz_sha256`). The whole chain was run twice from the same inputs: `clip.npz`, `body.glb`, `fk.npz`, `fk.json` and `check.json` were byte-identical.
+Step 8 (numpy, no command line) wrote `joint_range` and `body_vs_recording` into `chain.json`. Step 0 cut the record: steps 720..1920 of `qpos_J3`. Step 7 wrote `fk.json` from `fk.npz` (the arrays plus `fk_npz_sha256`). The whole chain was run twice from the same inputs on the same machine: every file in the table below (and `insert/` in `jump`) was byte-identical between the runs. `chain.json` also hashes `rig.json`, `scene.json` and `clip.json` (written by other tools, not committed); their line ends are platform dependent, so those three entries are not expected to match when regenerated on another platform.
 
 ## Gates (recorded, not edited)
 
@@ -47,12 +47,14 @@ Step 0 cut the record: steps 720..1920 of `qpos_J3`. Step 7 wrote `fk.json` from
 | X06 | FAIL | 37262 of 37262 | — hip_y_left: 54 value(s) outside the range, worst by 1.111e-1 rad; hip_y_right: 57 value(s) outside the range, worst by 1.490e-1 rad; lumbar_y: 96 value(s) outside the range, worst by 1.431e-1 rad |
 | X07 | PASS | 32 of 32 | |
 
-- **X06 FAIL is a finding, not a fix target:** the recorded simulation leaves the model's declared joint ranges (MuJoCo joint limits are soft constraints [T]); the largest excursion is 0.149 rad. Owner question, see the pull request.
+- **X06 FAIL is the recording's own excess, not a chain error, and no tolerance is applied.** The recorded simulation leaves the model's declared joint ranges (MuJoCo joint limits are soft constraints [T]). The raw recording (`src/rec.npz`, before any step of the chain) is out of range at 3 joints, hip_y_right 19 samples (worst 0.1490 rad), lumbar_y 32 samples (worst 0.1431 rad), hip_y_left 18 samples (worst 0.1111 rad). `clip.npz` holds the recorded values exactly (largest difference 0.0 rad). X06 counts each sample once per range source it knows (3 here), so its counts are 3 times the raw counts, and its worst values equal the raw ones (overall 0.149021 rad against 0.149021 rad raw, limit 1e-6). `chain.json` (`joint_range.x06_parity`) records this check, the chain tool exits 1 when it fails, and `python/tests/test_k3_segments.py` recomputes the raw excess from the committed record and model: a violation the chain itself created would still fail.
+- **Import clamp (IP03 WARN): the glTF body and the Blender insert show the range-clamped pose, not the recording.** `mjbx-blender plan` writes every sample outside its range at the range edge: 69 samples in 3 joints (`chain.json`, `joint_range.import_clamp`; the counts equal the raw recording's). `fk.npz`, `body.glb` and the insert are that clamped pose; `fk.npz` does **not** equal the forward kinematics of the recording. The import has no option to keep the recorded value and `modules/mjbx` is not edited here, so this is documented, not removed.
+- Body against the forward kinematics of the unclamped recording (`chain.json`, `body_vs_recording`; numpy, the same product of exponentials as the DT gates, no clamp): worst leaf deviation 106.2 mm (foot1_right, scene frame 4); 2 of 61 scene frames have a leaf more than 1 mm off. Foot capsule centres lower than the capsule radius (30.2 mm, 1 mm tolerance): 9 frames in the body, 9 in the recording.
 - Not run, with reasons: X03 (no producer: the clip carries no `model_digest`), X04 (agreement is always NOTM: no independent flag source), X08 (needs `--com`; the Rust side has no mass model), X09 (the 600 Hz `import-rec` sidecar has no `scene_density` against a 30 fps scene), X10 (needs `--axis-test` / `--bin` / `--bin-json`).
 - Transfer gates DT01-DT03 (Blender against plan, millimetres): DT01 PASS 0.0042, DT02 PASS 0.0036, DT03 PASS 0.0036 (warn above 0.02, fail above 1.0).
 - glTF export gates GT01-GT03: see `chain.json` step `export-gltf` (round-trip position error below 1e-6 m).
 - `physanim check` (feasibility) and flight metrics are **information only**: `import-rec` writes every foot flag false, so the air residual is about one body weight whenever the player stands and the numbers are noise, not proof. The real-physics evidence is this provenance plus X05 (Rust forward kinematics against the model) plus DT01-DT03.
-- Foot slip, from the glTF forward-kinematics track (`fk.npz`): between two consecutive scene frames that both have a foot leaf within 30 mm of the segment's lowest foot height (188 pairs; the band stands in for contact because the clip has no foot flags and includes take-off and landing frames): maximum 109.3 mm per frame, 95th percentile 4.0 mm per frame. Information, not a gate.
+- Foot slip, from the glTF forward-kinematics track (`fk.npz`, the clamped body): between two consecutive scene frames that both have a foot leaf within 30 mm of the segment's lowest foot height (188 pairs; the band stands in for contact because the clip has no foot flags and includes take-off and landing frames): maximum 109.3 mm per frame, 95th percentile 4.0 mm per frame. The same measure on the unclamped recording: 188 pairs, maximum 21.0 mm, 95th percentile 3.9 mm. Information, not a gate.
 - The simulator's own foot-slip metric for this player over the whole record: maximum 11.3 mm per frame, 95th percentile 0.8 mm per frame (its definition is the simulator's; not reproduced here, so the two figures are not comparable [T]).
 
 ## Committed files
@@ -60,11 +62,11 @@ Step 0 cut the record: steps 720..1920 of `qpos_J3`. Step 7 wrote `fk.json` from
 | file | sha256 |
 |---|---|
 | `body.glb` | `a2f6827cfe63850b537ece2de5da4e9822e714234105e5e049306a0a2440955f` |
-| `chain.json` | `95b1a6d2432670db13caf061c4349b1e00521a53c37e597ff796bd33657d4247` |
+| `chain.json` | `8ad96e149d32064a0005340ca2444b1958e9051c0740656aa9dd74e06db6c25d` |
 | `check.json` | `13fb69a741a9c25af42150f135494d6b941d431817be2e12f834a60bb2ef6cae` |
 | `fk.json` | `df9e075022853a89e9b0f1f77ad2dab52fdf1c02a8483f37331a7a042bbe576c` |
 | `fk.npz` | `bd1f9161595d2d476f3381c4757639b8b2190ab0e11c2f2c2f5bcadde8bfa91b` |
-| `insert/insert.json` | `20a8407f3ab97fdecc63dd5b92aa6ac32b45b58700251bebf945f1af7887319d` |
+| `insert/insert.json` | `5c4cf991478617b6bd023d7bcf4b503f925a02607549dcdf91f0209aff23f31a` |
 | `src/model.xml` | `fae6499e727fc762bd1b8c5f02800e12f8532124285a17211c3de972708e4c1c` |
 | `src/rec.npz` | `bb80b1498081d2fde0d3630753825c3d0d912e57b9bdac755a4ab6a431ad73b0` |
 | `transfer_gates.json` | `70bcfff28e45d2cef2492b8394ca452f5ba1e914f1532141a9db9506f4b5b780` |

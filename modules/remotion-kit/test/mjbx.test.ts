@@ -12,7 +12,7 @@ const load = (clip: string, fps = 30) => {
 const fk = (clip: string) => JSON.parse(fs.readFileSync(path.join(seg, clip, 'fk.json'), 'utf8')) as { names: string[]; pos: number[][][] };
 
 for (const clip of ['jump', 'fall']) {
-  test(`K3 pose accuracy (${clip}): every leaf at every sample equals the recorded FK position under (x,y,z)->(x,z,-y)`, async () => {
+  test(`K3 pose accuracy (${clip}): every leaf at every sample equals the exporter's FK position under (x,y,z)->(x,z,-y)`, async () => {
     const rig = await load(clip);
     const d = fk(clip);
     assert.equal(rig.samples, d.pos.length);
@@ -25,7 +25,7 @@ for (const clip of ['jump', 'fall']) {
         worst = Math.max(worst, Math.abs(w.x - x), Math.abs(w.y - z), Math.abs(w.z + y));
       });
     }
-    assert.ok(worst < 1e-4, `worst leaf error ${worst} m`);
+    assert.ok(worst < 1e-5, `worst leaf error ${worst} m`);
   });
 
   test(`K3 order independence (${clip}): a pose depends on the index only`, async () => {
@@ -57,10 +57,25 @@ test('K3 time axis: uniform spacing and rate are checked', () => {
   assert.deepEqual(timeAxisProblems([0, 1 / 30, 2 / 30], 30), []);
   assert.ok(timeAxisProblems([0, 1 / 30, 3 / 30], 30).length > 0);
   assert.ok(timeAxisProblems([0, 1 / 24], 30).length > 0);
-  assert.ok(timeAxisProblems([0], 30).length > 0);
+  assert.deepEqual(timeAxisProblems([0], 30), ['the glb has 1 sample(s); a rate cannot be cross-checked and a single pose is refused']);
+  assert.deepEqual(timeAxisProblems([], 30), ['the glb has 0 sample(s); a rate cannot be cross-checked and a single pose is refused']);
 });
 
-test('K3 inPlace removes horizontal root travel and keeps the height; hidden leaves get no mesh', async () => {
+test('K3 inPlace: the default rootHome is the origin of the clip frame; it removes the horizontal travel and keeps the height', async () => {
+  const rig = await load('jump');
+  assert.deepEqual(rig.rootHome.toArray(), [0, 0, 0]);
+  const last = rig.samples - 1;
+  poseAt(rig, last, 'world');
+  const travel = Math.hypot(rig.root.position.x, rig.root.position.y);
+  const z = rig.root.position.z;
+  assert.ok(travel > 0.001, 'the control needs a clip with horizontal root travel');
+  poseAt(rig, last, 'inPlace');
+  assert.equal(rig.root.position.x, 0);
+  assert.equal(rig.root.position.y, 0);
+  assert.equal(rig.root.position.z, z);
+});
+
+test('K3 inPlace with a chosen rootHome; hidden leaves get no mesh', async () => {
   const rig = await load('jump');
   rig.rootHome.copy(rig.root.position);
   const last = rig.samples - 1;

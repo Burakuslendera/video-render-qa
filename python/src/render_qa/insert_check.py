@@ -50,6 +50,12 @@ def _same(a, b) -> bool:
     return a == b
 
 
+def _blender_version(m: dict):
+    """`blender.version` of a manifest; None when `blender` is not an object (a string, a list, a number)."""
+    b = m.get("blender")
+    return b.get("version") if isinstance(b, dict) else None
+
+
 def check_manifest(m: dict, *, fps: float | None = None, frames: int | None = None,
                    expect_blender: str | None = None) -> tuple[list[str], list[str]]:
     """(problems, warnings) of a manifest dict alone (no files)."""
@@ -77,7 +83,7 @@ def check_manifest(m: dict, *, fps: float | None = None, frames: int | None = No
         bad.append(f"manifest fps {m['fps']} differs from the composition fps {fps}")
     if frames is not None and int(m["frames"]) != int(frames):
         bad.append(f"manifest frame count {m['frames']} differs from the expected {frames}")
-    ver = (m.get("blender") or {}).get("version")
+    ver = _blender_version(m)
     if not ver:
         bad.append("blender.version is missing")
     elif expect_blender and ver != expect_blender:
@@ -171,6 +177,8 @@ def run(directory: str | Path, manifest: str | Path | None = None, *, fps=None, 
     m = read_json(mp)
     bad, warn = check_manifest(m, fps=fps, frames=frames, expect_blender=expect_blender)
     cov: list[dict] = []
+    if not isinstance(m, dict):
+        m = {}
     if not bad:
         fb, fw, cov = check_files(d, m)
         bad += fb
@@ -179,7 +187,7 @@ def run(directory: str | Path, manifest: str | Path | None = None, *, fps=None, 
     boxes = [c["bboxPx"] for c in cov if c["bboxPx"]]
     data = {
         "manifest": mp.name, "frames": m.get("frames"), "fps": m.get("fps"),
-        "size": [m.get("width"), m.get("height")], "blender": (m.get("blender") or {}).get("version"),
+        "size": [m.get("width"), m.get("height")], "blender": _blender_version(m),
         "problems": bad, "warnings": warn,
         "coverage": {
             "info_only": "share of pixels with alpha > 0 per frame; no limit is applied (plan item X8)",

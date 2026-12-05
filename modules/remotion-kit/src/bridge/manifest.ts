@@ -105,3 +105,21 @@ export function insertWarnings(manifest: InsertManifest, ctx: InsertContext): st
 export function insertFrameName(m: Pick<InsertManifest, 'framePrefix' | 'frameDigits' | 'frameExtension'>, i: number): string {
   return `${m.framePrefix}${String(i).padStart(m.frameDigits, '0')}${m.frameExtension}`;
 }
+
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/**
+ * Problems of a frame file found in its first 26 bytes (signature, IHDR chunk, bit depth, colour type). The contract is
+ * 8-bit colour type 6 (RGBA, straight alpha): a manifest that says RGBA does not make an RGB or 16-bit file one, so the
+ * render reads the file itself. The image size is compared elsewhere (against the decoded picture).
+ */
+export function pngHeaderProblems(head: Uint8Array, frame: number): string[] {
+  const name = `frame ${frame}`;
+  if (head.length < 26 || PNG_SIGNATURE.some((b, i) => head[i] !== b) || String.fromCharCode(...head.subarray(12, 16)) !== 'IHDR') {
+    return [`${name} is not a PNG file`];
+  }
+  const out: string[] = [];
+  if (head[24] !== 8) out.push(`${name}: bit depth ${head[24]}, the contract pins 8`);
+  if (head[25] !== 6) out.push(`${name}: PNG colour type ${head[25]} has no straight alpha channel (RGBA is 6)`);
+  return out;
+}

@@ -51,6 +51,11 @@
    "exit": 0
   },
   {
+   "step": "fidelity",
+   "command": "joint_range_report + body_vs_recording (numpy)",
+   "exit": 0
+  },
+  {
    "step": "render",
    "command": "uv run --project python blender-run --blend '<w>\\clip.blend' --timeout 1800 -o '<w>\\br_render.json' --quiet -- --python '<repo>\\modules\\remotion-kit\\blender\\insert_export.py' -- --out '<w>\\insert' --width 240 --height 320 --fit front --margin 0.12 --emission --hide racket_face,racket_handle",
    "exit": 0
@@ -118,6 +123,76 @@
   }
  ],
  "check_exit": 1,
+ "joint_range": {
+  "samples": 1201,
+  "range_tolerance_rad": 1e-06,
+  "source": {
+   "lumbar_y": {
+    "samples_out": 32,
+    "worst_excess_rad": 0.1430812677792409
+   },
+   "hip_y_right": {
+    "samples_out": 19,
+    "worst_excess_rad": 0.14902073055530768
+   },
+   "hip_y_left": {
+    "samples_out": 18,
+    "worst_excess_rad": 0.11113200997096684
+   }
+  },
+  "chain_clip_vs_source_max_abs_diff_rad": 0.0,
+  "x06_parity": {
+   "ok": true,
+   "problems": [],
+   "range_sources": 3,
+   "worst_rad_raw": 0.14902073055530768,
+   "worst_rad_x06": 0.14902074129940251,
+   "tolerance_rad": 1e-06
+  },
+  "import_clamp": {
+   "gate": "IP03",
+   "status": "WARN",
+   "clamped_samples": {
+    "hip_y_left": 18,
+    "hip_y_right": 19,
+    "lumbar_y": 32
+   },
+   "clamped_total": 69,
+   "max_excess_rad": {
+    "hip_y_left": 0.11113200997096684,
+    "hip_y_right": 0.14902073055530768,
+    "lumbar_y": 0.1430812677792409
+   },
+   "equals_raw_recording": true,
+   "meaning": "every sample outside its range is written at the range edge: the glTF body and the Blender insert show that clamped pose, not the recorded value"
+  }
+ },
+ "body_vs_recording": {
+  "frames": 61,
+  "leaves": 22,
+  "worst_mm": 106.16423186421287,
+  "worst_leaf": "foot1_right",
+  "worst_frame": 4,
+  "frames_over_1mm": 2,
+  "foot_below_floor": {
+   "capsule_radius_m": 0.03024,
+   "tolerance_m": 0.001,
+   "frames_body": 9,
+   "frames_recording": 9
+  },
+  "foot_slip_body": {
+   "band_m": 0.03,
+   "pairs": 188,
+   "max_mm_per_frame": 109.27213122609625,
+   "p95_mm_per_frame": 4.029014719325734
+  },
+  "foot_slip_recording": {
+   "band_m": 0.03,
+   "pairs": 188,
+   "max_mm_per_frame": 20.955511402225554,
+   "p95_mm_per_frame": 3.945857421523547
+  }
+ },
  "foot_slip_fk": {
   "band_m": 0.03,
   "pairs": 188,
@@ -268,6 +343,6 @@
   "insert/f058.png": "d221e4e46df5e9ae138698931a4e669d7bb61b63e4953ea726c0882f33038573",
   "insert/f059.png": "b6058070aa7a0fabee9e6e0afcdcfad2399905b54013b66f473666bfecc7ac1f",
   "insert/f060.png": "06909e245aa672c02a37625f108530025d4793e7a2dc6a783fdacb2600022464",
-  "insert/insert.json": "20a8407f3ab97fdecc63dd5b92aa6ac32b45b58700251bebf945f1af7887319d"
+  "insert/insert.json": "5c4cf991478617b6bd023d7bcf4b503f925a02607549dcdf91f0209aff23f31a"
  }
 }

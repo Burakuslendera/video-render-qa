@@ -28,11 +28,15 @@ import sys
 import bpy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from manifest_text import write_manifest  # noqa: E402
 DEFAULT_CONTRACT = os.path.join(os.path.dirname(HERE), "schema", "insert-contract.json")
 
 
-def load_contract(path=None):
-    with open(path or DEFAULT_CONTRACT, encoding="utf-8") as f:
+def load_contract():
+    """The pinned contract of schema/insert-contract.json. There is no way to point the tool at another contract: an
+    insert is measured against the one the component and `insert-check` enforce."""
+    with open(DEFAULT_CONTRACT, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -254,10 +258,12 @@ def render_insert(sc, out_dir, first, last, contract, note=None, extra=None, enf
         manifest["note"] = note
     if extra:
         manifest["extra"] = extra
-    with open(os.path.join(out_dir, "insert.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1)
-        f.write("\n")
+    write_manifest(os.path.join(out_dir, "insert.json"), manifest)
     return manifest
+
+
+OPTIONS = {"out", "first", "last", "width", "height", "hide", "fit", "margin", "note"}
+FLAGS = {"emission"}
 
 
 def _args():
@@ -268,10 +274,12 @@ def _args():
         if not a.startswith("--"):
             raise SystemExit(f"insert_export: unexpected argument {a!r}")
         k = a[2:]
-        if k in ("emission",):
+        if k in FLAGS:
             flg.add(k)
             i += 1
         else:
+            if k not in OPTIONS:
+                raise SystemExit(f"insert_export: unknown option --{k}")
             if i + 1 >= len(argv):
                 raise SystemExit(f"insert_export: --{k} needs a value")
             opt[k] = argv[i + 1]
@@ -284,7 +292,7 @@ def main():
     if "out" not in opt:
         raise SystemExit("usage: insert_export.py -- --out DIR [--first N --last M] [--width W --height H] "
                          "[--hide a,b] [--emission] [--fit front|side] [--margin 0.1] [--note TEXT]")
-    contract = load_contract(opt.get("contract"))
+    contract = load_contract()
     sc = bpy.context.scene
     first = int(opt.get("first", sc.frame_start))
     last = int(opt.get("last", sc.frame_end))
