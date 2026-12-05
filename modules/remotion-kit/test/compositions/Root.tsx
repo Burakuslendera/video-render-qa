@@ -6,6 +6,7 @@ import { BigSurface, GrainOnly, ScaleProbe } from './SurfaceProbes.js';
 import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
 import { CursorSheet, DepthScene, StageProbe } from './DepthProbes.js';
 import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
+import { InsertProbe } from './InsertProbes.js';
 
 export const Root: React.FC = () => (
   <>
@@ -21,5 +22,7 @@ export const Root: React.FC = () => (
     <Composition id="StageProbe" component={StageProbe} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ variant: 'flat' as 'flat' | 'paper' | 'frac' | 'tone' }} />
     <Composition id="DepthScene" component={DepthScene} durationInFrames={10} fps={30} width={1280} height={720} />
     <Composition id="CursorSheet" component={CursorSheet} durationInFrames={1} fps={30} width={300} height={320} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
+    <Composition id="InsertProbe" component={InsertProbe} durationInFrames={60} fps={30} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
+    <Composition id="InsertProbe24" component={InsertProbe} durationInFrames={60} fps={24} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
   </>
 );
