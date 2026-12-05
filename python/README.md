@@ -12,6 +12,10 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
+| `flicker-scan` | tile-based flicker scan of a video or image directory: single-frame pops with their extent (tiles, share of the frame, bounding box), global luma zigzags, static floor, tile shimmer |
+| `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
+| `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
+| `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
@@ -25,6 +29,57 @@ All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
 Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md).
+
+## Flicker, shimmer and frame difference
+
+`flicker-scan`, `grid-shimmer`, `grid-lineprof` and `frame-diff` read frames through ffmpeg or Pillow (no OpenCV): the ffmpeg program is `RENDER_QA_FFMPEG`,
+then `paths.ffmpeg` in the config file (a relative path there is relative to the config file; a bare name is looked up on `PATH`), then `ffmpeg` on `PATH`. Every JSON result carries the tool version in the
+envelope and the ffmpeg version line in `data.ffmpeg`. Sources are a video or a directory of consecutively numbered
+images (a gap, a mixed prefix or a mixed digit width is refused by every tool, because ffmpeg would end the sequence at
+the gap). Frame numbers in results are absolute: the 0-based index in a video, the number in the file name for an image
+directory (a range render that starts at `element-190` reports 190). `--start S` is rounded up to the next frame
+boundary (the first frame at or after S, ceil(S * fps)); `source.first_frame` in the result says which frame that is. A video always uses its container frame rate
+(`--fps` must agree with it); `--fps` is for image directories (default 30). Names may be zero-padded to one width
+or unpadded; a `%` in a path is fine.
+
+- `flicker-scan SOURCE [--start S --duration S --tile 30 --width 960 --height 540]`: frames are grey and
+  area-downscaled to the analysis size. A single-frame pop is a tile whose difference to both neighbours exceeds
+  `--spike-min` while the neighbours agree (`--spike-ratio`); each event gives its frame, the tiles hit, the share of
+  the frame and the bounding box. Frame numbers are absolute (the `--start` offset is added). PASS needs at most
+  `--max-events` pop, flash and global-pop events (default 0); `--info` reports only. A flash of 2 to
+  `--max-flash-frames` (default 3) frames is found when the tile jumps abruptly, every flash frame differs from the
+  frames before and after it (a decaying flash counts), and the frames before and after agree, also in the
+  neighbouring tiles (an object that moves on, held frames, 3:2 pulldown and stepped animation are not flashes).
+  Ramps, fades and bumps with a moving top are not flashes. The window gets `--max-flash-frames + 4` frames of context
+  on each side, so a flash at the start of `--start` is seen; only events that touch the window are reported.
+  A pop counts toward the verdict only when its tile MAD is above `--verdict-min-mad` (default 3.0 grey levels);
+  weaker pops stay in the JSON (`spikes_top`, `spike_count`) as information, and `spike_counted` is the number that
+  counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
+  weak pop is MAD 1.84 (1 to 8 tiles); heavy grain (sigma 5, crf 23) reaches 2.55, so the margin is small there.
+  Flashes of about +4 grey levels or more that are found give MAD about 4 or more, strong ones 35 to 61.
+  Trade-off: a single-frame pop's tile MAD is about amplitude x share of the tile covered. On grain-free renders,
+  single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6 to 10 px at 1080p) now PASS; larger sparkles
+  and pops of about +4 or more still FAIL. For grain-free renders use `--verdict-min-mad 1.0` (the old behaviour); it
+  is not safe for grainy encodes. The floor applies to single-frame pops only: flash events of 2 to
+  `--max-flash-frames` frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3 still FAILs.
+  Motion limit: smooth motion on ones is limited by the single-frame test (no neighbourhood tolerance): a small
+  object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large one (radius 40 px) from about
+  30 px per frame (1 tile). Held content (holds of 2 and 3, 3:2 pulldown) is tolerated up to about 1.33 tiles per
+  pose; false events start at about 1.5 tiles per pose. The 3x3 neighbourhood is kept on purpose.
+  Blind spots: a flash longer than the limit; a flash on the very first or last frames of the whole clip (no frame
+  before or after to compare); a flash on the moving object itself or on its path may be missed (there is no motion
+  compensation; flashes in tiles next to the path were still found); drift is not flicker; features much smaller
+  than a tile barely move the tile mean. Variable frame rate is not supported: frame numbers assume the container's
+  constant rate.
+- `grid-shimmer SOURCE [--z 0.3 0.6 --bg-std 10 --max-rate N]`: the shimmer rate at three viewing sizes (each tile
+  is 60x60 px of a 1080p frame). Result INFO without `--max-rate`; a size with no background tile gives a null rate
+  and NOTM (exit 1), never 0.
+- `grid-lineprof DIR [--frames a-b]`: for a lossless 1:1 grid-only sequence, the integral, peak and energy variation
+  (CV %) of the vertical minor lines and their width histogram. Report only; NOTM when no line is found.
+- `frame-diff A B [--max-diff 0 --min-psnr dB --heatmap FILE.png]`: two single frames (`file.png`, `dir@N`,
+  `video@N`) or two sequences (two videos or two image directories, paired by position). Identical frames have PSNR
+  `null` and `identical: true`. A sequence of another length is a FAIL, not a prefix match. The heatmap is black where
+  equal and reaches white at `--heatmap-scale` (default 32) channel levels; for a sequence it shows the worst frame.
 
 ## Envelope
 
