@@ -20,8 +20,8 @@ and keep their own scenes and style definitions.
 Available now:
 
 - **Measurement tools** (`python/`, package `render-qa`): `frame-hash` (per-frame pixel md5, two-run
-  compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `head-angle-error`,
-  `summary`, `machine-idle`. See [python/README.md](python/README.md).
+  compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `flicker-scan`, `grid-shimmer`, `grid-lineprof`, `frame-diff`,
+  `head-angle-error`, `summary`, `machine-idle`. See [python/README.md](python/README.md).
 - **GPU lock (opt-in, off by default)**: when a lock folder is set, one GPU job at a time across agents and
   checkouts, with process-tree tracking; `gpu-run` runs any command (for example a Blender or Remotion render)
   while holding it. With no setting `gpu-run` runs the command unlocked.
