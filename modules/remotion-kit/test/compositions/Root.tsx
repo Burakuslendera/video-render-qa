@@ -3,6 +3,7 @@ import { Composition } from 'remotion';
 import { WorldProbe } from './WorldProbe.js';
 import { GridPan, GRID_PAN_DURATION } from './GridPan.js';
 import { BigSurface, GrainOnly, ScaleProbe } from './SurfaceProbes.js';
+import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
 import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
 
 export const Root: React.FC = () => (
@@ -15,5 +16,6 @@ export const Root: React.FC = () => (
     <Composition id="HighlightProbe" component={HighlightProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'marker lands on glyphs', fontSize: 48 }} />
     <Composition id="FitProbe" component={FitProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'short', maxW: 600, fontSize: 40 }} />
     <Composition id="CoverageProbe" component={CoverageProbe} durationInFrames={5} fps={30} width={640} height={360} defaultProps={{ variant: 'latin' as const }} />
+    <Composition id="GuardFixture" component={GuardFixture} durationInFrames={GUARD_FIXTURE_DURATION} fps={30} width={640} height={720} defaultProps={{ cases: ['clean'] as string[] }} />
   </>
 );

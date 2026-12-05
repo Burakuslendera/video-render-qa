@@ -21,3 +21,5 @@ export { parseColor, hexToRgb, rgbaOf, luminance, contrastRatio, contrastText } 
 export * from './surface/index.js';
 
 export * from './type/index.js';
+
+export * from './guards/index.js';

@@ -1,0 +1,142 @@
+import React from 'react';
+import { useVideoConfig } from 'remotion';
+import type { CameraTrack } from '../contracts.js';
+import { attr, effOpacity, textBox } from './dom.js';
+import { fmtRect, overlaps, type Rect } from './geom.js';
+import { GUARD_PREFIX, useFrameGuard, type GuardMode, type Violation } from './runtime.js';
+
+/**
+ * Frame-edge and occlusion assert, per frame (K-E2).
+ *
+ * Content text = every `[data-label]`, `[data-card]` or `[data-edge]` element (opt-out: the element or an ancestor
+ * carries `data-edge-exempt`). Its box is the union of the rects of the TEXT it holds (glyph runs, not the padded
+ * box), mapped to composition px. Rules:
+ *  1. the box must be fully inside the safe area or fully outside it; a partial cut is a violation (`safe` insets
+ *     shrink the safe area from the composition edges);
+ *  2. the box must not overlap a declared occluder: a screen-space layer that covers content (`occluders`, rects in
+ *     composition px or a selector).
+ * `holdOnly` (default true when a `track` is given): frames where the camera moves (speed >= `restPx` px/frame on
+ * either side of the frame) are skipped and listed as `[GUARD] {... "skipped": "camera-moving"}` lines; pass false
+ * to check every frame. Without a track the camera counts as at rest. Texts with opacity < `minOpacity` are skipped.
+ * `allow` entries `{id, frameRange, reason}` suppress violations of the label `id` on exactly that inclusive frame
+ * range; a violation outside the range still fails, and `reason` is mandatory.
+ * Limits: reads DOM text only; WebGL/canvas content and CSS clip-paths are invisible to it.
+ */
+export interface EdgeInsets {
+  l?: number;
+  t?: number;
+  r?: number;
+  b?: number;
+}
+export interface Occluder {
+  id: string;
+  /** composition px */
+  rect?: Rect;
+  /** CSS selector of an element whose box is the occluder */
+  selector?: string;
+}
+export interface EdgeAllow {
+  id: string;
+  frameRange: [number, number];
+  reason: string;
+}
+
+/** Camera speed at `frame` in px/frame (max of the steps before and after; zoom changes count as 1000 px per unit). */
+export function cameraSpeedAt(track: CameraTrack, frame: number): number {
+  const sp = (a: number, b: number) => {
+    const p = track.at(a);
+    const q = track.at(b);
+    return Math.hypot(q.x - p.x, q.y - p.y) * Math.max(p.zoom, q.zoom) + Math.abs(q.zoom - p.zoom) * 1000;
+  };
+  return Math.max(frame > 0 ? sp(frame - 1, frame) : 0, sp(frame, frame + 1));
+}
+
+export function isAllowed(allow: EdgeAllow[], id: string, frame: number): boolean {
+  return allow.some((a) => a.id === id && frame >= a.frameRange[0] && frame <= a.frameRange[1]);
+}
+
+export interface EdgeCheckOptions {
+  W: number;
+  H: number;
+  origin: { x: number; y: number; s: number };
+  frame: number;
+  safe?: EdgeInsets;
+  occluders?: Occluder[];
+  allow?: EdgeAllow[];
+  minOpacity?: number;
+  tol?: number;
+}
+
+export function checkEdges(o: EdgeCheckOptions): Violation[] {
+  const { W, H, origin, frame, safe = {}, occluders = [], allow = [], minOpacity = 0.1, tol = 1.5 } = o;
+  const S: Rect = { l: safe.l ?? 0, t: safe.t ?? 0, r: W - (safe.r ?? 0), b: H - (safe.b ?? 0) };
+  const occ: Array<{ id: string; r: Rect }> = [];
+  for (const oc of occluders) {
+    if (oc.rect) occ.push({ id: oc.id, r: oc.rect });
+    else if (oc.selector) {
+      const el = document.querySelector(oc.selector);
+      if (!el) continue;
+      const b = el.getBoundingClientRect();
+      occ.push({ id: oc.id, r: { l: (b.left - origin.x) / origin.s, t: (b.top - origin.y) / origin.s, r: (b.right - origin.x) / origin.s, b: (b.bottom - origin.y) / origin.s } });
+    }
+  }
+  const bad: Violation[] = [];
+  document.querySelectorAll('[data-label],[data-card],[data-edge]').forEach((el) => {
+    if (el.closest('[data-edge-exempt]')) return;
+    const raw = textBox(el);
+    if (!raw) return;
+    const id = attr(el, 'data-label') ?? attr(el, 'data-card') ?? attr(el, 'data-edge') ?? '?';
+    const b: Rect = { l: (raw.l - origin.x) / origin.s, t: (raw.t - origin.y) / origin.s, r: (raw.r - origin.x) / origin.s, b: (raw.b - origin.y) / origin.s };
+    const op = effOpacity(el);
+    if (op < minOpacity) return;
+    if (isAllowed(allow, id, frame)) return;
+    const text = (el.textContent ?? '').trim().slice(0, 40);
+    const r = Math.round;
+    const ix = Math.min(b.r, S.r) - Math.max(b.l, S.l);
+    const iy = Math.min(b.b, S.b) - Math.max(b.t, S.t);
+    if (ix > tol && iy > tol) {
+      const cut = { l: Math.max(0, S.l - b.l), r: Math.max(0, b.r - S.r), t: Math.max(0, S.t - b.t), b: Math.max(0, b.b - S.b) };
+      if (cut.l > tol || cut.r > tol || cut.t > tol || cut.b > tol) {
+        const side = Object.entries(cut).filter(([, v]) => v > tol).map(([k, v]) => `${k}${r(v)}`).join(',');
+        bad.push({ msg: `text "${id}" ("${text}") cut at the safe-area edge (${side}px) box ${fmtRect(b)} safe ${fmtRect(S)}`, id, text, kind: 'edge', box: [r(b.l), r(b.t), r(b.r), r(b.b)], cut: side });
+      }
+    }
+    for (const oc of occ) {
+      if (overlaps(b, oc.r, tol)) bad.push({ msg: `text "${id}" ("${text}") ${fmtRect(b)} is under occluder "${oc.id}" ${fmtRect(oc.r)}`, id, text, kind: 'occluded', occluder: oc.id });
+    }
+  });
+  return bad;
+}
+
+export const EdgeGuard: React.FC<{
+  mode?: GuardMode;
+  /** the camera track; without it the camera counts as always at rest */
+  track?: CameraTrack;
+  safe?: EdgeInsets;
+  occluders?: Occluder[];
+  allow?: EdgeAllow[];
+  /** skip (and list) frames where the camera moves. Default true. */
+  holdOnly?: boolean;
+  /** camera speed (px/frame) below which the camera is at rest */
+  restPx?: number;
+  minOpacity?: number;
+}> = ({ mode, track, safe, occluders, allow = [], holdOnly = true, restPx = 0.5, minOpacity = 0.1 }) => {
+  const { width, height } = useVideoConfig();
+  const ref = React.useRef<HTMLDivElement>(null);
+  for (const a of allow) if (!a.reason || !a.reason.trim()) throw new Error(`EdgeGuard: allowlist entry "${a.id}" needs a reason`);
+  const check = (frame: number): Violation[] => {
+    if (holdOnly && track) {
+      const v = cameraSpeedAt(track, frame);
+      if (v >= restPx) {
+        console.info(`${GUARD_PREFIX} ${JSON.stringify({ guard: 'edge', frame, skipped: 'camera-moving', speed: Math.round(v * 100) / 100 })}`);
+        return [];
+      }
+    }
+    const s = ref.current?.getBoundingClientRect();
+    const origin = s && s.width > 0 ? { x: s.left, y: s.top, s: s.width / width } : { x: 0, y: 0, s: 1 };
+    return checkEdges({ W: width, H: height, origin, frame, safe, occluders, allow, minOpacity });
+  };
+  useFrameGuard('edge', check, mode, [width, height, track, holdOnly, restPx, minOpacity, JSON.stringify(safe), JSON.stringify(occluders), JSON.stringify(allow)]);
+  // composition-sized sentinel: maps client px to composition px (the Studio scales the canvas; a render does not)
+  return <div ref={ref} data-edge-sentinel="" style={{ position: 'absolute', left: 0, top: 0, width, height, visibility: 'hidden', pointerEvents: 'none' }} />;
+};

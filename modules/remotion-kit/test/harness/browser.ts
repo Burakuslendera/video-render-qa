@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { bundle } from '@remotion/bundler';
-import { renderFrames, renderStill, selectComposition } from '@remotion/renderer';
+import { openBrowser, renderFrames, renderStill, selectComposition } from '@remotion/renderer';
 
 /**
  * Browser harness for tests that need a real Chrome: bundles test/compositions once per process and renders
@@ -93,4 +93,62 @@ export async function renderFrame(id: string, frame: number, inputProps: Record<
     if (!String((e as Error).message).includes('Page crashed')) throw e;
     return renderFrameOnce(id, frame, inputProps, scale);
   }
+}
+
+type SharedBrowser = Awaited<ReturnType<typeof openBrowser>>;
+let shared: Promise<SharedBrowser> | undefined;
+/** One browser for many short renders (a render per launch costs seconds). Close it with closeSharedBrowser(). */
+export function getSharedBrowser(): Promise<SharedBrowser> {
+  shared ??= openBrowser('chrome', { browserExecutable });
+  return shared;
+}
+export async function closeSharedBrowser(): Promise<void> {
+  if (!shared) return;
+  const b = await shared;
+  shared = undefined;
+  await b.close({ silent: true });
+}
+
+export interface RangeOutcome {
+  /** message of the error that stopped the render, or null when every frame rendered */
+  error: string | null;
+  console: { type: string; text: string }[];
+  /** parsed `[GUARD] {...}` lines of the report mode */
+  guardLines: Array<Record<string, any>>;
+}
+
+/**
+ * Renders frames [from, to] serially (no image output) in the shared browser and reports how it ended: the error
+ * message of a failed render (a guard in throw mode) and every console line, guard report lines parsed.
+ */
+export async function renderRange(id: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<RangeOutcome> {
+  const url = await getBundle();
+  const puppeteerInstance = await getSharedBrowser();
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance });
+  const all: { type: string; text: string }[] = [];
+  let error: string | null = null;
+  try {
+    await renderFrames({
+      composition,
+      serveUrl: url,
+      imageFormat: 'none',
+      outputDir: null,
+      frameRange: [from, to],
+      concurrency: 1,
+      inputProps,
+      browserExecutable,
+      puppeteerInstance,
+      onBrowserLog: (log) => all.push({ type: log.type, text: log.text }),
+      onStart: () => undefined,
+      onFrameUpdate: () => undefined,
+    });
+  } catch (e) {
+    error = String((e as Error).message ?? e);
+  }
+  const guardLines = all
+    .map((c) => c.text.indexOf('[GUARD] '))
+    .map((i, k) => (i >= 0 ? all[k].text.slice(i + '[GUARD] '.length) : null))
+    .filter((t): t is string => t !== null)
+    .map((t) => JSON.parse(t));
+  return { error, console: all, guardLines };
 }
