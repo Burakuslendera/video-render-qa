@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Export the animation on a rig to a ``physanim-clip`` rev 2 ``<name>.npz`` + ``<name>.json`` (inside Blender 5.x).
 Single source of the exporter ("bake").
 

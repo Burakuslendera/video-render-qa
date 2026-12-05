@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Calling the numeric half of the bridge: the ``mjbx-blender`` command line (crate ``mjbx-blender``).
 
 Two backends run the same code (``mjbx_blender::cli::run``):
