@@ -5,10 +5,10 @@ Every rule names its symptom, the cause (**M** = measured, **I** = inferred, not
 rule can be checked and, when a measurement disagrees, retired. Tools named here are the ones in `python/` (see
 [../python/README.md](../python/README.md)); the setup of a fresh machine is in [RESTORE.md](RESTORE.md).
 
-Contents: [1 Render profile](#1-render-profile) | [2 Processes and the job marker](#2-processes-and-the-job-marker) ·
-[3 Speed and the GPU](#3-speed-and-the-gpu) | [4 Determinism](#4-determinism) | [5 Surface, grid and grain](#5-surface-grid-and-grain) ·
-[6 Text and fonts](#6-text-and-fonts) | [7 Guards and layout](#7-guards-and-layout) | [8 Motion and cursor](#8-motion-and-cursor) ·
-[9 Data consistency](#9-data-consistency) | [10 Files, tools and encoders](#10-files-tools-and-encoders) ·
+Contents: [1 Render profile](#1-render-profile) | [2 Processes and the job marker](#2-processes-and-the-job-marker) |
+[3 Speed and the GPU](#3-speed-and-the-gpu) | [4 Determinism](#4-determinism) | [5 Surface, grid and grain](#5-surface-grid-and-grain) |
+[6 Text and fonts](#6-text-and-fonts) | [7 Guards and layout](#7-guards-and-layout) | [8 Motion and cursor](#8-motion-and-cursor) |
+[9 Data consistency](#9-data-consistency) | [10 Files, tools and encoders](#10-files-tools-and-encoders) |
 [11 Measuring](#11-measuring) | [12 Residuals](#12-residuals-what-is-mitigated-not-solved) | [13 3D inserts](#13-3d-inserts)
 
 ## 1. Render profile
