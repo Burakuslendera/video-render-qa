@@ -625,6 +625,29 @@ fn gltf_dense_samples_equal_the_dense_plan_poses() {
 }
 
 #[test]
+fn gltf_dense_samples_keep_the_recorded_angle_only_for_a_keep_plan() {
+    use mjbx_blender::plan::{ImportOpts, JointRange, plan_import_with};
+    let fk = Fk::new(&chain_rig()).unwrap();
+    let mut c = wiggly_clip(60);
+    let name = c.clip.joints.keys().next().unwrap().clone();
+    let h = fk.hinges.iter().position(|h| h.name == name).unwrap();
+    let hi = fk.hinges[h].range[1];
+    c.clip.joints.get_mut(&name).unwrap()[10] = hi + 0.5;
+    let o = ImportOpts { scene_fps: mjbx_core::time::Fps::F30, frame_start: 0, stride: 1, name: None };
+    let keep = plan_import_with(&c, &chain_rig(), &o, JointRange::Keep).unwrap();
+    let clamp = plan_import_with(&c, &chain_rig(), &o, JointRange::Clamp).unwrap();
+    let sk = samples_from_dense(&keep, &fk).unwrap();
+    let sc = samples_from_dense(&clamp, &fk).unwrap();
+    let q0 = fk.hinges[h].qpos0;
+    assert!((sk[10].theta[h] + q0 - (hi + 0.5)).abs() < 1e-12, "keep shows the recorded angle");
+    assert!((sc[10].theta[h] + q0 - hi).abs() < 1e-12, "clamp shows the range edge");
+    // every other sample is the same under both
+    for i in (0..60).filter(|&i| i != 10) {
+        assert_eq!(sk[i].theta, sc[i].theta, "sample {i}");
+    }
+}
+
+#[test]
 fn gt04_blender_import_nan_means_notm_and_a_shift_fails() {
     let (fk, samples, _) = gltf_fixture();
     let exp = expected_positions(&fk, &samples);

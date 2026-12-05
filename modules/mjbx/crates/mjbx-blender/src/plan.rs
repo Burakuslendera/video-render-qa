@@ -17,6 +17,7 @@ use mjbx_io::npy::NpyArray;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use crate::joint_range::JointRange;
 use crate::rig::RigDesc;
 
 /// Schema string of `plan.json`.
@@ -97,6 +98,12 @@ pub struct Props {
     pub foot_span: [f64; 2],
     /// Samples clamped to the joint range while keying, per joint.
     pub clamped_at_import: BTreeMap<String, usize>,
+    /// How out-of-range hinge values were treated. Written only for `keep` (absent means `clamp`).
+    #[serde(default, skip_serializing_if = "JointRange::is_clamp")]
+    pub joint_range: JointRange,
+    /// Samples kept outside the joint range (`joint_range` `keep`), per joint. Absent when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept_out_of_range: BTreeMap<String, usize>,
     /// Hinges the clip has no array for (they keep their rest value).
     pub missing_joints: Vec<String>,
     /// `false` when the source clip says its foot flags were never measured (`import.foot_contact_flags` is
@@ -311,8 +318,13 @@ fn marker_frame(x: f64) -> Result<i64> {
     Ok(x.round() as i64)
 }
 
-/// Plan the import of `cf` onto `rig`.
+/// Plan the import of `cf` onto `rig`, clamping hinge values to their range.
 pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Plan> {
+    plan_import_with(cf, rig, opt, JointRange::Clamp)
+}
+
+/// Plan the import of `cf` onto `rig`; `joint_range` says whether a hinge value outside its range is clamped or kept.
+pub fn plan_import_with(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts, joint_range: JointRange) -> Result<Plan> {
     let c = &cf.clip;
     c.validate().map_err(|e| IoError::core(Stage::Rules, e))?;
     let n = c.n();
@@ -355,6 +367,8 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
     let mut values = vec![0.0; m * nc];
     let mut clamped: BTreeMap<String, usize> = BTreeMap::new();
     let mut clamp_excess: BTreeMap<String, f64> = BTreeMap::new();
+    let mut kept: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kept_excess: BTreeMap<String, f64> = BTreeMap::new();
     let mut missing = Vec::new();
     for (row, &k) in idx.iter().enumerate() {
         let r = &mut values[row * nc..(row + 1) * nc];
@@ -371,15 +385,17 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
         for (row, &k) in idx.iter().enumerate() {
             let v = src.map_or(rest, |a| a[k]);
             let cl = v.clamp(lo, hi_v);
-            if (v - cl).abs() > CLAMP_COUNT_TOL {
-                *clamped.entry(h.name.clone()).or_insert(0) += 1;
-            }
             let ex = (v - cl).abs();
+            let (count, worst, written) = match joint_range {
+                JointRange::Clamp => (&mut clamped, &mut clamp_excess, cl),
+                JointRange::Keep => (&mut kept, &mut kept_excess, v),
+            };
             if ex > CLAMP_COUNT_TOL {
-                let e = clamp_excess.entry(h.name.clone()).or_insert(0.0);
+                *count.entry(h.name.clone()).or_insert(0) += 1;
+                let e = worst.entry(h.name.clone()).or_insert(0.0);
                 *e = e.max(ex);
             }
-            values[row * nc + 7 + hi] = cl - rest;
+            values[row * nc + 7 + hi] = written - rest;
         }
     }
     // ---- flags, contact, markers
@@ -431,6 +447,8 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
         foot_runs_right: flag_runs(&right, &frames),
         foot_span: [frames[0], span_end],
         clamped_at_import: clamped,
+        joint_range,
+        kept_out_of_range: kept,
         missing_joints: missing,
         foot_flags_known: cf.meta_extra.get("import").and_then(|i| i.get("foot_contact_flags")).and_then(Value::as_str)
             != Some("none"),
@@ -466,5 +484,14 @@ pub fn plan_import(cf: &ClipFile, rig: &RigDesc, opt: &ImportOpts) -> Result<Pla
         "f32_frame_max_abs_seconds": st.frame_max_abs * f64::from(opt.scene_fps.den()) / f64::from(opt.scene_fps.num()),
         "f32_value_max_abs": st.value_max_abs,
     });
+    if joint_range == JointRange::Keep {
+        // only a `keep` plan carries these keys, so the report of a default plan is unchanged
+        let total: usize = plan.props.kept_out_of_range.values().sum();
+        if let Some(r) = plan.report.as_object_mut() {
+            r.insert("joint_range".into(), json!(joint_range.as_str()));
+            r.insert("kept_out_of_range_samples_total".into(), json!(total));
+            r.insert("kept_max_excess_rad".into(), json!(kept_excess));
+        }
+    }
     Ok(plan)
 }

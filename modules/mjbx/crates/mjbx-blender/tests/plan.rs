@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use mjbx_blender::plan::{ImportOpts, Plan, plan_import};
+use mjbx_blender::plan::{ImportOpts, JointRange, Plan, plan_import, plan_import_with};
 use mjbx_blender::rig::RigDesc;
 use mjbx_core::time::Fps;
 use serde_json::json;
@@ -181,4 +181,58 @@ fn the_import_block_and_unknown_foot_flags_are_carried_into_the_plan_props() {
     let mut c2 = clip(12, REV2, false);
     c2.meta_extra.insert("import".to_string(), json!({"foot_contact_flags": "measured"}));
     assert!(plan_import(&c2, &rig(), &opts()).unwrap().props.foot_flags_known);
+}
+
+fn out_of_range_clip() -> mjbx_io::clipfile::ClipFile {
+    let mut c = clip(12, REV2, false);
+    c.clip.joints.get_mut("hip").unwrap()[3] = 3.5; // the hip range is +-2
+    c.clip.joints.get_mut("hip").unwrap()[4] = -9.0;
+    c
+}
+
+#[test]
+fn keep_writes_the_recorded_value_and_counts_the_excess() {
+    let c = out_of_range_clip();
+    let p = plan_import_with(&c, &rig(), &opts(), JointRange::Keep).unwrap();
+    let nc = p.curves.len();
+    for i in 0..12 {
+        // bitwise equal to value minus rest, inside the range or not
+        assert_eq!(p.values[i * nc + 8].to_bits(), c.clip.joints["hip"][i].to_bits(), "hip {i}");
+        assert_eq!(p.values[i * nc + 7].to_bits(), (c.clip.joints["elbow"][i] - 0.2).to_bits(), "elbow {i}");
+    }
+    assert_eq!(p.values[3 * nc + 8], 3.5);
+    assert_eq!(p.values[4 * nc + 8], -9.0);
+    assert_eq!(p.props.joint_range, JointRange::Keep);
+    assert_eq!(p.props.kept_out_of_range["hip"], 2);
+    assert!(p.props.clamped_at_import.is_empty());
+    assert_eq!(p.report["joint_range"], "keep");
+    assert_eq!(p.report["kept_out_of_range_samples_total"], 2);
+    assert_eq!(p.report["clamped_samples_total"], 0);
+    assert_eq!(p.report["kept_max_excess_rad"]["hip"], 7.0);
+    // the choice survives the files
+    let back = Plan::from_parts(&p.header_text().unwrap(), &p.arrays().unwrap()).unwrap();
+    assert_eq!(back, p);
+}
+
+#[test]
+fn clamp_is_the_default_and_still_clamps_when_asked_for() {
+    let c = out_of_range_clip();
+    let d = plan_import(&c, &rig(), &opts()).unwrap();
+    let k = plan_import_with(&c, &rig(), &opts(), JointRange::Clamp).unwrap();
+    assert_eq!(d, k);
+    let nc = d.curves.len();
+    assert_eq!(d.values[3 * nc + 8], 2.0);
+    assert_eq!(d.values[4 * nc + 8], -2.0);
+    assert_eq!(d.props.joint_range, JointRange::Clamp);
+    assert!(d.props.kept_out_of_range.is_empty());
+    // a default plan never mentions the option: its header is what it was before the option existed
+    let text = d.header_text().unwrap();
+    assert!(!text.contains("joint_range") && !text.contains("kept_"), "{text}");
+    assert!(d.report.get("joint_range").is_none());
+    // a plan that has nothing out of range is the same under both settings, except for the recorded choice
+    let inside = clip(12, REV2, false);
+    let a = plan_import(&inside, &rig(), &opts()).unwrap();
+    let b = plan_import_with(&inside, &rig(), &opts(), JointRange::Keep).unwrap();
+    assert_eq!(a.values, b.values);
+    assert_eq!(b.report["kept_out_of_range_samples_total"], 0);
 }
