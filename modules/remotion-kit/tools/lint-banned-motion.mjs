@@ -42,7 +42,7 @@ function layerBlur(layer) {
 }
 
 function boxShadowGlow(line) {
-  const m = /box-?shadow\s*:\s*([`'"])([^`'"]*)\1/i.exec(line) ?? /box-?shadow\s*:\s*([^;}]+)/i.exec(line);
+  const m = /box-?shadow["']?\s*:\s*([`'"])([^`'"]*)\1/i.exec(line) ?? /box-?shadow["']?\s*:\s*([^;}]+)/i.exec(line);
   if (!m) return false;
   const value = m[2] ?? m[1];
   const layers = splitLayers(value).filter((l) => !/^(none|inherit|initial|unset)$/i.test(l));
@@ -58,7 +58,7 @@ function nonZeroOvershoot(line) {
 }
 
 function bezierOvershoot(line) {
-  const re = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/gi;
+  const re = /(?:cubic-bezier|Easing\s*\.\s*bezier)\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/gi;
   let m;
   while ((m = re.exec(line))) {
     const y1 = parseFloat(m[2]);
@@ -76,15 +76,15 @@ export const RULES = [
   { id: 'bezier-overshoot', why: 'cubic-bezier with a control ordinate outside 0..1 overshoots', test: bezierOvershoot },
   { id: 'motion-blur', why: 'motion blur', re: /motionBlur|CameraMotionBlur/i },
   { id: 'trail', why: 'trail effects', re: /\bTrail\b/ },
-  { id: 'filter-blur', why: 'CSS blur filter', re: /(?:filter|backdropFilter|backdrop-filter)\s*:\s*[`'"][^`'"]*blur\(/i },
+  { id: 'filter-blur', why: 'CSS blur filter', re: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:\s*[`'"][^`'"]*blur\(/i },
   { id: 'filter-blur-fn', why: 'blur() with a non-zero radius', re: /\bblur\(\s*[1-9.]/ },
   { id: 'drop-shadow', why: 'drop-shadow() filter (glow)', re: /\bdrop-shadow\s*\(/i },
-  { id: 'text-shadow', why: 'text-shadow (glow)', re: /text-?shadow\s*:/i },
+  { id: 'text-shadow', why: 'text-shadow (glow)', re: /text-?shadow["']?\s*:/i },
   { id: 'svg-blur', why: 'SVG blur / drop-shadow filter primitive', re: /feGaussianBlur|feDropShadow|stdDeviation/ },
   { id: 'box-shadow-glow', why: 'multi-layer blurred box-shadow reads as a glow; use stepped hard shadows', test: boxShadowGlow },
   { id: 'animated-grain', why: 'grain must be static in screen space', re: /animated?Grain|grainAnim|movingGrain/i },
   { id: 'bloom-glow-ca', why: 'bloom, glow, chromatic aberration', re: /\b(?:UnrealBloom|BloomEffect|Bloom|ChromaticAberration|glowFilter)\b/ },
-  { id: 'text-transform-case', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', re: /text-?transform\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i },
+  { id: 'text-transform-case', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', re: /text-?transform["']?\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i },
   { id: 'math-random', why: 'Math.random breaks frame determinism; use the seeded generator', re: /\bMath\s*\.\s*random\s*\(/ },
   { id: 'mascot', why: 'no mascot / character imagery', re: /mascot|maskot/i },
 ];
@@ -115,7 +115,8 @@ export function lintSource(text, file = '<memory>') {
       inBlock = true;
       ln = ln.slice(0, open);
     }
-    if (/^\s*(?:\/\/|\*)/.test(ln)) return;
+    // a line starting with `*` continues a comment, except a universal selector (`* {`)
+    if (/^\s*(?:\/\/|\*(?!\s*[{,]))/.test(ln)) return;
     const allowed = new Set([...raw.matchAll(/lint-allow:\s*([a-z0-9-]+)/gi)].map((m) => m[1]));
     for (const r of RULES) {
       if (allowed.has(r.id)) continue;
@@ -147,6 +148,9 @@ export function lintPaths(paths, { root = process.cwd() } = {}) {
     if (IMAGE_EXT.test(base) && ASSET_NAME_BANNED.test(base)) {
       findings.push({ file: path.relative(root, p), line: 0, rule: 'banned-asset-name', text: base });
       return;
+    }
+    if (/\.(?:png|jpe?g|webp)$/i.test(base) && !fs.existsSync(p.replace(/\.[^.]+$/, '.json'))) {
+      findings.push({ file: path.relative(root, p), line: 0, rule: 'asset-without-meta', text: `${base}: raster image needs a sidecar .json (source, license)` });
     }
     if (!EXTENSIONS.has(path.extname(p)) || SKIP_FILES.has(base)) return;
     findings.push(...lintSource(fs.readFileSync(p, 'utf8'), path.relative(root, p)));

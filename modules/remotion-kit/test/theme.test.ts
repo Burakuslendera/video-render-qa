@@ -74,11 +74,23 @@ test('colour helpers', () => {
   assert.throws(() => hexToRgb('nope'));
   assert.equal(rgbaOf('#102030', 0.5), 'rgba(16,32,48,0.5)');
   assert.equal(shadowRgba(defaultNotebookTheme, 'light', 0.25), 'rgba(32,32,32,0.25)');
+  assert.equal(shadowRgba(defaultNotebookTheme, 'dark', 0.5), 'rgba(0,0,0,0.5)');
   assert.ok(Math.abs(contrastRatio('#000000', '#ffffff') - 21) < 1e-9);
 });
 
 test('contrastText picks the readable side on both light and dark fills', () => {
   assert.equal(contrastText('#F5F5F5', '#111111', '#FFFFFF'), '#111111');
   assert.equal(contrastText('#202020', '#111111', '#FFFFFF'), '#FFFFFF');
-  assert.equal(contrastText('#2F67A8', '#111111', '#FFFFFF'), '#FFFFFF');
+  assert.equal(contrastText('#1F5FBF', '#111111', '#FFFFFF'), '#FFFFFF');
+});
+
+test('prototype names cannot slip through additionalProperties:false', () => {
+  for (const key of ['constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+    const top = clone();
+    Object.defineProperty(top, key, { value: 1, enumerable: true });
+    assert.ok(validateNotebookTheme(top).errors.some((e) => e.includes(`/${key}`)), `top ${key}`);
+    const grid = clone();
+    Object.defineProperty(grid.grid, key, { value: 1, enumerable: true });
+    assert.ok(validateNotebookTheme(grid).errors.some((e) => e.includes(`/grid/${key}`)), `grid ${key}`);
+  }
 });

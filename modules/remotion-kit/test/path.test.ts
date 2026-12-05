@@ -78,3 +78,51 @@ test('punchZoom changes zoom and keeps the position', () => {
   assert.equal(t.at(30).zoom, 1.1);
   assert.equal(t.at(30).x, 500);
 });
+
+test('audit M13: a peak exactly at the limit does not warn', () => {
+  const probe = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 500 }], 30, createMotion({ camera: { maxSpeed: 1e6 } }));
+  const exact = createMotion({ camera: { maxSpeed: probe.peakPxPerFrame } });
+  const t = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 500 }], 30, exact, { onWarn: () => assert.fail('warned at the limit') });
+  assert.deepEqual(t.speedViolations, []);
+});
+
+test('audit M14: hold drift uses the instance fps', () => {
+  const m60 = createMotion({ fps: 60, camera: { driftPush: { pctPerSec: 6 } } });
+  const t = compilePath(stations, [{ hold: 60, drift: 'push' }], 60, m60);
+  assert.ok(Math.abs(t.at(60).zoom - 1.06) < 1e-9, String(t.at(60).zoom));
+  const m30 = createMotion({ fps: 30, camera: { driftPush: { pctPerSec: 6 } } });
+  assert.ok(Math.abs(compilePath(stations, [{ hold: 30, drift: 'push' }], 30, m30).at(30).zoom - 1.06) < 1e-9);
+});
+
+test('audit M15: with two moves, only the one that is too fast is reported, with its own frames', () => {
+  const three: Station[] = [...stations, { id: 'c', x: 2000, y: 0, w: 1000, h: 1000 }];
+  const warnings: string[] = [];
+  const t = compilePath(
+    three,
+    [
+      { to: 'b', at: 0, move: 'pan', ms: 3000 },
+      { to: 'c', at: 90, move: 'pan', ms: 500 },
+    ],
+    120,
+    m,
+    { onWarn: (w) => warnings.push(w) },
+  );
+  assert.equal(t.speedViolations.length, 1);
+  const v = t.speedViolations[0];
+  assert.equal(v.event.kind, 'move');
+  assert.equal(v.event.to, 'c');
+  assert.equal(v.event.f0, 90);
+  assert.equal(v.eventIndex, t.events.indexOf(v.event));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /pan to c/);
+  assert.match(warnings[0], /frames 90-105/);
+});
+
+test('audit M16: an explicit drift none hold stays none through the filler hold before a later move', () => {
+  const push = createMotion({ camera: { driftPush: { pctPerSec: 5 } } });
+  const t = compilePath(stations, [{ hold: 10, drift: 'none' }, { to: 'b', at: 40, move: 'pan', ms: 1000 }], 90, push);
+  for (const f of [10, 20, 30, 40]) assert.equal(t.at(f).zoom, 1, `frame ${f}`);
+  // the lab turned the filler into push here; the kit keeps the explicit choice (documented in the README)
+  const filler = compilePath(stations, [{ hold: 10, drift: 'push' }, { to: 'b', at: 40, move: 'pan', ms: 1000 }], 90, push);
+  assert.ok(filler.at(30).zoom > 1);
+});

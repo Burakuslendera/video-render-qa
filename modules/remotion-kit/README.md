@@ -87,7 +87,7 @@ is not interpreted.
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,
-`tools/`, `assets/` and this README only. The pack smoke test (`test/pack.test.ts`) checks that every export
+`tools/`, `schema/`, `assets/` and this README only. The pack smoke test (`test/pack.test.ts`) checks that every export
 target is in the tarball and that the packed config entry imports.
 
 ## Serial renders and the banned-motion lint on every render path
@@ -110,11 +110,11 @@ inline `lint-allow: <rule-id>` comment on the same line and must be justified in
 
 ## Banned-motion rules
 
-spring, elastic/back/bounce easing, overshoot (key or cubic-bezier ordinate outside 0..1), motion blur, trail,
+spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail,
 CSS blur filters, drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow),
 animated grain, bloom/chromatic aberration, CSS `text-transform` upper/lower case (locale-wrong for some
 languages; use the locale-aware helper), `Math.random` (breaks determinism; use the seeded generator), mascot
-or character imagery (also as asset file names).
+or character imagery (also as asset file names), raster images without a sidecar `.json` (source, license).
 
 ## Blind spots
 
@@ -125,4 +125,25 @@ or character imagery (also as asset file names).
 | A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |
 | A lint-allow comment | by design | review |
+| Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
+| `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
+| Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
+
+## Decisions recorded in review
+
+- **Neutral defaults.** The default theme geometry (grid 40/200/2, ink 4, arrow 18/10/12, chamfer 34, shadow steps,
+  stack step) and the parallax 0.3/0.65/1/0 are round, plausible values chosen as defaults. They match what one
+  studio measured, by choice: a default has to be something, and the consuming project overrides every one of them.
+  Colours are neutral greys. Tests do not use any identity colour.
+- **`compilePath` and `drift: 'none'`.** After an explicit `{hold, drift: 'none'}`, the filler holds the path
+  inserts before a later move stay `none`. The lab turned them back into `push`. Intentional: an explicit choice is
+  kept (tested). Paths that rely on the lab behaviour write `drift: 'push'` explicitly.
+- **Easing accuracy.** The independent-reference check (`test/motion.test.ts`) allows 5e-5 in y, not `Object.is`:
+  the kit solver stops at 1e-6 in x, so bit equality with an exact solver is not attainable. Bit equality is
+  asserted between two kit instances (determinism).
+- **Paths.** The validator lives in `schema/validate.mjs` (not `src/theme/`) so it runs under plain node; the
+  default motion tokens are the TypeScript object `defaultMotionTokens` (not a `motion.default.json`).
+- **Slow machines.** The CLI end-to-end tests take their spawn timeout from `KIT_E2E_TIMEOUT_MS` (default 900000).
+- **Lab rule restored.** `asset-without-meta` (raster image without a sidecar `.json`) is enforced by the path lint.
+

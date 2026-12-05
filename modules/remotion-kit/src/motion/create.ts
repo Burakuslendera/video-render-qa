@@ -88,7 +88,7 @@ export interface Motion {
  * (no overshoot), so every easing output stays in 0..1.
  */
 export function createMotion(tokens: DeepPartial<MotionTokens> = {}): Motion {
-  const merged = deepFreeze(merge(structuredClone(defaultMotionTokens), tokens));
+  const merged = deepFreeze(merge(structuredClone(defaultMotionTokens), structuredClone(tokens)));
   checkBezier('cam', merged.easing.cam);
   checkBezier('sym', merged.easing.sym);
   checkBezier('out', merged.easing.out);

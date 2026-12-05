@@ -55,10 +55,10 @@ function walk(root, schemaIn, value, path, errors) {
     if (schema.items) value.forEach((v, i) => walk(root, schema.items, v, `${path}/${i}`, errors));
   }
   if (isObj(value)) {
-    for (const key of schema.required ?? []) if (!(key in value)) errors.push(`${path}/${key}: required`);
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) errors.push(`${path}/${key}: required`);
     const props = schema.properties ?? {};
     for (const [key, v] of Object.entries(value)) {
-      if (key in props) walk(root, props[key], v, `${path}/${key}`, errors);
+      if (Object.hasOwn(props, key)) walk(root, props[key], v, `${path}/${key}`, errors);
       else if (schema.additionalProperties === false) errors.push(`${path}/${key}: unknown key (put scene specific values in extras)`);
       else if (isObj(schema.additionalProperties)) walk(root, schema.additionalProperties, v, `${path}/${key}`, errors);
     }

@@ -75,6 +75,7 @@ test('banned asset names are rejected', () => {
   try {
     fs.writeFileSync(path.join(dir, 'mascot_wave.png'), '');
     fs.writeFileSync(path.join(dir, 'paper.png'), '');
+    fs.writeFileSync(path.join(dir, 'paper.json'), '{}');
     const findings = lintPaths([dir], { root: dir });
     assert.deepEqual(findings.map((f) => f.rule), ['banned-asset-name']);
   } finally {
@@ -89,4 +90,43 @@ test('cli: exits 1 on findings, 0 when clean', () => {
   const good = spawnSync(process.execPath, [tool, path.join(dir, 'good.tsx')], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.equal(good.status, 0);
+});
+
+test('audit M1: quoted property keys (JSON, string keys) are flagged for shadow, glow, case and filter rules', () => {
+  const probes: [string, string][] = [
+    ['{ "textShadow": "0 0 6px #fff" }', 'text-shadow'],
+    ["{ 'text-shadow': '0 0 6px #fff' }", 'text-shadow'],
+    ['{ "boxShadow": "0 0 8px red, 0 0 16px blue" }', 'box-shadow-glow'],
+    ["{ 'text-transform': 'uppercase' }", 'text-transform-case'],
+    ['{ "textTransform": "uppercase" }', 'text-transform-case'],
+    ['{ "filter": "blur(4px)" }', 'filter-blur'],
+    ["{ 'backdropFilter': 'blur(8px)' }", 'filter-blur'],
+  ];
+  for (const [src, rule] of probes) assert.ok(lintSource(src).some((f) => f.rule === rule), `${rule}: ${src}`);
+});
+
+test('audit M2: overshoot written as Easing.bezier or with only y2 outside 0..1 is flagged', () => {
+  assert.ok(lintSource('const e = Easing.bezier(0.34, 1.56, 0.64, 1);').some((f) => f.rule === 'bezier-overshoot'));
+  assert.ok(lintSource("const c = 'cubic-bezier(0.2, 0, 0.2, 1.3)';").some((f) => f.rule === 'bezier-overshoot'));
+  assert.ok(lintSource("const c = 'cubic-bezier(0.2, -0.2, 0.2, 1)';").some((f) => f.rule === 'bezier-overshoot'));
+  assert.equal(lintSource('const e = Easing.bezier(0.42, 0, 0.58, 1);').length, 0);
+});
+
+test('a CSS universal selector line is linted; comment continuation lines are still skipped', () => {
+  assert.ok(lintSource('* { text-shadow: 0 0 4px red; }').some((f) => f.rule === 'text-shadow'));
+  assert.equal(lintSource('/*\n * text-shadow: 0 0 4px red\n */').length, 0);
+});
+
+test('a raster image without a sidecar json is flagged; svg and images with a sidecar are not', () => {
+  const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'paper.png'), '');
+    fs.writeFileSync(path.join(dir, 'tex.png'), '');
+    fs.writeFileSync(path.join(dir, 'tex.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'icon.svg'), '');
+    const findings = lintPaths([dir], { root: dir });
+    assert.deepEqual(findings.map((f) => `${f.file}:${f.rule}`), ['paper.png:asset-without-meta']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

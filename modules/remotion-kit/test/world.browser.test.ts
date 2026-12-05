@@ -38,7 +38,7 @@ test('injected parallax factors reach Layer: browser transforms equal the instan
   }
 });
 
-test('neutral default parallax is used without a provider token', { skip: browserSkip }, async () => {
+test('neutral default parallax is used when the provider carries empty tokens', { skip: browserSkip }, async () => {
   const { logs } = await renderFrame('WorldProbe', 30, { tokens: {} });
   const probe = probeJson(logs).slice(-1)[0];
   const m = createMotion();
