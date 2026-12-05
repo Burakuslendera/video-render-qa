@@ -32,29 +32,29 @@ export function checkData(root: ParentNode = document): Violation[] {
       const v = printedNumber(c.textContent);
       n++;
       if (Number.isNaN(v)) {
-        bad.push({ msg: `bal ${id}: chip ${A(c, 'data-num')} unreadable "${c.textContent}"`, id });
+        bad.push({ msg: `bal ${id}: chip ${A(c, 'data-num')} unreadable "${c.textContent}"`, id, kind: 'balance' });
         continue;
       }
       net += A(c, 'data-side') === 'l' ? v : -v;
     }
     const exp = Math.max(-mx, Math.min(mx, k * net));
-    if (Math.abs(exp - th) > k * 0.005 * Math.max(1, n) + 0.05) bad.push({ msg: `bal ${id}: beam ${th.toFixed(2)} deg but visible readings give ${exp.toFixed(2)} deg (net ${net.toFixed(2)})`, id });
+    if (Math.abs(exp - th) > k * 0.005 * Math.max(1, n) + 0.05) bad.push({ msg: `bal ${id}: beam ${th.toFixed(2)} deg but visible readings give ${exp.toFixed(2)} deg (net ${net.toFixed(2)})`, id, kind: 'balance' });
     root.querySelectorAll<HTMLElement>(`[data-sum="${id}"]`).forEach((sc) => {
       if (!vis(sc)) return;
       const right = chips.filter((c) => A(c, 'data-side') === 'r');
       let sum = 0;
       for (const c of right) {
         if (!vis(c)) {
-          bad.push({ msg: `bal ${id}: sum shown while reading ${A(c, 'data-num')} is hidden`, id });
+          bad.push({ msg: `bal ${id}: sum shown while reading ${A(c, 'data-num')} is hidden`, id, kind: 'sum' });
           continue;
         }
         const v = printedNumber(c.textContent);
         const fin = printedNumber(A(c, 'data-final'));
-        if (Math.abs(v - fin) > 1e-6) bad.push({ msg: `bal ${id}: sum shown while ${A(c, 'data-num')} reads ${v} (final ${fin})`, id });
+        if (Math.abs(v - fin) > 1e-6) bad.push({ msg: `bal ${id}: sum shown while ${A(c, 'data-num')} reads ${v} (final ${fin})`, id, kind: 'sum' });
         sum += v;
       }
       const s = printedNumber(sc.textContent);
-      if (Math.abs(s - sum) > 0.0051) bad.push({ msg: `bal ${id}: sum chip ${s} != printed parts ${sum.toFixed(2)}`, id });
+      if (Math.abs(s - sum) > 0.0051) bad.push({ msg: `bal ${id}: sum chip ${s} != printed parts ${sum.toFixed(2)}`, id, kind: 'sum' });
     });
   });
   const labels = Array.from(root.querySelectorAll<HTMLElement>('[data-col-label]'));

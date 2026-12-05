@@ -26,7 +26,7 @@ test('T27 maxLines: a label wrapping to 3 lines with maxLines 2 fails at that fr
 test('K-E1 collision: two labels overlapping from frame 50 fail at 50 and name both', { skip: browserSkip }, async () => {
   await failsAt(['collision'], START.collision, 'collision', /label "first".*overlaps label "second"/);
 });
-test('T10 minGap: labels 4 px apart fail with minGap 8 at frame 50, 30 px apart pass before it', { skip: browserSkip }, async () => {
+test('T10 minGap: labels 4 px apart fail with minGap 8 at frame 50, 12 px apart (past the gap) pass before it', { skip: browserSkip }, async () => {
   await failsAt(['gap'], START.gap, 'collision', /label "g1".*"g2" \(minGap 8\)|is 4\.0px from label "g2"/);
 });
 test('T27 data-protect: a card overlapping a protected capture region from frame 50 fails there', { skip: browserSkip }, async () => {
@@ -67,6 +67,21 @@ test('K-E4 runtime style: a blur from frame 20 and a multi-layer glow from frame
   await failsAt(['glow'], START.glow, 'style', /2-layer blurred box-shadow/);
 });
 
+test('K-E4 runtime style: a text-shadow from frame 24 and an SVG blur primitive from frame 26 fail at those frames', { skip: browserSkip }, async () => {
+  await failsAt(['tshadow'], START.tshadow, 'style', /has a text-shadow/);
+  await failsAt(['svgblur'], START.svgblur, 'style', /svg feGaussianBlur with stdDeviation 3/);
+});
+test('K-E2 safe insets: a label inside the composition but cut by the top inset fails at frame 32', { skip: browserSkip }, async () => {
+  await failsAt(['safe'], START.safe, 'edge', /text "inset".*cut at the safe-area edge \(t/);
+});
+test('T29 balance and sum: a beam that disagrees with its readings fails at 34; a sum shown while a reading is not final fails at 38', { skip: browserSkip }, async () => {
+  await failsAt(['balance'], START.balance, 'data', /beam 7\.00 deg but visible readings give 2\.00 deg/);
+  await failsAt(['sum'], START.sum, 'data', /sum shown while r1 reads 2 \(final 3\)/);
+});
+test('K-E1 data-fit: an element whose content outgrows its box fails at frame 44', { skip: browserSkip }, async () => {
+  await failsAt(['fit'], START.fit, 'overflow', /data-fit element "a very long unbreakable text" scrollWidth/);
+});
+
 test('report mode lists every violation without failing: each guard reports from its own start frame and not before', { skip: browserSkip }, async () => {
   const cases = GUARD_FIXTURE_CASES.filter((c) => c !== 'edgeLate');
   const r = await renderRange('GuardFixture', 0, LAST, { cases, mode: 'report' });
@@ -91,6 +106,11 @@ test('report mode lists every violation without failing: each guard reports from
     'route:route': START.route,
     'style:filter': START.blur,
     'style:box-shadow-glow': START.glow,
+    'style:text-shadow': START.tshadow,
+    'style:svg-blur': START.svgblur,
+    'data:balance': START.balance,
+    'data:sum': START.sum,
+    'overflow:fit': START.fit,
   };
   assert.deepEqual(Object.fromEntries([...first.entries()].sort()), Object.fromEntries(Object.entries(want).sort()));
 });

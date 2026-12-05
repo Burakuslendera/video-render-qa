@@ -101,3 +101,14 @@ test('prog clamps and handles zero duration', () => {
   assert.equal(prog(9, 10, 0), 0);
   assert.equal(prog(10, 10, 0), 1);
 });
+
+test('audit PC: createMotion clones its input; changing the tokens object afterwards does not change the instance', () => {
+  const tokens = { easing: { cam: [0.25, 0.1, 0.1, 1] as number[] }, camera: { maxSpeed: 50 } };
+  const m = createMotion(tokens as never);
+  const before = m.ease('cam')(0.37);
+  tokens.easing.cam[0] = 0.9;
+  tokens.easing.cam[3] = 0.2;
+  tokens.camera.maxSpeed = 9999;
+  assert.equal(m.ease('cam')(0.37), before);
+  assert.equal(m.camera.maxSpeed, 50);
+});

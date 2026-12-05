@@ -126,3 +126,23 @@ test('audit M16: an explicit drift none hold stays none through the filler hold 
   const filler = compilePath(stations, [{ hold: 10, drift: 'push' }, { to: 'b', at: 40, move: 'pan', ms: 1000 }], 90, push);
   assert.ok(filler.at(30).zoom > 1);
 });
+
+test('audit P15a: the step that ends a move is billed to the move, not to the hold after it', () => {
+  // an accelerating ease: the last step of the move is the fastest one
+  const accel = createMotion({ easing: { cam: [0.8, 0, 1, 1] } } as never);
+  const free = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 500 }, { hold: 30, drift: 'none' }], 60, accel, { onWarn: () => {} });
+  const move = free.events.find((e) => e.kind === 'move')!;
+  let last = 0;
+  let before = 0;
+  for (let f = 1; f <= move.f1; f++) {
+    const v = Math.hypot(free.at(f).x - free.at(f - 1).x, free.at(f).y - free.at(f - 1).y);
+    if (f === move.f1) last = v;
+    else before = Math.max(before, v);
+  }
+  assert.ok(last > before + 1, `the last step (${last}) must be the fastest (${before})`);
+  const limit = (last + before) / 2;
+  const strict = createMotion({ easing: { cam: [0.8, 0, 1, 1] }, camera: { maxSpeed: limit } } as never);
+  const t = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 500 }, { hold: 30, drift: 'none' }], 60, strict, { onWarn: () => {} });
+  assert.equal(t.speedViolations.length, 1);
+  assert.equal(t.speedViolations[0].event.kind, 'move', 'the violation belongs to the move that makes the step');
+});

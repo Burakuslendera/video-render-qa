@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { freePortSync } from './harness/browser.js';
 
 // Real Remotion CLI runs. They need a Chrome headless shell: set KIT_BROWSER_EXECUTABLE to run them.
 const browser = process.env.KIT_BROWSER_EXECUTABLE;
@@ -26,7 +27,7 @@ function render(fixture: string, extra: string[] = []) {
   const cli = path.join(kitRoot, 'node_modules', '@remotion', 'cli', 'remotion-cli.js');
   const r = spawnCli(
     process.execPath,
-    [cli, 'still', 'src/index.ts', 'Empty', out, `--browser-executable=${browser}`, ...extra],
+    [cli, 'still', 'src/index.ts', 'Empty', out, `--browser-executable=${browser}`, `--port=${freePortSync()}`, ...extra],
     { cwd: path.join(kitRoot, 'test', 'fixtures', fixture), encoding: 'utf8', timeout: e2eTimeout, env: { ...process.env, FORCE_COLOR: '0' } },
   );
   return { ...r, out, text: `${r.stdout}\n${r.stderr}` };
@@ -49,7 +50,7 @@ test('a clean fixture rendered as a frame sequence runs at concurrency 1 (logged
   const out = path.join(outRoot, 'e2e-clean-seq');
   fs.rmSync(out, { recursive: true, force: true });
   const cli = path.join(kitRoot, 'node_modules', '@remotion', 'cli', 'remotion-cli.js');
-  const r = spawnCli(process.execPath, [cli, 'render', 'src/index.ts', 'Empty', out, '--sequence', `--browser-executable=${browser}`], {
+  const r = spawnCli(process.execPath, [cli, 'render', 'src/index.ts', 'Empty', out, '--sequence', `--browser-executable=${browser}`, `--port=${freePortSync()}`], {
     cwd: path.join(kitRoot, 'test', 'fixtures', 'e2e-clean'),
     encoding: 'utf8',
     timeout: e2eTimeout,

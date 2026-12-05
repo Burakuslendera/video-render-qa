@@ -59,7 +59,7 @@ export const Slot: React.FC<{ x: number; y: number; w: number; h: number; mode?:
         width: w,
         height: h,
         background: md.recess,
-        boxShadow: `inset 0 4px 0 ${shadowRgba(theme, mode, dark ? 0.2 : 0.13)}, inset 0 -1px 0 ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.55)'}`,
+        boxShadow: `inset 0 4px 0 ${shadowRgba(theme, mode, dark ? 0.2 : 0.13)}, inset 0 -1px 0 ${md.edgeLight}`,
         ...style,
       }}
     >

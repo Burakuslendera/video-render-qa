@@ -1,5 +1,5 @@
 import React from 'react';
-import { attr, liveBox } from './dom.js';
+import { attr, effOpacity, liveBox, visibleRect } from './dom.js';
 import { fmtRect, gap, overlaps, type Rect } from './geom.js';
 import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
 
@@ -42,10 +42,14 @@ export function checkCollisions(root: ParentNode = document, opts: { minGap?: nu
   }
   const zones: Array<Item & { kind: string }> = [];
   root.querySelectorAll('[data-hl],[data-lit],[data-protect]').forEach((el) => {
+    // like labels: a zone that is faded out, or clipped (a band that is still revealing), counts only as far as it shows
+    if (effOpacity(el) < 0.05) return;
     const b = el.getBoundingClientRect();
     if (b.width < 1 || b.height < 1) return;
+    const shown = visibleRect(el, { l: b.left, t: b.top, r: b.right, b: b.bottom });
+    if (!shown) return;
     const kind = el.hasAttribute('data-hl') ? 'highlighted capture text' : el.hasAttribute('data-lit') ? 'lit capture text' : 'protected capture region';
-    zones.push({ kind, id: attr(el, 'data-hl') || attr(el, 'data-lit') || attr(el, 'data-protect') || '?', el, r: { l: b.left, t: b.top, r: b.right, b: b.bottom } });
+    zones.push({ kind, id: attr(el, 'data-hl') || attr(el, 'data-lit') || attr(el, 'data-protect') || '?', el, r: shown });
   });
   for (const a of labels) {
     for (const z of zones) {

@@ -29,7 +29,11 @@ export interface CursorShapeDef {
   w?: number;
   crease?: string;
 }
-/** Hand artwork: `outer` and `inner` are SVG paths (even-odd outline), `lines` = [x1, y1, x2, y2, width] finger shades. */
+/**
+ * Hand artwork: `outer` and `inner` are SVG paths (even-odd outline), `lines` = [x1, y1, x2, y2, width] finger shades.
+ * `h` = the artwork's own outer height in its units. A hand is scaled by `h`, so its DRAWN height is
+ * `size * handScale[kind]` whatever the artwork's native size (K-S7a).
+ */
 export interface HandArt {
   outer: string;
   inner: string;
@@ -45,8 +49,6 @@ export const BUILTIN_SHAPES: Record<string, CursorShapeDef> = { arrow: NEUTRAL_A
 /** Press defaults (explicit, so a scene that omits `press` still gets a defined animation): frames down / hold / up, dip depth. */
 export const CURSOR_PRESS = { down: 2, hold: 2, up: 4, depth: 0.12 } as const;
 const RING_FRAMES = 14;
-/** Height of the open hand at size 1 in the hand artwork's own units (hands share one scale). */
-export const HAND_UNIT = 27;
 
 /** Cursor kind at a frame (pure): last state keyframe at or before `frame`; 'arrow' before the first or when none given. */
 export function stateAt(frame: number, states?: CursorState[]): CursorKind {
@@ -80,9 +82,25 @@ export function pressAt(frame: number, clicks: number[], pr: { down: number; hol
   return s;
 }
 
-/** Size of a hand relative to the pointer: `size * handScale[kind]` (K-S7a: the fist is not the same size as the open hand). */
+/**
+ * DRAWN height of a hand: `size * handScale[kind]` (K-S7a: the fist is not the same size as the open hand). The theme
+ * ratio is therefore the ratio of the drawn heights: grab 0.5 and open 1 draw a fist half as tall as the open hand.
+ */
 export function handSize(cursor: Pick<CursorTheme, 'handScale'>, kind: HandKind, size: number): number {
   return size * (cursor.handScale?.[kind] ?? 1);
+}
+
+/**
+ * Pointer size in px (T06): the theme `size` (or the `size` prop) normally; while a tile is carried, `carrySize`
+ * (theme, or the `carrySize` prop). The K-S7a hand ratios are defined at the base size and apply at either size.
+ */
+export function pointerSize(cursor: Pick<CursorTheme, 'size' | 'carrySize'>, o: { size?: number; carrying?: boolean; carrySize?: number } = {}): number {
+  return o.carrying ? (o.carrySize ?? cursor.carrySize) : (o.size ?? cursor.size);
+}
+
+/** Scale applied to a hand artwork: its drawn height is `handSize(...)`, whatever the artwork's own height `art.h`. */
+export function handArtScale(cursor: Pick<CursorTheme, 'handScale'>, kind: HandKind, size: number, art: Pick<HandArt, 'h'>): number {
+  return handSize(cursor, kind, size) / art.h;
 }
 
 export interface CursorSpeedViolation {
@@ -121,6 +139,10 @@ export interface CursorProps {
   hands?: HandSet;
   /** pointer height in px (incl. outline); default `theme.cursor.size` */
   size?: number;
+  /** a tile is attached to the cursor: the pointer is drawn at `carrySize` instead of `size` (T06) */
+  carrying?: boolean;
+  /** pointer height while carrying; default `theme.cursor.carrySize` */
+  carrySize?: number;
   ring?: boolean;
   /** linear opacity ramp (frames) at the first keyframe; 0 = pops in */
   fadeIn?: number;
@@ -135,7 +157,7 @@ export interface CursorProps {
   onWarn?: (message: string) => void;
 }
 
-export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape = 'arrow', shapes, hands, size, ring = true, fadeIn = 0, press, fill, stroke, ringColor, maxSpeed, onWarn }) => {
+export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape = 'arrow', shapes, hands, size, carrying = false, carrySize, ring = true, fadeIn = 0, press, fill, stroke, ringColor, maxSpeed, onWarn }) => {
   const f = useCurrentFrame();
   const m = useMotion();
   const theme = useNotebookTheme();
@@ -159,9 +181,9 @@ export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape
   const registry: Record<string, CursorShapeDef> = { ...BUILTIN_SHAPES, ...((c.shapes ?? {}) as Record<string, CursorShapeDef>), ...(shapes ?? {}) };
   const sh = registry[shape];
   if (!sh) throw new Error(`cursor: unknown shape "${shape}" (registered: ${Object.keys(registry).join(', ')})`);
-  const px = size ?? c.size;
+  const px = pointerSize(c, { size, carrying, carrySize });
   const hand = kind !== 'arrow' && hands ? hands[kind] : undefined;
-  const k = hand ? handSize(c, kind as HandKind, px) / HAND_UNIT : px / sh.h;
+  const k = hand ? handArtScale(c, kind as HandKind, px, hand) : px / sh.h;
   const op = fadeIn > 0 ? prog(f, path[0].frame, fadeIn) : 1;
   const sc = hand ? 1 : pressAt(f, clicks, press ?? c.press ?? CURSOR_PRESS, m); // the fist / hand replaces the press squash
   const fillC = fill ?? c.fill;
