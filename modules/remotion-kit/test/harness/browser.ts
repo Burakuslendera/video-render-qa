@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { bundle } from '@remotion/bundler';
 import { openBrowser, renderFrames, renderStill, selectComposition } from '@remotion/renderer';
 
@@ -9,6 +11,28 @@ import { openBrowser, renderFrames, renderStill, selectComposition } from '@remo
  */
 export const browserExecutable = process.env.KIT_BROWSER_EXECUTABLE;
 export const browserSkip: string | false = browserExecutable ? false : 'KIT_BROWSER_EXECUTABLE is not set (path of a chrome-headless-shell for Remotion)';
+
+/**
+ * A free TCP port (the OS picks it). Remotion serves the bundle on a port of its own choosing starting at 3000, so two
+ * test processes at once (auditors, other branches) collide there (`ERR_CONNECTION_RESET`); every render here passes
+ * its own free port instead.
+ */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/** Synchronous `freePort` for tests that spawn the CLI (`--port=`). */
+export function freePortSync(): number {
+  const code = "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});";
+  return Number(execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' }).trim());
+}
 
 const kitRoot = path.resolve(import.meta.dirname, '..', '..');
 let serveUrl: Promise<string> | undefined;
@@ -36,7 +60,8 @@ export interface ProbeResult {
 async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false): Promise<ProbeResult> {
   const url = await getBundle();
   const puppeteerInstance = shared ? await getSharedBrowser() : undefined;
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance });
+  const port = await freePort();
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
   const logs: string[] = [];
   const all: { type: string; text: string }[] = [];
   const dir = path.join(kitRoot, '.kit-test-out');
@@ -50,6 +75,7 @@ async function renderFrameOnce(id: string, frame: number, inputProps: Record<str
     inputProps,
     browserExecutable,
     puppeteerInstance,
+    port,
     scale,
     onBrowserLog: (log) => {
       all.push({ type: log.type, text: log.text });
@@ -71,7 +97,8 @@ export const probeJson = (logs: string[]): any[] => logs.map((l) => JSON.parse(l
 export async function renderSequence(id: string, dir: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<string[]> {
   const url = await getBundle();
   fs.rmSync(dir, { recursive: true, force: true });
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable });
+  const port = await freePort();
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, port });
   await renderFrames({
     composition,
     serveUrl: url,
@@ -81,6 +108,7 @@ export async function renderSequence(id: string, dir: string, from: number, to: 
     concurrency: 1,
     inputProps,
     browserExecutable,
+    port,
     onStart: () => undefined,
     onFrameUpdate: () => undefined,
   });
@@ -139,7 +167,8 @@ export interface RangeOutcome {
 export async function renderRange(id: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<RangeOutcome> {
   const url = await getBundle();
   const puppeteerInstance = await getSharedBrowser();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance });
+  const port = await freePort();
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
   const all: { type: string; text: string }[] = [];
   let error: string | null = null;
   try {
@@ -153,6 +182,7 @@ export async function renderRange(id: string, from: number, to: number, inputPro
       inputProps,
       browserExecutable,
       puppeteerInstance,
+      port,
       onBrowserLog: (log) => all.push({ type: log.type, text: log.text }),
       onStart: () => undefined,
       onFrameUpdate: () => undefined,

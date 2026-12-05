@@ -24,7 +24,8 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 
 - **Motion instances.** `createMotion(tokens?)` returns a frozen instance (`ease`, `prog`, `msToFrames`, `camera`,
   `parallax`, `items`). Tokens are merged over neutral defaults (CSS ease-in-out curves, round durations, drift off);
-  there is no module level table. Control points that would overshoot are rejected. Measured values belong to the
+  there is no module level table. `createMotion` rejects bezier control ordinates outside 0..1 at run time (so a JSON easing
+  array cannot overshoot); the lint flags `cubic-bezier(...)` / `Easing.bezier(...)` overshoot written in source. Measured values belong to the
   consuming project. Components read the instance from `MotionProvider`/`useMotion()`.
 - **Camera path.** `compilePath(stations, steps, durationInFrames, motion)` builds a track; every segment faster than
   `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
@@ -181,6 +182,8 @@ or character imagery (also as asset file names), raster images without a sidecar
 | Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
 | `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
 | Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
+| A `@font-face` without `unicode-range` | `useFonts` counts it as covering every code point, so a hand-written subset file without a range passes the glyph coverage check and still falls back | declare `unicode-range` on subset faces; review of the font files |
+| Colour format in a theme (`paper: "banana"`), a typo key in motion tokens (`camera.maxspeed`), an unknown ease token | the schema checks structure, not colour syntax or key spelling; `createMotion` checks only easing control points | the first render that uses the value fails or ignores it; review |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
 | A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
 | `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |

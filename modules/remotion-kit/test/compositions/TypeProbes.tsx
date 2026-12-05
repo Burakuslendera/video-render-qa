@@ -7,7 +7,10 @@ const TURKISH_GLYPHS = String.fromCodePoint(0x15e, 0x130, 0x11e, 0x131, 0xf6, 0x
 const MONO = '"Courier New", Courier, monospace';
 
 /** HighlightedText over system text; logs the highlight box width and the word extents (T31). */
-export const HighlightProbe: React.FC<{ text: string; fontSize: number }> = ({ text, fontSize }) => {
+export const HighlightProbe: React.FC<{ text: string; fontSize: number; mode?: 'light' | 'dark' }> = ({ text, fontSize, mode }) => {
+  const m = mode ?? 'light';
+  // the neutral theme's paper and ink for the mode; without `mode` the old white page
+  const paper = mode === 'dark' ? '#24272A' : mode === 'light' ? '#E4E4E4' : '#fff';
   const ref = React.useRef<HTMLDivElement>(null);
   useProbe(() => {
     const root = ref.current!;
@@ -15,11 +18,12 @@ export const HighlightProbe: React.FC<{ text: string; fontSize: number }> = ({ t
     const first = spans[0];
     const last = spans[spans.length - 1];
     const hl = root.querySelector<HTMLElement>('[data-hl]');
-    return { hlWidth: hl?.offsetWidth ?? null, textWidth: last.offsetLeft + last.offsetWidth - first.offsetLeft, pad: 6 };
+    const b = hl?.getBoundingClientRect();
+    return { hlWidth: hl?.offsetWidth ?? null, textWidth: last.offsetLeft + last.offsetWidth - first.offsetLeft, pad: 6, hl: b ? { l: b.left, t: b.top, r: b.right, b: b.bottom } : null };
   });
   return (
-    <div ref={ref} style={{ position: 'absolute', inset: 0, background: '#fff' }}>
-      <HighlightedText text={text} x={40} y={40} maxW={1200} mode="light" at={0} ms={1} style={{ fontFamily: MONO, fontSize, color: '#111' }} />
+    <div ref={ref} style={{ position: 'absolute', inset: 0, background: paper }}>
+      <HighlightedText text={text} x={40} y={40} maxW={1200} mode={m} at={0} ms={1} style={{ fontFamily: MONO, fontSize, color: m === 'dark' ? '#ECECEC' : '#111' }} />
     </div>
   );
 };
