@@ -3,7 +3,7 @@
 Engineering rules for rendering code-generated video with Remotion (2D, 2.5D and 3D scenes) and checking the result.
 Every rule names its symptom, the cause (**M** = measured, **I** = inferred, not measured) and a detection step, so a
 rule can be checked and, when a measurement disagrees, retired. Tools named here are the ones in `python/` (see
-[../python/README.md](../python/README.md)).
+[../python/README.md](../python/README.md)); the setup of a fresh machine is in [RESTORE.md](RESTORE.md).
 
 Contents: [1 Render profile](#1-render-profile) | [2 Processes and the job marker](#2-processes-and-the-job-marker) ·
 [3 Speed and the GPU](#3-speed-and-the-gpu) | [4 Determinism](#4-determinism) | [5 Surface, grid and grain](#5-surface-grid-and-grain) ·

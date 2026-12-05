@@ -43,7 +43,7 @@ All fixed in milestone 1; details and verification in [IMPORT_NOTES.md](IMPORT_N
   ([GATE_RESULT.md](GATE_RESULT.md)), screen gates and provenance, the pipeline runner ([PIPELINE.md](PIPELINE.md)),
   `blender-run`, the motion archive (`modules/motion_archive`) and the Rust MuJoCo-Blender transfer plugin
   (`modules/mjbx`).
-- Render rules (additive): [REMOTION_RENDER_RULES.md](REMOTION_RENDER_RULES.md) holds the rules for rendering Remotion
-  scenes (profile, processes, determinism, measuring). `gpu-run` marks the
+- Render rules and restore (additive): [REMOTION_RENDER_RULES.md](REMOTION_RENDER_RULES.md) holds the rules for rendering Remotion
+  scenes (profile, processes, determinism, measuring) and [RESTORE.md](RESTORE.md) the setup of a fresh machine. `gpu-run` marks the
   process tree of its commands with `RENDER_QA_JOB`. The Blender/mjbx path is unchanged.
 - Milestones 2-6: not started.
