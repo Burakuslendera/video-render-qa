@@ -7,6 +7,8 @@ import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
 import { CursorSheet, DepthScene, StageProbe } from './DepthProbes.js';
 import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
 import { InsertProbe } from './InsertProbes.js';
+import { Bridge2D3D } from './Bridge2D3D.js';
+import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
 
 export const Root: React.FC = () => (
   <>
@@ -24,5 +26,17 @@ export const Root: React.FC = () => (
     <Composition id="CursorSheet" component={CursorSheet} durationInFrames={1} fps={30} width={300} height={320} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
     <Composition id="InsertProbe" component={InsertProbe} durationInFrames={60} fps={30} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
     <Composition id="InsertProbe24" component={InsertProbe} durationInFrames={60} fps={24} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
+    {(['jump', 'fall', 'both'] as BridgeVariant[]).map((variant) => (
+      <Composition
+        key={variant}
+        id={`Bridge2D3D-${variant}`}
+        component={Bridge2D3D as unknown as React.FC<Record<string, unknown>>}
+        durationInFrames={bridgeDuration(variant)}
+        fps={BRIDGE.fps}
+        width={BRIDGE.w}
+        height={BRIDGE.h}
+        defaultProps={{ variant }}
+      />
+    ))}
   </>
 );

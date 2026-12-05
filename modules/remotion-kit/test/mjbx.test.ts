@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseMjbxGlb, poseAt, leafWorld, timeAxisProblems, defaultMeshFor } from '../src/index.js';
+import * as THREE from 'three';
+import { parseMjbxGlb, poseAt, leafWorld, timeAxisProblems, defaultMeshFor, anchorPosition, DEFAULT_LIMBS } from '../src/index.js';
 
 const seg = path.resolve(import.meta.dirname, 'segments');
 const load = (clip: string, fps = 30) => {
@@ -97,4 +98,62 @@ test('K3 control: comparing without the Z-up to Y-up map is rejected by the same
   const w = leafWorld(rig, 'head');
   const [x, y, z] = d.pos[30][k];
   assert.ok(Math.abs(w.y - y) > 0.05 || Math.abs(w.z - z) > 0.05, 'the unmapped comparison would not have been detected');
+});
+
+test('K3 (5) a glb without the Z-up to Y-up node fails the same pose measure (control); the fk.json rate is the one the loader accepts', async () => {
+  const rig = await load('fall');
+  const d = fk('fall');
+  const worstError = (): number => {
+    let worst = 0;
+    for (const i of [0, 20, 40, 60]) {
+      poseAt(rig, i);
+      d.names.forEach((name, k) => {
+        const w = leafWorld(rig, name);
+        const [x, y, z] = d.pos[i][k];
+        worst = Math.max(worst, Math.abs(w.x - x), Math.abs(w.y - z), Math.abs(w.z + y));
+      });
+    }
+    return worst;
+  };
+  assert.ok(worstError() < 1e-5);
+  let yup: THREE.Object3D | undefined;
+  rig.scene.traverse((o) => {
+    if (o.name === 'mjbx_yup') yup = o;
+  });
+  assert.ok(yup, 'the glb carries the mjbx_yup node');
+  yup!.quaternion.identity();
+  assert.ok(worstError() > 0.5, 'the same glb with the yup node removed must fail the measure');
+  const rate = (JSON.parse(fs.readFileSync(path.join(seg, 'fall', 'fk.json'), 'utf8')) as { fps: number[] }).fps[0];
+  await assert.rejects(() => load('fall', rate * 2), /fps/);
+});
+
+for (const clip of ['jump', 'fall']) {
+  test(`K3 anchor (${clip}): anchorPosition puts the root of the chosen sample on the target point for any yaw and scale`, async () => {
+    const rig = await load(clip);
+    for (const yaw of [0, Math.PI / 2, -0.7]) {
+      for (const scale of [1, 140]) {
+        const at: [number, number, number] = [640, -581, 12];
+        const pos = anchorPosition(rig, 7, { at, yaw, scale });
+        const g = new THREE.Group();
+        g.position.set(...pos);
+        g.scale.setScalar(scale);
+        g.rotation.set(0, yaw, 0);
+        g.add(rig.scene);
+        g.updateMatrixWorld(true);
+        const w = rig.root.getWorldPosition(new THREE.Vector3());
+        assert.ok(Math.abs(w.x - at[0]) < 1e-6 && Math.abs(w.z - at[2]) < 1e-6, `yaw ${yaw} scale ${scale}: root at (${w.x}, ${w.z})`);
+        assert.equal(pos[1], at[1]);
+        // anchoring again with the rig already parented gives the same answer (it works in the rig's own frame)
+        anchorPosition(rig, 7, { at, yaw, scale }).forEach((v, i) => assert.ok(Math.abs(v - pos[i]) < 1e-6));
+        g.remove(rig.scene);
+      }
+    }
+  });
+}
+
+test('K3 limbs: every default limb joins two leaves of the rig', async () => {
+  const rig = await load('jump');
+  for (const [a, b] of DEFAULT_LIMBS) {
+    assert.ok(rig.leaves.has(a) && rig.leaves.has(b), `limb ${a} - ${b}`);
+  }
 });

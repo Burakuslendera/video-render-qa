@@ -115,3 +115,39 @@ Known findings recorded with the segments (numbers in each `chain.json` and `PRO
 `Insert3D` also reads the PNG header of every frame it shows (8-bit colour type 6): a carrier without alpha is refused
 even when its manifest says RGBA. The manifest file is written with LF line ends and one line per frame of the covered
 area, so its hash does not depend on the platform.
+
+## The glTF body: the fall clip in a Stage
+
+`MjbxBody` puts the glb of a recorded clip (from `mjbx-blender export-gltf`) into a kit `Stage`; `useMjbxRig` loads it
+inside a `delayRender`. The pose at a frame is the track value at sample `frame - from` (a pure function of the frame
+number; no `AnimationMixer`, no clock), so a render that starts at any frame shows the same pixels as the full render.
+The clip rate (`fps` of `fk.npz` / `fk.json`) is required and is checked against the glb time step; a one-sample glb is
+refused.
+
+| what | rule |
+|---|---|
+| axes | the glb's `mjbx_yup` node does the one Z-up to Y-up conversion, `(x, y, z) -> (x, z, -y)`; no second conversion in the component |
+| colour | the Stage canvas has no tone mapping and sRGB output (`STAGE_COLOR`), the default materials set `toneMapped = false`; no change to the Stage was needed |
+| scale | glTF is metres; `scale` is world px per metre |
+| placement | `anchorPosition(rig, sample, { at, yaw, scale })` gives the `position` that puts the root of that sample on `at` (the recordings sit metres from the origin); `yaw` turns the body about the up axis so a fall happens across the screen |
+| root motion | `rootMotion: 'world'` keeps the clip's travel, `'inPlace'` removes the horizontal root travel (`rootHome` is where it is pinned) |
+| meshes | leaves (`extras.mjbx_key`) get `meshFor(key)`: neutral flat spheres by default, plus thin cylinders for `limbs`; the racket leaves and `face_site` have no mesh (hidden) |
+
+Neutral by design: a body of flat grey primitives, no cursor and no notebook scene (in 3D the notebook style applies to
+textures only, and there are none here). Use `meshFor` for the identity of a video; the engine has none.
+
+**Caveat, kept visible: the body is the range-clamped pose, not the recording.** `mjbx-blender plan` writes every hinge at
+its range edge (gate IP03 WARN), and the recorded simulations leave the model's joint ranges (MuJoCo limits are soft). The
+fall body therefore deviates from the unclamped recording by up to 49.9 mm per leaf (52 of 61 frames above 1 mm), a foot
+capsule is inside the floor on 22 frames (1 frame in the recording), and its foot slip is 25.9 mm per frame at most
+(22.3 mm in the recording). The numbers are in `test/segments/fall/chain.json` (`import_clamp`, `body_vs_recording`) and
+in its `PROVENANCE.md`; the demo shows this pose. Removing the clamp needs a change in `modules/mjbx`, which is read only
+here.
+
+## Bridge2D3D: 2D, 3D, 2D
+
+`test/compositions/Bridge2D3D.tsx` (`Bridge2D3D-jump`, `-fall`, `-both`, 1280x720, 30 fps) runs a flat 2D layer under the
+whole timeline: 30 frames of 2D, a 61-frame 3D part, 30 frames of 2D (`both` adds a second 3D part). The 3D part is the jump
+as a Blender insert (`Insert3D` at the integer offset (520, 280), scale 1) or the fall as a glTF body in a Stage (rect
+(340, 140, 760 x 480), 140 px per metre, eye height 2200 px, no eye offset, yaw 90 degrees). A flat stand-in block
+stands where the body appears and is shown in the 2D parts only.

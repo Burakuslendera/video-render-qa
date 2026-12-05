@@ -36,13 +36,18 @@ export function encodePng(w: number, h: number, ch: 3 | 4, data: Uint8Array): Bu
 let serve: Promise<string> | undefined;
 /**
  * A bundle of test/compositions whose public dir holds the insert fixtures (insert-unit, insert-unit-agx) and a derived
- * `insert-unit-noalpha` (the same frames with the alpha channel dropped: a carrier without alpha).
+ * `insert-unit-noalpha` (the same frames with the alpha channel dropped: a carrier without alpha), plus `jump/` and
+ * `fall/body.glb` of the real-physics segments.
  */
 export function getInsertBundle(): Promise<string> {
   serve ??= (async () => {
     const pub = path.join(outRoot, `insert-public-${process.pid}`);
     fs.rmSync(pub, { recursive: true, force: true });
     for (const n of ['insert-unit', 'insert-unit-agx']) fs.cpSync(fixtureDir(n), path.join(pub, n), { recursive: true });
+    // the real-physics segments used by the Bridge2D3D compositions: the jump insert (PNG frames) and the fall body (glb)
+    fs.cpSync(path.join(kitRoot, 'test', 'segments', 'jump', 'insert'), path.join(pub, 'jump'), { recursive: true });
+    fs.mkdirSync(path.join(pub, 'fall'), { recursive: true });
+    fs.copyFileSync(path.join(kitRoot, 'test', 'segments', 'fall', 'body.glb'), path.join(pub, 'fall', 'body.glb'));
     const na = path.join(pub, 'insert-unit-noalpha');
     fs.mkdirSync(na, { recursive: true });
     for (const f of fs.readdirSync(fixtureDir('insert-unit')).filter((n) => n.endsWith('.png'))) {
@@ -106,4 +111,41 @@ export async function renderInsertFrames(id: string, from: number, to: number, i
     fs.rmSync(dir, { recursive: true, force: true });
   }
   return { error, frames, console: all };
+}
+
+/**
+ * Renders composition frames [from, to] serially and keeps them as files: `<dir>/f<NNNN>.png`, N = composition frame
+ * (the python tools read a directory of consecutively numbered images). Returns the error message or null.
+ */
+export async function renderToDir(id: string, from: number, to: number, inputProps: Record<string, unknown>, dir: string): Promise<string | null> {
+  const url = await getInsertBundle();
+  const puppeteerInstance = await getSharedBrowser();
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(outRoot, `seq-${id}-${from}-${process.pid}-${++runCounter}`);
+  try {
+    const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance });
+    await renderFrames({
+      composition,
+      serveUrl: url,
+      imageFormat: 'png',
+      outputDir: tmp,
+      frameRange: [from, to],
+      concurrency: 1,
+      inputProps,
+      browserExecutable,
+      puppeteerInstance,
+      onStart: () => undefined,
+      onFrameUpdate: () => undefined,
+    });
+    for (const f of fs.readdirSync(tmp).filter((n) => n.endsWith('.png'))) {
+      const n = Number(/(\d+)\.png$/.exec(f)![1]);
+      fs.renameSync(path.join(tmp, f), path.join(dir, `f${String(n).padStart(4, '0')}.png`));
+    }
+    return null;
+  } catch (e) {
+    return String((e as Error).message ?? e);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }

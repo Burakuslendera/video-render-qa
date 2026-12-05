@@ -26,6 +26,8 @@ export interface MjbxRig {
   tracks: { node: THREE.Object3D; kind: 'position' | 'quaternion'; values: ArrayLike<number> }[];
   /** the animated root node (the node with a position track) */
   root: THREE.Object3D;
+  /** the glb's own clip: for controls that drive it with a clock; the component never plays it */
+  clip: THREE.AnimationClip;
   /** where `inPlace` pins the root's horizontal position (x and y of the Z-up clip frame); the origin by default, set it to anchor elsewhere */
   rootHome: THREE.Vector3;
 }
@@ -84,7 +86,7 @@ export async function parseMjbxGlb(data: ArrayBuffer, opts: LoadOptions): Promis
   if (problems.length) throw new Error(`loadMjbxGlb: ${problems.join('; ')}`);
   const rootTrack = tracks.find((t) => t.kind === 'position');
   if (!rootTrack) throw new Error('loadMjbxGlb: no animated root (no translation track)');
-  return { scene: gltf.scene, fps: opts.fps, samples, leaves, tracks, root: rootTrack.node, rootHome: new THREE.Vector3() };
+  return { scene: gltf.scene, fps: opts.fps, samples, leaves, tracks, root: rootTrack.node, clip, rootHome: new THREE.Vector3() };
 }
 
 /** Fetches and parses a glb. */
@@ -114,20 +116,78 @@ export function poseAt(rig: MjbxRig, index: number, rootMotion: RootMotion = 'wo
   rig.scene.updateMatrixWorld(true);
 }
 
-/** World position (metres, Y up) of a leaf in the current pose. */
+/** Position (metres, Y up, in the rig's own frame) of a leaf in the current pose. */
 export function leafWorld(rig: MjbxRig, key: string, out = new THREE.Vector3()): THREE.Vector3 {
   const n = rig.leaves.get(key);
   if (!n) throw new Error(`leafWorld: no leaf ${key}`);
-  return n.getWorldPosition(out);
+  return rig.scene.worldToLocal(n.getWorldPosition(out));
 }
 
 /** Leaves that never get a default mesh (the racket of the player model is hidden). */
-export const HIDDEN_LEAVES: readonly RegExp[] = [/^racket/];
+export const HIDDEN_LEAVES: readonly RegExp[] = [/^racket/, /^face_site$/];
 
-/** Neutral default for `meshFor`: a small flat-coloured sphere per leaf, nothing for hidden leaves. */
+/** Ball radius in metres by leaf key (neutral figure: head and trunk larger, hands and feet small). */
+function ballRadius(key: string): number {
+  if (key === 'head') return 0.11;
+  if (key === 'torso') return 0.13;
+  if (key.startsWith('waist') || key === 'butt') return 0.1;
+  if (key.startsWith('thigh') || key.startsWith('upper_arm')) return 0.065;
+  if (key.startsWith('shin') || key.startsWith('lower_arm')) return 0.05;
+  return 0.04;
+}
+
+/** Neutral default for `meshFor`: a flat-coloured sphere per leaf, nothing for hidden leaves. */
 export function defaultMeshFor(key: string): THREE.Object3D | null {
   if (HIDDEN_LEAVES.some((r) => r.test(key))) return null;
-  const m = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 8), new THREE.MeshBasicMaterial({ color: '#9a9a9a', toneMapped: false }));
+  const m = new THREE.Mesh(new THREE.SphereGeometry(ballRadius(key), 14, 10), new THREE.MeshBasicMaterial({ color: '#8c8c8c', toneMapped: false }));
   m.name = `mesh_${key}`;
   return m;
+}
+
+/** Neutral default for `limbs`: pairs of leaves joined by a thin flat-coloured cylinder (a stick-and-ball body). */
+export const DEFAULT_LIMBS: readonly (readonly [string, string])[] = [
+  ['head', 'torso'],
+  ['torso', 'waist_upper'],
+  ['waist_upper', 'waist_lower'],
+  ['waist_lower', 'butt'],
+  ['torso', 'upper_arm_left'],
+  ['upper_arm_left', 'lower_arm_left'],
+  ['lower_arm_left', 'hand_left'],
+  ['torso', 'upper_arm_right'],
+  ['upper_arm_right', 'lower_arm_right'],
+  ['lower_arm_right', 'hand_right'],
+  ['butt', 'thigh_left'],
+  ['thigh_left', 'shin_left'],
+  ['shin_left', 'foot1_left'],
+  ['foot1_left', 'foot2_left'],
+  ['butt', 'thigh_right'],
+  ['thigh_right', 'shin_right'],
+  ['shin_right', 'foot1_right'],
+  ['foot1_right', 'foot2_right'],
+];
+
+export interface Placement {
+  /** where the root of the body stands at sample `sample`: three position (x, floor y, z) in the stage, in world px */
+  at: readonly [number, number, number];
+  /** rotation about the up axis in radians (0: the clip's own Z-up x axis is the stage x axis) */
+  yaw?: number;
+  /** world px per metre */
+  scale: number;
+}
+
+/**
+ * The `position` prop that puts the root of the body, at sample `sample`, on the horizontal point `at` (x and z), with
+ * the glb floor (clip z = 0) at `at[1]`. The clip frames of the recordings sit metres away from the origin, so a
+ * scene needs this anchor; it does no clamping and changes no pose (pure: the rig is posed and left posed at `sample`).
+ * The same `yaw` and `scale` must be given to `MjbxBody`.
+ */
+export function anchorPosition(rig: MjbxRig, sample: number, p: Placement, rootMotion: RootMotion = 'world'): [number, number, number] {
+  poseAt(rig, sample, rootMotion);
+  const w = rig.scene.worldToLocal(rig.root.getWorldPosition(new THREE.Vector3())); // in the rig's own frame, whatever it is parented to
+  const yaw = p.yaw ?? 0;
+  const c = Math.cos(yaw);
+  const s = Math.sin(yaw);
+  const x = (w.x * c + w.z * s) * p.scale;
+  const z = (-w.x * s + w.z * c) * p.scale;
+  return [p.at[0] - x, p.at[1], p.at[2] - z];
 }
