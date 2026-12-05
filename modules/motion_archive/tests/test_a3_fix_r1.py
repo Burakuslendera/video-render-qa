@@ -335,15 +335,16 @@ def _log_setup(a, tmp_path, sha, text):
 
 
 def test_log_quote_that_refuses_weak_links_cannot_approve_them(tmp_path, monkeypatch):
-    """The audit's probe P4: the quote says to keep the weak links out; --weak-ok must not take them."""
+    """The audit's probe P4: the row says nothing about the weak links (it carries no decision code); --weak-ok must
+    not take them."""
     a = make_a3(tmp_path, monkeypatch)
     sha = _two_weak(a)
-    quote = f"approve import plan {sha[:8]} but keep weak links out"
-    _log_setup(a, tmp_path, sha, f"2026-12-02 10:00 {quote}\n")
+    quote = f"2026-12-02 10:00 approve plan {sha[:12]} ; but keep weak links out"
+    _log_setup(a, tmp_path, sha, f"{quote}\n")
     n = len(a.env.events())
     r = a.env.run("import-legacy", "approve", "--plan", sha, "--weak-ok", _ref("mid.npz"), "--quote", quote,
                   "--quote-at", "2026-12-02 10:00")
-    assert r.code == 2 and "does not name every weak_ok" in r.err
+    assert r.code == 1 and "decision code" in r.err
     assert len(a.env.events()) == n
     r = a.env.run("import-legacy", "approve", "--plan", sha, "--quote", quote, "--quote-at", "2026-12-02 10:00")
     assert r.code == 0, r                                       # without weak_ok the same quote is a valid approval
@@ -356,12 +357,15 @@ def test_log_quote_must_name_each_id_not_just_the_first(tmp_path, monkeypatch, f
     a = make_a3(tmp_path, monkeypatch)
     sha = _two_weak(a)
     m, lf = _ref("mid.npz"), _ref("leaf.npz")
-    q1 = f"I approve plan {sha[:8]} and accept {m}"
-    q2 = f"I approve plan {sha[:8]} and accept {m} and also {lf}"
-    _log_setup(a, tmp_path, sha, f"2026-12-02 10:00 {q1}\n2026-12-02 10:01 {q2}\n")
+    from motion_archive import human
+    both = sorted([m, lf])
+    wo, dr = (both, []) if flag == "--weak-ok" else ([], both)
+    q1 = f"2026-12-02 10:00 approve plan {sha[:12]} code {human._lists_digest([m] if flag == '--weak-ok' else [], [m] if flag == '--drop' else [], human.ROW_HEX)}"
+    q2 = f"2026-12-02 10:01 " + human.approve_row_template(sha, wo, dr)
+    _log_setup(a, tmp_path, sha, f"{q1}\n{q2}\n")
     args = ("import-legacy", "approve", "--plan", sha, flag, m, flag, lf)
-    r = a.env.run(*args, "--quote", q1, "--quote-at", "2026-12-02 10:00")
-    assert r.code == 2 and "does not name every" in r.err
+    r = a.env.run(*args, "--quote", q1, "--quote-at", "2026-12-02 10:00")            # the code of the first id only
+    assert r.code == 1 and "decision code" in r.err
     r = a.env.run(*args, "--quote", q2, "--quote-at", "2026-12-02 10:01")
     assert r.code == 0, r
 
@@ -369,11 +373,11 @@ def test_log_quote_must_name_each_id_not_just_the_first(tmp_path, monkeypatch, f
 def test_drop_in_log_mode_needs_the_id_in_the_quote(tmp_path, monkeypatch):
     a = make_a3(tmp_path, monkeypatch)
     sha = _two_weak(a)
-    quote = f"I approve plan {sha[:8]}"
-    _log_setup(a, tmp_path, sha, f"2026-12-02 10:00 {quote}\n")
+    quote = f"2026-12-02 10:00 approve plan {sha[:12]}"
+    _log_setup(a, tmp_path, sha, f"{quote}\n")
     r = a.env.run("import-legacy", "approve", "--plan", sha, "--drop", _ref("leaf.npz"), "--quote", quote,
                   "--quote-at", "2026-12-02 10:00")
-    assert r.code == 2
+    assert r.code == 1
 
 
 # ------------------------------------------------------------------ plan-time AR32 and records

@@ -183,6 +183,16 @@ def needs_confirmation(events: Mapping[str, Mapping[str, Any]], target_id: str) 
     return cur is not None and _is_decision(cur)
 
 
+def decision_root(events: Mapping[str, Mapping[str, Any]], target_id: str) -> Mapping[str, Any] | None:
+    """The decision event at the end of a chain of retracts that starts at ``target_id`` (``None`` if there is none)."""
+    seen: set[str] = set()
+    cur = events.get(target_id)
+    while cur is not None and cur["event"] == "retract" and cur["event_id"] not in seen:
+        seen.add(cur["event_id"])
+        cur = events.get(cur["target_event"])
+    return cur if cur is not None and _is_decision(cur) else None
+
+
 def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
     ev_by_id: dict[str, dict] = {}
     for e in events:
@@ -200,7 +210,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         c = e.get("confirmation")
         if isinstance(c, dict) and c.get("mode") == "log" and "quote" in c and "quote_at" in c                 and (_is_decision(e) or e["event"] == "retract"):
             by_pair[(c["quote"], c["quote_at"])].append(e)
-    reused = {x["event_id"] for g in by_pair.values() for x in sorted(g, key=sort_key)[1:]}
+    reused: set[str] = set()                # filled after a first pass: only a valid decision can keep a row
 
     def problems_of(e: dict, stack: tuple) -> list[str]:
         kind = e["event"]
@@ -208,15 +218,16 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
             tgt = ev_by_id.get(e["target_event"])
             if tgt is None or not needs_confirmation(ev_by_id, tgt["event_id"]):
                 return []
-            return _conf_problems(e, human.expected_typed(e, target_event_id=tgt["event_id"]))
+            return _conf_problems(e, human.expected_typed(e, target_event_id=tgt["event_id"]), preview=tgt,
+                                  root=decision_root(ev_by_id, tgt["event_id"]))
         if not _is_decision(e):
             return []
         if kind == "plan-approve":
             return _conf_problems(e, human.expected_typed(e))
         if kind == "choice":
-            out = _conf_problems(e, human.expected_typed(e))
             b = e["basis"]
             base = ev_by_id.get(b["event_id"])
+            out = _conf_problems(e, human.expected_typed(e), preview=base)
             want = "preview" if b["kind"] == "preview" else "candidates"
             if base is None or base["event"] != want:
                 out.append("basis does not point at an existing " + want + " event")
@@ -244,6 +255,8 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
                     out.append("preview is for another video or slot")
                 if not eff(pv["event_id"], stack):
                     out.append("preview event is not effective")
+                if pv.get("order_verified") is not True:
+                    out.append("the preview was recorded without a verified cell order")
                 if e["chosen"] not in cands:
                     out.append("chosen id is not in the preview list")
                 rej = [r["id"] for r in e["rejected"]]
@@ -251,11 +264,12 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
                     out.append("a rejected id is not in the preview list")
                 if e["chosen"] in rej:
                     out.append("chosen id is also rejected")
-            out += _conf_problems(e, human.expected_typed(e, preview_candidates=cands))
+            out += _conf_problems(e, human.expected_typed(e, preview_candidates=cands),
+                                  preview=pv if pv is not None and pv.get("event") == "preview" else None)
             return out
         return []
 
-    def _conf_problems(e: dict, expected: str | None) -> list[str]:
+    def _conf_problems(e: dict, expected: str | None, preview: dict | None = None, root: dict | None = None) -> list[str]:
         conf = e.get("confirmation")
         out = human.validate_confirmation(conf)
         if out:
@@ -265,7 +279,7 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         if conf["mode"] == "terminal" and "quote" in conf and conf["quote"] != human.english_statement(e, conf["typed"]):
             out.append("the recorded statement is not the one the tool generates for this decision")
         if conf["mode"] == "log":
-            out.extend(human.log_binding_problems(e, conf, expected))
+            out.extend(human.log_binding_problems(e, conf, expected, preview, root))
             if e["event_id"] in reused:
                 out.append("this quote and timestamp already confirm another decision")
         return out
@@ -286,6 +300,14 @@ def fold(events: Iterable[Mapping[str, Any]]) -> Fold:
         memo[i] = ok
         return ok
 
+    for i in sorted(ev_by_id):              # first pass: the reuse rule is ignored, to learn which events are valid
+        eff(i)
+    for g in by_pair.values():              # the earliest event that passes its own checks keeps the quote
+        keeper = next((x["event_id"] for x in sorted(g, key=sort_key) if x["event_id"] not in problems), None)
+        if keeper is not None:                  # every event of the pair is invalid: none of them "already" used the quote
+            reused.update(x["event_id"] for x in g if x["event_id"] != keeper)
+    memo.clear()
+    problems.clear()
     for i in sorted(ev_by_id):
         eff(i)
     effective = {i for i, v in memo.items() if v}

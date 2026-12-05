@@ -117,7 +117,8 @@ def blender_scripts_dir() -> Path:
 
 def script_hashes(folder: Path) -> dict:
     out: dict[str, Any] = {k: ids.sha256_file(folder / f) for k, f in SCRIPT_FILES.items()}
-    out["render_preview"] = None            # the preview renderer belongs to the workflow package (A6)
+    rp = folder / "render_preview.py"
+    out["render_preview"] = ids.sha256_file(rp) if rp.is_file() else None     # the preview renderer (A6)
     out["support"] = {k: ids.sha256_file(folder / f) for k, f in SUPPORT_FILES.items()}
     return out
 
@@ -199,6 +200,9 @@ AR39_AUTHENTICITY = ("valid, effective, confirmed select event (terminal or deci
 
 
 def _check_binding(f: catalog.Fold, st: catalog.EntryState, video: str, slot: str) -> dict | None:
+    # one effective select per video and slot: two of them are a conflict, the binding is refused (AR33 FAILs too)
+    if sum(1 for e in f.effective_events("select") if (e["video"], e["slot"]) == (video, slot)) > 1:
+        return None
     for eid in sorted(st.selected_in):
         e = f.events[eid]
         if e["video"] == video and e["slot"] == slot and eid not in f.problems and eid in f.effective:
@@ -540,8 +544,15 @@ def _export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | 
             gates.append(_g("AR39", "FAIL", 0, ">= 1 valid select",
                             {"video": for_video, "slot": slot, "selected_in": len(st.selected_in)}))
             return ExportResult(EXIT_FAIL, _doc(gates))
-        gates.append(_g("AR39", "PASS", 1, ">= 1 valid select",
-                        {**bound, "authenticity": AR39_AUTHENTICITY}))
+        from . import binding as _binding
+        gall = _binding._grid_refusals(arc, f, [f.events[bound["select_event"]]], with_warn=True)
+        gb = [b for b in gall if b["status"] != "WARN"]
+        if gb:                                         # the grid behind the choice does not match its preview event
+            worst = "FAIL" if gb[0]["status"] == "FAIL" else "NOTM"
+            gates.append(_g("AR39", worst, 1, ">= 1 valid select", {**bound, "previews": gb}))
+            return ExportResult(EXIT_FAIL, _doc(gates))
+        gates.append(_g("AR39", "WARN" if gall else "PASS", 1, ">= 1 valid select",
+                        {**bound, "authenticity": AR39_AUTHENTICITY, **({"grid_warnings": gall} if gall else {})}))
     if st.kind == "take":
         members = _children_of_take(f, st.id)
         if not members:

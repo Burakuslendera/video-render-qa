@@ -81,8 +81,10 @@ class Archive:
             return
         f = catalog.fold(existing + [ev])
         probs = f.problems.get(ev["event_id"], [])
-        if probs:
-            raise human.ConfirmationRefused("decision refused: " + "; ".join(probs[:4]))
+        if probs:                                           # a quote that does not confirm this decision is a failed check: exit 1
+            conf_ = ev.get("confirmation")
+            cls = human.QuoteRefused if isinstance(conf_, dict) and conf_.get("mode") == "log" else human.ConfirmationRefused
+            raise cls("decision refused: " + "; ".join(probs[:4]))
         conf = ev["confirmation"]
         if conf["mode"] != self.cfg.human_mode:
             raise human.ConfirmationRefused("decision refused: confirmation mode differs from the configured mode")
@@ -90,14 +92,17 @@ class Archive:
             raise human.ConfirmationRefused(
                 "decision refused: a terminal confirmation must be produced by an interactive terminal in this process")
         if conf["mode"] == "log":
-            for other in existing:                  # write order, not hash order: the first use of a quote wins
+            before = catalog.fold(existing).problems        # judged without the new event: a same-second event that
+            for other in existing:                          # sorts earlier must not turn the first use into "reused"
                 oc = other.get("confirmation")
-                if isinstance(oc, dict) and oc.get("mode") == "log" and                         (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
-                    raise human.ConfirmationRefused("decision refused: this quote and timestamp already confirm another decision")
+                if other["event_id"] in before:             # an event that is itself invalid takes no row away from a person
+                    continue
+                if isinstance(oc, dict) and oc.get("mode") == "log" and (oc.get("quote"), oc.get("quote_at")) == (conf["quote"], conf["quote_at"]):
+                    raise human.QuoteRefused("decision refused: this quote and timestamp already confirm another decision")
             text = human.read_log_file(self.cfg.log_file)
-            ok, reason = human.verify_quote(text, conf["quote"], conf["quote_at"])
+            ok, reason = human.verify_log_confirmation(text, ev, conf)
             if not ok:
-                raise human.ConfirmationRefused(f"decision refused: {reason}")
+                raise human.QuoteRefused(f"decision refused: {reason}")
 
     def prepare(self, kind: str, fields: Mapping[str, Any]) -> dict:
         """Build, schema-check and lint an event without writing anything."""
@@ -119,11 +124,8 @@ class Archive:
         require_clean(self.rules.check_json(ev, "catalog line", virtual_path=f"{self.rules.archive_root}/catalog/x.jsonl"))
         return ev
 
-    def commit(self, ev: dict) -> dict:
-        """Append a prepared event, validating schema, event_id, lint and ASCII as a last guard.
-
-        The caller must hold the writer lock (checked). Nothing is written on any failure.
-        """
+    def _validate(self, ev: dict) -> None:
+        """Schema, event_id, size, confirmation structure, lint and ASCII of one prepared event; nothing is written."""
         if not WriterLock.is_held(self.cfg.archive_dir / ".lock"):
             raise ArchiveError("the archive writer lock is not held; wrap writes in `with archive.lock():`")
         schema_errs = validate_event(ev)
@@ -143,6 +145,25 @@ class Archive:
         require_clean(violations)
         if any(not s.isascii() for _p, s, _k in iter_strings(ev)):
             raise LintFailure([("non-ASCII text", "catalog line")])
+
+    def _write_part(self, part: Path, old: bytes, lines: bytes) -> None:
+        part.parent.mkdir(parents=True, exist_ok=True)
+        tmp = part.parent / f".{part.name}.{secrets.token_hex(4)}.partial"
+        with open(tmp, "wb") as f:
+            f.write(old + lines)          # old bytes are copied, never re-serialised
+            f.flush()
+            os.fsync(f.fileno())
+        crash_point("before_replace")
+        replace_with_retry(tmp, part)
+        crash_point("after_replace")
+
+    def commit(self, ev: dict) -> dict:
+        """Append a prepared event, validating schema, event_id, lint and ASCII as a last guard.
+
+        The caller must hold the writer lock (checked). Nothing is written on any failure.
+        """
+        self._validate(ev)
+        line = canonical_line(ev)
         kind = ev["event"]
         part = self.part_path(ev["created_utc"])
         old = part.read_bytes() if part.exists() else b""
@@ -151,16 +172,32 @@ class Archive:
                 raise GateFailure(f"catalog part {part.name} has a malformed line {n}; nothing was written")
         if kind in human.DECISION_EVENTS or kind == "retract":
             self.check_decision(ev, catalog.load_strict(self.cfg.catalog_dir))
-        part.parent.mkdir(parents=True, exist_ok=True)
-        tmp = part.parent / f".{part.name}.{secrets.token_hex(4)}.partial"
-        with open(tmp, "wb") as f:
-            f.write(old + line)          # old bytes are copied, never re-serialised
-            f.flush()
-            os.fsync(f.fileno())
-        crash_point("before_replace")
-        replace_with_retry(tmp, part)
-        crash_point("after_replace")
+        self._write_part(part, old, line)
         return ev
+
+    def commit_many(self, evs: list[dict]) -> list[dict]:
+        """Append several prepared events in ONE file replace, so a crash leaves all of them or none. Each event is
+        validated and every decision is checked against the archive plus the events before it. Events that fall into
+        different monthly parts (a month boundary inside one call) are written one by one, in order."""
+        if len(evs) == 1:
+            return [self.commit(evs[0])]
+        parts = {self.part_path(e["created_utc"]) for e in evs}
+        if len(parts) != 1:
+            return [self.commit(e) for e in evs]
+        for e in evs:
+            self._validate(e)
+        part = next(iter(parts))
+        old = part.read_bytes() if part.exists() else b""
+        for n, raw in enumerate(catalog.split_lines(old), 1):
+            if catalog.parse_line(raw)[0] is None:
+                raise GateFailure(f"catalog part {part.name} has a malformed line {n}; nothing was written")
+        existing = catalog.load_strict(self.cfg.catalog_dir)
+        for e in evs:
+            if e["event"] in human.DECISION_EVENTS or e["event"] == "retract":
+                self.check_decision(e, existing)
+            existing = existing + [e]
+        self._write_part(part, old, b"".join(canonical_line(e) for e in evs))
+        return evs
 
     def append(self, kind: str, fields: Mapping[str, Any]) -> dict:
         return self.commit(self.prepare(kind, fields))
