@@ -24,7 +24,7 @@ Values recorded on 5 December 2026:
 | --- | --- | --- | --- |
 | Node | 26.12.1 (the engine accepts >= 20) | leak-guard, `npm test` | `node --version` |
 | npm | 11.20.0 | studio and kit installs | `npm --version` |
-| Python | 3.13 (uv-managed, 3.13.18) | `python/`, `modules/motion_archive` | `uv run python --version` (inside `python/`) |
+| Python | 3.13 (uv-managed, 3.13.18) | `python/`, `modules/motion_archive` | `uv --directory python run python --version` |
 | uv | 0.11.32 | environments from the lock files | `uv --version` |
 | ffmpeg | N-125365-g9a01c1cb6a-20260630 (a nightly build) | every tool that decodes or encodes video | `ffmpeg -version` |
 | Rust | 1.97.1 (the workspace needs >= 1.88) | `modules/mjbx` | `rustc --version` |
@@ -50,11 +50,14 @@ checks only the built-in rules. See the leak-guard section of the [README](../RE
 
 ## Install
 
+Run these from the repository root. They work unchanged in PowerShell 7 and in Git Bash and leave the shell in the root folder
+(`uv --directory` and `cargo --manifest-path` do not change the session's folder):
+
 ```sh
-(cd python && uv sync)                                          # measurement tools and gpu-run
-(cd modules/physanim && uv sync)                                # needs MuJoCo; Blender only for blender/
-(cd modules/motion_archive && uv sync)                          # needs git and git-lfs for the sync tests
-(cd modules/mjbx && cargo build -p mjbx-cli -p mjbx-blender)    # see modules/mjbx/README.md
+uv --directory python sync                                       # measurement tools and gpu-run
+uv --directory modules/physanim sync                             # needs MuJoCo; Blender only for blender/
+uv --directory modules/motion_archive sync                       # needs git and git-lfs for the sync tests
+cargo build --manifest-path modules/mjbx/Cargo.toml -p mjbx-cli -p mjbx-blender   # see modules/mjbx/README.md
 npm test                                                         # leak-guard tests
 ```
 
@@ -81,9 +84,9 @@ provisioned is recorded in the studio guide; the rendering rules that depend on 
 ## Verify
 
 1. `npm test` passes (leak-guard).
-2. The three Python suites pass in one interpreter and one lock-file environment (the command is in [TESTING.md](TESTING.md)); quote the final line with the skip count (`-rs`). The render-qa suite takes several minutes because it waits on real child processes.
-3. `uv run gpu-run --help` runs, and a run without a lock prints one calm line saying so.
-4. `(cd python && uv run gpu-run -- uv run python -c "import os; print(os.environ['RENDER_QA_JOB'])")` prints a 12-digit hexadecimal id (the job marker).
+2. The three Python suites pass in one interpreter and one lock-file environment (the command is in [TESTING.md](TESTING.md)); quote the final line with the skip count (`-rs`). The render-qa suite waits on real child processes: several minutes on an idle machine, over two hours measured on a heavily loaded one.
+3. `uv --directory python run gpu-run --help` prints the usage line (the tools are installed in the `python/` project, so a bare `uv run gpu-run` from the repository root cannot find them).
+4. `uv --directory python run gpu-run -- uv run python -c "import os; print(os.environ['RENDER_QA_JOB'])"` prints a 12-digit hexadecimal id (the job marker) and a run without a lock says so on one calm line.
 5. The external-code guard passes: `python -I modules/mjbx/tools/external_code_guard.py`.
 
 ## 3D and Blender

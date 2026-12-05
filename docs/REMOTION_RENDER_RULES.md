@@ -33,10 +33,18 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 | *(slot)* | | | | | | |
 
 **Concurrency, by scene kind.** The concurrency-1 rule is for 2D and 2.5D scenes. 3D renders are exempt from it.
-Whether a 2D/2.5D scene may render with more than one tab is decided by measurement, never assumed: render the same
-frames at concurrency 1 and at the higher value, compare them with `frame-diff` (worst frame, PSNR and where it
-differs), hash them with `frame-hash`, and run `flicker-scan` over the whole clip. No such measurement has been
-recorded for any scene yet, so serial is the rule.
+- **Boundary.** "3D" means a full-frame 3D render or 3D insert (a Blender clip, a 3D scene shown full frame). A 2.5D scene
+  that only carries a three.js canvas inside a 2D composition (the kit's Stage) is a 2.5D scene and follows the
+  measurement rule below, not the exemption.
+- **What the exemption means.** It is about throughput: it allows more than one tab for 3D renders. It does not say the
+  result is identical to a serial render. Each tab starts at a different frame and frames can depend on the start
+  frame (4.1, #137), so a 3D render at concurrency above 1 is not called identical to serial until it is checked: render
+  the same frames serially and in parallel, compare with `frame-hash` and `frame-diff`, and run `flicker-scan`.
+- **2D/2.5D.** Whether a scene may render with more than one tab is decided by measurement, never assumed: render the same
+  frames at concurrency 1 and at the higher value, compare them with `frame-diff` (worst frame, PSNR and where it
+  differs), hash them with `frame-hash`, and run `flicker-scan` over the whole clip. The one measurement on record
+  (4 tabs against serial, section 1 table) found 98 frames that differ. No measurement has yet shown a 2D/2.5D scene
+  identical at a concurrency above 1, so serial is the rule.
 
 ## 2. Processes and the job marker
 
@@ -55,7 +63,7 @@ recorded for any scene yet, so serial is the rule.
 - Symptom: "Timed out after 25000 ms while trying to connect to the browser"; 8 render processes left after the render finished (low memory, no CPU); a still render taking 1 to 3 minutes per frame with dozens of browser processes open.
 - Cause: **I**. Too many parallel renders on one machine and processes that are not reaped. **The cause inside Remotion or the browser is not measured.**
 - Rule: start renders through `gpu-run`, which sets `RENDER_QA_JOB=<id>` for the process tree and, on Windows, ends the tree with the job (a detached grandchild included). A render script may refuse to start without the marker. The marker is set by `gpu-run` only, never by hand. Use the pinned browser executable; cap the number of parallel renders; never kill a process you did not start; check for stale processes before a timing measurement.
-- Detect: process count before and after a render (the `gpu-run` tests do this for a detached grandchild); the timeout line in the renderer log.
+- Detect: process count before and after a render; the timeout line in the renderer log. The `gpu-run` regression tests do not count processes: they start one detached grandchild and check that this one process (identified by its pid and creation time) is gone after `gpu-run` exits and that it saw the marker.
 - Limit: this prevents the harm (leftovers after the job) and does not remove the cause or the connect timeouts, see section 12.
 
 ## 3. Speed and the GPU
@@ -183,9 +191,9 @@ recorded for any scene yet, so serial is the rule.
 
 | Item | State | What remains |
 | --- | --- | --- |
-| Leftover render processes | **Mitigated**: `gpu-run` sets `RENDER_QA_JOB`, the Windows job ends the tree, a regression test covers a detached grandchild. | The cause in Remotion or the browser is **not measured**. Processes can still stay behind until the job ends; off Windows or with `--no-job` only linked descendants are ended. |
-| Browser connect timeouts under many parallel renders | **Mitigated**: pinned browser executable, serial profile. | Many concurrent renders across separate processes can still time out; the GPU lock is opt-in and a render semaphore is not planned (no measured need). |
-| Frames depending on the start frame (4.1) | Open engine issue. | A range-split render is not identical to a serial one. |
+| Leftover render processes (#135) | **Mitigated**: `gpu-run` sets `RENDER_QA_JOB`, the Windows job ends the tree, a regression test covers a detached grandchild. | The cause in Remotion or the browser is **not measured**. Processes can still stay behind until the job ends; off Windows or with `--no-job` only linked descendants are ended. |
+| Browser connect timeouts under many parallel renders (T45) | **Mitigated, not by this change alone**: the pinned browser executable and the serial profile live in the studio install (ST1), the kit's `applyStyleKitConfig` (K1, concurrency 1) and the studio render profile (ST2). This document only states the rule. | Many concurrent renders across separate processes can still time out; the GPU lock is opt-in and a render semaphore is not planned (no measured need). |
+| Frames depending on the start frame (4.1, #137) | Open engine issue #137; no cause reported yet. | A range-split render is not identical to a serial one. |
 | Hardware-dependent pixels (3.2) | Documented. | Hashes hold only on the same build, `--gl` value and adapter. |
 
 ## 13. 3D inserts

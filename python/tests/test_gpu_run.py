@@ -130,7 +130,8 @@ grand_py, mark_file, pid_file = sys.argv[1:4]
 flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP   # leaves the console and the group
 g = subprocess.Popen([sys.executable, grand_py, mark_file], creationflags=flags, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-open(pid_file, "w", encoding="utf-8").write(str(g.pid))
+import psutil
+open(pid_file, "w", encoding="utf-8").write(f"{g.pid} {psutil.Process(g.pid).create_time()!r}")   # identity, not only the pid
 for _ in range(100):                      # leave only when the grandchild has really started
     if os.path.exists(mark_file) and os.path.getsize(mark_file) > 0:
         break
@@ -138,12 +139,24 @@ for _ in range(100):                      # leave only when the grandchild has r
 """
 
 
-def _alive(pid, created):
+def _alive(ident):
+    """True only while the process with this pid AND this creation time runs: a reused pid is another process."""
     import psutil
+    pid, created = ident
     try:
         return psutil.Process(pid).create_time() == created
     except psutil.Error:
         return False
+
+
+def _kill(ident):
+    """End the process only when it is still the one we started (never an unrelated process with a reused pid)."""
+    import psutil
+    if _alive(ident):
+        try:
+            psutil.Process(ident[0]).kill()
+        except psutil.Error:
+            pass
 
 
 WIN_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="the kill-on-close job object exists only on Windows; "
@@ -156,42 +169,38 @@ def _run_spawner(tmp_path, extra):
     mark_file, pid_file = tmp_path / "grand_mark.txt", tmp_path / "grand.pid"
     rc = main([*extra, "--", PY, str(tmp_path / "spawner.py"), str(tmp_path / "grand.py"), str(mark_file),
                str(pid_file)])
-    return rc, int(pid_file.read_text()), mark_file.read_text()
+    pid, created = pid_file.read_text().split()
+    return rc, (int(pid), float(created)), mark_file.read_text()
 
 
-def _gone(pid, wait_s=5.0):
-    import psutil
+def _gone(ident, wait_s=5.0):
     end = time.monotonic() + wait_s
     while time.monotonic() < end:
-        if not psutil.pid_exists(pid):
+        if not _alive(ident):
             return True
         time.sleep(0.1)
-    return not psutil.pid_exists(pid)
+    return not _alive(ident)
 
 
 @WIN_ONLY
 def test_detached_grandchild_is_gone_after_gpu_run_exits_and_saw_the_marker(tmp_path, monkeypatch):
-    import psutil
     monkeypatch.delenv(JOB_ENV, raising=False)
-    rc, pid, seen = _run_spawner(tmp_path, [])
+    rc, ident, seen = _run_spawner(tmp_path, [])
     try:
         assert rc == 0
         assert seen not in ("", "<unset>")                  # the detached grandchild inherited the marker
-        assert _gone(pid), "the detached grandchild outlived gpu-run"
+        assert _gone(ident), "the detached grandchild outlived gpu-run"
     finally:
-        if psutil.pid_exists(pid):
-            psutil.Process(pid).kill()                       # never leave it behind
+        _kill(ident)                                         # never leave it behind; never touch another process
 
 
 @WIN_ONLY
 def test_negative_control_without_the_job_a_detached_orphan_survives(tmp_path, monkeypatch):
     """Shows the test above can fail: with --no-job nothing links the orphaned grandchild to the command."""
-    import psutil
     monkeypatch.delenv(JOB_ENV, raising=False)
-    rc, pid, seen = _run_spawner(tmp_path, ["--no-job"])
+    rc, ident, seen = _run_spawner(tmp_path, ["--no-job"])
     try:
         assert rc == 0 and seen not in ("", "<unset>")      # the marker is set with or without the job
-        assert psutil.pid_exists(pid), "expected the orphan to survive without the job"
+        assert _alive(ident), "expected the orphan to survive without the job"
     finally:
-        if psutil.pid_exists(pid):
-            psutil.Process(pid).kill()
+        _kill(ident)
