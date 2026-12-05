@@ -84,6 +84,48 @@ frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
 
+## Depth, ink and cursor
+
+**Depth (paper depth).** The page is the ground plane z = 0; raised sheets and recesses are real slabs drawn by small
+three.js canvases. `eyeFrom` / `useEye` build the eye from the world camera with the same `layerTransform` and
+`snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no 1920x1080 constant), so 3D
+anchors and DOM anchors of one world point agree at any size and during a zoom. `<Lift z>` prints DOM content on a
+surface at height z with the same projection.
+
+- `Stage` is one canvas for a page rect (or in screen space with `screen`). It is created with `flat` (no tone
+  mapping), `outputColorSpace = SRGBColorSpace` and `toneMapping = NoToneMapping` (`STAGE_COLOR`), so a theme colour on
+  an unlit or shader surface equals the theme colour in the frame (X6). Canvas sizes are rounded out to integers
+  (T20). `onGlContext(gl, renderer)` runs once per canvas. The kit materials (`paperMat`, `shadowMat`,
+  `occluderMat`, `flatMaterial`, `inkLineMaterial`, `toonMaterial`) set `toneMapped = false`.
+  A browser test reads the rendered pixels back and checks exact token colours.
+- `Board3D`, `SentenceBoard3D`, `FrameBoard3D` (a board with an opening) and `CarriedTile3D` take their colours from the
+  theme mode. `CarriedTile3D` requires `text` (the text colour): it never guesses one from the word.
+- The 3D type exports `PageRect` for the page rectangle (`Rect` is the guards' rectangle).
+
+**Ink.** `buildRoute(points, cornerRadius)` gives an orthogonal route with rounded corners. `InkRoute` draws it by
+trim path with the theme stroke and ink colour; `head="arrow"` uses `arrowGeometry`, which computes stem and head
+together: the stem always ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
+routes (K-E3), and no head is drawn before the line has a direction. `Caret` and `Underbrace` are trim-path marks; a
+caret opens over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the flat DOM
+paper and recess.
+
+**Cursor.** Frame-pure pointer with a shape registry (`shapes`, `theme.cursor.shapes`; built-in neutral `arrow`),
+optional hand artwork (`hands`, states open / grab / point), colours from the theme (`fill`, `stroke`, `handFill`,
+`handStroke`, `handShade`), hand size = pointer size x `theme.cursor.handScale[kind]` (K-S7a), press from
+`theme.cursor.press` or the explicit `CURSOR_PRESS` default, and a speed report: a path whose tip moves faster than
+`theme.cursor.maxSpeed` px per frame logs one warning with the first and worst frame (K-S7b; `cursorSpeedViolations`
+is the pure form).
+
+**Third party pointer artwork.** `assets/third_party/os-pointer/` holds traced OS pointer artwork (hands, arrow outline)
+with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it from
+`@video-render-qa/remotion-kit/os-pointer` and pass it to `Cursor` (`hands`, `shapes`). The licence is not reviewed;
+review it before any public release, or delete the folder (the built-in arrow remains).
+
+**Defect classes and where they are checked.** Edge clip, occluder and hidden word are guard cases
+(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts`.
+Fist ratio and cursor jump: `test/cursor.test.ts`. Hard caret: `test/ink.test.ts` (opening frames) .
+`CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,

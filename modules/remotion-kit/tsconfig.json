@@ -13,6 +13,6 @@
     "types": ["node"],
     "allowImportingTsExtensions": false
   },
-  "include": ["src", "test", "tools/*.d.mts", "schema/*.d.mts"],
+  "include": ["src", "test", "assets", "tools/*.d.mts", "schema/*.d.mts"],
   "exclude": ["node_modules", "dist", "test/fixtures", ".typecheck-lab"]
 }

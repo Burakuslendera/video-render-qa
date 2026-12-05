@@ -7,6 +7,8 @@ import { depthOf, layerTransform } from './layerMath.js';
 const CameraCtx = createContext<CameraState>({ x: 0, y: 0, zoom: 1, rot: 0 });
 const SnapCtx = createContext(false);
 export const useCamera = () => useContext(CameraCtx);
+/** Whether the enclosing <World> rounds layer translation (at scale 1). */
+export const useWorldSnap = () => useContext(SnapCtx);
 
 /**
  * <World track={...}>: full-frame viewport. Provides the camera for the current frame and renders its

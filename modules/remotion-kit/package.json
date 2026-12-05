@@ -30,6 +30,10 @@
       "types": "./schema/validate.d.mts",
       "import": "./schema/validate.mjs"
     },
+    "./os-pointer": {
+      "types": "./dist/assets/os-pointer/index.d.ts",
+      "import": "./dist/assets/os-pointer/index.js"
+    },
     "./theme.schema.json": "./schema/notebook-theme.schema.json",
     "./package.json": "./package.json"
   },
@@ -40,7 +44,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.assets.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "node tools/kit-lint.mjs src test/compositions assets",
