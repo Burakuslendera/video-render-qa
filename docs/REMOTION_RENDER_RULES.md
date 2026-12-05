@@ -84,8 +84,8 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 
 ### 4.1 The same frame must not depend on the start frame
 - Symptom: a render starting at frame 235 drew frames 235 to 239 differently from renders starting at 190 or 205; in a 4-range parallel render 53 of 470 frames differed (worst difference 83, PSNR 42.5). A single process started at 235 showed the same difference, so parallelism is not the cause. A 60-frame warm-up reduces the difference and does not remove it (largest difference 63).
-- Cause: not known. **I**: some component accumulates state from earlier frames. Tracked as an open engine issue.
-- Rule: until it is closed, a parallel (range-split) render is never called identical to a serial one. Compare frame hashes of the same frames rendered from different start frames before trusting a range-split render.
+- Cause: **M** (#137). The world layer was a composited layer (`will-change: transform`, `translate3d`); the browser keeps raster from earlier frames of the same tab for such a layer, so text on a `Lift` and strokes next to a stroke that grows were drawn from an older frame. Most of the 53 frames were x264 spreading the change to neighbouring frames: compared as PNG frames, only the frames after each range start differed. With a 2D `translate()` and no `will-change`, starts 225 and 235 and a 4-range render equal the serial render byte for byte (470 of 470 frames).
+- Rule: never put `will-change: transform` or a 3D transform function (`translate3d`, `translateZ`, `perspective`, ...) on anything that moves per frame; the kit lint (`will-change-transform`, `transform-3d`) rejects them and `test/startframe.browser.test.ts` checks any start against the serial render. A range-split render still counts as identical only after its frame hashes match the serial render.
 - Detect: `frame-hash` of the same range from two start frames; `frame-diff` for the worst frame and where it differs.
 
 ### 4.2 three.js determinism traps

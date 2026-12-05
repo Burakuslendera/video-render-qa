@@ -30,6 +30,8 @@ const SAMPLES: Record<string, { bad: string; good: string }> = {
   'text-transform-case': { bad: "textTransform: 'uppercase'", good: "textTransform: 'none'" },
   'math-random': { bad: 'const r = Math.random();', good: 'const r = mulberry32(seed)();' },
   mascot: { bad: 'const mascot = 1;', good: 'const label = 1;' },
+  'will-change-transform': { bad: "style={{willChange: 'transform'}}", good: "style={{willChange: 'opacity'}}" },
+  'transform-3d': { bad: 'transform: `translate3d(${x}px, ${y}px, 0)`', good: 'transform: `translate(${x}px, ${y}px)`' },
 };
 
 test('every rule has a sample and no rule is untested', () => {
@@ -68,6 +70,17 @@ test('fixture directory: bad files fail, good files pass', () => {
   const bad = lintPaths([path.join(dir, 'bad.tsx')], { root: dir });
   assert.ok(bad.length >= 3);
   assert.deepEqual(lintPaths([path.join(dir, 'good.tsx')], { root: dir }), []);
+});
+
+test('#137 fixture: every composited-layer form is flagged, the 2D layer transform is clean', () => {
+  const dir = path.join(import.meta.dirname, 'fixtures', 'lint');
+  const findings = lintPaths([path.join(dir, 'composited.tsx')], { root: dir });
+  const byLine = (rule: string) => findings.filter((f) => f.rule === rule).map((f) => f.line);
+  assert.deepEqual(byLine('will-change-transform'), [4, 5, 6]);
+  assert.deepEqual(byLine('transform-3d'), [8, 9, 10, 11]);
+  assert.equal(findings.length, 7, JSON.stringify(findings));
+  assert.equal(lintSource("const css = 'will-change: opacity; transform: translate(4px, 2px) scale(1);';").length, 0);
+  assert.equal(lintSource('const cam = new THREE.PerspectiveCamera(30, 1, 1, 100); m.makePerspective(1, 2, 3, 4, 5, 6);').length, 0);
 });
 
 test('banned asset names are rejected', () => {

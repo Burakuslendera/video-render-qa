@@ -169,7 +169,9 @@ spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` / `
 CSS blur filters, drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow),
 animated grain, bloom/chromatic aberration, CSS `text-transform` upper/lower case (locale-wrong for some
 languages; use the locale-aware helper), `Math.random` (breaks determinism; use the seeded generator), mascot
-or character imagery (also as asset file names), raster images without a sidecar `.json` (source, license).
+or character imagery (also as asset file names), raster images without a sidecar `.json` (source, license),
+`will-change: transform` and 3D transform functions (`translate3d`, `translateZ`, `perspective`, ...): they make a
+composited layer whose raster is reused across frames, so a frame depends on the frame the render started at (#137).
 
 ## Blind spots
 
@@ -188,6 +190,7 @@ or character imagery (also as asset file names), raster images without a sidecar
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
 | A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
 | `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| A composited layer made another way: a `will-change` or 3D transform built at runtime, a stylesheet class, an element the browser composites by itself (3D canvas, video) next to per-frame changing content | the lint reads source lines; the runtime style guard does not check `will-change` or 3D transforms | `test/startframe.browser.test.ts` covers the kit Layer only; hash a range of the scene from two start frames against the serial render before a range-split render (render rules 4.1) |
 | Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
 
 ## Decisions recorded in review
