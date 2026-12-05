@@ -30,6 +30,15 @@ class BridgeError(RuntimeError):
     """The executable is missing or rejected its input."""
 
 
+#: Exit code of a script that refused its input scene as unsupported (a keep-mode scene given to the exporter), apart
+#: from 1 (failure) and 2 (usage).
+UNSUPPORTED_EXIT = 5
+
+
+class UnsupportedSceneError(BridgeError):
+    """The scene is valid but this command does not support it yet; the process ends with ``UNSUPPORTED_EXIT``."""
+
+
 class NativeBackend:
     """Stands where the executable path stood: the bridge functions below run the command in process."""
 
@@ -152,6 +161,9 @@ def exit_nonzero_on_error(main):
             return main(*args, **kwargs)
         except SystemExit:
             raise
+        except UnsupportedSceneError:
+            traceback.print_exc()
+            raise SystemExit(UNSUPPORTED_EXIT) from None
         except BaseException:
             traceback.print_exc()
             raise SystemExit(1) from None
