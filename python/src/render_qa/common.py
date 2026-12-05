@@ -122,18 +122,50 @@ def machine_record(args, interval: float = 1.0):
 
 # ---------------------------------------------------------------- ffmpeg
 
+def _configured_ffmpeg() -> str | None:
+    """$RENDER_QA_FFMPEG or [paths] ffmpeg from the config file, else None. A bare program name is looked up on
+    PATH; anything with a directory part is a path (relative to the config file when it comes from there, to the
+    current directory when it comes from the environment), like every other path setting."""
+    raw = config.get("paths", "ffmpeg", "RENDER_QA_FFMPEG")
+    if raw is None or not str(raw).strip():
+        return None
+    raw = str(raw).strip()
+    if "/" in raw or "\\" in raw:
+        p = config.get_path("paths", "ffmpeg", "RENDER_QA_FFMPEG", None)
+        found = str(p) if p is not None and p.is_file() else None
+    else:
+        found = shutil.which(raw)
+    if not found:
+        raise SystemExit(f"RENDER_QA_FFMPEG / paths.ffmpeg points to a missing program: {raw}")
+    return found
+
+
 def ffmpeg_path() -> str:
-    y = shutil.which("ffmpeg")
+    """ffmpeg executable: $RENDER_QA_FFMPEG or [paths] ffmpeg if set, else ffmpeg on PATH."""
+    y = _configured_ffmpeg() or shutil.which("ffmpeg")
     if not y:
         raise SystemExit("ffmpeg not found on PATH")
     return y
 
 
 def ffprobe_path() -> str:
+    """ffprobe executable: next to a configured ffmpeg when there is one there, else ffprobe on PATH."""
+    cfg = _configured_ffmpeg()
+    if cfg:
+        for name in ("ffprobe.exe", "ffprobe"):
+            sib = Path(cfg).with_name(name)
+            if sib.is_file():
+                return str(sib)
     y = shutil.which("ffprobe")
     if not y:
         raise SystemExit("ffprobe not found on PATH")
     return y
+
+
+def ffmpeg_version() -> str:
+    """First line of `ffmpeg -version` (recorded in measurement results; the decode chain affects the numbers)."""
+    r = subprocess.run([ffmpeg_path(), "-version"], capture_output=True, text=True, check=False)
+    return (r.stdout.splitlines() or ["unknown"])[0].strip()
 
 
 def video_info(path, count: bool = False) -> dict:

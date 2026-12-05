@@ -20,8 +20,8 @@ and keep their own scenes and style definitions.
 Available now:
 
 - **Measurement tools** (`python/`, package `render-qa`): `frame-hash` (per-frame pixel md5, two-run
-  compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `head-angle-error`,
-  `summary`, `machine-idle`. See [python/README.md](python/README.md).
+  compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `flicker-scan`, `grid-shimmer`, `grid-lineprof`, `frame-diff`,
+  `head-angle-error`, `summary`, `machine-idle`. See [python/README.md](python/README.md).
 - **GPU lock (opt-in, off by default)**: when a lock folder is set, one GPU job at a time across agents and
   checkouts, with process-tree tracking; `gpu-run` runs any command (for example a Blender or Remotion render)
   while holding it. With no setting `gpu-run` runs the command unlocked.
@@ -88,6 +88,9 @@ npm test                              # leak-guard tests (Node >= 20)
 
 The pre-commit hook also runs the external-code guard with any Python >= 3.9 (set `EXTERNAL_CODE_GUARD_PYTHON` to
 pick one); a commit is blocked when no interpreter is found.
+
+Rendering rules for Remotion scenes (serial native-1080p profile, process and determinism rules, how to measure):
+[docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md). Setting up a fresh machine: [docs/RESTORE.md](docs/RESTORE.md).
 
 Measurement tools: [python/README.md](python/README.md). Physics animation:
 [modules/physanim/README.md](modules/physanim/README.md). MuJoCo-Blender transfer:
