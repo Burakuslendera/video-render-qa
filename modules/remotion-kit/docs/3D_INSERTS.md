@@ -150,7 +150,7 @@ here.
 whole timeline: 30 frames of 2D, a 61-frame 3D part, 30 frames of 2D (`both` adds a second 3D part). The 3D part is the jump
 as a Blender insert (`Insert3D` at the integer offset (520, 280), scale 1) or the fall as a glTF body in a Stage (rect
 (340, 140, 760 x 480), 140 px per metre, eye height 2200 px, no eye offset, yaw 90 degrees). A flat stand-in block
-stands where the body appears and is shown in the 2D parts only.
+stands where the body appears and is shown in the 2D parts only. `Bridge2D3D-both` is the real-physics demo: `node tools/render-bridge-demo.mjs --out DIR` renders it twice (serially, Normal priority), records the GPU state before and after, compares the runs byte for byte and writes a viewing copy with ffmpeg; keep DIR outside the repository (video files are blocked by leak-guard).
 
 
 ## What the QA checks (each has a negative control that must fail)

@@ -38,12 +38,13 @@ numbers are written here, together with the build, `--gl` value, machine and dat
   measurement rule below, not the exemption.
 - **What the exemption means.** It is about throughput: it allows more than one tab for 3D renders. It does not say the
   result is identical to a serial render. Each tab starts at a different frame and frames can depend on the start
-  frame (4.1, #137), so a 3D render at concurrency above 1 is not called identical to serial until it is checked: render
-  the same frames serially and in parallel, compare with `frame-hash` and `frame-diff`, and run `flicker-scan`.
+  frame (4.1, #137), so a 3D render at concurrency above 1 is never called identical to serial while #137 is open: to see how
+  far it differs, render the same frames serially and in parallel, compare with `frame-hash` and `frame-diff`, and run `flicker-scan`.
 - **2D/2.5D.** Whether a scene may render with more than one tab is decided by measurement, never assumed: render the same
   frames at concurrency 1 and at the higher value, compare them with `frame-diff` (worst frame, PSNR and where it
-  differs), hash them with `frame-hash`, and run `flicker-scan` over the whole clip. The one measurement on record
-  (4 tabs against serial, section 1 table) found 98 frames that differ. No measurement has yet shown a 2D/2.5D scene
+  differs), hash them with `frame-hash`, and run `flicker-scan` over the whole clip. The measurement on record for
+  tab-parallel renders (4 tabs against serial, section 1 table) found 98 frames that differ; section 4.1 records a second
+  one for range-split renders (53 of 470 frames differ). No measurement has yet shown a 2D/2.5D scene
   identical at a concurrency above 1, so serial is the rule.
 
 ## 2. Processes and the job marker
@@ -198,4 +199,34 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 
 ## 13. 3D inserts
 
-<!-- Reserved: the 3D bridge change adds its section here (alpha carrier, colour contract, frame-driven characters). -->
+<!-- 3D inserts and glTF bodies: the K3 section. -->
+
+A 3D moment between 2D or 2.5D scenes is either a Blender clip with alpha (an insert) or a recorded physics clip exported
+as glTF and posed in the Stage. The kit side is `Insert3D`, `MjbxBody` and `anchorPosition`; the details, the measured
+carrier table and the QA are in `modules/remotion-kit/docs/3D_INSERTS.md`.
+
+- **Carrier.** A PNG sequence, 8-bit RGBA, straight alpha, shown with `<Img>`: the frame number of the enclosing
+  `<Sequence>` is the file number, so there is no decoder, no seek and no clock. ProRes 4444 and VP9 alpha were measured and
+  missed the colour or alpha tolerance with the settings tried. Leak-guard blocks video files, `.blend`, `.exr` and files
+  over 2 MiB, so long inserts live in LFS or outside git.
+- **Colour contract.** Blender renders with view transform Standard, look None, exposure 0, gamma 1, display sRGB,
+  transparent film, dither 0, Cycles on the CPU with fixed samples, seed and denoise off. `insert_export.py` sets it,
+  `insert-check` and `Insert3D` refuse a manifest that deviates, and a constant sRGB patch must land within one level in the
+  frame (an AgX render does not). The Stage has no tone mapping and sRGB output.
+- **Refusals.** The render stops on another frame rate, a frame count other than the enclosing duration, a manifest size
+  other than the real file, a frame file that is not 8-bit RGBA, or any deviating setting. Place an insert at an integer
+  pixel offset at scale 1; any other scale resamples colour and alpha and is a scene choice.
+- **Frame-driven body.** The glTF pose is the track value at sample `frame - from`, never a clock-driven mixer: a render
+  that starts at another frame must show the same pixels (tested, with a mixer as the control). The one Z-up to Y-up
+  conversion is the glb's own node; the clip rate comes from `fk.npz`, the glb time step only cross-checks it.
+- **Recorded clips are clamped.** The import writes every hinge inside its range, so a body or insert from a recording
+  that leaves the ranges (MuJoCo limits are soft) shows the clamped pose, not the recording; the gap is recorded per
+  segment (`chain.json`). Do not call such a body the recording.
+- **Concurrency.** 3D renders are exempt from concurrency 1 (section 1); the demo renders serially and compares two runs
+  byte for byte.
+- **Style.** In 3D the channel style applies to textures only: no cursor and no notebook scene in a 3D part. The engine
+  ships neutral grey primitives.
+- **Checks.** `mask-diff` (the insert against the 2D layer rendered alone, exact on the transparent mask and outside the
+  insert), `frame-hash` (two runs, and a start frame inside the 3D part), `flicker-scan` (no flash at a cut; it cannot see a
+  whole scene one frame late at a hard cut) and `frame-diff` (the 3D part changes only its own rectangle, only on its own
+  frames).
