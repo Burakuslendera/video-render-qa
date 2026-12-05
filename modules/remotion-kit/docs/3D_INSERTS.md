@@ -1,0 +1,101 @@
+# 3D inserts: Blender clips with alpha in a Remotion scene
+
+A 3D insert is a short clip rendered by Blender with a transparent background and placed in a 2D or 2.5D scene frame by
+frame. The kit side is `Insert3D`; the Blender side is `blender/insert_export.py`; the check before a render is
+`insert-check`. In 3D clips the notebook style applies to textures only: no cursor and no notebook scene appear in a 3D
+insert. Use 3D at the key, animated moments of a video, not everywhere. The covered area of an insert is reported as information and has no limit here: the limit on the share of the frame a 3D canvas may cover applies to 3D inside a 2.5D scene, not to full-frame inserts between scenes.
+
+## Files
+
+| file | role |
+|---|---|
+| `schema/insert-contract.json` | the pinned contract (single source; the Python tool and the TypeScript pins are tested against it) |
+| `blender/insert_export.py` | renders the open scene as PNG RGBA frames plus `insert.json`; sets the whole contract and reads it back |
+| `blender/make_fixture.py` | the unit fixture of the tests, built in code (no `.blend`) |
+| `src/bridge/Insert3D.tsx`, `src/bridge/manifest.ts` | the component and the manifest checks (`insertProblems`) |
+| `python/src/render_qa/insert_check.py` | `insert-check`: manifest and file check, covered-area report |
+| `tools/regenerate_segment.py` | the scripted real-physics chain (see below) |
+
+## The carrier: a PNG sequence
+
+8-bit RGBA, straight alpha, shown with `<Img>`, one file per frame. The frame number of the enclosing `<Sequence>` is the
+file number, so there is no decoder, no seek and no clock. Measured before it was chosen (Remotion 4.0.547, Blender 5.3.0,
+Cycles CPU, three interleaved runs, each carrier from frame 0 and from the middle; ground truth is analytic: a frame code,
+a constant sRGB patch (200, 100, 50), exactly zero on pixels whose source alpha is 0):
+
+| carrier | seek / hash determinism | patch error (limit 1) | transparent pixels that are not background | cost over an empty composition at 1080p |
+|---|---|---|---|---|
+| PNG 8-bit `<Img>` | exact / identical | 0 | 0 | +59 ms per frame |
+| PNG 16-bit `<Img>` | exact / identical, decodes bit-identical to 8-bit | 0 | 0 | +49 ms |
+| ProRes 4444, `<OffthreadVideo transparent>` | exact / identical | 4 | 0 | +728 ms |
+| ProRes 4444, `@remotion/media` `<Video>` (needs `@mediabunny/prores`) | exact / identical | 2 | 0 | +159 ms |
+| VP9 alpha, `<OffthreadVideo transparent>` | exact / identical | 7 | 271,566 (up to 11 levels) | +1,145 ms |
+| VP9 alpha, `@remotion/media` `<Video>` | exact / identical | 7 | 263,718 | +165 ms |
+
+Both video codecs miss the colour or alpha tolerance with the encode settings tried (one setting per codec; other
+settings were not tried). PNG 8 and 16 tie on speed (8-run medians 331.1 and 330.2 ms at 1080p, inside the run-to-run
+spread); 8-bit won on size (1,355,564 against 2,299,344 bytes for 24 frames at 1080p) with the same decoded pixels, a
+judgement call. Absolute times were measured on a loaded machine and are inflated; use the ordering. The renders used the
+software GL path. Leak-guard blocks video files, `.blend` and `.exr` and files over 2 MiB, so a PNG sequence needs no
+allow-list entry; long inserts belong in LFS or outside git.
+
+## The contract
+
+`insert_export.py` sets these values itself and reads them back from the live scene; `insert-check` and `Insert3D`
+refuse a manifest that deviates:
+
+| area | value |
+|---|---|
+| engine | Cycles, CPU, 32 samples, seed 7, animated seed off, adaptive sampling off, denoise off |
+| output | PNG, RGBA (straight alpha), 8 bit, transparent film, dither 0, output colour management Follow Scene |
+| colour | view transform Standard, look None, exposure 0, gamma 1, curve mapping off, display device sRGB |
+| time | scene rate equals the composition rate (the render stops otherwise); frame count equals the enclosing duration; the motion-blur switch is `temporalBlurOff = true` |
+| names | `f000.png`, `f001.png`, ... counted from 0 |
+
+Why Standard: AgX and Filmic shift designed colours (AgX looked washed out in an earlier test); a tone-mapped look is a
+scene decision, not an engine default. On the Remotion side the K1 Stage uses sRGB output and no tone mapping, so a patch
+rendered in Blender lands within one level of its sRGB value in the frame.
+
+The manifest also records the Blender version (a different build than the pinned one is a warning on regeneration),
+the covered area per frame (share of pixels with alpha above 0 and their bounding box) and a note. The PNG files keep
+Blender's colour chunks and lose its text chunks (scene path, date, render times): `insert-check` refuses a frame that
+still has them.
+
+## Placement
+
+"Resolution" means the manifest against the real file; the composition may be any size. Place the insert at an integer
+pixel offset at scale 1 (Insert3D refuses a fractional offset at scale 1). Any other scale resamples the frame, the
+colour and the alpha edge: a documented scene choice that the contract tests never use.
+
+```tsx
+<Sequence from={30} durationInFrames={manifest.frames}>
+  <Insert3D manifest={manifest} src={staticFile('inserts/jump')} x={100} y={50} />
+</Sequence>
+```
+
+## Rendering an insert
+
+```sh
+blender-run --blend scene.blend -- --python blender/insert_export.py -- --out DIR --width 240 --height 320 \
+    --fit front --margin 0.12 --emission --hide racket_face,racket_handle
+insert-check DIR --fps 30 --frames 61 --expect-blender 5.3.0
+```
+
+`--fit front|side` frames the union of the visible meshes over the whole frame range with a static orthographic camera;
+`--emission` gives every visible mesh a flat emission of its base colour (no light, the colour on screen is the colour in
+code); `--hide` hides objects from the render. Blender is found by `blender-run` (`--blender`, `RENDER_QA_BLENDER`,
+`[blender] exe`, PATH); the tests that need it skip with a reason when it is absent. Do not download a Blender build for
+this: one pinned build is chosen outside this tool.
+
+## Real-physics segments
+
+`test/segments/jump` and `test/segments/fall` are cuts of recorded MuJoCo simulations carried through the existing bridge
+(`mjbx import-rec`, `physanim dump-rig`, Blender `apply_clip.py`, `mjbx check`, `mjbx-blender export-gltf`) by
+`tools/regenerate_segment.py`; each has a `PROVENANCE.md` with the source, hashes, commands and every gate result. The
+`jump` segment also holds a rendered insert. Requirements to regenerate: `cargo build -p mjbx-cli -p mjbx-blender`,
+`MJBX_BLENDER_BIN` (or `--mjbx-blender`), the physanim environment (`uv sync` in `modules/physanim`) and a Blender build.
+`modules/mjbx` and `modules/physanim` are read only for this work.
+
+Known findings recorded with the segments: `mjbx check` gate X06 (values inside the joint limits) FAILs on both recorded
+clips because the simulation passes the model's limits (soft constraints [T]); `import-rec` writes every foot flag false,
+so `physanim check` and the flight metrics are information only; the fall segment has foot slip (see its provenance).

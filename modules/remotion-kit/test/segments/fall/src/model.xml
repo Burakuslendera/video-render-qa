@@ -1,0 +1,149 @@
+<mujoco model="player">
+  <compiler angle="radian"/>
+
+  <option timestep="0.00166667" integrator="implicitfast"/>
+
+  <default>
+    <joint armature="0.01" damping="0.5" limited="true"/>
+    <geom type="capsule" contype="2" conaffinity="0" solref="0.015" solimp="0.9 0.99 0.003" density="1185.02"/>
+    <default class="big">
+      <joint damping="2"/>
+    </default>
+    <default class="wrist">
+      <joint armature="0.005" damping="0.3"/>
+    </default>
+    <default class="foot">
+      <geom contype="1"/>
+    </default>
+    <default class="nocol">
+      <geom contype="0" density="0"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <geom name="floor" size="0 0 0.05" type="plane" contype="0" conaffinity="3"/>
+    <body name="pelvis" pos="0 0 0.95984">
+      <joint name="root" type="free" armature="0" damping="0"/>
+      <geom name="butt" size="0.1008 0.0784" pos="-0.0224 0 0" quat="0.707107 0.707107 0 0"/>
+      <body name="waist_lower" pos="0 0 0.1848">
+        <joint name="lumbar_z" class="big" range="-0.785398 0.785398" pos="0 0 -0.0728"/>
+        <joint name="lumbar_y" class="big" range="-1.309 0.523599" pos="0 0 -0.0728" axis="0 1 0"/>
+        <joint name="lumbar_x" class="big" range="-0.610865 0.610865" pos="0 0 -0.0728" axis="1 0 0"/>
+        <geom name="waist_lower" size="0.0672 0.0672" quat="0.707107 0.707107 0 0"/>
+        <body name="torso" pos="0.0112 0 0.2912">
+          <geom name="torso" size="0.0784 0.0784" quat="0.707107 0.707107 0 0"/>
+          <geom name="waist_upper" size="0.0672 0.0672" pos="-0.0112 0 -0.1344" quat="0.707107 0.707107 0 0"/>
+          <body name="head" pos="0 0 0.2128">
+            <joint name="neck_z" range="-1.22173 1.22173" pos="0 0 -0.1008"/>
+            <joint name="neck_y" range="-0.698132 0.698132" pos="0 0 -0.1008" axis="0 1 0"/>
+            <geom name="head" size="0.1008" type="sphere"/>
+          </body>
+          <body name="upper_arm_right" pos="0 -0.1904 0.0672">
+            <joint name="shoulder1_right" class="big" range="-1.48353 1.0472" axis="0.816497 0.408248 0.408248"/>
+            <joint name="shoulder2_right" class="big" range="-1.48353 1.0472" axis="0 -0.707107 0.707107"/>
+            <joint name="shoulder3_right" class="big" range="-1.5708 1.22173" axis="0.57735 -0.57735 -0.57735"/>
+            <geom name="upper_arm_right" size="0.0448 0.155192" pos="0.0896 -0.0896 -0.0896" quat="0.888074 -0.325058 -0.325058 0"/>
+            <body name="lower_arm_right" pos="0.2016 -0.2016 -0.2016">
+              <joint name="elbow_right" range="-1.74533 0.872665" axis="0 -0.707107 0.707107"/>
+              <geom name="lower_arm_right" size="0.03472 0.155192" pos="0.1008 0.1008 0.1008" quat="0.459701 0.627963 -0.627963 0"/>
+              <body name="hand_right" pos="0.2016 0.2016 0.2016">
+                <joint name="wrist_pro_right" class="wrist" range="-1.39626 1.39626" axis="0.57735 0.57735 0.57735"/>
+                <joint name="wrist_flex_right" class="wrist" range="-1.22173 1.22173" axis="0 -0.707107 0.707107"/>
+                <joint name="wrist_dev_right" class="wrist" range="-0.523599 0.436332" axis="0.816497 -0.408248 -0.408248"/>
+                <geom name="hand_right" size="0.0448" type="sphere"/>
+                <body name="racket" quat="0.438194 0.746985 0.38228 0.322277">
+                  <inertial pos="0 0.26 0" mass="0.3" diaginertia="0.0161 0.0015 0.0176"/>
+                  <geom name="racket_handle" class="nocol" size="0.014 0.18" pos="0 0.11 0" quat="0.707107 0.707107 0 0"/>
+                  <geom name="racket_face" class="nocol" size="0.125 0.15 0.006" pos="0 0.453 0" type="ellipsoid"/>
+                  <site name="face" pos="0 0.453 0"/>
+                </body>
+              </body>
+            </body>
+          </body>
+          <body name="upper_arm_left" pos="0 0.1904 0.0672">
+            <joint name="shoulder1_left" class="big" range="-1.48353 1.0472" axis="-0.816497 0.408248 -0.408248"/>
+            <joint name="shoulder2_left" class="big" range="-1.48353 1.0472" axis="0 -0.707107 -0.707107"/>
+            <joint name="shoulder3_left" class="big" range="-1.5708 1.22173" axis="0.57735 0.57735 -0.57735"/>
+            <geom name="upper_arm_left" size="0.0448 0.155192" pos="0.0896 0.0896 -0.0896" quat="0.888074 0.325058 -0.325058 0"/>
+            <body name="lower_arm_left" pos="0.2016 0.2016 -0.2016">
+              <joint name="elbow_left" range="-1.74533 0.872665" axis="0 -0.707107 -0.707107"/>
+              <geom name="lower_arm_left" size="0.03472 0.155192" pos="0.1008 -0.1008 0.1008" quat="0.459701 -0.627963 -0.627963 0"/>
+              <body name="hand_left" pos="0.2016 -0.2016 0.2016">
+                <joint name="wrist_pro_left" class="wrist" range="-1.39626 1.39626" axis="0.57735 -0.57735 0.57735"/>
+                <joint name="wrist_flex_left" class="wrist" range="-1.22173 1.22173" axis="0 0.707107 0.707107"/>
+                <joint name="wrist_dev_left" class="wrist" range="-0.523599 0.436332" axis="-0.816497 -0.408248 0.408248"/>
+                <geom name="hand_left" size="0.0448" type="sphere"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="thigh_right" pos="0 -0.112 -0.0448">
+        <joint name="hip_x_right" class="big" range="-0.523599 0.174533" axis="1 0 0"/>
+        <joint name="hip_z_right" class="big" range="-1.0472 0.610865"/>
+        <joint name="hip_y_right" class="big" range="-2.61799 0.349066" axis="0 1 0"/>
+        <geom name="thigh_right" size="0.0672 0.190482" pos="0 0.0056 -0.1904" quat="0.999892 0.0147011 0 0"/>
+        <body name="shin_right" pos="0 0.0112 -0.448">
+          <joint name="knee_right" class="big" range="-2.79253 0.0349066" pos="0 0 0.0224" axis="0 -1 0"/>
+          <geom name="shin_right" size="0.05488 0.168" pos="0 0 -0.168"/>
+          <body name="foot_right" pos="0 0 -0.4368">
+            <joint name="ankle_y_right" range="-0.872665 0.872665" pos="0 0 0.0896" axis="0 1 0"/>
+            <joint name="ankle_x_right" range="-0.872665 0.872665" pos="0 0 0.0448" axis="0.894427 0 0.447214"/>
+            <geom name="foot1_right" class="foot" size="0.03024 0.118132" pos="0.0392 -0.0224 0" quat="0.707107 -0.0670402 -0.703922 0"/>
+            <geom name="foot2_right" class="foot" size="0.03024 0.118132" pos="0.0392 0.0224 0" quat="0.707107 0.0670402 -0.703922 0"/>
+          </body>
+        </body>
+      </body>
+      <body name="thigh_left" pos="0 0.112 -0.0448">
+        <joint name="hip_x_left" class="big" range="-0.523599 0.174533" axis="-1 0 0"/>
+        <joint name="hip_z_left" class="big" range="-1.0472 0.610865" axis="0 0 -1"/>
+        <joint name="hip_y_left" class="big" range="-2.61799 0.349066" axis="0 1 0"/>
+        <geom name="thigh_left" size="0.0672 0.190482" pos="0 -0.0056 -0.1904" quat="0.999892 -0.0147011 0 0"/>
+        <body name="shin_left" pos="0 -0.0112 -0.448">
+          <joint name="knee_left" class="big" range="-2.79253 0.0349066" pos="0 0 0.0224" axis="0 -1 0"/>
+          <geom name="shin_left" size="0.05488 0.168" pos="0 0 -0.168"/>
+          <body name="foot_left" pos="0 0 -0.4368">
+            <joint name="ankle_y_left" range="-0.872665 0.872665" pos="0 0 0.0896" axis="0 1 0"/>
+            <joint name="ankle_x_left" range="-0.872665 0.872665" pos="0 0 0.0448" axis="-0.894427 0 -0.447214"/>
+            <geom name="foot1_left" class="foot" size="0.03024 0.118132" pos="0.0392 0.0224 0" quat="0.707107 0.0670402 -0.703922 0"/>
+            <geom name="foot2_left" class="foot" size="0.03024 0.118132" pos="0.0392 -0.0224 0" quat="0.707107 -0.0670402 -0.703922 0"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <general name="m_hip_x_right" joint="hip_x_right" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_hip_z_right" joint="hip_z_right" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_hip_y_right" joint="hip_y_right" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_knee_right" joint="knee_right" ctrlrange="-180 180" ctrllimited="true"/>
+    <general name="m_ankle_y_right" joint="ankle_y_right" ctrlrange="-120 120" ctrllimited="true"/>
+    <general name="m_ankle_x_right" joint="ankle_x_right" ctrlrange="-120 120" ctrllimited="true"/>
+    <general name="m_hip_x_left" joint="hip_x_left" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_hip_z_left" joint="hip_z_left" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_hip_y_left" joint="hip_y_left" ctrlrange="-200 200" ctrllimited="true"/>
+    <general name="m_knee_left" joint="knee_left" ctrlrange="-180 180" ctrllimited="true"/>
+    <general name="m_ankle_y_left" joint="ankle_y_left" ctrlrange="-120 120" ctrllimited="true"/>
+    <general name="m_ankle_x_left" joint="ankle_x_left" ctrlrange="-120 120" ctrllimited="true"/>
+    <general name="m_lumbar_z" joint="lumbar_z" ctrlrange="-150 150" ctrllimited="true"/>
+    <general name="m_lumbar_y" joint="lumbar_y" ctrlrange="-150 150" ctrllimited="true"/>
+    <general name="m_lumbar_x" joint="lumbar_x" ctrlrange="-150 150" ctrllimited="true"/>
+    <general name="m_neck_z" joint="neck_z" ctrlrange="-20 20" ctrllimited="true"/>
+    <general name="m_neck_y" joint="neck_y" ctrlrange="-20 20" ctrllimited="true"/>
+    <general name="m_shoulder1_right" joint="shoulder1_right" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_shoulder2_right" joint="shoulder2_right" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_shoulder3_right" joint="shoulder3_right" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_elbow_right" joint="elbow_right" ctrlrange="-70 70" ctrllimited="true"/>
+    <general name="m_wrist_pro_right" joint="wrist_pro_right" ctrlrange="-15 15" ctrllimited="true"/>
+    <general name="m_wrist_flex_right" joint="wrist_flex_right" ctrlrange="-20 20" ctrllimited="true"/>
+    <general name="m_wrist_dev_right" joint="wrist_dev_right" ctrlrange="-20 20" ctrllimited="true"/>
+    <general name="m_shoulder1_left" joint="shoulder1_left" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_shoulder2_left" joint="shoulder2_left" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_shoulder3_left" joint="shoulder3_left" ctrlrange="-100 100" ctrllimited="true"/>
+    <general name="m_elbow_left" joint="elbow_left" ctrlrange="-70 70" ctrllimited="true"/>
+    <general name="m_wrist_pro_left" joint="wrist_pro_left" ctrlrange="-15 15" ctrllimited="true"/>
+    <general name="m_wrist_flex_left" joint="wrist_flex_left" ctrlrange="-20 20" ctrllimited="true"/>
+    <general name="m_wrist_dev_left" joint="wrist_dev_left" ctrlrange="-20 20" ctrllimited="true"/>
+  </actuator>
+</mujoco>

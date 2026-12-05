@@ -1,0 +1,273 @@
+{
+ "label": "J3",
+ "scene_fps": 30,
+ "frames": [
+  36,
+  96
+ ],
+ "steps": [
+  {
+   "step": "cut",
+   "command": "cut_rec <rec> --label J3 steps 720..1920",
+   "exit": 0,
+   "first_step": 720,
+   "last_step": 1920,
+   "samples": 1201,
+   "source_rec_sha256": "acc54cc64abbf21738a28f11cbaa6cf0ecd66a663dec3df3625c065900a13cba"
+  },
+  {
+   "step": "import-rec",
+   "command": "<bin>/mjbx.exe import-rec --rec '<w>\\src\\rec.npz' --label J3 --model '<w>\\src\\model.xml' --foot-flags none --stride 1 --out '<w>\\clip.npz' --overwrite",
+   "exit": 0
+  },
+  {
+   "step": "dump-rig",
+   "command": "uv run --project modules/physanim physanim dump-rig '<w>\\src\\model.xml' '<w>\\rig.json'",
+   "exit": 0
+  },
+  {
+   "step": "apply-clip",
+   "command": "uv run --project python blender-run -o '<w>\\br_apply.json' --quiet -- --python '<repo>\\modules\\mjbx\\blender\\mjbx_blender\\apply_clip.py' -- '<w>\\rig.json' '<w>\\clip.npz' '<w>\\clip.blend' --scene-fps 30 --work '<w>\\plan'",
+   "exit": 0
+  },
+  {
+   "step": "probe",
+   "command": "uv run --project python blender-run --blend '<w>\\clip.blend' -o '<w>\\br_probe.json' --quiet -- -P '<repo>\\modules\\mjbx\\blender\\tests\\probes\\scene_probe_run.py' -- '<repo>\\modules\\mjbx\\blender' '<w>\\scene.json'",
+   "exit": 0
+  },
+  {
+   "step": "check",
+   "command": "<bin>/mjbx.exe check '<w>\\clip.npz' --model '<w>\\src\\model.xml' --source '<w>\\src\\rec.npz' --scene '<w>\\scene.json' --checks X01,X02,X05,X06,X07 --out '<w>\\check.json' --overwrite",
+   "exit": 1
+  },
+  {
+   "step": "export-gltf",
+   "command": "<bin>/mjbx-blender.exe export-gltf --rig '<w>\\rig.json' --plan-dir '<w>\\plan' --out '<w>\\body.glb' --expected-out '<w>\\fk.npz'",
+   "exit": 0
+  },
+  {
+   "step": "fk-json",
+   "command": "fk_to_json fk.npz fk.json",
+   "exit": 0
+  },
+  {
+   "step": "render",
+   "command": "uv run --project python blender-run --blend '<w>\\clip.blend' --timeout 1800 -o '<w>\\br_render.json' --quiet -- --python '<repo>\\modules\\remotion-kit\\blender\\insert_export.py' -- --out '<w>\\insert' --width 240 --height 320 --fit front --margin 0.12 --emission --hide racket_face,racket_handle",
+   "exit": 0
+  }
+ ],
+ "check_gates": [
+  {
+   "id": "X01",
+   "status": "PASS",
+   "coverage": {
+    "compared": 31,
+    "total": 31
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": 5.981445294622745e-08
+  },
+  {
+   "id": "X02",
+   "status": "PASS",
+   "coverage": {
+    "compared": 2,
+    "total": 2
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": null
+  },
+  {
+   "id": "X05",
+   "status": "PASS",
+   "coverage": {
+    "compared": 31,
+    "total": 31
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": 0.0
+  },
+  {
+   "id": "X06",
+   "status": "FAIL",
+   "coverage": {
+    "compared": 37262,
+    "total": 37262
+   },
+   "not_measured": null,
+   "failed": [
+    "hip_y_left: 54 value(s) outside the range, worst by 1.111e-1 rad",
+    "hip_y_right: 57 value(s) outside the range, worst by 1.490e-1 rad",
+    "lumbar_y: 96 value(s) outside the range, worst by 1.431e-1 rad"
+   ],
+   "value": 0.14902074129940251
+  },
+  {
+   "id": "X07",
+   "status": "PASS",
+   "coverage": {
+    "compared": 32,
+    "total": 32
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": null
+  }
+ ],
+ "check_exit": 1,
+ "foot_slip_fk": {
+  "band_m": 0.03,
+  "pairs": 188,
+  "max_mm_per_frame": 109.27213122609625,
+  "p95_mm_per_frame": 4.029014719325734
+ },
+ "check_excluded": {
+  "X03": "no producer: the clip carries no model_digest (CHECK.md)",
+  "X04": "agreement is always NOTM: no independent flag source (CHECK.md)",
+  "X08": "needs --com; the Rust side has no mass model (CHECK.md)",
+  "X09": "the 600 Hz import-rec sidecar has no scene_density against a 30 fps scene",
+  "X10": "needs --axis-test / --bin / --bin-json"
+ },
+ "transfer_gates": {
+  "gates": [
+   {
+    "detail": {
+     "all_ticks_max_mm": 0.00420016940369769,
+     "compared": 26422,
+     "fail_mm": 1.0,
+     "half_frame_max_mm": 0.003641602858163343,
+     "mean_mm": 0.0009435588702297054,
+     "objects": 22,
+     "on_frame_max_mm": 0.0035945630113431073,
+     "stride": 20,
+     "ticks": 1201,
+     "total": 26422,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT01",
+    "name": "dense transfer all-ticks max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.00420016940369769
+   },
+   {
+    "detail": {
+     "compared": 1320,
+     "fail_mm": 1.0,
+     "mean_mm": 0.0009788216723564526,
+     "stride": 20,
+     "total": 1320,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT02",
+    "name": "dense transfer half-frame max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.003641602858163343
+   },
+   {
+    "detail": {
+     "compared": 1342,
+     "fail_mm": 1.0,
+     "mean_mm": 0.0009042299432057498,
+     "stride": 20,
+     "total": 1342,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT03",
+    "name": "dense transfer on-frame max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.0035945630113431073
+   }
+  ],
+  "inputs": {
+   "transfer_blender.npz": "f45a20fca103d65143d10ec3907f7331caad8ea828ad7338f8ba51bb11f63fc0",
+   "transfer_truth.npz": "4d8735c6d6e958bfc78517d0fac31341fe1def70a9ac545c96b1dff8a2fdd084"
+  },
+  "schema": "gate-result/1",
+  "tool": "mjbx-blender check-transfer",
+  "tool_version": "0.1.0"
+ },
+ "outputs_sha256": {
+  "src/rec.npz": "bb80b1498081d2fde0d3630753825c3d0d912e57b9bdac755a4ab6a431ad73b0",
+  "src/model.xml": "fae6499e727fc762bd1b8c5f02800e12f8532124285a17211c3de972708e4c1c",
+  "clip.npz": "bd903ca6f5e43429e1355670f9a2348c11e722a002d47bb903e0e16febb6c5c4",
+  "clip.json": "47bda987dd4418d6136c59aa1209b8d68f48071c05e99ec5473804ad941c3b13",
+  "rig.json": "2036349e51fc3bda043aacfe22d78f18196ffc39a4ccbf3c3880b9b08fae3718",
+  "body.glb": "a2f6827cfe63850b537ece2de5da4e9822e714234105e5e049306a0a2440955f",
+  "fk.npz": "bd1f9161595d2d476f3381c4757639b8b2190ab0e11c2f2c2f5bcadde8bfa91b",
+  "fk.json": "df9e075022853a89e9b0f1f77ad2dab52fdf1c02a8483f37331a7a042bbe576c",
+  "check.json": "13fb69a741a9c25af42150f135494d6b941d431817be2e12f834a60bb2ef6cae",
+  "scene.json": "b179e766b3448112a0c83b727ac3d07975da69d8380f31dbaa917b5889ab5bef",
+  "plan/transfer_gates.json": "70bcfff28e45d2cef2492b8394ca452f5ba1e914f1532141a9db9506f4b5b780",
+  "insert/f000.png": "38bd3b127657ddfd7be02a776800ebab214dab1ed3dfc476c82b6b4ffb83d106",
+  "insert/f001.png": "5ed58a064aa661c43d5d8e420526a3d0880b4a03a4fbe26351ce0168e2aa7979",
+  "insert/f002.png": "629350152d2abf7a0a922178fa9ad25b68475d34d3b2c2491e6417d7f79c5520",
+  "insert/f003.png": "d4c7d96bafa317a8293514eb4986f0b7eee5d2cb2f95bf043a00a0588490f295",
+  "insert/f004.png": "b663743703fa29311bc3c4a7f771edc687211ea12a7aa64fa959f89672fd6f41",
+  "insert/f005.png": "f1ac1f91e34354971e21c2ea5e5e6c9458d8aceeb4e88847f422d9fb4a490ba2",
+  "insert/f006.png": "94f0ecfe7265b771c804b269459c6413f1a3562e8ebd1dc8c187c4a6d30d1a2d",
+  "insert/f007.png": "e6b20c41f69ec52247769e6c9edac22aaa4ddd51a12f2e91b0858d70d2849771",
+  "insert/f008.png": "ba5aa4a486707855258f7b3cd7680b4d0a020ecfe4f77c8cc16f3c86616a3866",
+  "insert/f009.png": "63e856081a58a1676935e044c07304785ec18973523bfdf36a1227cf3d0e9c5f",
+  "insert/f010.png": "fd8ef45b0983dc4390819ab3adce95a9bd74a16f1abb911dfd4682737d43f9de",
+  "insert/f011.png": "fb2b42e778904a986a93943f260086ee1649828101c17b41e280212ec2fd5eba",
+  "insert/f012.png": "5c5bc1ddd7afb21f863689f85661b833b94d961333017bab64366fc34fc04de4",
+  "insert/f013.png": "4725dc4010ac1c37a369b025bd2a53378b90b58800016574fce1105085db5b70",
+  "insert/f014.png": "faf4da40e71aa3ab036f4a61767095d2d530b3e1fd0b5cf6a0e3ee7400b228f2",
+  "insert/f015.png": "025f295445af7f7098b7f5b6524416958c4a064f09734d8eea9d0b15afe2e27f",
+  "insert/f016.png": "1018b639259e971e71f047c9d1a89121d8ba6c1a9dc8113969ce1e9d6dd7e09a",
+  "insert/f017.png": "ad6586c0c8a86b6f7db91de57dd6bc90255d80c244c62dded5b620fc73949786",
+  "insert/f018.png": "3a905283f2de7cdd4e3856633f9e89cbadb25a807dd183c1d0a8e5e68feb5f0c",
+  "insert/f019.png": "39021e7688f98f90a945cdc06d2b5a427301d8d996a5cd2a07055b114182818c",
+  "insert/f020.png": "8ec643d51cd11b41fca23a29b2b5d222840701e1cc787e5bf4ec5a2e4ef97042",
+  "insert/f021.png": "b6ea183a6da2f9ea14158c40907a95f24e818dfc64911c026694ca782585f1ff",
+  "insert/f022.png": "5fdcd6e187d967a2348ff6ac9bfa114666a3f6991930e97e2d73ca5db3528d61",
+  "insert/f023.png": "22c359acf20638f7711259a72131ceac9c49ef95d4476e713c338ef261740328",
+  "insert/f024.png": "7c361c88f1439bf931b310684288dd7a592bf00f764e20f541a159d0ba27dae9",
+  "insert/f025.png": "657cd5b5332b3c716e7041d31465021b73283c7fc614fc07a16fe2e10e1d4e66",
+  "insert/f026.png": "3357788546c645669ad9040ba4e155ff01ea2698c9e307f4c4f0b7d1b1987f26",
+  "insert/f027.png": "17b511b8240e0e79d49205418ce01041e45aa90d2427500ecdf5399c14ab4e8b",
+  "insert/f028.png": "442e08f577725e05e8c233958623c8624919285471a94c7d37451811c27e0cd8",
+  "insert/f029.png": "52dd11ae4cec6f064b1d9a339842d2b43e7eb88914d8322ed33d168990eaae67",
+  "insert/f030.png": "c2f03ed011a2357ca117bee273eb48e3ce034871d145e5802d253ef51ebf90be",
+  "insert/f031.png": "1234b7e571fad772605b3078a85a7f337d20f470438cdf25231e4f764702e331",
+  "insert/f032.png": "46ffff2b989d75ee43974f2896328261b60b0bb75ea99e60d80f2eaea16bb07e",
+  "insert/f033.png": "4f4d31efff587d1a256dd8c94bb04eb6e43d703c6b9be935b9096dbcfdbe4361",
+  "insert/f034.png": "25ab9924c7f5053cb311ff94cc72142cce8f8287a30916e5393927742257cdcc",
+  "insert/f035.png": "f2a2bb0b24dccf3343d972b01b59c923776359b464cbd1af12f804df2bb4e1ed",
+  "insert/f036.png": "316a8cb47dea097fc5f112924aa10d235a6bc8b988f0d1fb06eaa799b35d7a12",
+  "insert/f037.png": "834559e6c77ef5734959ff7b17468e544fe1f8607024f0bc9651921008ce2738",
+  "insert/f038.png": "4cf6f2e9545b0443aaa8288d291e49e1e5103d1c2cc45d6130b138336a762a07",
+  "insert/f039.png": "119b95755ce5fb8413f82dd8df0a862e385e4a0654b734eb7e07fecdb4faf4fc",
+  "insert/f040.png": "3a9b30a3ee15b2b5f3022d890269a2321c058005101cf853019d8f20548e33b0",
+  "insert/f041.png": "79cdc5ea1c0b1a91aaff993a6b1fa940618194fd5dd51da07b6ff26ff7b475bb",
+  "insert/f042.png": "519da4217bc22476dde819fe9fcf46abc08660a73ffb8fdacb0ca38199a3307a",
+  "insert/f043.png": "f82b96064c7bcf48d66363e3548250de02b18878cec31ef8937472731053101b",
+  "insert/f044.png": "fce8fa66ee30c599a8f396e5b85fd85aa272b584a764718cf2b69090edef9102",
+  "insert/f045.png": "81bdd834bde266a367a5869a5f4a7023915c33bfaec03d18c4cc456a47f6be0f",
+  "insert/f046.png": "46e625b72510b596454ae161b1806ab909417a6053372415d60908f703f24968",
+  "insert/f047.png": "cff9c29739532431d72ab2770819dc80141df6fc5eb3307db650e60cf1d2f6be",
+  "insert/f048.png": "76d54e2e73cff6e26406a417f669fc5ac6005215752d1815a13cac6b4b818182",
+  "insert/f049.png": "db961363d115cfc0932fe6ab127bda9c2c2c2377d3d79bf5485be44e1306cc71",
+  "insert/f050.png": "652e7ac9ddaea23cbc269510ebbc97128101f9d5637ee388ce4e1947a9496cce",
+  "insert/f051.png": "98f6e3327702f854a337343413190754c7718a1caf268ac1b3d8080c6e076a0d",
+  "insert/f052.png": "2f6b4c9d189bf605c1f76a1fe270c0681817e486861e1834d5b434bc63965bee",
+  "insert/f053.png": "3477dc72da8360e8b8b86c902afb03a4aaec6726232fcadd78cdfc3f1eaaea7e",
+  "insert/f054.png": "412998d1c8bdb38003744873a40dd05f41d5a916bf125f5061a564581376a6ff",
+  "insert/f055.png": "744e737fb114974d33c2cd59d76eb72617f3d051afb7a083850880fb8d58fac6",
+  "insert/f056.png": "e4e7a1094578d862d2b170a1af435d66a5484d55e745b3abce6470858fb92ef1",
+  "insert/f057.png": "e15bc6b0c9709b137f58fab368a754b78e24c765d19ff4e1031a1e6744244827",
+  "insert/f058.png": "d221e4e46df5e9ae138698931a4e669d7bb61b63e4953ea726c0882f33038573",
+  "insert/f059.png": "b6058070aa7a0fabee9e6e0afcdcfad2399905b54013b66f473666bfecc7ac1f",
+  "insert/f060.png": "06909e245aa672c02a37625f108530025d4793e7a2dc6a783fdacb2600022464",
+  "insert/insert.json": "20a8407f3ab97fdecc63dd5b92aa6ac32b45b58700251bebf945f1af7887319d"
+ }
+}

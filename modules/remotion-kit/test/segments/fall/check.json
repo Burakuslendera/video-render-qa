@@ -1,0 +1,99 @@
+{
+ "gates": [
+  {
+   "detail": {
+    "coverage": {
+     "compared": 31,
+     "total": 31
+    }
+   },
+   "id": "X01",
+   "lesson": "R7,A09",
+   "name": "clip range matches the rig range",
+   "status": "PASS",
+   "threshold": "clip range_rad equals the rig range, |delta| <= 1e-6 rad, for every hinge",
+   "value": 5.981445294622745e-8
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 2,
+     "total": 2
+    }
+   },
+   "id": "X02",
+   "lesson": "R7",
+   "name": "clip and source hashes match the sidecar",
+   "status": "PASS",
+   "threshold": "sidecar clip_npz_sha256 equals sha256 of the .npz; source_sha256 (or import.rec_sha256) equals sha256 of the source record"
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 31,
+     "total": 31
+    },
+    "site_world": "absent: not checked, nothing to compare"
+   },
+   "id": "X05",
+   "lesson": "R7,A10",
+   "name": "qpos0 equals ref and site_world matches the model",
+   "status": "PASS",
+   "threshold": "scene qpos0 equals the model ref per hinge (1e-6 rad); site_world equals model forward kinematics at every frame (1 mm)",
+   "value": 0.0
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 37262,
+     "total": 37262
+    },
+    "failed": [
+     "ankle_y_left: 3114 value(s) outside the range, worst by 5.716e-1 rad",
+     "ankle_y_right: 3114 value(s) outside the range, worst by 4.701e-1 rad",
+     "elbow_left: 1482 value(s) outside the range, worst by 6.317e-2 rad",
+     "elbow_right: 1524 value(s) outside the range, worst by 1.810e-2 rad",
+     "hip_x_left: 1764 value(s) outside the range, worst by 2.524e-2 rad",
+     "hip_x_right: 1725 value(s) outside the range, worst by 1.659e-2 rad",
+     "hip_y_left: 1248 value(s) outside the range, worst by 5.725e-2 rad",
+     "hip_y_right: 1623 value(s) outside the range, worst by 6.277e-2 rad",
+     "hip_z_left: 2442 value(s) outside the range, worst by 1.464e-1 rad",
+     "hip_z_right: 2589 value(s) outside the range, worst by 1.847e-1 rad",
+     "knee_left: 1551 value(s) outside the range, worst by 7.165e-2 rad",
+     "knee_right: 1746 value(s) outside the range, worst by 6.810e-2 rad",
+     "shoulder2_left: 2199 value(s) outside the range, worst by 2.290e-2 rad",
+     "shoulder2_right: 2175 value(s) outside the range, worst by 1.712e-2 rad"
+    ]
+   },
+   "id": "X06",
+   "lesson": "R7,A17",
+   "name": "values inside the limits, limits away from the flip",
+   "status": "FAIL",
+   "threshold": "every value inside the joint range (1e-6 rad); |limit - qpos0| < pi - 0.1 for both limits",
+   "value": 0.5715548805967405
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 32,
+     "total": 32
+    }
+   },
+   "id": "X07",
+   "lesson": "R7",
+   "name": "rotation mode matches the key path",
+   "status": "PASS",
+   "threshold": "every key path of a bone is readable and its rotation property matches the bone's rotation mode; no position keys on a connected bone"
+  }
+ ],
+ "inputs": {
+  "clip.json": "832509e68e9b125e5e36559e9dfb07db47091f0b703b5bf7a05d44d5324f5d5f",
+  "clip.npz": "a35ba43139ea1af28f7cb24a9418fd423e8f30c391c8529f652c591dd45218a6",
+  "model.xml": "cc0052e26c0d297742d292aa8e73c8cdf2d8fe52c1f05ddfb2787d7dc733be13",
+  "rec.npz": "560e52cb7b576ff3fa535b219c9247f365334b835c355bdbe50d939ef308e2fa",
+  "scene.json": "587a10d3ab9534fe49c9f0a3c5c49a6841d7d29f1fd66a20445388ba8098fe31"
+ },
+ "schema": "gate-result/1",
+ "tool": "mjbx check",
+ "tool_version": "0.1.0"
+}

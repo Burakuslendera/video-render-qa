@@ -189,3 +189,6 @@ or character imagery (also as asset file names), raster images without a sidecar
 - **Slow machines.** The CLI end-to-end tests take their spawn timeout from `KIT_E2E_TIMEOUT_MS` (default 900000).
 - **Lab rule restored.** `asset-without-meta` (raster image without a sidecar `.json`) is enforced by the path lint.
 
+## 3D inserts
+
+`Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).
