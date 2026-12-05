@@ -103,18 +103,27 @@ surface at height z with the same projection.
 - The 3D type exports `PageRect` for the page rectangle (`Rect` is the guards' rectangle).
 
 **Ink.** `buildRoute(points, cornerRadius)` gives an orthogonal route with rounded corners. `InkRoute` draws it by
-trim path with the theme stroke and ink colour; `head="arrow"` uses `arrowGeometry`, which computes stem and head
-together: the stem always ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
-routes (K-E3), and no head is drawn before the line has a direction. `Caret` and `Underbrace` are trim-path marks; a
-caret opens over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the flat DOM
-paper and recess.
+trim path with the theme stroke and ink colour. With `head="arrow"` (or `InkArrow`, which is that with no origin dot)
+the stem and the head are ONE element with ONE opacity (`opacity` prop): `arrowParts` computes both from one
+arc length, the stem ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
+routes (K-E3). `targetVisibleFrom` is the frame at which the thing the arrow points at appears: up to that frame there
+is no head (the stem runs to the tip on its own), then the head opens over `theme.arrow.openFrames` with the same
+eased progress as the caret; the stem end follows the opening head, so the two never disagree about the tip. Build the
+route from the target's current position and pass `s` and `targetVisibleFrom`; do not draw a separate line and a
+separate head (the `ArrowSlide` fixture shows that pattern failing). `Caret` and `Underbrace` are trim-path marks; a
+caret opens, eased, over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the
+flat DOM paper and recess (`Slot`'s lower edge line is the mode's `edgeLight`).
 
 **Cursor.** Frame-pure pointer with a shape registry (`shapes`, `theme.cursor.shapes`; built-in neutral `arrow`),
 optional hand artwork (`hands`, states open / grab / point), colours from the theme (`fill`, `stroke`, `handFill`,
 `handStroke`, `handShade`), hand size = pointer size x `theme.cursor.handScale[kind]` (K-S7a), press from
 `theme.cursor.press` or the explicit `CURSOR_PRESS` default, and a speed report: a path whose tip moves faster than
 `theme.cursor.maxSpeed` px per frame logs one warning with the first and worst frame (K-S7b; `cursorSpeedViolations`
-is the pure form).
+is the pure form). **`handScale` is the ratio of DRAWN heights.** Each hand artwork is normalised by its own height
+(`HandArt.h`: 31, 22.57 and 31.54 units for the traced open, grab and point hands), so a hand is drawn `size *
+handScale[kind]` tall: with `handScale { open: 1, grab: 0.5 }` the fist is drawn half as tall as the open hand and the
+open hand is as tall as `size`. A test measures the rendered bounding boxes. `theme.cursor.carrySize` is a theme
+value for scenes; the `Cursor` does not read it (the carry size is the scene's choice of `size`).
 
 **Third party pointer artwork.** `assets/third_party/os-pointer/` holds traced OS pointer artwork (hands, arrow outline)
 with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it from
@@ -122,8 +131,10 @@ with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it
 review it before any public release, or delete the folder (the built-in arrow remains).
 
 **Defect classes and where they are checked.** Edge clip, occluder and hidden word are guard cases
-(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts`.
-Fist ratio and cursor jump: `test/cursor.test.ts`. Hard caret: `test/ink.test.ts` (opening frames) .
+(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts` (geometry) and `test/ink.browser.test.ts` (the `ArrowSlide`
+fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist ratio: `test/depth.browser.test.ts`
+(drawn bounding boxes of `HandSizes`) and `test/cursor.test.ts`. Cursor jump: `test/cursor.test.ts` and the browser
+warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
 `CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
 
 ## Packing
@@ -171,6 +182,9 @@ or character imagery (also as asset file names), raster images without a sidecar
 | `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
 | Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
+| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
+| `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
 
 ## Decisions recorded in review
 
@@ -189,3 +203,8 @@ or character imagery (also as asset file names), raster images without a sidecar
 - **Slow machines.** The CLI end-to-end tests take their spawn timeout from `KIT_E2E_TIMEOUT_MS` (default 900000).
 - **Lab rule restored.** `asset-without-meta` (raster image without a sidecar `.json`) is enforced by the path lint.
 
+- **`Stage` frame hold.** `Stage` holds each frame until its canvas has the requested size and has rendered once. The
+  first-frame 300x150 buffer that motivated it could not be reproduced (the `StageBare` composition has no other hold;
+  with and without the hold every frame is byte-identical), so the hold is kept as a harmless guard, not as a proven
+  fix. The test only pins the outcome: right buffer and the same bytes whether frame 0 is a still or the first frame
+  of a sequence.

@@ -33,9 +33,10 @@ export interface ProbeResult {
 }
 
 /** Renders one frame of a test composition. Rejects with the composition's thrown error message. */
-async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1): Promise<ProbeResult> {
+async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false): Promise<ProbeResult> {
   const url = await getBundle();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable });
+  const puppeteerInstance = shared ? await getSharedBrowser() : undefined;
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance });
   const logs: string[] = [];
   const all: { type: string; text: string }[] = [];
   const dir = path.join(kitRoot, '.kit-test-out');
@@ -48,6 +49,7 @@ async function renderFrameOnce(id: string, frame: number, inputProps: Record<str
     output,
     inputProps,
     browserExecutable,
+    puppeteerInstance,
     scale,
     onBrowserLog: (log) => {
       all.push({ type: log.type, text: log.text });
@@ -92,6 +94,19 @@ export async function renderFrame(id: string, frame: number, inputProps: Record<
   } catch (e) {
     if (!String((e as Error).message).includes('Page crashed')) throw e;
     return renderFrameOnce(id, frame, inputProps, scale);
+  }
+}
+
+/**
+ * Same as `renderFrame`, in the shared browser (no launch per still): for tests that render dozens of frames. The
+ * caller closes the browser once with `closeSharedBrowser()` in an `after` hook.
+ */
+export async function renderFrameShared(id: string, frame: number, inputProps: Record<string, unknown> = {}): Promise<ProbeResult> {
+  try {
+    return await renderFrameOnce(id, frame, inputProps, 1, true);
+  } catch (e) {
+    if (!String((e as Error).message).includes('Page crashed')) throw e;
+    return renderFrameOnce(id, frame, inputProps, 1, true);
   }
 }
 

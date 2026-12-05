@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CURSOR_PRESS, createMotion, cursorAt, cursorSpeedViolations, defaultNotebookTheme, handSize, pressAt, stateAt, type CursorKey } from '../src/index.js';
+import { CURSOR_PRESS, createMotion, cursorAt, cursorSpeedViolations, defaultNotebookTheme, handArtScale, handSize, pressAt, stateAt, type CursorKey } from '../src/index.js';
+import { MAC27 } from '../assets/third_party/os-pointer/index.js';
 
 const m = createMotion();
 
@@ -64,4 +65,19 @@ test('K-S7b: a cursor that jumps is reported with its frame; a calm path is not'
   }));
   assert.deepEqual(cursorSpeedViolations(calm, peak, m), []);
   assert.ok(cursorSpeedViolations(calm, peak - 0.01, m).length >= 1);
+});
+
+test('K-S7a: a hand is scaled by its own artwork height, so the drawn height is size x ratio for every hand (heights 31, 22.57, 31.54)', () => {
+  const theme = { handScale: { open: 1, grab: 0.5, point: 0.75 } };
+  for (const kind of ['open', 'grab', 'point'] as const) {
+    const art = MAC27[kind];
+    const ratio = theme.handScale[kind];
+    const drawn = art.h * handArtScale(theme, kind, 24, art);
+    assert.ok(Math.abs(drawn - 24 * ratio) < 1e-9, `${kind}: drawn ${drawn}`);
+  }
+  // the artworks really differ in height (a single shared constant cannot give the ratio)
+  assert.ok(MAC27.grab.h < MAC27.open.h * 0.8);
+  const drawnGrab = MAC27.grab.h * handArtScale(theme, 'grab', 24, MAC27.grab);
+  const drawnOpen = MAC27.open.h * handArtScale(theme, 'open', 24, MAC27.open);
+  assert.ok(Math.abs(drawnGrab / drawnOpen - 0.5) < 0.005);
 });
