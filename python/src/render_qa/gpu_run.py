@@ -8,6 +8,13 @@ SIGTERM. Either way each command runs as a tracked process tree (proctree), so e
 tree is ended with its job, and with the lock the lock is not reclaimed while any of its processes still
 runs, even if gpu-run itself is killed hard. The commands inherit stdout and stderr.
 
+Job marker: every command (and so its whole process tree) sees RENDER_QA_JOB=<id>, a fresh 12-digit hex id per
+gpu-run, set also when no lock is used. A render script can refuse to start without it, which keeps renders out
+of a plain shell where no process tree is tracked. Set by gpu-run only, never by hand: a value inherited from
+outside is overwritten for the commands and restored afterwards. With the kill-on-close job (Windows, the default)
+a process a command leaves behind, also a detached one, ends with the job; with --no-job only the descendants
+still linked to the command are ended.
+
 Usage: gpu-run [--lock DIR] [--owner TEXT] [--wait S] [--max-wait S] [--stop-on-error] [--no-job]
                -- CMD ... [--next-- CMD ...]
 
@@ -36,6 +43,7 @@ RC_NOT_STARTED = 127
 RC_LOCK_TIMEOUT = 75     # EX_TEMPFAIL: try again later
 RC_LOCK_SETUP = 3        # the opted-in lock cannot be set up (its folder cannot be created)
 LOCK_ENV = "RENDER_QA_GPU_LOCK"
+JOB_ENV = "RENDER_QA_JOB"   # the job marker: set for the commands of one gpu-run, never by hand
 
 
 def split_commands(rest: list[str]) -> list[list[str]]:
@@ -99,6 +107,8 @@ def main(argv=None) -> int:
     owner_text = a.owner if m else f"{a.owner} [{nonce}]"
     saved = os.environ.get(HELD_ENV)
     saved_lock = os.environ.get(LOCK_ENV)
+    saved_job = os.environ.get(JOB_ENV)
+    os.environ[JOB_ENV] = secrets.token_hex(6)   # a new id per gpu-run, also for an unlocked run
     try:
         try:
             lock_dir = Path(a.lock).absolute() if a.lock and a.lock.strip() else gpu_lock_dir()
@@ -140,7 +150,7 @@ def main(argv=None) -> int:
         print(f"gpu-run: {e.code}", file=sys.stderr, flush=True)
         return RC_LOCK_TIMEOUT
     finally:
-        for name, old in ((HELD_ENV, saved), (LOCK_ENV, saved_lock)):
+        for name, old in ((HELD_ENV, saved), (LOCK_ENV, saved_lock), (JOB_ENV, saved_job)):
             if old is None:
                 os.environ.pop(name, None)
             else:
