@@ -18,6 +18,7 @@ BL = ROOT.parents[1] / "modules" / "mjbx" / "blender" / "mjbx_blender"
 
 W = "tests/test_a6_workflow.py"
 B = "tests/test_a6_preview_blender.py"
+A4 = "tests/test_a4_export_blender.py"
 H = "tests/test_human.py"
 R = "tests/test_a6_rows.py"
 
@@ -240,7 +241,7 @@ MUTANTS = [
      b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "stage bind ignores AR34 of the preview behind a choice (M-a)", True),
     ("E04", "exportcmd.py", '        if gb:', '        if False:',
      b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "export --for-video ignores AR34 of the preview behind a choice (M-a)", True),
-    ("E05", "binding.py", '        if status in ("FAIL", "NOTM"):', '        if status == "FAIL":',
+    ("E05", "binding.py", '        if status in ("FAIL", "NOTM") or (with_warn and status == "WARN"):', '        if status == "FAIL" or (with_warn and status == "WARN"):',
      b("test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34"), "AR39 passes when AR34 is NOTM (M-a)", True),
     ("E06", "archive.py", '                if other["event_id"] in before:', '                if other["event_id"] in f.problems:',
      r("test_a_row_cannot_be_reused_by_an_event_that_sorts_before_the_first_use"), "a later event that sorts first takes over a used row (m-b)", False),
@@ -248,12 +249,35 @@ MUTANTS = [
      r("test_an_invalid_event_does_not_get_the_misleading_already_confirm_message"), "the misleading already-confirm message returns (m-c)", False),
     ("E08", "preview.py", 'f"drawtext={fo}:textfile=cap_id_', 'f"drawtext=textfile=cap_id_',
      w("test_a6_font_every_drawtext_names_a_font_file"), "one drawtext of the grid has no fontfile (fontconfig scan, 8-10 s)", False),
-    ("E09", "preview.py", 'if was != font_info()["sha256"]:', 'if False:',
+    ("E09", "preview.py", '            if was != here:', '            if False:',
      w("test_a6_font_a_changed_font_makes_recheck_say_so"), "recheck does not compare the font sha256", False),
     ("E10", "preview.py", '    if not fingerprintable(cell):', '    if False:',
      w("test_a6_fingerprint_a_cell_too_small_is_not_measured_and_never_divides_by_zero"), "a too-small cell is fingerprinted by dividing by a zero block (silent nan/inf)", False),
     ("E11", "workflow.py", '        if not human._interactive(', '        if False and not human._interactive(',
      w("test_a6_09_non_tty_select_is_refused_before_any_preview_or_grid_work"), "a non-interactive select does preview or grid work before it is refused", False),
+    ("R01", "workflow.py", '''        _require_grid_matches(arc, pv)
+        cands = list(pv["candidates"])
+        n = len(cands)
+        picked = row["n"]''',
+     '''        cands = list(pv["candidates"])
+        n = len(cands)
+        picked = row["n"]''',
+     b("test_a6_m_a_log_mode_select_on_a_permuted_preview_is_refused_and_nothing_is_written"), "log-mode select does not measure the grid (Opus O08)", True),
+    ("R02", "exportcmd.py", 'worst = "FAIL" if gb[0]["status"] == "FAIL" else "NOTM"', 'worst = "FAIL" if gb[0]["status"] == "FAIL" else "PASS"',
+     b("test_a6_m_a_export_for_video_gives_notm_not_pass_when_the_grid_is_not_here"), "export --for-video writes AR39 PASS for an unmeasurable grid (Opus O09)", True),
+    ("R03", "preview.py", '            if was != here:', '            if was and was != here:',
+     w("test_a6_font_an_old_receipt_without_a_font_entry_rechecks_as_warn"), "an old receipt without a font entry stays PASS (Opus O02)", False),
+    ("R04", "exportcmd.py", 'max_s=lock_max_wait, lock=lock_dir', 'max_s=lock_max_wait * 5, lock=lock_dir',
+     [f"{A4}::test_a4_09_nested_lock_and_busy_lock"], "the busy lock waits 5 times the configured maximum (Opus X01)", True),
+    ("R05", "exportcmd.py", 'max_s=lock_max_wait, lock=lock_dir', 'max_s=lock_max_wait + 20, lock=lock_dir',
+     [f"{A4}::test_a4_09_nested_lock_and_busy_lock"], "the busy lock waits 20 s more than configured (Opus X02)", True),
+    ("R06", "preview.py", 'return "NOTM", f"the grid could not be measured', 'return "PASS", f"the grid could not be measured',
+     w("test_a6_grid_status_for_choice_is_notm_when_the_measurement_raises"), "a measurement that raises is a PASS (Opus O10)", False),
+    ("R07", "preview.py", '''            _keep_where_it_is_looked_for(arc, grid_path)
+''', '',
+     b("test_a6_a_preview_made_with_out_can_be_selected_bound_and_exported"), "a grid made with --out is not kept where select/bind/export look (Opus M1)", True),
+    ("R08", "binding.py", '"WARN" if grid_warn else "PASS"', '"PASS"',
+     b("test_a6_ar39_carries_a_warning_of_the_grid_measurement_it_is_not_a_bare_pass"), "AR39 drops the warning of a partly measured grid (Opus m6)", True),
 ]
 
 

@@ -163,14 +163,16 @@ def _copy_atomic(src: Path, dst: Path) -> str:
     return ids.sha256_bytes(data)
 
 
-def _grid_refusals(arc: Archive, f: catalog.Fold, sels: list[dict]) -> list[dict]:
+def _grid_refusals(arc: Archive, f: catalog.Fold, sels: list[dict], with_warn: bool = False) -> list[dict]:
     """The previews behind ``sels`` whose local grid does not match the event (FAIL) or cannot be measured here
-    (NOTM). AR39 does not PASS for either: a select is only as good as the grid the person watched."""
+    (NOTM). AR39 does not PASS for either: a select is only as good as the grid the person watched. With
+    ``with_warn`` the previews measured only partly (WARN: order verified by the drawn labels only, another font, a
+    missing cell receipt) are listed too, so the caller can carry the warning instead of a bare PASS."""
     from . import preview as _preview
     out = []
     for e in sels:
         status, why = _preview.grid_status_for_choice(arc, e["preview"])
-        if status in ("FAIL", "NOTM"):
+        if status in ("FAIL", "NOTM") or (with_warn and status == "WARN"):
             out.append({"preview": e["preview"][:12], "select": e["event_id"][:12], "status": status, "why": why})
     return out
 
@@ -188,15 +190,18 @@ def bind(arc: Archive, video: str, out_dir: Path, *, slots: Iterable[str] | None
                         {"message": "no recorded human choice for the video" if not sels else
                          "a requested slot has no recorded human choice", "slots": missing}))
         return rq_gates.make_result(TOOL_BIND, __version__, gates)
-    grid_bad = _grid_refusals(arc, f, [sels[s] for s in want])
+    grid_all = _grid_refusals(arc, f, [sels[s] for s in want], with_warn=True)
+    grid_bad = [b for b in grid_all if b["status"] != "WARN"]
+    grid_warn = [b for b in grid_all if b["status"] == "WARN"]
     if grid_bad:                                             # the preview behind a choice must still match its grid
         worst = "FAIL" if any(b["status"] == "FAIL" for b in grid_bad) else "NOTM"
         gates.append(_g("AR39", "binding has a recorded choice", worst, len(grid_bad), "== 0",
                         {"message": "the preview behind a recorded choice does not match its grid (AR34 " + worst + ")",
                          "previews": grid_bad}))
         return rq_gates.make_result(TOOL_BIND, __version__, gates)
-    gates.append(_g("AR39", "binding has a recorded choice", "PASS", len(want), None,
-                    {"slots": want, "authenticity": "valid, effective, confirmed select; no signature is used"}))
+    gates.append(_g("AR39", "binding has a recorded choice", "WARN" if grid_warn else "PASS", len(want), None,
+                    {"slots": want, "authenticity": "valid, effective, confirmed select; no signature is used",
+                     **({"grid_warnings": grid_warn} if grid_warn else {})}))
     out_dir = Path(out_dir)
     inputs: list[dict] = []
     notm: list[str] = []

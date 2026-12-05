@@ -381,7 +381,8 @@ or script folder missing, or the configured lock folder cannot be used; 75 the c
 GPU lock: off by default. It is honoured when configured (`--lock`, `RENDER_QA_GPU_LOCK` or `paths.gpu_lock`):
 one process, one lock; an inherited lock is not taken again. The lock mode (`off`, `held`, `inherited`) is
 recorded in the receipt. Tools can be pointed to with `RENDER_QA_BLENDER`, `MJBX_BLENDER_BIN` and
-`MOTION_ARCHIVE_BLENDER_SCRIPTS`.
+`MOTION_ARCHIVE_BLENDER_SCRIPTS`. The preview grid draws its labels with one font file: `MOTION_ARCHIVE_FONT` names it
+(a `.ttf` path); without it a fixed per-OS font is used and a missing font is an error (see `docs/MOTION_WORKFLOW.md`).
 
 ## Gates
 

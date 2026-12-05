@@ -101,13 +101,13 @@ def test_a6_09_non_tty_is_refused_in_a_real_subprocess_even_with_the_test_hook(p
     """A separate process with piped stdin: refused (exit 2), nothing written. The test hook is ignored outside pytest."""
     env, mids, _ = pv
     e = dict(os.environ, MOTION_ARCHIVE_TEST_HOOKS="1")
-    # The child starts at normal priority and has a generous timeout: it needs ~2 s, but a fresh Python at the parent's
+    # The child starts at normal priority with the original 120 s timeout: it needs 1-2 s (measured), but a fresh Python at the parent's
     # BelowNormal priority was starved for 130 s on the shared machine (the test then measured the scheduler, not the
     # refusal). The refusal-comes-first order is asserted separately and deterministically below.
     flags = 0x00000020 if os.name == "nt" else 0                   # NORMAL_PRIORITY_CLASS
     for argv in (select_args("--number", "2"), ["choose", "vid", "slot1", "stop"]):
         p = subprocess.run([sys.executable, "-m", "motion_archive", "--archive", str(env.base), *argv], input="2\n0\n",
-                           capture_output=True, text=True, env=e, timeout=900, creationflags=flags)
+                           capture_output=True, text=True, env=e, timeout=120, creationflags=flags)
         assert p.returncode == EXIT_USAGE, (p.stdout, p.stderr)
     assert not events(env, "select") and not events(env, "choice")
 
@@ -1283,3 +1283,60 @@ def test_a6_09_non_tty_select_is_refused_before_any_preview_or_grid_work(pv, mon
     r = env.run(*select_args(), stdin=StringIO("2\n"), stdout=StringIO())
     assert r.code == EXIT_USAGE, r
     assert not events(env, "select")
+
+
+# ---------------------------------------------------------------- round 4 (Opus R1, 4 Dec): font receipts, unmeasurable grids
+
+def _recheck_receipt_env(pv, tmp_path, name, *, detail_extra, receipt_candidates=None):
+    """A real grid with a hand-made receipt: ``(arc, event, grid)``. ``detail_extra`` is merged into the receipt detail."""
+    env, mids, _pvev = pv
+    arc = open_archive(env)
+    grid, _cells, fp = _real_grid(tmp_path, name, 3, cids=mids)
+    from render_qa import gates as rq_gates
+    from motion_archive import ids
+    detail = {"candidates": receipt_candidates or mids, "order_fingerprints": [b.hex() for b in fp],
+              "order_frames": [pvm.fp_frames(5)] * 3, **detail_extra}
+    rp = Path(str(grid) + ".receipt.json")
+    rq_gates.write(rp, rq_gates.make_result("t", "1", [rq_gates.make_gate("AR34", "x", "PASS", 3, None, None, detail)], {}))
+    cr = _cell_receipts(grid, mids)
+    h = "a" * 64
+    with arc.lock():
+        ev = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids,
+                                    "grid_sha256": ids.sha256_file(grid), "camera_sha256": h,
+                                    "display_offsets": {m: {"x": "0.0", "y": "0.0"} for m in mids},
+                                    "export_receipts": cr, "render_receipt_sha256": ids.sha256_file(rp)})
+    return arc, ev, grid
+
+
+def test_a6_font_an_old_receipt_without_a_font_entry_rechecks_as_warn(pv, tmp_path):
+    arc, ev, grid = _recheck_receipt_env(pv, tmp_path, "oldrc", detail_extra={})         # no "font" key: a receipt of an older build
+    g = pvm.recheck(arc, ev["event_id"], grid)
+    assert g["status"] == "WARN" and "does not name the font" in g["detail"]["font"], g
+    assert g["detail"]["bad"] == []                                                      # a warning, not a failure
+
+
+def test_a6_font_a_missing_font_does_not_hide_a_real_fail(pv, tmp_path, monkeypatch):
+    """With no font on this machine the receipt checks that do not need a font must still run: a receipt that lists
+    other candidates stays a FAIL (it used to be reported as NOTM because the font lookup raised first)."""
+    env, mids, _pvev = pv
+    arc, ev, grid = _recheck_receipt_env(pv, tmp_path, "nofont", detail_extra={"font": {"file": "x.ttf", "sha256": "0" * 64}},
+                                         receipt_candidates=[mids[1], mids[0], mids[2]])
+    monkeypatch.setenv(pvm.FONT_ENV, str(tmp_path / "no-such-font.ttf"))
+    g = pvm.recheck(arc, ev["event_id"], grid)
+    assert g["status"] == "FAIL" and any("another order" in b for b in g["detail"]["bad"]), g
+    assert "no font file" in g["detail"].get("font", ""), g
+
+
+def test_a6_grid_status_for_choice_is_notm_when_the_measurement_raises(pv, monkeypatch, real_grid_checks):
+    """A measurement that cannot run is never a pass: select refuses (exit 1, nothing written)."""
+    env, mids, pvev = pv
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot decode")
+
+    monkeypatch.setattr(pvm, "recheck", boom)
+    st, why = pvm.grid_status_for_choice(open_archive(env), pvev["event_id"])
+    assert st == "NOTM" and "RuntimeError" in why, (st, why)
+    before = len(env.lines())
+    r = tty(env, *select_args(), typed="1")
+    assert r.code == EXIT_FAIL and "NOTM" in r.err and len(env.lines()) == before, r

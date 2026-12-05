@@ -560,3 +560,97 @@ def test_a6_m_a_bind_and_export_refuse_a_select_whose_preview_fails_ar34(five, r
     r = env.run("stage", "bind", "--video", pv["video"], "--slot", "gone2", "--out", tmp_path / "o2", "--no-blend", "--json", p2)
     ar39 = [g for g in json.loads(p2.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"]
     assert r.code == EXIT_FAIL and ar39[0]["status"] == "NOTM", (r, ar39)                    # never PASS
+
+
+# ------------------------------------------------------------------------------------------------ round 4 (Opus R1, 4 Dec)
+def _log_copy_of_five(five, tmp_path):
+    """The five-candidate archive (real grid on disk) copied into a decisions-file archive."""
+    from conftest import Env
+    base = tmp_path / "logcopy"
+    shutil.copytree(five["env"].base, base)
+    env2 = Env(base)
+    f = tmp_path / "outside" / "decisions.txt"
+    f.parent.mkdir()
+    f.write_text("", encoding="utf-8")
+    assert env2.run("decisions", "init", f).code == 0
+    return env2, f
+
+
+def test_a6_m_a_log_mode_select_on_a_permuted_preview_is_refused_and_nothing_is_written(five, real_grid_checks, tmp_path):
+    """Audit R1 M2: the decisions-file half of the M-a fix. A row copied from a forged, reverse-ordered preview used to
+    record the wrong motion with exit 0; the grid is measured again before the row is accepted."""
+    from conftest import select_row
+    env2, f = _log_copy_of_five(five, tmp_path)
+    pv = five["pv"]
+    fake = _forged_preview({"env": env2, "pv": pv}, list(reversed(pv["candidates"])), slot="permuted")
+    row, at = select_row(fake, 2, slot="permuted")
+    f.write_text(row + "\n", encoding="utf-8")
+    before = len(env2.lines())
+    r = env2.run("select", pv["video"], "permuted", "--why", "cell two looks right", "--quote", row, "--quote-at", at)
+    assert r.code == EXIT_FAIL and "AR34" in r.err and "nothing was written" in r.err, r
+    assert len(env2.lines()) == before
+    gone = _forged_preview({"env": env2, "pv": pv}, pv["candidates"], slot="gone3", grid_sha256="c" * 64)      # no such grid here
+    row, at = select_row(gone, 1, slot="gone3")
+    f.write_text(row + "\n", encoding="utf-8")
+    before = len(env2.lines())                                       # the forged preview event itself is one more line
+    r = env2.run("select", pv["video"], "gone3", "--why", "x", "--quote", row, "--quote-at", at)
+    assert r.code == EXIT_FAIL and "NOTM" in r.err and len(env2.lines()) == before, r
+
+
+def test_a6_m_a_export_for_video_gives_notm_not_pass_when_the_grid_is_not_here(five, real_grid_checks, tmp_path):
+    """Audit R1 m4: the NOTM branch of export --for-video (the bind test only covered stage bind)."""
+    env, pv = five["env"], five["pv"]
+    arc = open_archive(env)
+    gone = _forged_preview(five, pv["candidates"], slot="gone4", grid_sha256="b" * 64)
+    with arc.lock():
+        arc.append("select", {"video": pv["video"], "slot": "gone4", "preview": gone["event_id"], "chosen": gone["candidates"][0],
+                              "rejected": [], "confirmation": human.terminal_confirmation("1", stdin=FakeTTY(), stdout=FakeTTY())})
+    p = tmp_path / "exp.json"
+    r = env.run("export", gone["candidates"][0], "--blender", "--for-video", pv["video"], "--slot", "gone4",
+                "--out", tmp_path / "x.blend", "--json", p)
+    ar39 = [g for g in json.loads(p.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"]
+    assert r.code == EXIT_FAIL and ar39 and ar39[0]["status"] == "NOTM", (r, ar39)
+    assert not (tmp_path / "x.blend").exists()
+
+
+def test_a6_ar39_carries_a_warning_of_the_grid_measurement_it_is_not_a_bare_pass(five, real_grid_checks, tmp_path, monkeypatch):
+    """Audit R1 m6: a grid measured only partly (WARN) must show in AR39 of bind and export."""
+    env, pv = five["env"], five["pv"]
+    arc = open_archive(env)
+    warn_pv = _forged_preview(five, pv["candidates"], slot="warned")
+    with arc.lock():
+        arc.append("select", {"video": pv["video"], "slot": "warned", "preview": warn_pv["event_id"], "chosen": warn_pv["candidates"][0],
+                              "rejected": [], "confirmation": human.terminal_confirmation("1", stdin=FakeTTY(), stdout=FakeTTY())})
+    real = pvm.grid_status_for_choice
+    monkeypatch.setattr(pvm, "grid_status_for_choice",
+                        lambda a, e: ("WARN", "order verified by drawn labels only") if e == warn_pv["event_id"] else real(a, e))
+    p = tmp_path / "bind.json"
+    r = env.run("stage", "bind", "--video", pv["video"], "--slot", "warned", "--out", tmp_path / "o", "--no-blend", "--json", p)
+    ar39 = [g for g in json.loads(p.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"][0]
+    assert r.code == EXIT_OK and ar39["status"] == "WARN" and ar39["detail"]["grid_warnings"][0]["status"] == "WARN", (r, ar39)
+
+
+def test_a6_a_preview_made_with_out_can_be_selected_bound_and_exported(tmp_path, real_grid_checks):
+    """Audit R1 M1: ``--out`` put the grid outside the folder recheck looks in, so the preview could never be chosen.
+    With the real measurement on (no test hook) select, stage bind and export --for-video all succeed."""
+    env = make_env(tmp_path)
+    mid = S.add_entry(env, "solo", events=S.EVENTS)
+    wf.list_candidates(open_archive(env), "vid", "jump", {})
+    out = env.work / "chosen_out"
+    r = env.run("slot", "vid", "jump", "--out", out, "--json", env.work / "p.json", "--timeout", "600")
+    assert r.code == EXIT_OK, r
+    pv = events(env, "preview")[0]
+    assert (out / f"preview_{pv['grid_sha256'][:16]}.mp4").is_file()                   # where the person asked for it
+    assert grid_path(env, pv).is_file() and Path(str(grid_path(env, pv)) + ".receipt.json").is_file()     # and where it is looked for
+    assert pvm.grid_status_for_choice(open_archive(env), pv["event_id"])[0] in ("PASS", "WARN")
+    assert tty(env, "select", "vid", "jump", "--why", "only one available", typed="1").code == EXIT_OK
+    p = env.work / "bind.json"
+    r = env.run("stage", "bind", "--video", "vid", "--slot", "jump", "--out", env.work / "bound", "--no-blend", "--json", p)
+    ar39 = [g for g in json.loads(p.read_text(encoding="utf-8"))["gates"] if g["id"] == "AR39"][0]
+    assert r.code == EXIT_OK and ar39["status"] in ("PASS", "WARN"), (r, ar39)
+    r = env.run("export", mid, "--blender", "--for-video", "vid", "--slot", "jump", "--out", env.work / "s.blend", "--timeout", "600")
+    assert r.code == EXIT_OK, r
+    # a grid that was moved away is NOTM, never a pass
+    moved = grid_path(env, pv)
+    moved.rename(str(moved) + ".moved")
+    assert pvm.grid_status_for_choice(open_archive(env), pv["event_id"])[0] == "NOTM"

@@ -851,6 +851,7 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
                 src = getattr(c, "receipt_path", None)
                 if src is not None:
                     shutil.copyfile(src, Path(str(grid_path) + f".cell{c.number}.json"))
+            _keep_where_it_is_looked_for(arc, grid_path)
             with arc.lock(lock_wait):
                 arc.clean_partials()
                 res.event = arc.append("preview", {"video": video, "slot": slot, "candidates": [c.id for c in shown],
@@ -867,12 +868,32 @@ def run_preview(arc: Archive, video: str, slot: str, *, refs: list | None = None
             shutil.rmtree(work, ignore_errors=True)
 
 
+def pending_home(arc: Archive) -> Path:
+    """The folder where the grid of a preview, its receipt and its cell receipts are looked for (local only)."""
+    return arc.cfg.archive_dir / ".pending" / "previews"
+
+
+def _keep_where_it_is_looked_for(arc: Archive, grid_path: Path) -> None:
+    """``--out`` puts the grid in a folder the person chose; select, bind, export and ``verify`` look in the pending
+    folder. The grid, its receipt and its cell receipts are copied there too (same names, no path is recorded
+    anywhere), so a preview made with ``--out`` can be chosen and bound."""
+    home = pending_home(arc)
+    if grid_path.parent.resolve() == home.resolve():
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    for src in [grid_path, *sorted(grid_path.parent.glob(grid_path.name + ".*.json")), Path(str(grid_path) + ".receipt.json")]:
+        if src.is_file():
+            tmp = home / f".{src.name}.{secrets.token_hex(4)}.partial"
+            shutil.copyfile(src, tmp)
+            replace_with_retry(tmp, home / src.name)
+
+
 def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict:
     """Re-measure AR34 for an existing ``preview`` event against its grid file: the hash of the file, the camera
     profile hash and the cell count. ``NOTM`` when the file is not on this machine (the grid is local only)."""
     f = arc.fold()
     ev = workflow.find_by_prefix(f, event_id, "preview")
-    path = Path(grid) if grid else arc.cfg.archive_dir / ".pending" / "previews" / f"preview_{ev['grid_sha256'][:16]}.mp4"
+    path = Path(grid) if grid else pending_home(arc) / f"preview_{ev['grid_sha256'][:16]}.mp4"
     if not path.is_file():
         return _g("AR34", "NOTM", None, None, {"message": "the grid file is not on this machine"})
     bad = []
@@ -918,8 +939,13 @@ def recheck(arc: Archive, event_id: str, grid: str | Path | None = None) -> dict
                 raise ValueError("receipt hash")
             det = json.loads(rp.read_text(encoding="utf-8"))["gates"][0]["detail"]
             was = (det.get("font") or {}).get("sha256")
-            if was != font_info()["sha256"]:                   # the labels are measured against templates drawn with THIS font
-                font_note = ("the grid was drawn with another font than this machine uses" if was
+            try:
+                here = font_info()["sha256"]
+            except IOFailure:                                  # no font on this machine: only the font note is lost
+                here = None
+            if was != here:                                    # the labels are measured against templates drawn with THIS font
+                font_note = (("this machine has no font file for the drawn labels" if here is None else
+                              "the grid was drawn with another font than this machine uses") if was
                              else "the receipt does not name the font the grid was drawn with") + ": the drawn labels were measured with another typeface"
             if det.get("candidates") != ev["candidates"]:      # the receipt must list the event's candidates, in order
                 bad.append("the receipt lists other candidates, or the same ones in another order, than the event")

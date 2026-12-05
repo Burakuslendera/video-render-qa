@@ -545,13 +545,14 @@ def _export_blender(arc: Archive, ref: str, out_path: str | Path, *, fps: str | 
                             {"video": for_video, "slot": slot, "selected_in": len(st.selected_in)}))
             return ExportResult(EXIT_FAIL, _doc(gates))
         from . import binding as _binding
-        gb = _binding._grid_refusals(arc, f, [f.events[bound["select_event"]]])
+        gall = _binding._grid_refusals(arc, f, [f.events[bound["select_event"]]], with_warn=True)
+        gb = [b for b in gall if b["status"] != "WARN"]
         if gb:                                         # the grid behind the choice does not match its preview event
             worst = "FAIL" if gb[0]["status"] == "FAIL" else "NOTM"
             gates.append(_g("AR39", worst, 1, ">= 1 valid select", {**bound, "previews": gb}))
             return ExportResult(EXIT_FAIL, _doc(gates))
-        gates.append(_g("AR39", "PASS", 1, ">= 1 valid select",
-                        {**bound, "authenticity": AR39_AUTHENTICITY}))
+        gates.append(_g("AR39", "WARN" if gall else "PASS", 1, ">= 1 valid select",
+                        {**bound, "authenticity": AR39_AUTHENTICITY, **({"grid_warnings": gall} if gall else {})}))
     if st.kind == "take":
         members = _children_of_take(f, st.id)
         if not members:

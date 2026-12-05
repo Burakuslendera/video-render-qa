@@ -193,22 +193,47 @@ def test_a4_10_one_process_one_lock(world, monkeypatch, tmp_path):
     assert not lockdir.exists()                              # released
 
 
-def test_a4_09_nested_lock_and_busy_lock(world, tmp_path):
+def test_a4_09_nested_lock_and_busy_lock(world, tmp_path, monkeypatch):
+    from render_qa import gpu_lock as gl
     from render_qa.gpu_lock import HELD_ENV, gpu_lock
     lockdir = tmp_path / "gpulock"
     env, mid, arc, _ = world
-    # busy: another holder (this process), no inheritance -> --lock-max-wait 5 -> exit 75 and Blender never started
+    # What the export asks of the lock, and what the lock itself measures (not the wall clock of Python and ffmpeg
+    # start-ups, which takes 2.1 s on a quiet machine and 3.5-9 s on a loaded one): --lock-max-wait 2 must reach the
+    # lock as max_s == 2.0 and the wait inside the lock must end near 2 s (the step is wait_s <= 1 s).
+    seen: list = []
+    real_lock = gl.gpu_lock
+
+    def spy(*a, **k):
+        cm = real_lock(*a, **k)
+        rec = {"kw": dict(k), "entered_after": None}
+        seen.append(rec)
+
+        class Timed:
+            def __enter__(self):
+                t = time.monotonic()
+                try:
+                    return cm.__enter__()
+                finally:
+                    rec["entered_after"] = time.monotonic() - t
+
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return Timed()
+
+    # busy: another holder (this process), no inheritance -> --lock-max-wait 2 -> exit 75 and Blender never started
     with gpu_lock("someone else", wait_s=0.2, max_s=5, lock=lockdir):
+        monkeypatch.setattr(gl, "gpu_lock", spy)
         t0 = time.monotonic()
         argv = ["--archive", str(env.base), "export", mid, "--blender", "--out", str(tmp_path / "b.blend"),
                 "--lock", str(lockdir), "--lock-max-wait", "2"]
         code = cli.main(argv)
         waited = time.monotonic() - t0
-        # The lock was really waited for (the configured 2 s busy timeout, minus slack: > 1.5 s). The upper bound is only a
-        # sanity cap against a hang: the call is a few Python and ffmpeg start-ups that take 2.1 s on a quiet machine and
-        # 3.5 s or 9 s on this shared one (measured on origin/main and on this branch alike), so a tight bound tests the
-        # machine load, not the lock.
-        assert code == EXIT_LOCK and 1.5 < waited < 60, waited
+        monkeypatch.setattr(gl, "gpu_lock", real_lock)
+        assert code == EXIT_LOCK
+        assert len(seen) == 1 and seen[0]["kw"]["max_s"] == 2.0, seen              # --lock-max-wait reached the lock
+        assert 1.5 < seen[0]["entered_after"] < 4.0, seen                           # the wait inside the lock: ~2 s, plus one step
+        assert waited < 60, waited                                                  # sanity cap against a hang only
         assert not (tmp_path / "b.blend").exists()
     # nested: a holder whose child runs the export: no waiting (< 5 s of lock handling), mode inherited
     with gpu_lock("holder", wait_s=0.2, max_s=5, lock=lockdir) as lk:
