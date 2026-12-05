@@ -72,3 +72,16 @@ def test_empty_selection_is_an_error(tmp_path):
     d = write(tmp_path, [frame([20] * 9)] * 2)
     with pytest.raises(SystemExit):
         grid_lineprof.main([str(d), "--frames", "5-9", "--no-machine"])
+
+
+def test_gapped_and_mixed_folders_are_refused(tmp_path):
+    d = write(tmp_path, [frame([20] * 9)] * 4)
+    (d / "element-001.png").unlink()
+    with pytest.raises(SystemExit, match="gap"):
+        grid_lineprof.main([str(d), "--no-machine"])
+    m = tmp_path / "mixed"
+    m.mkdir()
+    Image.fromarray(frame([20] * 9)).save(m / "element-000.png")
+    Image.fromarray(frame([20] * 9)).save(m / "element-001.jpg")
+    with pytest.raises(SystemExit, match="extension"):
+        grid_lineprof.main([str(m), "--no-machine"])

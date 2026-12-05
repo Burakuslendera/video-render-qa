@@ -26,6 +26,7 @@ import numpy as np
 from .common import (RESULT_INFO, RESULT_NOTM, add_common_args, envelope, image_sequence, machine_record,
                      utf8_stdout, write_json)
 from .common import IMAGE_EXTENSIONS
+from .frame_stream import image_pattern
 from .config import guard as _config_guard
 
 
@@ -104,6 +105,7 @@ def main(argv=None):
     d = Path(x.directory)
     if not d.is_dir():
         raise SystemExit(f"not a directory: {x.directory}")
+    image_pattern(d)                 # refuses a gap, mixed naming (also png/jpg) or an empty directory
     files = [p for _, p in image_sequence(d, "*.*") if p.suffix.lower() in IMAGE_EXTENSIONS]
     if x.frames:
         try:

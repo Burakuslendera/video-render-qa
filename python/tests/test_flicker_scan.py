@@ -245,3 +245,97 @@ def test_cli_on_an_image_directory_and_a_window(tmp_path):
 def test_json_output_has_no_machine_paths(tmp_path):
     z = json.dumps(run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60)))
     assert ":\\" not in z and ":/" not in z
+
+
+@pytest.mark.parametrize("values", [[80, 40], [80, 50], [90, 60, 30], [70, 35]])
+def test_decaying_flashes_are_found(values):
+    frames = base_frames()
+    for i, v in enumerate(values):
+        frames = flash(frames, at=9 + i, rect=(40, 20, 120, 80), delta=v)
+    r = run(frames)
+    assert r["flash_frames"] == [[9, len(values)]], values
+    assert r["flashes_top"][0]["tiles"] == 12 and r["flashes_top"][0]["bbox_px"] == [40, 20, 120, 80]
+
+
+def test_a_flash_that_ends_on_the_last_frame_is_found_and_the_edge_is_the_only_blind_spot():
+    frames = flash(base_frames(12), at=9, rect=(40, 20, 120, 80), delta=60, length=2)
+    assert run(frames)["flash_frames"] == [[9, 2]]
+
+
+def held_motion(hold, step, n=40, size=20):
+    """A bright square on a textured ground that moves `step` px every `hold` frames (frame-rate-converted or
+    stepped animation); the ground is static."""
+    rng = np.random.default_rng(5)
+    ground = rng.integers(100, 140, (H, W)).astype(np.int16)
+    frames = []
+    for i in range(n):
+        x = 6 + step * (i // hold)
+        f = ground.copy()
+        f[40:40 + size, x:x + size] += 70
+        frames.append(np.clip(f, 0, 255).astype(np.uint8))
+    return frames
+
+
+@pytest.mark.parametrize("hold,step", [(2, 10), (2, 14), (3, 9), (2, 18), (3, 12)])
+def test_held_frame_motion_is_not_a_flash(hold, step):
+    r = run(held_motion(hold, step))
+    assert (r["spike_count"], r["flash_count"], len(r["gspike_frames"])) == (0, 0, 0), (hold, step)
+
+
+def test_smooth_motion_is_not_a_flash():
+    r = run(held_motion(1, 6))
+    assert (r["spike_count"], r["flash_count"]) == (0, 0)
+
+
+def test_a_flash_next_to_a_moving_object_is_still_found():
+    frames = held_motion(2, 10)
+    frames = flash(frames, at=30, rect=(160, 80, 220, 120), delta=70, length=2)
+    assert run(frames)["flash_frames"] == [[30, 2]]
+
+
+def test_window_context_reports_a_flash_at_the_window_start_and_only_events_in_the_window():
+    frames = flash(base_frames(40), at=20, rect=(40, 20, 120, 80), delta=60, length=2)
+    full = run(frames)
+    assert full["flash_frames"] == [[20, 2]]
+    # the window starts exactly at the flash; 6 context frames before it
+    r = flicker_scan.scan(frames[14:], tile=TS, frame_offset=20, pre_roll=6)
+    assert r["flash_frames"] == [[20, 2]] and r["frames"] == 20 and r["context_frames"] == {"before": 6, "after": 0}
+    # without the context the frame before the flash is missing and it is not seen
+    assert flicker_scan.scan(frames[20:], tile=TS, frame_offset=20)["flash_count"] == 0
+    # a flash entirely in the context is not reported
+    r = flicker_scan.scan(frames[14:], tile=TS, frame_offset=24, pre_roll=10)
+    assert r["flash_count"] == 0 and r["frames"] == 16
+    # window end: the flash is after the window, in the post-roll
+    r = flicker_scan.scan(frames[:30], tile=TS, frame_offset=0, window_frames=20)
+    assert r["flash_count"] == 0 and r["frames"] == 20 and r["context_frames"]["after"] == 10
+
+
+@needs_ffmpeg
+def test_cli_window_starting_on_a_flash_fails_and_decaying_encoded_flash_fails(tmp_path):
+    frames = base_frames(60)
+    frames = flash(frames, at=40, rect=(40, 20, 120, 80), delta=70)
+    frames = flash(frames, at=41, rect=(40, 20, 120, 80), delta=35)
+    v = write_video(tmp_path / "w.mp4", [np.stack([g] * 3, axis=-1) for g in frames])
+    out = tmp_path / "o.json"
+    args = ["--width", str(W), "--height", str(H), "--tile", str(TS), "--no-machine", "-o", str(out)]
+    assert flicker_scan.main([str(v), *args]) == 1
+    assert read_envelope(out)["data"]["flash_frames"] == [[40, 2]]
+    assert flicker_scan.main([str(v), "--start", "1.31", *args]) == 1           # window begins at frame 40
+    d = read_envelope(out)["data"]
+    assert d["source"]["first_frame"] == 40 and d["flash_frames"] == [[40, 2]]
+    assert flicker_scan.main([str(v), "--start", "0.2", "--duration", "0.5", *args]) == 0   # flash is outside
+    assert read_envelope(out)["data"]["frames"] == 15
+
+
+@needs_ffmpeg
+def test_fps_flag_must_agree_with_a_video(tmp_path):
+    v = write_video(tmp_path / "v.mp4", [np.stack([g] * 3, axis=-1) for g in base_frames(12)], fps=30)
+    args = [str(v), "--width", str(W), "--height", str(H), "--tile", str(TS), "--no-machine", "--info"]
+    with pytest.raises(SystemExit, match="differs"):
+        flicker_scan.main([*args, "--fps", "60"])
+    assert flicker_scan.main([*args, "--fps", "30"]) == 0
+
+
+def test_max_flash_frames_must_be_positive(tmp_path):
+    with pytest.raises(SystemExit, match="at least 1"):
+        flicker_scan.main([str(tmp_path), "--max-flash-frames", "0", "--no-machine"])

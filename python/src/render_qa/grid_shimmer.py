@@ -30,7 +30,7 @@ from .common import (RESULT_FAIL, RESULT_INFO, RESULT_NOTM, RESULT_PASS, add_com
                      machine_record, utf8_stdout, write_json)
 from .config import guard as _config_guard
 from .flicker_scan import tile_std, zigzag
-from .frame_stream import DEFAULT_FPS, gray_frames, source_kind, video_fps, window
+from .frame_stream import gray_frames, resolve_fps, source_kind, window
 
 # (width, height, tile): each tile is 60x60 px of a 1080p frame
 RESOLUTIONS = ((960, 540, 30), (1280, 720, 40), (1920, 1080, 60))
@@ -58,7 +58,7 @@ def shimmer_rates(tile_stds: np.ndarray, zs: tuple[float, ...], bg_std: float, f
 
 def measure(source, *, fps: float, start_s: float, duration_s: float, zs: tuple[float, ...], bg_std: float,
             resolutions: Iterable[tuple[int, int, int]] = RESOLUTIONS) -> dict:
-    offset, ss = window(source, fps, start_s)
+    offset, ss, _ = window(source, fps, start_s)
     out = {}
     for w, h, ts in resolutions:
         stds = np.array([tile_std(f.astype(np.float32), ts)
@@ -91,7 +91,7 @@ def main(argv=None):
     x = ap.parse_args(argv)
 
     kind = source_kind(x.source)
-    fps = x.fps or (video_fps(x.source) if kind == "video" else None) or DEFAULT_FPS
+    fps = resolve_fps(x.source, x.fps)
     zs = tuple(x.z)
     try:
         res = measure(x.source, fps=fps, start_s=x.start, duration_s=x.duration, zs=zs, bg_std=x.bg_std)

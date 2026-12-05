@@ -38,16 +38,23 @@ envelope and the ffmpeg version line in `data.ffmpeg`. Sources are a video or a 
 images (a gap, a mixed prefix or a mixed digit width is refused by every tool, because ffmpeg would end the sequence at
 the gap). Frame numbers in results are absolute: the 0-based index in a video, the number in the file name for an image
 directory (a range render that starts at `element-190` reports 190). `--start S` is rounded up to the next frame
-boundary (the first frame at or after S, ceil(S * fps)); `window.first_frame` in the result says which frame that is.
+boundary (the first frame at or after S, ceil(S * fps)); `source.first_frame` in the result says which frame that is. A video always uses its container frame rate
+(`--fps` must agree with it); `--fps` is for image directories (default 30). Names may be zero-padded to one width
+or unpadded; a `%` in a path is fine.
 
 - `flicker-scan SOURCE [--start S --duration S --tile 30 --width 960 --height 540]`: frames are grey and
   area-downscaled to the analysis size. A single-frame pop is a tile whose difference to both neighbours exceeds
   `--spike-min` while the neighbours agree (`--spike-ratio`); each event gives its frame, the tiles hit, the share of
   the frame and the bounding box. Frame numbers are absolute (the `--start` offset is added). PASS needs at most
   `--max-events` pop, flash and global-pop events (default 0); `--info` reports only. A flash of 2 to
-  `--max-flash-frames` (default 3) frames is found when the tile jumps, stays flat and returns; ramps, fades and bumps
-  with a moving top are not flashes. Blind spots: a flash longer than that; drift is not flicker; features much
-  smaller than a tile barely move the tile mean.
+  `--max-flash-frames` (default 3) frames is found when the tile jumps abruptly, every flash frame differs from the
+  frames before and after it (a decaying flash counts), and the frames before and after agree, also in the
+  neighbouring tiles (an object that moves on, held frames, 3:2 pulldown and stepped animation are not flashes).
+  Ramps, fades and bumps with a moving top are not flashes. The window gets `--max-flash-frames + 4` frames of context
+  on each side, so a flash at the start of `--start` is seen; only events that touch the window are reported.
+  Blind spots: a flash longer than the limit; a flash on the very first or last frames of the whole clip (no frame
+  before or after to compare); an object that jumps more than one tile between frames; drift is not flicker; features
+  much smaller than a tile barely move the tile mean.
 - `grid-shimmer SOURCE [--z 0.3 0.6 --bg-std 10 --max-rate N]`: the shimmer rate at three viewing sizes (each tile
   is 60x60 px of a 1080p frame). Result INFO without `--max-rate`; a size with no background tile gives a null rate
   and NOTM (exit 1), never 0.

@@ -78,7 +78,7 @@ def test_a_failed_decode_is_an_error_not_a_short_clip(tmp_path):
 def test_window_rounds_the_start_up_to_a_frame_boundary(tmp_path):
     write_sequence(tmp_path / "s", 5, prefix="element-", start=190)
     for start, offset in ((0.0, 0), (1.0 / 30, 1), (1.01, 31), (1.049, 32), (1.0, 30), (0.3, 9)):
-        n, ss = frame_stream.window(tmp_path / "s", 30.0, start)
+        n, ss, _ = frame_stream.window(tmp_path / "s", 30.0, start)
         assert n == 190 + offset
         assert ss == 0.0 or abs(ss - offset / 30) < 1e-12
 
@@ -95,3 +95,41 @@ def test_relative_ffmpeg_path_in_config_is_relative_to_the_config_file(tmp_path,
     monkeypatch.chdir(tmp_path)                      # not the config directory
     config.load_file.cache_clear()
     assert Path(common.ffmpeg_path()) == exe
+
+
+def test_unpadded_names_percent_signs_and_mixed_widths(tmp_path):
+    d = tmp_path / "100%_dir"
+    d.mkdir()
+    for i in range(8, 13):
+        Image.fromarray(np.zeros((8, 8, 3), np.uint8)).save(d / f"f_{i}.png")
+    pattern, first, count = frame_stream.image_pattern(d)
+    assert pattern.endswith("f_%d.png") and "100%%_dir" in pattern and (first, count) == (8, 5)
+    padded = tmp_path / "p"
+    padded.mkdir()
+    for name in ("f_08", "f_09", "f_100"):
+        Image.fromarray(np.zeros((8, 8, 3), np.uint8)).save(padded / f"{name}.png")
+    with pytest.raises(SystemExit, match="leading zeros"):
+        frame_stream.image_pattern(padded)
+
+
+@needs_ffmpeg
+def test_unpadded_and_percent_directory_decode(tmp_path):
+    d = tmp_path / "100%_dir"
+    d.mkdir()
+    for i in range(8, 13):
+        Image.fromarray(np.full((16, 16, 3), i * 10, np.uint8)).save(d / f"f_{i}.png")
+    frames = list(frame_stream.gray_frames(d, 16, 16))
+    assert [int(f.mean()) for _, f in frames] == [80, 90, 100, 110, 120]
+
+
+def test_resolve_fps_images_default_and_video_rule(tmp_path):
+    write_sequence(tmp_path / "s", 3, prefix="element-")
+    assert frame_stream.resolve_fps(tmp_path / "s", None) == 30.0
+    assert frame_stream.resolve_fps(tmp_path / "s", 24.0) == 24.0
+
+
+def test_window_pre_roll_is_limited_by_the_start(tmp_path):
+    write_sequence(tmp_path / "s", 3, prefix="element-", start=190)
+    assert frame_stream.window(tmp_path / "s", 30.0, 0.0, 5) == (190, 0.0, 0)
+    n, ss, pre = frame_stream.window(tmp_path / "s", 30.0, 10 / 30, 4)
+    assert (n, pre) == (200, 4) and abs(ss - 6 / 30) < 1e-12

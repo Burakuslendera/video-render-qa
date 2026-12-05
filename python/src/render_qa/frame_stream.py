@@ -12,6 +12,7 @@ last frame raises, so a truncated decode is never read as a short clean clip.
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -63,19 +64,38 @@ def image_pattern(directory) -> tuple[str, int, int]:
         m = _TRAILING_NUMBER.match(p.name)
         if not m:
             raise SystemExit(f"image file name has no frame number: {p.name}")
-        parts.append((m.group(1), len(m.group(2)), m.group(3), int(m.group(2))))
-    prefix, width, ext, first = parts[0]
-    for k, (pre, w, e, n) in enumerate(parts):
-        if (pre, w, e) != (prefix, width, ext):
-            raise SystemExit(f"image names differ in prefix, digit width or extension: {items[k][1].name}")
-        if n != first + k:
-            raise SystemExit(f"image sequence has a gap or is out of order at {items[k][1].name}")
-    pattern = str(Path(directory) / f"{prefix}%0{width}d{ext}")
+        parts.append((m.group(1), m.group(2), m.group(3)))
+    prefix, _, ext = parts[0]
+    first = int(parts[0][1])
+    padded = len({len(d) for _, d, _ in parts}) == 1
+    if not padded and any(len(d) > 1 and d.startswith("0") for _, d, _ in parts):
+        raise SystemExit("image names mix digit widths with leading zeros (f_08, f_9): rename them to one width")
+    for k, ((pre, digits, e), (_, p)) in enumerate(zip(parts, items)):
+        if (pre, e) != (prefix, ext):
+            raise SystemExit(f"image names differ in prefix or extension: {p.name}")
+        if int(digits) != first + k:
+            raise SystemExit(f"image sequence has a gap or is out of order at {p.name}")
+    esc = lambda t: t.replace("%", "%%")      # noqa: E731  ffmpeg's image2 pattern: a literal % is written %%
+    num = f"%0{len(parts[0][1])}d" if padded else "%d"
+    pattern = esc(str(Path(directory))) + os.sep + esc(prefix) + num + esc(ext)
     return pattern, first, len(items)
 
 
-def window(source, fps: float, start_s: float) -> tuple[int, float]:
-    """(absolute number of the first analysed frame, -ss seconds) for a window starting at `start_s`.
+def resolve_fps(source, fps_arg: float | None) -> float:
+    """Frame rate used for windowing and numbering. A video always uses its container rate (--fps on a video must
+    agree with it, anything else would mislabel every frame number); --fps is for image directories, default 30."""
+    if source_kind(source) == "video":
+        real = video_fps(source)
+        if fps_arg and real and abs(fps_arg - real) > 1e-3 * real:
+            raise SystemExit(f"--fps {fps_arg} differs from the video's frame rate {real:g}: --fps is for image "
+                             "directories; the video's own rate is used for windows and frame numbers")
+        return real or fps_arg or DEFAULT_FPS
+    return fps_arg or DEFAULT_FPS
+
+
+def window(source, fps: float, start_s: float, pre_roll: int = 0) -> tuple[int, float, int]:
+    """(absolute number of the first frame of the window, -ss seconds, pre-roll frames available) for a window
+    starting at `start_s`; decoding starts `pre_roll` frames earlier when the source has them.
 
     Rule: START is rounded UP to the next frame boundary, so the window begins at the first frame at or after
     START (ceil(START * fps), with a 1e-9 tolerance). The absolute frame number is that offset plus the first
@@ -84,8 +104,10 @@ def window(source, fps: float, start_s: float) -> tuple[int, float]:
     never skip it (an image sequence is cut exactly at the frame time)."""
     offset = max(0, int(math.ceil(start_s * fps - 1e-9)))
     first = image_pattern(source)[1] if source_kind(source) == "images" else 0
-    ss = 0.0 if offset == 0 else (offset if source_kind(source) == "images" else offset - 0.5) / fps
-    return first + offset, ss
+    pre = min(max(pre_roll, 0), offset)
+    start = offset - pre
+    ss = 0.0 if start == 0 else (start if source_kind(source) == "images" else start - 0.5) / fps
+    return first + offset, ss, pre
 
 
 def _input_args(source, fps: float, start_s: float) -> list[str]:
@@ -121,12 +143,14 @@ def _stream(cmd: list[str], frame_bytes: int) -> Iterator[bytes]:
 
 
 def gray_frames(source, width: int, height: int, *, fps: float = DEFAULT_FPS, start_s: float = 0.0,
-                duration_s: float = 0.0) -> Iterator[tuple[int, np.ndarray]]:
+                duration_s: float = 0.0, max_frames: int = 0) -> Iterator[tuple[int, np.ndarray]]:
     """Grey frames (uint8, height x width), area-scaled to the analysis size. The index counts from 0 at the
     first decoded frame (the start offset is not added)."""
     cmd = [ffmpeg_path(), "-v", "error", "-nostdin"] + _input_args(source, fps, start_s)
     if duration_s:
         cmd += ["-t", repr(float(duration_s))]
+    if max_frames:
+        cmd += ["-frames:v", str(int(max_frames))]
     cmd += ["-vf", f"scale={width}:{height}:flags=area,format=gray", "-fps_mode", "passthrough",
             "-f", "rawvideo", "-"]
     for i, buf in enumerate(_stream(cmd, width * height)):
@@ -165,4 +189,4 @@ def source_size(source) -> tuple[int, int]:
 
 
 __all__ = ["DEFAULT_FPS", "gray_frames", "rgb_frames", "image_pattern", "source_kind", "source_size", "video_fps",
-           "is_video", "window"]
+           "is_video", "window", "resolve_fps"]
