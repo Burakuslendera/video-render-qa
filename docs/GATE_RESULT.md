@@ -83,6 +83,7 @@ The pipeline summary (`summarize_gates`) prints `value=NaN` for such a row.
 | `AD01`-`AD08` | `motion-archive doctor` |
 | `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |
 | `QA01`-`QA08` | `modules/mjbx/tools/d8_gate_report.py` (package D8): `QA01` Windows ASan selfcheck (heap, stack, use-after-free), `QA02` Windows ASan workspace run, `QA03` Linux ASan and LSan (selfcheck incl. a leak, workspace), `QA04` Linux Valgrind, `QA05` Miri on a pure-Rust crate, `QA06` PyO3 boundary growth (100 000 calls per call shape, at most 1 MiB, refcount drift 0), `QA07` fuzzing (10 minutes per target), `QA08` all of them. A runtime that is missing, a selfcheck that did not run, or a test count below its floor is `NOTM`, never `PASS`; a tool that does not report its own deliberate bug is `FAIL` |
+| `FM01`-`FM04` | `render_qa final-mux` (encoded deliverable frame count, A/V duration alignment, EBU R128 loudness and true peak, and optional `INFO`-only freeze/duplicate summary) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 
