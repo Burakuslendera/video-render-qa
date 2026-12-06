@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { browserSkip, closeSharedBrowser } from './harness/browser.js';
-import { hashes, outRoot, render, segDir, windowOf } from './harness/bridge.js';
+import { files, frameNo, hashes, outRoot, render, segDir, windowOf } from './harness/bridge.js';
+import { decodePng } from './harness/png.js';
 import { runTool, toolsSkip } from './harness/pytools.js';
 import { BRIDGE, bridgeDuration, type BridgeVariant } from './compositions/bridgeSpec.js';
 
@@ -61,41 +62,110 @@ const rectOf = (v: BridgeVariant): [number, number, number, number] =>
     : [BRIDGE.stage.x, BRIDGE.stage.y, BRIDGE.stage.x + BRIDGE.stage.w, BRIDGE.stage.y + BRIDGE.stage.h];
 const inside = (b: number[] | null, r: number[]): boolean => !!b && b[0] >= r[0] && b[1] >= r[1] && b[2] <= r[2] && b[3] <= r[3];
 
-function diffAgainst(a: string, b: string) {
-  const r = runTool('frame_diff', [a, b]);
-  assert.ok(r.json, r.stderr);
-  return r.json.data as { differing_frame_list: number[]; differing_frames: number; worst_frame: { frame: number; bbox_px: number[] | null } | null };
+/** Per-frame comparison of a window against the 2D-only reference of the same frames: differing pixels and their bounding box. */
+interface FrameDiff {
+  frame: number;
+  pixels: number;
+  bbox: [number, number, number, number] | null;
+  standIn: boolean;
+}
+const STAND_IN = (() => {
+  const h = BRIDGE.blockColor.replace('#', '');
+  return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16));
+})();
+/** the stand-in block is on a frame when the pixel at the middle of the block has its colour */
+function hasStandIn(img: ReturnType<typeof decodePng>): boolean {
+  const c = img.at(BRIDGE.blockCx, BRIDGE.floorY - BRIDGE.blockH / 2);
+  return STAND_IN.every((v, i) => c[i] === v);
+}
+function frameDiffs(win: string, ref: string): FrameDiff[] {
+  return files(win).map((f) => {
+    const a = decodePng(fs.readFileSync(path.join(win, f)));
+    const b = decodePng(fs.readFileSync(path.join(ref, f)));
+    let pixels = 0;
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -1, -1];
+    for (let y = 0; y < a.h; y++) {
+      for (let x = 0; x < a.w; x++) {
+        const p = a.at(x, y);
+        const q = b.at(x, y);
+        if (p[0] !== q[0] || p[1] !== q[1] || p[2] !== q[2]) {
+          pixels++;
+          x0 = Math.min(x0, x);
+          y0 = Math.min(y0, y);
+          x1 = Math.max(x1, x + 1);
+          y1 = Math.max(y1, y + 1);
+        }
+      }
+    }
+    return { frame: frameNo(f), pixels, bbox: pixels ? [x0, y0, x1, y1] : null, standIn: hasStandIn(b) };
+  });
 }
 
+/**
+ * What a window must show against the 2D-only reference. Returns the problems (empty = clean):
+ * every frame of the 3D slot differs from the reference (no blank frame at either cut), no frame outside the slot does,
+ * every differing frame stays inside the rectangle of the 3D part, and the reference shows the 2D stand-in on the frames
+ * just outside the slot and not inside it (a stand-in that returns late leaves a blank on the 2D side).
+ */
+function slotProblems(diffs: FrameDiff[], r: number[], [s0, s1]: [number, number]): string[] {
+  const bad: string[] = [];
+  for (const d of diffs) {
+    const inSlot = d.frame >= s0 && d.frame <= s1;
+    if (inSlot && d.pixels === 0) bad.push(`slot frame ${d.frame} equals the 2D layer (the 3D part is blank there)`);
+    if (!inSlot && d.pixels > 0) bad.push(`frame ${d.frame} outside the slot differs from the 2D layer`);
+    if (d.pixels > 0 && !inside(d.bbox, r)) bad.push(`frame ${d.frame}: the differing area ${d.bbox} is not inside ${r}`);
+    if (inSlot && d.standIn) bad.push(`the 2D reference shows the stand-in on slot frame ${d.frame}`);
+    if (!inSlot && !d.standIn) bad.push(`the 2D reference lacks the stand-in on frame ${d.frame} outside the slot (a blank on the 2D side)`);
+  }
+  return bad;
+}
+
+const WINDOWS = [
+  ['in', WIN_IN],
+  ['out', WIN_OUT],
+] as const;
+
 for (const variant of VARIANTS) {
-  test(`K3 (7) transitions (${variant}): no flash at either cut; only the 3D rectangle changes against the 2D layer; shifted inserts and a moved 2D layer fail`, { skip: browserSkip || toolsSkip }, async () => {
+  test(`K3 (7) transitions (${variant}): no flash at either cut and no blank frame on either side; only the 3D rectangle changes; the controls fail the same checks`, { skip: browserSkip || toolsSkip }, async () => {
     const end = bridgeDuration(variant) - 1;
     const full = await render(variant, 0, end, {}, 'run1');
     const r = rectOf(variant);
     const [s0, s1] = slot();
-    for (const [name, [a, b]] of [['in', WIN_IN], ['out', WIN_OUT]] as const) {
+    for (const [name, [a, b]] of WINDOWS) {
       const win = windowOf(full, a, b, `${variant}-${name}`);
       const scan = runTool('flicker_scan', [win]);
       assert.equal(scan.code, 0, `${name} cut: ${scan.json?.summary}`);
       const ref = await render(variant, a, b, { withInsert: false }, 'ref');
-      const d = diffAgainst(ref, win);
-      assert.ok(d.differing_frames > 0, `${name}: the 3D part must change some pixels (else the test is blind)`);
-      assert.ok(d.differing_frame_list.every((f) => f >= s0 && f <= s1), `${name}: pixels differ outside the 3D frames ${d.differing_frame_list}`);
-      assert.ok(inside(d.worst_frame!.bbox_px, r), `${name}: the differing area ${d.worst_frame!.bbox_px} is not inside ${r}`);
-      // negative control B: the 2D layer one pixel off after the cut puts the differing area outside the rectangle
+      assert.deepEqual(slotProblems(frameDiffs(win, ref), r, [s0, s1]), [], `${name} cut`);
+      // the python tool agrees on which frames differ
+      const d = runTool('frame_diff', [ref, win]).json.data as { differing_frame_list: number[] };
+      const want = [...Array(b - a + 1).keys()].map((k) => a + k).filter((f) => f >= s0 && f <= s1);
+      assert.deepEqual(d.differing_frame_list, want, `${name}: frame-diff differing frames`);
+
+      // control B: the 2D layer moved one pixel after the cut: frames outside the slot differ, and their area is outside the rectangle
       if (name === 'out') {
         const moved = await render(variant, a, b, { layerShift: 1 }, 'shiftB');
-        const dm = diffAgainst(await render(variant, a, b, { withInsert: false }, 'ref'), moved);
-        assert.ok(!inside(dm.worst_frame!.bbox_px, r) || dm.differing_frame_list.some((f) => f > s1), 'control B must leave the rectangle');
-        assert.ok(dm.differing_frame_list.some((f) => f > s1), 'control B: the moved 2D layer differs after the cut');
+        const dm = frameDiffs(moved, ref);
+        const after = dm.filter((x) => x.frame > s1);
+        assert.ok(after.length > 0 && after.every((x) => x.pixels > 0), 'control B: the moved 2D layer differs on every frame after the slot');
+        assert.ok(after.every((x) => !inside(x.bbox, r)), 'control B: the differing area of the moved 2D layer is outside the rectangle');
+        assert.ok(slotProblems(dm, r, [s0, s1]).length > 0, 'control B must fail the slot checks');
+      }
+
+      // controls on the checks themselves: a blank first or last frame of the 3D part, a stand-in one frame late
+      const blanks: [string, Record<string, unknown>][] = [];
+      if (name === 'in') blanks.push(['first', { blank: 'first' }]);
+      if (name === 'out') blanks.push(['last', { blank: 'last' }], ['late stand-in', { standInLate: true }]);
+      for (const [label, props] of blanks) {
+        const bw = await render(variant, a, b, props, `ctl-${label}`);
+        const rw = await render(variant, a, b, { withInsert: false, ...(props.standInLate ? { standInLate: true } : {}) }, `ctl-ref-${label}`);
+        assert.ok(slotProblems(frameDiffs(bw, rw), r, [s0, s1]).length > 0, `control (${label}) must fail the slot checks`);
       }
     }
-    // negative control A1 (frame-diff): the 3D part starts one frame late, so the 2D layer at the first frame after the
-    // slot still shows it: the differing frames leave the slot (flicker-scan cannot see this: both sides of a hard cut
-    // between two scenes differ, so a one-frame shift of a whole scene is not a pop; the measure that sees it is the diff)
+    // negative control A1 (frame-diff): the 3D part starts one frame late, so the frame after the slot still shows it
     const late = await render(variant, WIN_OUT[0], WIN_OUT[1], { insertShift: 1 }, 'shiftA');
-    const dl = diffAgainst(await render(variant, WIN_OUT[0], WIN_OUT[1], { withInsert: false }, 'ref'), late);
-    assert.ok(dl.differing_frame_list.some((f) => f > s1), `control A1: a late 3D part must differ from the 2D layer after the slot (${dl.differing_frame_list})`);
+    const refOut = await render(variant, WIN_OUT[0], WIN_OUT[1], { withInsert: false }, 'ref');
+    assert.ok(slotProblems(frameDiffs(late, refOut), r, [s0, s1]).length > 0, 'control A1: a late 3D part must fail the slot checks');
     if (variant === 'fall') {
       // an edit inside the clip: the same pixels as the unsplit render; one frame late leaves a blank between two frames of
       // the moving body, a single-frame pop the scanner must report (control A2)

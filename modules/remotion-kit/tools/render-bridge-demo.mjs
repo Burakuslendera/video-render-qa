@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // Renders the real-physics demo: 2D, the jump as a Blender insert, 2D, the fall as a glTF body, 2D.
 //
-//   node tools/render-bridge-demo.mjs --out DIR [--runs 2] [--fps-video 30]
+//   node tools/render-bridge-demo.mjs --out DIR [--runs 2]
 //
 // Needs KIT_BROWSER_EXECUTABLE (a chrome-headless-shell for Remotion) and ffmpeg on PATH for the video; without ffmpeg
 // the frames are still written. Frames go to DIR/run<N>/f<NNNN>.png, serially at Normal priority (3D renders are
 // exempt from the one-render-at-a-time rule: the work is on the CPU and the software GL path). The script records the
 // GPU state before and after (nvidia-smi, when present), the frame hashes of every run and whether the runs are
-// byte-identical, and writes DIR/demo.json. Keep DIR outside the repository: video files are blocked by leak-guard.
+// byte-identical, and writes DIR/demo.json (with the git head, whether the tree was dirty, and the process priority read
+// from the operating system). Both clips are range-clamped by the mjbx import: the bodies show the clamped pose of a
+// recording, not the recording (see docs/3D_INSERTS.md and each segment's chain.json). Keep DIR outside the repository: video files are blocked by leak-guard.
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,7 +64,9 @@ const serveUrl = await bundle({
 const id = 'Bridge2D3D-both';
 const composition = await selectComposition({ serveUrl, id, inputProps: {}, browserExecutable });
 
-const record = { composition: id, frames: composition.durationInFrames, fps: composition.fps, size: [composition.width, composition.height], priority: 'Normal', gpuBefore: gpu(), runs: [], commit: git(['rev-parse', '--short', 'HEAD']) };
+const record = { composition: id, frames: composition.durationInFrames, fps: composition.fps, size: [composition.width, composition.height], priority: { value: os.getPriority(), normal: os.getPriority() === os.constants.priority.PRIORITY_NORMAL },
+  dirty: (git(['status', '--porcelain']) ?? '?') !== '',
+  caveat: 'the glTF body and the Blender insert show the range-clamped pose of the recordings (mjbx import, gate IP03), not the recordings; see each segment chain.json', gpuBefore: gpu(), runs: [], commit: git(['rev-parse', 'HEAD']) };
 const t0 = Date.now();
 for (let r = 1; r <= runs; r++) {
   const dir = path.join(out, `run${r}`);

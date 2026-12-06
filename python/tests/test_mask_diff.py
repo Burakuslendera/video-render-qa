@@ -135,3 +135,61 @@ def test_cli_exit_codes_and_json(tmp_path, capsys):
     assert json.loads(out.read_text(encoding="utf-8"))["tool"] == "mask-diff"
     assert mask_diff.main([str(got), str(ref), str(ins), "--from", "3", "--x", "3", "--y", "2", "--no-machine", "-o", str(out)]) == 1
     assert mask_diff.main([str(got), str(ref), str(ins), "--from", "2", "--x", "30", "--y", "2", "--no-machine", "-o", str(out)]) == 2
+
+
+def test_nothing_checked_is_not_a_pass(tmp_path):
+    got, ref, ins = build(tmp_path)
+    with pytest.raises(ValueError, match="nothing was checked"):
+        run(got, ref, ins, start=100, x=3, y=2)
+    assert mask_diff.main([str(got), str(ref), str(ins), "--from", "100", "--x", "3", "--y", "2", "--no-machine",
+                           "-o", str(tmp_path / "o.json")]) == 2
+
+
+def test_negative_tolerance_and_duplicate_numbers_are_refused(tmp_path):
+    got, ref, ins = build(tmp_path)
+    with pytest.raises(ValueError, match="negative"):
+        run(got, ref, ins, start=2, x=3, y=2, tol=-1)
+    (ins / "f0001.png").write_bytes((ins / "f001.png").read_bytes())
+    with pytest.raises(ValueError, match="same frame number"):
+        run(got, ref, ins, start=2, x=3, y=2)
+
+
+def test_a_gap_in_the_insert_numbering_is_refused(tmp_path):
+    got, ref, ins = build(tmp_path)
+    (ins / "f001.png").rename(ins / "f005.png")
+    with pytest.raises(ValueError, match="consecutively"):
+        run(got, ref, ins, start=2, x=3, y=2)
+
+
+def _one(src_rgba, ref_rgb, got_rgb):
+    """compare_frame on a 1x1 insert placed at (1, 1) of a 3x3 frame whose reference is ref_rgb everywhere."""
+    ref = np.zeros((3, 3, 4), np.uint8)
+    ref[:, :, :3] = ref_rgb
+    got = ref.copy()
+    got[1, 1, :3] = got_rgb
+    return compare_frame(got, ref, np.array([[src_rgba]], np.uint8), 1, 1)
+
+
+def test_alpha_1_and_254_are_edge_pixels_not_mask_or_opaque():
+    # alpha 1 over (40,160,120): the composite is one level off the reference, which is an edge pixel, not a mask violation
+    c = _one((255, 255, 255, 1), (40, 160, 120), (41, 160, 121))
+    assert c["mask_violations"] == 0 and c["edge_pixels"] == 1 and c["edge_max"] == 0
+    # alpha 254 over black: the composite is 254, the source 255; judged as an edge pixel (exact), not as an opaque one
+    c = _one((255, 255, 255, 254), (0, 0, 0), (254, 254, 254))
+    assert c["opaque_pixels"] == 0 and c["edge_max"] == 0 and c["opaque_max"] == 0
+
+
+def test_the_edge_composite_uses_the_reference_pixel_under_the_insert(tmp_path):
+    """A reference that is not uniform: a composite taken from a neighbouring reference pixel must fail."""
+    ref = np.zeros((6, 6, 4), np.uint8)
+    for y in range(6):
+        ref[y, :, :3] = (10 * y, 30 * y, 5 * y)
+    src = np.zeros((2, 2, 4), np.uint8)
+    src[:] = (200, 100, 50, 128)
+    got = ref.copy()
+    a = src[:, :, 3:4].astype(np.int32)
+    got[2:4, 2:4, :3] = ((src[:, :, :3].astype(np.int32) * a + ref[2:4, 2:4, :3].astype(np.int32) * (255 - a) + 127) // 255).astype(np.uint8)
+    assert compare_frame(got, ref, src, 2, 2)["edge_max"] == 0
+    wrong = ref.copy()
+    wrong[2:4, 2:4, :3] = ((src[:, :, :3].astype(np.int32) * a + ref[3:5, 2:4, :3].astype(np.int32) * (255 - a) + 127) // 255).astype(np.uint8)
+    assert compare_frame(wrong, ref, src, 2, 2)["edge_max"] > 1

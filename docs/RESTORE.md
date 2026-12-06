@@ -96,7 +96,9 @@ with a reason and the committed fixtures keep the rest of the 3D tests runnable.
 
 - **Blender build.** Use one pinned build and record it with its hash; do not use a self-updating install. The inserts
   committed so far were rendered with Blender 5.3.0 (build date 2026-11-10, hash `02f0899d78e3`), written into each
-  `insert.json`; `insert-check --expect-blender 5.3.0` warns on a different build. Which build becomes the pinned one
+  `insert.json`; `insert-check --expect-blender 5.3.0` warns on a different build. That 5.3.0 is the local Steam
+  install, which updates itself: no build was pinned or downloaded (not approved), so the inserts are not tied to a
+  recorded build. The sha256 of the binary used was `6670c69fbb562c0fd1fae1e35f5413a90781cdf7d44af151ee4c9c3b82a38174`. Which build becomes the pinned one
   (the 5.2.4 LTS was the tested candidate) is not decided in the repository yet. Point `RENDER_QA_BLENDER` (or
   `blender-run --blender`) at it. Do not download a build as part of the tests.
 - **Chain tools.** `cargo build -p mjbx-cli -p mjbx-blender` (see `modules/mjbx/README.md`), `MJBX_BLENDER_BIN`, and the

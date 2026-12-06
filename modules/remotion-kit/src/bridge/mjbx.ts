@@ -179,7 +179,7 @@ export interface Placement {
  * The `position` prop that puts the root of the body, at sample `sample`, on the horizontal point `at` (x and z), with
  * the glb floor (clip z = 0) at `at[1]`. The clip frames of the recordings sit metres away from the origin, so a
  * scene needs this anchor; it does no clamping and changes no pose (pure: the rig is posed and left posed at `sample`).
- * The same `yaw` and `scale` must be given to `MjbxBody`.
+ * The same `yaw`, `scale` and `rootMotion` must be given to `MjbxBody`.
  */
 export function anchorPosition(rig: MjbxRig, sample: number, p: Placement, rootMotion: RootMotion = 'world'): [number, number, number] {
   poseAt(rig, sample, rootMotion);

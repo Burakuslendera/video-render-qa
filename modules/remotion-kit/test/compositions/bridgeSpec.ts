@@ -5,7 +5,8 @@ import type { PageRect } from '../../src/index.js';
  * timeline (a flat paper colour, a floor line, a small square that drifts); a flat stand-in block stands where the 3D
  * body appears and is shown in the 2D parts only, so a cut swaps the stand-in for the body on the same floor.
  *
- * `jump`: the Blender insert (PNG RGBA frames). `fall`: the glTF body in a Stage. The 3D parts carry no cursor and no
+ * The recorded clips are range-clamped by the mjbx import (a body or insert shows the clamped pose, not the recording;
+ * numbers in each segment's chain.json). `jump`: the Blender insert (PNG RGBA frames). `fall`: the glTF body in a Stage. The 3D parts carry no cursor and no
  * notebook scene (the owner's style applies to textures only; there are none here: flat neutral colours).
  */
 export const BRIDGE = {

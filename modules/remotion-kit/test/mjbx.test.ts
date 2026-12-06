@@ -139,12 +139,26 @@ for (const clip of ['jump', 'fall']) {
         g.scale.setScalar(scale);
         g.rotation.set(0, yaw, 0);
         g.add(rig.scene);
+        // pose at the chosen sample again: the helper's own pose must not be what is measured
+        poseAt(rig, 7);
         g.updateMatrixWorld(true);
         const w = rig.root.getWorldPosition(new THREE.Vector3());
         assert.ok(Math.abs(w.x - at[0]) < 1e-6 && Math.abs(w.z - at[2]) < 1e-6, `yaw ${yaw} scale ${scale}: root at (${w.x}, ${w.z})`);
         assert.equal(pos[1], at[1]);
+        // another sample moves the root (control: the anchor is for sample 7 only)
+        poseAt(rig, 30);
+        g.updateMatrixWorld(true);
+        const w30 = rig.root.getWorldPosition(new THREE.Vector3());
+        assert.ok(Math.hypot(w30.x - w.x, w30.z - w.z) > 1e-3 * scale || clip === 'jump', 'the clip moves its root between samples');
         // anchoring again with the rig already parented gives the same answer (it works in the rig's own frame)
         anchorPosition(rig, 7, { at, yaw, scale }).forEach((v, i) => assert.ok(Math.abs(v - pos[i]) < 1e-6));
+        // in place: the horizontal root is pinned at rootHome (the origin), and the anchor must account for that
+        const posIn = anchorPosition(rig, 7, { at, yaw, scale }, 'inPlace');
+        g.position.set(...posIn);
+        poseAt(rig, 7, 'inPlace');
+        g.updateMatrixWorld(true);
+        const wi = rig.root.getWorldPosition(new THREE.Vector3());
+        assert.ok(Math.abs(wi.x - at[0]) < 1e-6 && Math.abs(wi.z - at[2]) < 1e-6, `inPlace yaw ${yaw} scale ${scale}: root at (${wi.x}, ${wi.z})`);
         g.remove(rig.scene);
       }
     }
@@ -156,4 +170,11 @@ test('K3 limbs: every default limb joins two leaves of the rig', async () => {
   for (const [a, b] of DEFAULT_LIMBS) {
     assert.ok(rig.leaves.has(a) && rig.leaves.has(b), `limb ${a} - ${b}`);
   }
+});
+
+test('K3 time axis: the rate tolerance is tight (a clip rate 0.01 fps off is refused)', () => {
+  const t = [0, 1 / 30, 2 / 30, 3 / 30];
+  assert.deepEqual(timeAxisProblems(t, 30), []);
+  assert.ok(timeAxisProblems(t, 30.01).length > 0);
+  assert.ok(timeAxisProblems(t, 29.99).length > 0);
 });

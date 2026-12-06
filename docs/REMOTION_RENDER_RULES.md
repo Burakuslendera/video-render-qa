@@ -228,5 +228,6 @@ carrier table and the QA are in `modules/remotion-kit/docs/3D_INSERTS.md`.
   ships neutral grey primitives.
 - **Checks.** `mask-diff` (the insert against the 2D layer rendered alone, exact on the transparent mask and outside the
   insert), `frame-hash` (two runs, and a start frame inside the 3D part), `flicker-scan` (no flash at a cut; it cannot see a
-  whole scene one frame late at a hard cut) and `frame-diff` (the 3D part changes only its own rectangle, only on its own
-  frames).
+  whole scene one frame late at a hard cut) and a per-frame comparison against the 2D layer alone (every frame of the 3D
+  part differs, no other frame does, the changed area stays inside the 3D rectangle, and the 2D stand-in is present just
+  outside the part: this is what sees a blank frame at one cut).

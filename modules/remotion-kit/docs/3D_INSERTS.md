@@ -150,7 +150,7 @@ here.
 whole timeline: 30 frames of 2D, a 61-frame 3D part, 30 frames of 2D (`both` adds a second 3D part). The 3D part is the jump
 as a Blender insert (`Insert3D` at the integer offset (520, 280), scale 1) or the fall as a glTF body in a Stage (rect
 (340, 140, 760 x 480), 140 px per metre, eye height 2200 px, no eye offset, yaw 90 degrees). A flat stand-in block
-stands where the body appears and is shown in the 2D parts only. `Bridge2D3D-both` is the real-physics demo: `node tools/render-bridge-demo.mjs --out DIR` renders it twice (serially, Normal priority), records the GPU state before and after, compares the runs byte for byte and writes a viewing copy with ffmpeg; keep DIR outside the repository (video files are blocked by leak-guard).
+stands where the body appears and is shown in the 2D parts only. `Bridge2D3D-both` is the real-physics demo: `node tools/render-bridge-demo.mjs --out DIR` (the clip bodies are the range-clamped pose, see the caveat above) renders it twice (serially, Normal priority), records the GPU state before and after, compares the runs byte for byte and writes a viewing copy with ffmpeg; keep DIR outside the repository (video files are blocked by leak-guard).
 
 
 ## What the QA checks (each has a negative control that must fail)
@@ -163,11 +163,13 @@ stands where the body appears and is shown in the 2D parts only. `Bridge2D3D-bot
 | (4) refusals | `insert.test.ts`, `insert.browser.test.ts`, `test_insert_check.py` | fps, frame count, sizes, alpha, colour contract | one case per refusal |
 | (5) glTF | `mjbx.test.ts`, `bridge.browser.test.ts` | leaf positions equal the forward-kinematics truth (1e-5 m in three.js; within 1 px in the rendered frame) | the glb without the yup node; the truth of the next sample |
 | (6) determinism | `bridge-qa.browser.test.ts` | two runs hash identical; a render started inside the 3D part equals the full render | an `AnimationMixer` advanced per render |
-| (7) transitions | `bridge-qa.browser.test.ts` | `flicker-scan` finds no flash at either cut; `frame-diff` against the 2D layer alone changes only inside the 3D rectangle and only on the 3D frames | a late 3D part (diff leaves the slot); a 2D layer moved by one pixel; a one-frame blank inside the clip (`flicker-scan` reports a pop) |
+| (7) transitions | `bridge-qa.browser.test.ts` | `flicker-scan` finds no flash at either cut; against the 2D layer alone, every frame of the 3D slot differs, no other frame does, every differing area (per frame) is inside the 3D rectangle, and the 2D reference shows the stand-in on the frames just outside the slot and not inside it | a blank first frame, a blank last frame, a stand-in one frame late, a late 3D part, a 2D layer moved by one pixel (each fails the same slot checks); a one-frame blank inside the clip (`flicker-scan` reports a pop) |
 
 `flicker-scan` cannot see a whole scene that starts one frame late at a hard cut: both sides of the cut differ, so there is
-no pop. That shift is caught by `frame-diff` (a frame after the slot differs from the 2D layer) and by `mask-diff`; only a
-blank between two frames of the same moving body, as in a cut inside a clip, is a pop for `flicker-scan`.
+no pop. A blank or late frame at one cut is caught by the per-frame comparison against the 2D layer alone (every slot frame must
+differ, no other frame may, and the 2D stand-in must be present just outside the slot), for the glTF body as well as the
+insert; for the insert `mask-diff` also compares every slot frame with its source frame. Only a blank between two frames
+of the same moving body, as in a cut inside a clip, is a pop for `flicker-scan`.
 
 `mask-diff FRAMES REFERENCE INSERT --from N --x X --y Y` (`python/src/render_qa/mask_diff.py`) takes the rendered frames,
 the same composition rendered without the insert, and the insert's own frames: the transparent mask and everything outside the

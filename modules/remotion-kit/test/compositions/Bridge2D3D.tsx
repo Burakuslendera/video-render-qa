@@ -21,16 +21,20 @@ export interface Bridge2D3DProps {
    * `splitShift` 0 the picture equals the unsplit one; with 1 the second part starts a frame late and one frame is blank
    * between two frames of the same moving body (control A of test (7): a pop the flicker scanner can see).
    */
+  /** control of test (7): the 3D part draws nothing on its first or last frame (a one-frame blank at a cut) */
+  blank?: 'first' | 'last';
+  /** control of test (7): the 2D stand-in comes back one frame late after the 3D part (a blank on the 2D side of the out cut) */
+  standInLate?: boolean;
   split?: number;
   splitShift?: number;
   /** control of test (6): the body is posed by an AnimationMixer advanced by 1/fps on every render (a clock), not by the frame index */
   mixerControl?: boolean;
 }
 
-const Layer2D: React.FC<{ segments: BridgeSegment[]; shift: number; shiftAfter: number }> = ({ segments, shift, shiftAfter }) => {
+const Layer2D: React.FC<{ segments: BridgeSegment[]; shift: number; shiftAfter: number; late: boolean }> = ({ segments, shift, shiftAfter, late }) => {
   const frame = useCurrentFrame();
   const { w, bg, floorColor, blockColor, floorY, blockCx, blockW, blockH } = BRIDGE;
-  const in3d = segments.some((s) => s.kind !== '2d' && frame >= s.from && frame < s.from + s.frames);
+  const in3d = segments.some((s) => s.kind !== '2d' && frame >= s.from && frame < s.from + s.frames + (late ? 1 : 0));
   const dx = frame >= shiftAfter ? shift : 0;
   return (
     <AbsoluteFill style={{ background: bg }}>
@@ -94,13 +98,16 @@ const MixerBody: React.FC<{ rig: MjbxRig; position: [number, number, number] }> 
   );
 };
 
-export const Bridge2D3D: React.FC<Bridge2D3DProps> = ({ variant, withInsert = true, insertShift = 0, layerShift = 0, markLeaves, mixerControl, split = 0, splitShift = 0 }) => {
+/** Draws its children except on the sequence-local frame `hideAt` (a control: a blank frame at a cut). */
+const Gate: React.FC<{ hideAt: number; children: React.ReactNode }> = ({ hideAt, children }) => (useCurrentFrame() === hideAt ? null : <>{children}</>);
+
+export const Bridge2D3D: React.FC<Bridge2D3DProps> = ({ variant, withInsert = true, insertShift = 0, layerShift = 0, markLeaves, mixerControl, blank, standInLate = false, split = 0, splitShift = 0 }) => {
   const segments = bridgeTimeline(variant);
   const lastEnd = Math.max(...segments.filter((s) => s.kind !== '2d').map((s) => s.from + s.frames));
   const { insertX, insertY } = BRIDGE;
   return (
     <AbsoluteFill>
-      <Layer2D segments={segments} shift={layerShift} shiftAfter={lastEnd} />
+      <Layer2D segments={segments} shift={layerShift} shiftAfter={lastEnd} late={standInLate} />
       {withInsert &&
         segments
           .filter((s) => s.kind !== '2d')
@@ -116,8 +123,10 @@ export const Bridge2D3D: React.FC<Bridge2D3DProps> = ({ variant, withInsert = tr
               </React.Fragment>
             ) : (
               <Sequence key={s.from} from={s.from + insertShift} durationInFrames={s.frames} layout="none">
-                {s.kind === 'jump' && <Insert3D manifest={jumpManifest as unknown as InsertManifest} src={staticFile('jump')} x={insertX} y={insertY} />}
-                {s.kind === 'fall' && <FallPart marks={markLeaves} mixerControl={mixerControl} />}
+                <Gate hideAt={blank === 'first' ? 0 : blank === 'last' ? s.frames - 1 : -1}>
+                  {s.kind === 'jump' && <Insert3D manifest={jumpManifest as unknown as InsertManifest} src={staticFile('jump')} x={insertX} y={insertY} />}
+                  {s.kind === 'fall' && <FallPart marks={markLeaves} mixerControl={mixerControl} />}
+                </Gate>
               </Sequence>
             ),
           )}

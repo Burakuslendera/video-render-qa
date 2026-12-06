@@ -19,7 +19,8 @@ Blind spots: the placement must be a whole-pixel offset at scale 1 (a resampled 
 rendered pixel that differs by at most `--tol` on the mask is still a violation (the mask is exact by design); the
 reference is trusted, so it must be rendered by the same pipeline (same browser, same settings) as the frames.
 
-Exit code: 0 = PASS, 1 = FAIL, 2 = usage error (missing or mismatched inputs).
+Exit code: 0 = PASS, 1 = FAIL, 2 = usage error (missing or mismatched inputs, duplicate frame numbers, a negative tolerance,
+or no rendered frame inside the insert's range: a run that checked nothing is not a PASS).
 """
 from __future__ import annotations
 
@@ -42,7 +43,10 @@ def numbered(directory: str | Path) -> dict[int, Path]:
     for p in sorted(Path(directory).glob("*.png")):
         m = _NUM.search(p.name)
         if m:
-            out[int(m.group(1))] = p
+            n = int(m.group(1))
+            if n in out:
+                raise ValueError(f"{p.name} and {out[n].name} in {directory} have the same frame number {n}")
+            out[n] = p
     return out
 
 
@@ -80,6 +84,8 @@ def compare_frame(got: np.ndarray, ref: np.ndarray, src: np.ndarray, x: int, y: 
 
 
 def run(frames_dir, reference_dir, insert_dir, *, start: int, x: int, y: int, tol: int = 1) -> dict:
+    if tol < 0:
+        raise ValueError(f"--tol {tol} is negative")
     got, ref, ins = numbered(frames_dir), numbered(reference_dir), numbered(insert_dir)
     if not ins:
         raise ValueError(f"no PNG frames in {insert_dir}")
@@ -90,6 +96,9 @@ def run(frames_dir, reference_dir, insert_dir, *, start: int, x: int, y: int, to
     n = len(ins)
     if sorted(ins) != list(range(first, first + n)):
         raise ValueError("the insert frames are not consecutively numbered")
+    if not any(first <= f - start + first < first + n for f in got):
+        raise ValueError(f"none of the rendered frames {min(got, default=None)}..{max(got, default=None)} holds an insert frame "
+                         f"(the insert starts at frame {start} and has {n}): nothing was checked")
     per, bad_frames = [], []
     for f in sorted(got):
         k = f - start + first
