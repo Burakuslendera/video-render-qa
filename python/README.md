@@ -17,6 +17,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
 | `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway` |
+| `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), EBU R128 loudness and true peak (`--target-lufs`, `--lufs-tol`, `--max-true-peak`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`) |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
