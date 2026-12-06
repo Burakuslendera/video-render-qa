@@ -48,12 +48,16 @@ pub const GATES: [(&str, &str, &str); 10] = [
 
 /// Tolerance of range and `qpos0` comparisons, radians: the exporter rounds ranges to 6 decimals
 /// (`export_clip.py`), and `physanim.verify` counts range violations with `range_tol = 1e-6`.
+// threshold-source: M (export_clip.py 6-decimal rounding and physanim.verify range_tol)
 pub const RANGE_TOL: f64 = 1e-6;
 /// `site_world` tolerance per frame, millimetres (`physanim.verify.DEFAULT_TOL_MM`).
+// threshold-source: M (physanim.verify.DEFAULT_TOL_MM 1 mm site_world tolerance)
 pub const SITE_TOL_MM: f64 = 1.0;
 /// A limit this close to a half turn from `qpos0` flips in Blender's display (AKTARIM, gate G6).
+// threshold-source: M (Blender half-turn display flip guard margin, gate G6)
 pub const FLIP_MARGIN: f64 = 0.1;
 /// The axis test passes up to this many pixels (`frame_metrics.py axis`).
+// threshold-source: M (frame_metrics.py axis 1 px pass bound)
 pub const AXIS_TOL_PX: f64 = 1.0;
 
 /// A named file given to the check.

@@ -28,7 +28,8 @@ from .config import guard as _config_guard
 POSITION_KEYS = ("position", "pos", "p", "x")
 SAMPLE_KEYS = {"samples", "trajectory", "ball", "path"}
 IGNORED_KEYS = {"events", "contacts", "markers", "keyframes"}
-MIN_SAMPLES = 10
+MIN_SAMPLES = 10  # threshold-source: S (owner, 2026-12-06, minimum trajectory samples to distinguish dense path from sparse events)
+DEFAULT_ANGLE_THRESHOLD_DEG = 5.0  # threshold-source: S (owner, 2026-12-06, default crowd head tracking angle error limit in degrees)
 
 
 def _sample_list(o) -> tuple[np.ndarray, np.ndarray] | None:
@@ -222,7 +223,7 @@ def main(argv=None):
     ap.add_argument("--trajectory", help="ball trajectory JSON (without it: the dump's ball, no delay)")
     ap.add_argument("--shot", help="key of the shot inside the trajectory file (searched anywhere)")
     ap.add_argument("--trajectory-path", help="explicit slash-separated key path to the samples, e.g. shots/a/samples")
-    ap.add_argument("--threshold", type=float, default=5.0, help="degrees")
+    ap.add_argument("--threshold", type=float, default=DEFAULT_ANGLE_THRESHOLD_DEG, help="degrees")
     ap.add_argument("--criterion", choices=["max", "p95"], default="max", help="statistic used for PASS")
     ap.add_argument("--fit-delay", action="store_true",
                     help="scan the best-fitting delay per spectator over 0..1 s (5 ms steps), for diagnosis")

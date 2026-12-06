@@ -25,6 +25,7 @@ pub fn nan_max(a: f64, b: f64) -> f64 {
 /// Schema string of `readback.json`.
 pub const READBACK_SCHEMA: &str = "mjbx-blender-readback/1";
 /// Frame quantisation above this fraction of a 600 Hz tick is a `WARN`.
+// threshold-source: S (owner, 2026-12-06, 10 percent of a 600 Hz tick warning threshold for W09 float32 frame quantisation)
 pub const FRAME_WARN_TICK_FRACTION: f64 = 0.1;
 
 /// Scene settings as Blender reports them (`fps_base` is `float32` there).

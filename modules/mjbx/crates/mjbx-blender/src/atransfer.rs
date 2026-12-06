@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::transfer::{parse_names, parse_pos};
 
 /// A world error above this many millimetres is a `FAIL` on every adaptive gate.
+// threshold-source: M (1 mm world-space acceptance bound across AT01, AT02, and MB01)
 pub const ADAPTIVE_FAIL_MM: f64 = 1.0;
 /// Threshold text recorded on the gates.
 pub const ADAPTIVE_THRESHOLD_TEXT: &str = "<= 1.0 mm (FAIL > 1.0 mm; no WARN band)";

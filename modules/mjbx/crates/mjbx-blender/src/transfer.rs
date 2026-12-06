@@ -12,8 +12,10 @@ use mjbx_io::npy::NpyArray;
 use serde_json::{Value, json};
 
 /// Maximum dense transfer error (mm) above which a slice produces `WARN`.
+// threshold-source: M (Blender float32 dense evaluation ceiling, measured ~0.011 mm)
 pub const DENSE_TRANSFER_WARN_MM: f64 = 0.02;
 /// Maximum dense transfer error (mm) above which a slice produces `FAIL`.
+// threshold-source: M (1 mm world-space acceptance bound across DT01-DT03)
 pub const DENSE_TRANSFER_FAIL_MM: f64 = 1.0;
 /// Human-readable threshold text recorded on `DT01`-`DT03`.
 pub const DENSE_TRANSFER_THRESHOLD_TEXT: &str = "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)";

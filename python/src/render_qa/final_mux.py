@@ -34,6 +34,13 @@ LESSON = "#161"
 DEFAULT_GATES = ("FM01", "FM02", "FM03")
 ALL_GATES = ("FM01", "FM02", "FM03", "FM04")
 
+DEFAULT_MAX_AV_DIFF_FRAMES = 1.0      # threshold-source: S (owner, 2026-12-06, default max A/V duration drift in video frames)
+DEFAULT_TARGET_LUFS = -14.0           # threshold-source: M (streaming loudness target -14 LUFS, ITU-R BS.1770 / EBU R128)
+DEFAULT_LUFS_TOL = 1.5                # threshold-source: S (owner, 2026-12-06, default integrated loudness tolerance around target LUFS)
+DEFAULT_MAX_TRUE_PEAK = -1.0          # threshold-source: M (EBU R128 / ITU-R BS.1770 true-peak ceiling -1.0 dBTP)
+DEFAULT_FREEZE_NOISE_DB = -60.0       # threshold-source: S (owner, 2026-12-06, ffmpeg freezedetect noise floor in dB for FM04)
+DEFAULT_FREEZE_MIN_DURATION_S = 0.5   # threshold-source: S (owner, 2026-12-06, ffmpeg freezedetect minimum freeze duration in seconds for FM04)
+
 
 @dataclass(frozen=True)
 class MediaInfo:
@@ -228,8 +235,8 @@ def parse_freezedetect(
 
 def measure_freeze_dups(
     video_path: Path,
-    noise_db: float = -60.0,
-    min_duration_s: float = 0.5,
+    noise_db: float = DEFAULT_FREEZE_NOISE_DB,
+    min_duration_s: float = DEFAULT_FREEZE_MIN_DURATION_S,
     video_duration_s: float | None = None,
 ) -> FreezeInfo:
     """Measure freeze events/duration (freezedetect) and duplicate frames (mpdecimate)."""
@@ -315,7 +322,7 @@ def gate_fm01(info: MediaInfo, expected_frames: int | None) -> dict:
     )
 
 
-def gate_fm02(info: MediaInfo, max_av_diff_frames: float = 1.0) -> dict:
+def gate_fm02(info: MediaInfo, max_av_diff_frames: float = DEFAULT_MAX_AV_DIFF_FRAMES) -> dict:
     """FM02: audio and video stream durations align within max_av_diff_frames."""
     name = "A/V duration alignment"
     base_thr = f"|audio - video| <= {max_av_diff_frames:g} frames"
@@ -375,9 +382,9 @@ def gate_fm02(info: MediaInfo, max_av_diff_frames: float = 1.0) -> dict:
 
 def gate_fm03(
     loudness: LoudnessInfo,
-    target_lufs: float = -14.0,
-    lufs_tol: float = 1.5,
-    max_true_peak: float = -1.0,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    lufs_tol: float = DEFAULT_LUFS_TOL,
+    max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
 ) -> dict:
     """FM03: encoded audio integrated loudness and true peak meet target tolerances."""
     name = "encoded loudness and true peak"
@@ -481,10 +488,10 @@ def run(
     video_path: Path,
     *,
     expected_frames: int | None = None,
-    max_av_diff_frames: float = 1.0,
-    target_lufs: float = -14.0,
-    lufs_tol: float = 1.5,
-    max_true_peak: float = -1.0,
+    max_av_diff_frames: float = DEFAULT_MAX_AV_DIFF_FRAMES,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    lufs_tol: float = DEFAULT_LUFS_TOL,
+    max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
     freeze_info: bool = False,
     only: set[str] | None = None,
 ) -> dict:
@@ -562,10 +569,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("video", help="encoded video file to check")
     ap.add_argument("--expected-frames", type=int, default=None, help="expected total video frame count for FM01")
     ap.add_argument("--segments", type=str, default=None, help="comma-separated positive segment frame counts for FM01")
-    ap.add_argument("--max-av-diff-frames", type=float, default=1.0, help="FM02 max A/V duration diff in frames (default: 1.0)")
-    ap.add_argument("--target-lufs", type=float, default=-14.0, help="FM03 target integrated loudness in LUFS (default: -14.0)")
-    ap.add_argument("--lufs-tol", type=float, default=1.5, help="FM03 loudness tolerance in LUFS (default: 1.5)")
-    ap.add_argument("--max-true-peak", type=float, default=-1.0, help="FM03 max true peak in dBTP (default: -1.0)")
+    ap.add_argument("--max-av-diff-frames", type=float, default=DEFAULT_MAX_AV_DIFF_FRAMES, help="FM02 max A/V duration diff in frames (default: 1.0)")
+    ap.add_argument("--target-lufs", type=float, default=DEFAULT_TARGET_LUFS, help="FM03 target integrated loudness in LUFS (default: -14.0)")
+    ap.add_argument("--lufs-tol", type=float, default=DEFAULT_LUFS_TOL, help="FM03 loudness tolerance in LUFS (default: 1.5)")
+    ap.add_argument("--max-true-peak", type=float, default=DEFAULT_MAX_TRUE_PEAK, help="FM03 max true peak in dBTP (default: -1.0)")
     ap.add_argument("--freeze-info", action="store_true", help="include FM04 freeze and duplicate frame summary (INFO)")
     ap.add_argument("--only", type=str, default=None, help="comma-separated gate ids from FM01,FM02,FM03,FM04")
     ap.add_argument("-o", "--output", default=None, help="JSON output file (stdout if omitted)")

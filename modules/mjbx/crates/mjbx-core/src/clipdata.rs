@@ -26,8 +26,10 @@ pub const REV_1: u32 = 1;
 /// Revision 2: the format `mjbx` writes.
 pub const REV_2: u32 = 2;
 /// Tolerance of `|q| - 1` for a root quaternion (`Reference600` uses the same).
+// threshold-source: M (Reference600 unit-quaternion norm tolerance)
 pub const UNIT_TOL: f64 = 1e-6;
 /// Allowed deviation of `t[i]` from `t[0] + i / fps_stored`, in seconds, relative to `max(1, |t|)`.
+// threshold-source: M (float64 relative time-grid consistency tolerance for t[i] vs t[0] + i/fps)
 pub const TIME_TOL: f64 = 1e-9;
 
 /// A row-major `f64` matrix with checked shape.

@@ -116,6 +116,7 @@ pub fn akima_from_slopes(d: &[f64]) -> Vec<f64> {
 /// A slope with `|d| <= FLAT_REL * max|d|` is a flat interval for [`fc_limit`]. Round-off in `q* q` leaves a
 /// "flat" interval with a slope like 1e-18 instead of 0 (D3 audit, A02: the first clip key's y tangent went
 /// from 0.0449 to 1.3e-15 through `m / d`); one rule for exact zero and round-off zero.
+// threshold-source: M (D3 audit A02 round-off slope threshold separating flat intervals from real slopes)
 pub const FLAT_REL: f64 = 1e-12;
 
 /// Apply the Fritsch-Carlson region condition to tangents `m` (one per knot) against slopes `d`, left to right.

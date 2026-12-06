@@ -1,6 +1,12 @@
 import { intersect, union, type Rect } from './geom.js';
 
 const toRect = (b: DOMRect): Rect => ({ l: b.left, t: b.top, r: b.right, b: b.bottom });
+// threshold-source: M (ignore sub-1px degenerate element boxes in unionRect)
+const MIN_UNION_BOX_PX = 1;
+// threshold-source: M (ignore sub-0.5px collapsed glyph ranges in textBox)
+const MIN_TEXT_BOX_PX = 0.5;
+// threshold-source: S (owner, 2026-12-06, elements below 5% opacity are ignored as visually absent)
+const DEFAULT_LIVE_MIN_OPACITY = 0.05;
 
 /** Product of the opacities from `el` up to the root; 0 for display:none or visibility:hidden. */
 export function effOpacity(el: Element): number {
@@ -19,7 +25,7 @@ export function unionRect(el: Element): Rect | null {
   let u: Rect | null = null;
   for (const e of [el, ...Array.from(el.querySelectorAll('*'))]) {
     const b = e.getBoundingClientRect();
-    if (b.width < 1 || b.height < 1) continue;
+    if (b.width < MIN_UNION_BOX_PX || b.height < MIN_UNION_BOX_PX) continue;
     u = union(u, toRect(b));
   }
   return u;
@@ -35,7 +41,7 @@ export function textBox(el: Element): Rect | null {
     const range = document.createRange();
     range.selectNodeContents(n);
     const b = range.getBoundingClientRect();
-    if (b.width < 0.5 || b.height < 0.5) continue;
+    if (b.width < MIN_TEXT_BOX_PX || b.height < MIN_TEXT_BOX_PX) continue;
     u = union(u, toRect(b));
   }
   return u;
@@ -75,7 +81,7 @@ export function visibleRect(el: Element, rect: Rect): Rect | null {
 }
 
 /** Visible, effectively opaque union box of an element, or null when it should be ignored. */
-export function liveBox(el: Element, minOpacity = 0.05): Rect | null {
+export function liveBox(el: Element, minOpacity = DEFAULT_LIVE_MIN_OPACITY): Rect | null {
   if (effOpacity(el) < minOpacity) return null;
   const u = unionRect(el);
   return u ? visibleRect(el, u) : null;

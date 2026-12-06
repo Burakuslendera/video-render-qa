@@ -35,6 +35,7 @@ use crate::fk::{Fk, normalised};
 /// Number of root channels in front of the hinges (3 position + 4 quaternion).
 pub const ROOT_CHANNELS: usize = 7;
 /// Lever arm floor, metres, for a hinge whose tracked points all lie on its axis (radius of a hand sphere).
+// threshold-source: M (MJCF hand-sphere radius floor for hinges with on-axis tracked points)
 pub const DEFAULT_R_FLOOR_M: f64 = 0.0448;
 /// The largest DP window, ticks.
 pub const MAX_DP_WINDOW: usize = 256;

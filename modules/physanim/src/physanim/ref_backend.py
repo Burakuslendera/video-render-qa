@@ -60,35 +60,58 @@ PASS, FAIL, WARN, SKIP, NOTM, INFO = "PASS", "FAIL", "WARN", "SKIP", "NOTM", "IN
 
 RATE_HZ = 600
 DT = 1.0 / RATE_HZ
+# threshold-source: M (float64 grid-timestep equality tolerance against 1/600 s)
 DT_TOL = 1e-12
+# threshold-source: M (unit-quaternion norm tolerance matching Reference600.UNIT_TOL)
 UNIT_TOL = 1e-6                 # |norm - 1| of a quaternion (Reference600.UNIT_TOL)
+# threshold-source: M (float64 key-node position reproduction tolerance in metres)
 KEY_POS_TOL = 1e-12             # m
+# threshold-source: M (float64 key-node hinge and root rotation reproduction tolerance in radians)
 KEY_ANG_TOL = 1e-12             # rad (hinges and root rotation at a key)
+# threshold-source: M (knot C0 continuity tolerance from mjbx-sample tests/properties.rs)
 C0_TOL = 1e-12                  # mjbx-sample tests/properties.rs
+# threshold-source: M (knot C1 continuity tolerance from mjbx-sample tests/properties.rs)
 C1_TOL = 1e-9
+# threshold-source: M (float64 strict-span exact-copy tolerance for C24)
 SPAN_TOL = 1e-12
+# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for root position diff)
 WARN_ROOT_POS_MM = 15.0         # provisional [T]
+# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for root rotation diff)
 WARN_ROOT_QUAT_DEG = 2.0
+# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for hinge angle diff)
 WARN_HINGE_DEG = 3.0
+# threshold-source: S (owner, 2026-12-06, provisional [T] mirrors kinks.DV_FAIL_ABOVE for SH08 regression gate)
 KINK_DV_LIMIT = 0.3             # m/s, kinks.DV_FAIL_ABOVE
+# threshold-source: S (owner, 2026-12-06, provisional [T] mirrors kinks.SPIKE_FAIL_ABOVE for SH08 regression gate)
 KINK_SPIKE_LIMIT = 0.5          # m/s, kinks.SPIKE_FAIL_ABOVE
+# threshold-source: S (owner, 2026-12-06, operational per-clip CLI latency WARN budget for SH10)
 CLI_MS_LIMIT = 500.0            # one process start per clip
+# threshold-source: M (numerical floor to detect identical-curve self-comparison on curved clips)
 SELF_COMPARE_EPS = 1e-9         # mm / deg: agreement this close on a curved clip means the same curve, not two methods
 UNBOUNDED = 1.0e9               # stands for a hinge without a range (JSON has no infinity; 1e9 rad never clamps)
 # Timeout of ONE mjbx call, and the total budget of one shadow run (all rules). Basis [D]: a call took 74-190 ms on an
 # idle machine, 1.2-1.6 s with other heavy jobs running, and the worst single call seen was 5.5 s; 10 s is about 2x that
 # worst case and ~50x the idle cost. A shadow run may never hang the real run for minutes (the audit measured 900 s of
 # worst-case waiting with the earlier 300 s x 3 rules): the budget below caps all rules together. Both are settable.
+# threshold-source: M (measured 2x worst-case single mjbx call of 5.5 s under load)
 SAMPLE_TIMEOUT_S = 10.0
+# threshold-source: M (caps total shadow-run wall time across 3 rules at 3x SAMPLE_TIMEOUT_S)
 SAMPLE_BUDGET_S = 30.0
+# threshold-source: M (SH03 contract: 100% of keys must lie on 600 Hz grid for full coverage)
 MIN_KEY_COVERAGE = 1.0          # every key must lie on the 600 Hz grid to be checkable (see _g_keys)
 # SH09 (derivative consistency), see _g_derivs: floors are relative round-off allowances, the rest follows from the
 # local size of the next derivative (the central-difference truncation error), with the safety factors named below.
+# threshold-source: M (SH09 finite-difference relative float64 round-off floor)
 DERIV_FLOOR = 1e-9
+# threshold-source: M (SH09 truncation-error safety factor on central-difference dt^2/6 |q'''|)
 DERIV_V_SAFETY = 4.0            # x dt^2/6 * |third derivative of q| (the stencil may straddle a knot where it jumps)
+# threshold-source: M (SH09 2x margin on dt/4 |jump of q''| at C1 knots)
 DERIV_KNOT_FACTOR = 0.5         # x dt x local range of q'' (at a knot the error is dt/4 |jump of q''|, doubled)
+# threshold-source: M (SH09 coarse acceleration fallback factor on local central-difference range)
 DERIV_A_SAFETY = 2.0            # x local range of the central-difference acceleration (qacc is piecewise linear)
+# threshold-source: M (minimum sample count for SH09 five-point stencil with boundary margins)
 DERIV_MIN_SAMPLES = 10
+# threshold-source: M (float64 sample-grid snap epsilon for knot alignment in SH09)
 KNOT_EPS = 1e-9                 # samples: a knot this close to a grid sample is "on" it (key times are grid-exact to ~1e-12)
 
 

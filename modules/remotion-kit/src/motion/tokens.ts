@@ -41,6 +41,7 @@ export interface MotionTokens {
 export type DeepPartial<T> = { [K in keyof T]?: T[K] extends readonly unknown[] ? T[K] : T[K] extends object ? DeepPartial<T[K]> : T[K] };
 
 /** Neutral defaults: CSS-standard curves, round durations, drift off. */
+// threshold-source: S (owner, 2026-12-06, neutral kit motion defaults; projects inject measured tokens via createMotion)
 export const defaultMotionTokens: MotionTokens = {
   fps: 30,
   width: 1920,
@@ -57,6 +58,7 @@ export const defaultMotionTokens: MotionTokens = {
     punchZoom: { ms: 600, ease: 'cam', zoom: 1.1 },
     driftPush: { pctPerSec: 0 },
     driftSlide: { pctWidthPerSec: 0 },
+    // threshold-source: S (owner, 2026-12-06, neutral default camera speed limit before motion blur/strobing at 30fps)
     maxSpeed: 75,
   },
   parallax: { far: 0.3, mid: 0.65, fg: 1, hud: 0 },

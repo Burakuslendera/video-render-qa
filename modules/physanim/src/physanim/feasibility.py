@@ -43,6 +43,7 @@ LIMIT_KINDS = {"torque_ratio_max": "max", "torque_impossible_count": "max", "sta
                "air_force_resid_bw": "max", "air_moment_resid_nm": "max", "cop_outside_mm_max": "max",
                "cop_outside_frac": "max", "flag_floating_count": "max", "penetration_mm_max": "max"}
 # only the physically definite limits are on by default; residual and CoP limits depend on the model
+# threshold-source: M (physical inverse-dynamics bounds: actuator torque <= 1.0, Fz >= 0, zero impossible torques or floating contact flags)
 DEFAULT_LIMITS = {"torque_ratio_max": 1.0, "torque_impossible_count": 0, "stance_fz_min_bw": 0.0,
                   "flag_floating_count": 0}
 
@@ -161,6 +162,7 @@ def _actuator_limits(m):
     return lim
 
 
+# threshold-source: M (numerical zero-torque floor below float64 inverse-dynamics noise)
 TORQUE_EPS = 1e-6     # N m; smaller required torques count as zero
 
 
