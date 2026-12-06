@@ -139,6 +139,22 @@ fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist 
 warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
 `CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
 
+## Creative Director & Anti-Slop helpers
+
+Pure, deterministic craft helpers that help scenes keep clear focal hierarchy, rhythmic pacing, and explicit QA intent
+without generic AI slop:
+
+- `auditCreativeBrief`: validates a scene brief against anti-slop craft checks (focal hierarchy, palette restraint,
+  motion/effect justification, and event declarations) and returns actionable findings before rendering.
+- `parallaxOffset`: computes deterministic 2.5D layer offsets from camera displacement and depth factors.
+- `staggerDelay`: generates rhythmic frame offsets for grouped element entrances instead of uniform simultaneous pops.
+- `contrastSpotlight`: computes focus/recede contrast weights so the active subject stands out while supporting elements step back.
+- `toIntendedEvents`: builds an `intended-events/1` declaration for deliberate flash, pop, glitch, hold, or offscreen
+  beats so downstream QA gates distinguish intentional craft from accidental defects.
+
+See [docs/CREATIVE_DIRECTOR.md](../../docs/CREATIVE_DIRECTOR.md) for the full creative-direction guide and
+[skills/creative-director/SKILL.md](../../skills/creative-director/SKILL.md) for the agent workflow skill.
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,
