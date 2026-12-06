@@ -19,6 +19,7 @@ use mjbx_core::quat::Quat;
 use crate::error::{Result, SampleError};
 
 /// Pure-vector quaternions closer than this to a half turn (|w| of the relative rotation) are ambiguous.
+// threshold-source: M (quaternion half-turn scalar-part singularity guard in KKS log)
 pub const ANTIPODAL_TOL: f64 = 1e-6;
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

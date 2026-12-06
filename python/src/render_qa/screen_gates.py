@@ -10,7 +10,7 @@ All thresholds are starting values [T] and can be overridden (``Thresholds`` / C
 could not be measured is NOTM, never PASS.
 
   python -m render_qa.screen_gates --video clip.mp4 [--dump cam.json] [--log render.log] [--cuts 120,240]
-         [--auto-cuts] [--only S01,S05,S07] [-o result.json]
+         [--auto-cuts] [--intended events.json] [--only S01,S05,S07] [-o result.json]
 """
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ from . import gates as G
 from .common import (ciede2000, decode_filter, ffmpeg_path, read_video_frames, srgb_to_lab, video_frame_count,
                      video_info)
 from .config import guard as _config_guard
+from .intended import (HOLD_KINDS, OFFSCREEN_KINDS, IntendedError, IntendedEvent, covered_mask, load_intended,
+                       validate_coverage)
 
 TOOL = "render_qa.screen_gates"
 TOOL_VERSION = "0.1.0"
@@ -40,18 +42,19 @@ ALL_GATES = ("S01", "S02", "S03", "S05", "S07")
 
 @dataclass
 class Thresholds:
-    window_s: float = 1.0            # S01: a window this long must contain motion
-    motion_min: float = 0.05         # S01: mean tblend |diff| of luma (0..255 scale) below this = static [T]
-    flat_range: float = 4.0          # S01: YMAX - YMIN at or below this = flat (blank) frame [T]
-    in_frame_ratio: float = 0.95     # S02 [T]
-    max_gap_s: float = 0.5           # S02: longest run of frames without ball (or without players) [T]
-    ball_radius_m: float = 0.0335    # S03 default (tennis ball) when the dump does not give one
-    min_ball_px: float = 3.0         # S03 [T]
-    exposure_tol: float = 1e-6       # S05
-    cut_color_excess: float = 2.0    # S07: dE00 over the neighbouring-step median [T], default of cut-jump
-    cut_shift_excess: float = 1.0    # S07: px over the neighbouring-step median [T], default of cut-jump
-    cut_context: int = 5             # S07: steps on each side used as the baseline
-    scene_cut_score: float = 0.3     # S07 --auto-cuts: ffmpeg scene score
+    window_s: float = 1.0          # threshold-source: S (owner, 2026-12-06, S01 window length that must contain motion)
+    motion_min: float = 0.05       # threshold-source: S (owner, 2026-12-06, S01 mean tblend luma diff below this is static)
+    flat_range: float = 4.0        # threshold-source: S (owner, 2026-12-06, S01 YMAX-YMIN at or below this is blank)
+    in_frame_ratio: float = 0.95   # threshold-source: S (owner, 2026-12-06, S02 minimum fraction of frames with subject in frame)
+    max_gap_s: float = 0.5         # threshold-source: S (owner, 2026-12-06, S02 longest continuous gap without ball or players)
+    ball_radius_m: float = 0.0335  # threshold-source: M (ITF tennis ball radius)
+    min_ball_px: float = 3.0       # threshold-source: S (owner, 2026-12-06, S03 minimum visible ball radius in pixels)
+    exposure_tol: float = 1e-6     # threshold-source: M (exact exposure contract)
+    cut_color_excess: float = 2.0  # threshold-source: S (owner, 2026-12-06, S07 dE00 excess over neighbouring-step median)
+    cut_shift_excess: float = 1.0  # threshold-source: S (owner, 2026-12-06, S07 edge-shift px excess over neighbouring-step median)
+    cut_context: int = 5           # threshold-source: S (owner, 2026-12-06, S07 baseline steps on each side of cut)
+    scene_cut_score: float = 0.3   # threshold-source: S (owner, 2026-12-06, S07 ffmpeg auto-cuts scene score)
+    strict_style: bool = False
 
 
 # ------------------------------------------------------------------ ffmpeg statistics (S01)
@@ -110,25 +113,73 @@ def _longest_run(mask: Sequence[bool]) -> tuple[int, int]:
     return best
 
 
-def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thresholds | None = None) -> dict:
+def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thresholds | None = None,
+             intended: Sequence[IntendedEvent] | None = None) -> dict:
     th = th or Thresholds()
     name = "blank or static frames"
+    viol = G.FAIL if th.strict_style else G.WARN
     w = max(2, int(round(th.window_s * fps)))
     means = _window_means(diff, w)
     if len(means) == 0:
         return G.make_gate("S01", name, G.NOTM, None, f"window mean >= {th.motion_min}", LESSON,
-                           {"reason": f"clip shorter than the {th.window_s} s window", "steps": len(diff)})
-    lo = int(np.argmin(means))
+                           {"reason": f"clip shorter than the {th.window_s} s window", "steps": len(diff),
+                            "threshold_source": "S"})
     flat = [s <= th.flat_range for s in spread]
-    flat_len, flat_at = _longest_run(flat)
-    static_fail = float(means[lo]) < th.motion_min
+    if intended is None:
+        lo = int(np.argmin(means))
+        min_mean = float(means[lo])
+        win_start_s: float | None = round(lo / fps, 3)
+        flat_len, flat_at = _longest_run(flat)
+        static_fail = min_mean < th.motion_min
+        blank_fail = flat_len >= w
+        detail: dict[str, Any] = {
+            "min_window_mean": round(min_mean, 4), "window_start_s": win_start_s,
+            "window_frames": w, "steps": len(diff), "flat_frames": int(sum(flat)),
+            "longest_flat_run_frames": flat_len,
+            "longest_flat_run_start_s": round(flat_at / fps, 3) if flat_at >= 0 else None,
+            "median_step_mean": round(float(np.median(diff)), 4),
+            "threshold_source": "S",
+        }
+        return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
+                           f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
+
+    n_frames = max(len(spread), len(diff) + 1)
+    hold_mask = covered_mask(n_frames, intended, kinds=HOLD_KINDS)
+    hold_events = [ev.to_dict() for ev in intended if ev.kind in HOLD_KINDS and ev.start < n_frames]
+    unintended_flat = [f and not hold_mask[i] for i, f in enumerate(flat)]
+    flat_len, flat_at = _longest_run(unintended_flat)
     blank_fail = flat_len >= w
-    detail = {"min_window_mean": round(float(means[lo]), 4), "window_start_s": round(lo / fps, 3),
-              "window_frames": w, "steps": len(diff), "flat_frames": int(sum(flat)),
-              "longest_flat_run_frames": flat_len,
-              "longest_flat_run_start_s": round(flat_at / fps, 3) if flat_at >= 0 else None,
-              "median_step_mean": round(float(np.median(diff)), 4)}
-    return G.make_gate("S01", name, G.FAIL if static_fail or blank_fail else G.PASS, round(float(means[lo]), 4),
+
+    step_held = [hold_mask[i] and hold_mask[i + 1] for i in range(len(diff))]
+    hc = np.concatenate([[0], np.cumsum(np.asarray(step_held, dtype=np.int64))])
+    held_counts = hc[w:] - hc[:-w]
+    active = np.flatnonzero(held_counts == 0)
+    if len(active) > 0:
+        lo = int(active[int(np.argmin(means[active]))])
+        min_mean = float(means[lo])
+        win_start_s = round(lo / fps, 3)
+        static_fail = min_mean < th.motion_min
+    else:
+        unheld_diff = [d for d, h in zip(diff, step_held) if not h]
+        if not unheld_diff:
+            return G.make_gate("S01", name, G.NOTM, None, f"window mean >= {th.motion_min}", LESSON,
+                               {"reason": "all frames covered by intended holds", "steps": len(diff),
+                                "intended_holds": hold_events, "threshold_source": "S"})
+        unheld_means = _window_means(unheld_diff, w)
+        min_mean = float(np.min(unheld_means)) if len(unheld_means) > 0 else float(np.mean(unheld_diff))
+        win_start_s = None
+        static_fail = min_mean < th.motion_min
+
+    detail = {
+        "min_window_mean": round(min_mean, 4), "window_start_s": win_start_s,
+        "window_frames": w, "steps": len(diff), "flat_frames": int(sum(unintended_flat)),
+        "longest_flat_run_frames": flat_len,
+        "longest_flat_run_start_s": round(flat_at / fps, 3) if flat_at >= 0 else None,
+        "median_step_mean": round(float(np.median(diff)), 4),
+        "intended_holds": hold_events,
+        "threshold_source": "S",
+    }
+    return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
                        f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
 
 
@@ -318,39 +369,57 @@ def _coverage(applicable: Sequence[bool], inside: Sequence[bool], fps: float, th
             "gap_start_frame": at if gap else None}
 
 
-def gate_s02(doc: dict, th: Thresholds | None = None) -> dict:
+def gate_s02(doc: dict, th: Thresholds | None = None,
+             intended: Sequence[IntendedEvent] | None = None) -> dict:
     th = th or Thresholds()
     name = "ball and players in frame"
+    viol = G.FAIL if th.strict_style else G.WARN
     thr = f"ratio >= {th.in_frame_ratio} and longest gap < {th.max_gap_s} s (ball and players)"
     t = dump_tracks(doc, th)
     fps = float(doc["fps"])
-    ball = _coverage(t["ball_applicable"], t["ball_in"], fps, th)
-    pl = _coverage(t["players_applicable"], t["players_in"], fps, th)
+    n_frames = len(doc["frames"])
+    ball_applicable = list(t["ball_applicable"])
+    players_applicable = list(t["players_applicable"])
+    offscreen_count: int | None = None
+    if intended is not None:
+        off_mask = covered_mask(n_frames, intended, kinds=OFFSCREEN_KINDS)
+        offscreen_count = sum(1 for m in off_mask if m)
+        for i, masked in enumerate(off_mask):
+            if masked:
+                ball_applicable[i] = False
+                players_applicable[i] = False
+    ball = _coverage(ball_applicable, t["ball_in"], fps, th)
+    pl = _coverage(players_applicable, t["players_in"], fps, th)
     if ball["n"] == 0 or pl["n"] == 0:
         return G.make_gate("S02", name, G.NOTM, None, thr, LESSON,
-                           {"reason": "dump has no ball positions" if ball["n"] == 0 else "dump has no player positions"})
+                           {"reason": "dump has no ball positions" if ball["n"] == 0 else "dump has no player positions",
+                            "threshold_source": "S"})
 
     def ok(c):
         return c["ratio"] >= th.in_frame_ratio and c["longest_gap_s"] < th.max_gap_s
     rnd = lambda c: {k: (round(v, 4) if isinstance(v, float) else v) for k, v in c.items()}
-    status = G.PASS if ok(ball) and ok(pl) else G.FAIL
-    return G.make_gate("S02", name, status, round(min(ball["ratio"], pl["ratio"]), 4), thr, LESSON,
-                       {"ball": rnd(ball), "players": rnd(pl), "frames": len(doc["frames"])})
+    status = G.PASS if ok(ball) and ok(pl) else viol
+    detail: dict[str, Any] = {"ball": rnd(ball), "players": rnd(pl), "frames": n_frames, "threshold_source": "S"}
+    if offscreen_count is not None:
+        detail["intended_offscreen_frames"] = offscreen_count
+    return G.make_gate("S02", name, status, round(min(ball["ratio"], pl["ratio"]), 4), thr, LESSON, detail)
 
 
 def gate_s03(doc: dict, th: Thresholds | None = None) -> dict:
     th = th or Thresholds()
     name = "minimum ball radius in pixels"
+    viol = G.FAIL if th.strict_style else G.WARN
     thr = f"min radius >= {th.min_ball_px} px"
     t = dump_tracks(doc, th)
     r = np.asarray([v for v in t["r_px"] if math.isfinite(v)])
     if len(r) == 0:
-        return G.make_gate("S03", name, G.NOTM, None, thr, LESSON, {"reason": "ball never in frame in the dump"})
+        return G.make_gate("S03", name, G.NOTM, None, thr, LESSON,
+                           {"reason": "ball never in frame in the dump", "threshold_source": "S"})
     small = int((r < th.min_ball_px).sum())
     detail = {"min_px": round(float(r.min()), 3), "p05_px": round(float(np.percentile(r, 5)), 3),
               "median_px": round(float(np.median(r)), 3), "frames_below": small, "frames_measured": len(r),
-              "radius_m": t["radius_m"]}
-    return G.make_gate("S03", name, G.PASS if float(r.min()) >= th.min_ball_px else G.FAIL,
+              "radius_m": t["radius_m"], "threshold_source": "S"}
+    return G.make_gate("S03", name, G.PASS if float(r.min()) >= th.min_ball_px else viol,
                        round(float(r.min()), 3), thr, LESSON, detail)
 
 
@@ -384,13 +453,16 @@ def gate_s05(expected: dict | None, log_text: str | None, th: Thresholds | None 
     name = "tone mapping matches render log"
     thr = "every logged TONE_MAPPING equals the scene meta (name, exposure); an unreadable line fails"
     if not isinstance(expected, dict) or "name" not in expected or "exposure" not in expected:
-        return G.make_gate("S05", name, G.NOTM, None, thr, LESSON, {"reason": "no expected tone mapping (dump tone_mapping)"})
+        return G.make_gate("S05", name, G.NOTM, None, thr, LESSON,
+                           {"reason": "no expected tone mapping (dump tone_mapping)", "threshold_source": "M"})
     if log_text is None:
-        return G.make_gate("S05", name, G.NOTM, None, thr, LESSON, {"reason": "no render log given"})
+        return G.make_gate("S05", name, G.NOTM, None, thr, LESSON,
+                           {"reason": "no render log given", "threshold_source": "M"})
     seen = parse_tone_log(log_text)
     if not seen:
         return G.make_gate("S05", name, G.NOTM, None, thr, LESSON,
-                           {"reason": "render log has no TONE_MAPPING line", "expected": expected})
+                           {"reason": "render log has no TONE_MAPPING line", "expected": expected,
+                            "threshold_source": "M"})
 
     def differs(s: dict) -> bool:
         e = s.get("exposure")
@@ -399,7 +471,8 @@ def gate_s05(expected: dict | None, log_text: str | None, th: Thresholds | None 
         return isinstance(e, bool) or not isinstance(e, (int, float)) or abs(float(e) - float(expected["exposure"])) > th.exposure_tol
     bad = [s for s in seen if differs(s)]
     return G.make_gate("S05", name, G.FAIL if bad else G.PASS, len(bad), thr, LESSON,
-                       {"expected": expected, "log_lines": len(seen), "mismatched": bad[:5]})
+                       {"expected": expected, "log_lines": len(seen), "mismatched": bad[:5],
+                        "threshold_source": "M"})
 
 
 # ------------------------------------------------------------------ S07 cut jump
@@ -468,9 +541,11 @@ def gate_s07(frames: dict[int, np.ndarray], cuts: Sequence[int], th: Thresholds 
     reported as INFO."""
     th = th or Thresholds()
     name = "cut jump"
+    viol = G.FAIL if th.strict_style else G.WARN
     thr = f"excess over neighbouring steps: dE00 <= {th.cut_color_excess}, shift <= {th.cut_shift_excess} px"
     if not cuts:
-        return G.make_gate("S07", name, G.SKIP, None, thr, LESSON, {"reason": "no seams to check (cuts is empty)"})
+        return G.make_gate("S07", name, G.SKIP, None, thr, LESSON,
+                           {"reason": "no seams to check (cuts is empty)", "threshold_source": "S"})
     cache: dict[int, dict] = {}
 
     def feat(k: int) -> dict:
@@ -493,10 +568,11 @@ def gate_s07(frames: dict[int, np.ndarray], cuts: Sequence[int], th: Thresholds 
                      "shift_reliable": cut["reliable"],
                      "fail": ex_de > th.cut_color_excess or ex_sh > th.cut_shift_excess})
     worst = max(rows, key=lambda r: max(r["de_excess"] / th.cut_color_excess, r["shift_excess_px"] / th.cut_shift_excess))
-    status = (G.FAIL if any(r["fail"] for r in rows) else G.PASS) if declared else G.INFO
+    status = (viol if any(r["fail"] for r in rows) else G.PASS) if declared else G.INFO
     return G.make_gate("S07", name, status, worst["de_excess"], thr,
                        LESSON, {"cuts": rows, "worst_cut_frame": worst["cut_frame"],
-                                "worst_shift_excess_px": worst["shift_excess_px"], "declared": declared})
+                                "worst_shift_excess_px": worst["shift_excess_px"], "declared": declared,
+                                "threshold_source": "S"})
 
 
 def detect_cuts(video: str | Path, score: float = 0.3) -> list[int]:
@@ -549,9 +625,10 @@ def _dump_video_mismatch(doc: dict, v: dict) -> str | None:
 
 def run(video: str | Path | None = None, dump: str | Path | dict | None = None, log: str | Path | None = None,
         cuts: Iterable[int] | None = None, auto_cuts: bool = False, only: Iterable[str] = ALL_GATES,
-        th: Thresholds | None = None, tone_expected: dict | None = None) -> dict:
-    """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids;
-    everything that cannot be measured is a NOTM gate with a reason."""
+        th: Thresholds | None = None, tone_expected: dict | None = None,
+        intended: str | Path | Sequence[IntendedEvent] | None = None) -> dict:
+    """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids
+    or invalid intended events; everything that cannot be measured is a NOTM gate with a reason."""
     th = th or Thresholds()
     only = set(only)
     unknown = only - set(ALL_GATES)
@@ -559,9 +636,15 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
         raise ValueError(f"unknown gate ids {sorted(unknown)}; S04 and S06 are reserved")
     gates: list[dict] = []
     inputs: dict[str, str] = {}
-    for p in (video, dump if not isinstance(dump, dict) else None, log):
+    intended_path = intended if isinstance(intended, (str, Path)) else None
+    for p in (video, dump if not isinstance(dump, dict) else None, log, intended_path):
         if p:
             inputs[Path(p).name] = G.sha256_file(p)  # raises OSError when missing
+    intended_events: list[IntendedEvent] | None = None
+    if intended_path is not None:
+        intended_events = load_intended(intended_path)
+    elif intended is not None:
+        intended_events = list(intended)
 
     def notm(gid: str, reason: str, **extra):
         gates.append(G.make_gate(gid, NAMES[gid], G.NOTM, None, None, LESSON, {"reason": reason, **extra}))
@@ -580,6 +663,12 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
             facts = _video_facts(video)
         except (subprocess.CalledProcessError, RuntimeError, KeyError, ValueError, json.JSONDecodeError) as e:
             video_err = f"video unreadable: {type(e).__name__}"
+    if intended_events is not None:
+        total_frames = facts["frames"] if facts is not None else (len(doc["frames"]) if doc is not None else None)
+        if total_frames:
+            validate_coverage(intended_events, total_frames, kinds=HOLD_KINDS)
+            validate_coverage(intended_events, total_frames, kinds=OFFSCREEN_KINDS)
+            validate_coverage(intended_events, total_frames)
     if "S01" in only:
         if not video:
             notm("S01", "no video given")
@@ -594,8 +683,8 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
             if video_err:
                 notm("S01", video_err)
             else:
-                gates.append(gate_s01(diff, spread, facts["fps"], th))
-    for gid, fn in (("S02", gate_s02), ("S03", gate_s03)):
+                gates.append(gate_s01(diff, spread, facts["fps"], th, intended=intended_events))
+    for gid in ("S02", "S03"):
         if gid not in only:
             continue
         if doc is None:
@@ -605,7 +694,7 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
         elif facts and _dump_video_mismatch(doc, facts):
             notm(gid, _dump_video_mismatch(doc, facts), video_checked=True)
         else:
-            g = fn(doc, th)
+            g = gate_s02(doc, th, intended=intended_events) if gid == "S02" else gate_s03(doc, th)
             g["detail"]["video_checked"] = bool(facts)
             gates.append(g)
     if "S05" in only:
@@ -666,12 +755,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--auto-cuts", action="store_true",
                     help="when no cuts are declared, measure ffmpeg scene cuts and report them as INFO "
                          "(editorial cuts are intended jumps)")
+    ap.add_argument("--intended", help="JSON file of declared intended events (intended-events/1)")
     ap.add_argument("--only", help="comma separated gate ids (default: all five)")
     ap.add_argument("--motion-min", type=float)
     ap.add_argument("--min-ball-px", type=float)
+    ap.add_argument("--strict-style", action="store_true",
+                    help="treat style-threshold violations (S01, S02, S03, S07) as FAIL instead of WARN")
     ap.add_argument("-o", "--output")
     x = ap.parse_args(argv)
-    th = Thresholds()
+    th = Thresholds(strict_style=x.strict_style)
     if x.motion_min is not None:
         th.motion_min = x.motion_min
     if x.min_ball_px is not None:
@@ -679,8 +771,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         tone = _parse_tone(x.tone_mapping) if x.tone_mapping else None
         cuts = None if x.cuts is None else [int(c) for c in x.cuts.split(",") if c.strip()]
-        doc = run(x.video, x.dump, x.log, cuts, x.auto_cuts, x.only.split(",") if x.only else ALL_GATES, th, tone)
-    except ValueError as e:
+        doc = run(x.video, x.dump, x.log, cuts, x.auto_cuts, x.only.split(",") if x.only else ALL_GATES, th, tone,
+                  intended=x.intended)
+    except (ValueError, IntendedError) as e:
         print(f"usage error: {e}", file=sys.stderr)
         return G.EXIT_USAGE
     except (OSError, subprocess.CalledProcessError) as e:

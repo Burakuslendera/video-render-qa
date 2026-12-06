@@ -47,8 +47,12 @@ export const NEUTRAL_ARROW: CursorShapeDef = { d: 'M0 0 L0 22 L5.4 16.8 L9.2 25 
 export const BUILTIN_SHAPES: Record<string, CursorShapeDef> = { arrow: NEUTRAL_ARROW };
 
 /** Press defaults (explicit, so a scene that omits `press` still gets a defined animation): frames down / hold / up, dip depth. */
+// threshold-source: S (owner, 2026-12-06, default click press timing and scale dip for 30fps playback)
 export const CURSOR_PRESS = { down: 2, hold: 2, up: 4, depth: 0.12 } as const;
+// threshold-source: S (owner, 2026-12-06, default click ring expansion duration in frames at 30fps)
 const RING_FRAMES = 14;
+// threshold-source: M (floating-point epsilon for detecting identical consecutive cursor positions)
+const REST_EPSILON_PX = 1e-6;
 
 /** Cursor kind at a frame (pure): last state keyframe at or before `frame`; 'arrow' before the first or when none given. */
 export function stateAt(frame: number, states?: CursorState[]): CursorKind {
@@ -176,7 +180,7 @@ export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape
   if (!p0) return null;
   // pixel-snap at rest (same position next frame), keep sub-pixel while moving
   const pn = cursorAt(f + 1, path, m);
-  const p = pn && Math.abs(pn.x - p0.x) < 1e-6 && Math.abs(pn.y - p0.y) < 1e-6 ? { x: Math.round(p0.x), y: Math.round(p0.y) } : p0;
+  const p = pn && Math.abs(pn.x - p0.x) < REST_EPSILON_PX && Math.abs(pn.y - p0.y) < REST_EPSILON_PX ? { x: Math.round(p0.x), y: Math.round(p0.y) } : p0;
   const kind = stateAt(f, states);
   const registry: Record<string, CursorShapeDef> = { ...BUILTIN_SHAPES, ...((c.shapes ?? {}) as Record<string, CursorShapeDef>), ...(shapes ?? {}) };
   const sh = registry[shape];

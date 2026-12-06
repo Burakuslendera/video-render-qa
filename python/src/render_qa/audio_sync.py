@@ -21,6 +21,12 @@ from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, machin
                      utf8_stdout, write_json)
 from .config import guard as _config_guard
 
+DEFAULT_WINDOW_FRAMES = 6.0    # threshold-source: S (owner, 2026-12-06, search window around expected event frame)
+DEFAULT_TOLERANCE_FRAMES = 1.0  # threshold-source: S (owner, 2026-12-06, single-frame A/V contact sync tolerance)
+MIN_CORRELATION = 0.5          # threshold-source: S (owner, 2026-12-06, minimum cross-correlation to prefer Method B over envelope)
+MIN_PROMINENCE_DB = 6.0        # threshold-source: S (owner, 2026-12-06, minimum envelope peak prominence above baseline for reliable timing)
+METHOD_DISAGREE_FRAMES = 0.5   # threshold-source: S (owner, 2026-12-06, warning threshold when correlation and envelope methods disagree)
+
 
 def read_wav(path) -> tuple[int, np.ndarray]:
     sr, x = wavfile.read(str(path))
@@ -142,8 +148,8 @@ def main(argv=None):
                     help="JSON: [{name, frame | t, source?: single effect WAV, measure?: bool, tolerance_frames?}] "
                          "or {events: [...]}")
     ap.add_argument("--fps", type=float, default=30.0)
-    ap.add_argument("--window-frames", type=float, default=6.0, help="+- search window around the expected time")
-    ap.add_argument("--tolerance-frames", type=float, default=1.0)
+    ap.add_argument("--window-frames", type=float, default=DEFAULT_WINDOW_FRAMES, help="+- search window around the expected time")
+    ap.add_argument("--tolerance-frames", type=float, default=DEFAULT_TOLERANCE_FRAMES)
     ap.add_argument("--highpass", type=float, default=0.0,
                     help="Hz; zero-phase high-pass to suppress crowd/ambience rumble (0 = off). NOTE: changes the "
                          "envelope peak definition (~0.2 frame in the synthetic test); correlation is unaffected")
@@ -178,7 +184,7 @@ def main(argv=None):
             rec["correlation"] = B
         corr_ok = "correlation" in rec and "error" not in rec["correlation"]
         # decision: reliable correlation if available, else the envelope peak
-        if corr_ok and rec["correlation"]["correlation"] >= 0.5:
+        if corr_ok and rec["correlation"]["correlation"] >= MIN_CORRELATION:
             s, method = rec["correlation"]["peak_offset_frames"], "correlation"
         elif "error" not in A:
             s, method = A["peak_offset_frames"], "envelope"
@@ -188,13 +194,13 @@ def main(argv=None):
         rec["offset_frames"] = s
         rec["passed"] = s is not None and abs(s) <= tol
         warnings = []
-        if "error" not in A and A["prominence_db"] < 6:
+        if "error" not in A and A["prominence_db"] < MIN_PROMINENCE_DB:
             warnings.append("envelope peak is less than 6 dB above the baseline: unreliable")
         if corr_ok and "error" not in A:
             diff = abs(rec["correlation"]["peak_offset_frames"] - A["peak_offset_frames"])
-            if diff > 0.5:
+            if diff > METHOD_DISAGREE_FRAMES:
                 warnings.append(f"the two methods disagree by {diff:.2f} frames")
-        if corr_ok and rec["correlation"]["correlation"] < 0.5:
+        if corr_ok and rec["correlation"]["correlation"] < MIN_CORRELATION:
             warnings.append("correlation < 0.5 (sound may be altered in the mix: time remap/pitch); envelope used")
         rec["warnings"] = warnings
         results.append(rec)

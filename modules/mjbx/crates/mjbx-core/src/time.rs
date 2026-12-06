@@ -15,6 +15,7 @@ use crate::error::{CoreError, Result};
 /// Samples per second of the `Reference600` grid (a constant of the format).
 pub const RATE_HZ: i64 = 600;
 /// Slack, in samples, when mapping an event time to its grid sample (`physanim.reference.SUB_TOL`).
+// threshold-source: M (physanim.reference.SUB_TOL 600 Hz event-mapping slack)
 pub const SUB_TOL: f64 = 1e-6;
 
 /// A count of 1/600 s ticks.
@@ -85,6 +86,7 @@ impl RateSpelling {
 
 /// Relative distance under which a stored `f64` rate is the exact spelling of an NTSC fraction (see
 /// [`Fps::classify_f64`]); the same 1e-12 the fraction search uses for "exact".
+// threshold-source: M (measured #116 separation between 1-ulp f64 NTSC fractions and 6-digit decimals)
 pub const NTSC_EXACT_REL: f64 = 1e-12;
 
 /// `k * 1000 / 1001` for a whole `k`, not itself a whole rate: `rate * 1.001` is an integer.

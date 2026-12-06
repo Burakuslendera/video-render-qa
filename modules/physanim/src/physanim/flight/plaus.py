@@ -25,8 +25,11 @@ from .kin import fd_vel_acc
 
 K_FORCE = 2.0
 K_ACC = 2.0
+# threshold-source: S (owner, 2026-12-06, provisional [T] stance Fz pull tolerance in BW before fast-lane calibration)
 FZ_TOL_BW = 0.05
+# threshold-source: S (owner, 2026-12-06, provisional [T] root linear acceleration floor in m/s^2 for still dofs)
 ACC_FLOOR_LIN = 10.0        # m/s^2
+# threshold-source: S (owner, 2026-12-06, provisional [T] rotational/hinge acceleration floor in rad/s^2 for still dofs)
 ACC_FLOOR_ANG = 100.0       # rad/s^2
 
 

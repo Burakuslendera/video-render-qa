@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One Blender process for ``motion-archive export --blender`` (run inside Blender 5.x).
 
 Usage (normally through ``render_qa.blender_run`` with the GPU lock, if one is configured, held by the caller)::

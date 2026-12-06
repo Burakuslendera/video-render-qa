@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """mjbx_blender: the MuJoCo to Blender glue (package D5) and, since package D6, the Blender 5.3 extension ``mjbx``.
 
 As an extension this package is imported as ``bl_ext.<repo>.mjbx`` and its numeric half is the ``mjbx._native``

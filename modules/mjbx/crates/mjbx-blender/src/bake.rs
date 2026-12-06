@@ -24,8 +24,10 @@ use crate::rig::RigDesc;
 pub const RAW_SCHEMA: &str = "mjbx-blender-raw/1";
 /// An exported joint value farther outside its range than this is clamped and counted (Blender stores
 /// `float32`, so a value written at the range edge reads back a few 1e-8 off).
+// threshold-source: M (Blender float32 round-trip storage margin above ~1e-8 at range edges)
 pub const EXPORT_CLAMP_TOL: f64 = 1e-6;
 /// A sample frame matches a stored frame (contact, flag run edge) within this many frames.
+// threshold-source: M (float64 frame-grid comparison tolerance for contact and stance-run edges)
 pub const FRAME_MATCH_TOL: f64 = 1e-6;
 /// Largest number of samples one export may take.
 pub const MAX_SAMPLES: usize = 50_000_000;

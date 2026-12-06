@@ -11,6 +11,7 @@ This repository will turn them into a reusable, documented toolkit.
 1. **Import** the existing scripts, remove machine-specific absolute paths, add a config file.
 2. **Determinism suite** — two-run comparison with per-tool criteria
    (exact `framemd5` vs. PSNR threshold), plus "render the same frame 3x" check.
+   Milestone 2 is the broader two-run determinism suite, separate from the `#137` parallel-render root-cause fix.
 3. **Golden regression** — store approved renders by hash, per-scene PSNR thresholds in
    `meta.json`, readable diff report (contact sheet + heatmap).
 4. **GPU parity** — adapter detection (WebGL renderer string, per-adapter GPU memory),

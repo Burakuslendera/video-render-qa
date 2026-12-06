@@ -20,10 +20,10 @@ FCURVES_PY = "modules/mjbx/blender/mjbx_blender/fcurves.py"
 #: animation to prove the QA gate fails on it (not an importer or exporter write). Changing the line, or adding a second
 #: creation to it, is a finding again.
 ALLOWED_WRITES_WHY = {
-    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 149): (
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 150): (
         'kp.co[1] = kp.co[1] + float(f["amplitude"]) * float(rng.choice([-1.0, 1.0]))', 1,
         "fault injection: kp.co[1] shifted on purpose"),
-    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 160): (
+    ("modules/mjbx/blender/mjbx_blender/archive_export.py", 161): (
         'fc.keyframe_points[int(f.get("key", 1))].co[1] += float(f["delta"])', 1,
         "fault injection: keyframe value shifted on purpose"),
 }
@@ -356,7 +356,7 @@ def test_the_repo_exemption_is_one_exact_path_not_every_file_called_fcurves_py()
 
 
 def test_an_allowed_write_is_allowed_only_at_its_own_path_line_text_and_count():
-    path, line = "modules/mjbx/blender/mjbx_blender/archive_export.py", 160     # a self-contained statement
+    path, line = "modules/mjbx/blender/mjbx_blender/archive_export.py", 161     # a self-contained statement
     text, count, _ = ALLOWED_WRITES_WHY[(path, line)]
     src = NL * (line - 1) + text
     assert hits(src)["create_lines"] == [line]                                    # the statement is really seen

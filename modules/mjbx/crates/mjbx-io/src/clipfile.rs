@@ -42,8 +42,10 @@ pub const KNOWN_META_KEYS: [&str; 11] = [
 /// Sidecar keys outside [`KNOWN_META_KEYS`] that the cross-check stage validates against the arrays.
 pub const CROSS_CHECKED_META_KEYS: [&str; 2] = ["duration_s", "joints"];
 /// Tolerance of the `qpos` versus named-array cross-check.
+// threshold-source: M (float64 cross-check precision between qpos and named arrays)
 pub const QPOS_TOL: f64 = 1e-9;
 /// Tolerance of the `site_world` versus `site_pos` cross-check, metres.
+// threshold-source: M (CLIP_FORMAT.md contact-frame site_world vs root_pos + R*site_pos tolerance)
 pub const SITE_TOL_M: f64 = 1e-6;
 
 /// A clip as it sits in a file: the typed clip plus everything the format carries around it.

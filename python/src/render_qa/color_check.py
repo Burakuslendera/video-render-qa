@@ -33,8 +33,11 @@ _MATRIX_K = {"bt709": (0.2126, 0.0722), "bt601": (0.299, 0.114)}
 AUTO = "auto"
 # Default encode chain of the target pipeline: only the swscale conversion matters for flat patches.
 DEFAULT_ENCODE_FILTER = "scale=out_color_matrix=bt709:out_range=tv"
-_REACH_RADIUS = 4  # floor search: +-4 codes around the ideal Y'CbCr
-_PATCH = 16        # realized-chain probe: flat patch size in pixels (centre 8x8 is read)
+_REACH_RADIUS = 4  # threshold-source: M (8-bit YCbCr floor search radius +-4 codes around ideal code)
+_PATCH = 16        # threshold-source: M (realized-chain flat patch size in px; center 8x8 read after 4:2:0)
+DEFAULT_DE_THRESHOLD = 1.0    # threshold-source: S (owner, 2026-12-06, default CIEDE2000 median/mean color tolerance)
+DEFAULT_PALETTE_RADIUS = 10.0  # threshold-source: S (owner, 2026-12-06, default palette mode dE00 pre-selection radius)
+DEFAULT_ERODE_PX = 2          # threshold-source: S (owner, 2026-12-06, default palette core edge erosion in pixels)
 
 
 def _ideal_yuv(rgb, matrix: str, range_: str) -> np.ndarray:
@@ -114,7 +117,7 @@ def realized_dch(targets: list[str], matrix: str, range_: str, encode_filter: st
     return res
 
 
-MISMATCH_MARGIN = 2  # realized may exceed the floor by this much before the probe is not trusted
+MISMATCH_MARGIN = 2  # threshold-source: M (max codes realized encode chain may exceed theoretical 8-bit floor before mismatch)
 
 
 def encode_decode_conflict(encode_filter: str, decode: dict) -> str | None:
@@ -232,7 +235,7 @@ def main(argv=None):
     ap.add_argument("--region", action="append", default=[], help="name:x,y,w,h=#HEX (repeatable)")
     ap.add_argument("--palette", action="append", default=[],
                     help="name=#HEX palette target (repeatable; default: [color_check.palette] in render-qa.toml)")
-    ap.add_argument("--threshold", type=float, default=1.0, help="PASS threshold dE00 (median/mean color)")
+    ap.add_argument("--threshold", type=float, default=DEFAULT_DE_THRESHOLD, help="PASS threshold dE00 (median/mean color)")
     ap.add_argument("--channel-threshold", type=_channel_arg, default=AUTO,
                     help="PASS also requires the largest channel difference (0-255) <= this. dE00 alone is loose "
                          "for light colors (two near-white colors such as #F0F0F0 vs #F2F2F2 differ by well under 1). "
@@ -244,8 +247,8 @@ def main(argv=None):
                     help="ffmpeg filter that converts RGB to the delivered YUV in your encode chain (used by "
                          "--channel-threshold auto). If not given: $RENDER_QA_COLOR_ENCODE_FILTER, then "
                          "[color_check] encode_filter in render-qa.toml, else '" + DEFAULT_ENCODE_FILTER + "'")
-    ap.add_argument("--radius", type=float, default=10.0, help="palette mode: dE00 radius around the target")
-    ap.add_argument("--erode", type=int, default=2, help="palette mode: edge removal (pixels)")
+    ap.add_argument("--radius", type=float, default=DEFAULT_PALETTE_RADIUS, help="palette mode: dE00 radius around the target")
+    ap.add_argument("--erode", type=int, default=DEFAULT_ERODE_PX, help="palette mode: edge removal (pixels)")
     ap.add_argument("--matrix", default="auto", choices=["auto", "bt709", "bt601"])
     ap.add_argument("--range", dest="range_", default="auto", choices=["auto", "tv", "pc"])
     ap.add_argument("--default-decode-too", action="store_true",

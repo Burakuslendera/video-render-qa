@@ -190,8 +190,11 @@ def dump_rig(m: mujoco.MjModel, source: str = "") -> dict:
 
 DIGEST_FORMAT = "physanim-model-digest"
 DIGEST_REV = 1                           # not bumped: Reference600.validate checks meta.model_digest.rev against it
+# threshold-source: M (float64 compiled MjModel digest absolute round-off tolerance)
 DIGEST_ATOL = 1e-12
+# threshold-source: M (float64 compiled MjModel digest relative tolerance above XML ~1e-6 drift)
 DIGEST_RTOL = 1e-9
+# threshold-source: M (legacy alias of DIGEST_RTOL kept for importers)
 DIGEST_TOL = 1e-9                        # old absolute tolerance name, kept for importers
 
 # model attribute -> digest key (same as the attribute, except opt scalars)

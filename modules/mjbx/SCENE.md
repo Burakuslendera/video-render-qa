@@ -61,7 +61,9 @@ marked optional may be absent or `null`; the gate that needs it then reports NOT
 The required fields of an object: `bones[].name`; `armatures[].name`, `.bones`; `empties[].name`, `.type`;
 `markers[].name`, `.frame`; `animation_data[].object`; `actions[].name`, `.slots`; `slots[].identifier`,
 `.curves`; `curves[].data_path`, `.array_index`, `.n_keys`, `.interpolation`; `constraints[].name`, `.type`;
-`limits[axis].use`, `.min`, `.max`. All other fields listed above are optional.
+`limits[axis].use`, `.min`, `.max`. All other fields listed above are optional. `constraints[].influence` is written
+only when it is not 1: a scene keyed with `joint_range` `keep` leaves the range limit on the bone with influence 0
+(it does not act; `range_rad` still reads its range), and a default scene has no `influence` key.
 
 Consistency rules the reader enforces: bone names are unique over all armatures (one rig per check);
 armature names, action names and `animation_data` objects are unique; an `animation_data` entry that names
