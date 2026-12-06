@@ -448,3 +448,201 @@ def test_the_verdict_floor_is_not_applied_to_two_frame_flashes(tmp_path):
     rc, data = _cli(_cli_dir(tmp_path, frames), tmp_path)
     assert data["flash_count"] == 1 and data["spike_counted"] == 0
     assert rc == 1
+
+
+def _write_intended(tmp_path, events, name="intended.json"):
+    p = tmp_path / name
+    p.write_text(json.dumps({"schema": "intended-events/1", "events": events}), encoding="utf-8")
+    return p
+
+
+def test_undeclared_events_count_as_defects_matching_legacy_formula():
+    r_spike = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60))
+    assert r_spike["intended_events"] == []
+    assert r_spike["source_cut_events"] == []
+    assert r_spike["defect_count"] == r_spike["spike_counted"] + r_spike["flash_count"] + len(r_spike["gspike_frames"])
+    assert r_spike["defect_count"] >= 1
+
+    r_flash = run(flash(base_frames(), at=9, rect=(40, 20, 120, 80), delta=60, length=2))
+    assert r_flash["defect_count"] == 1
+    assert r_flash["intended_events"] == [] and r_flash["source_cut_events"] == []
+
+
+@pytest.mark.parametrize("kind", ["flash", "pop", "glitch"])
+def test_declared_intended_event_moves_spike_and_gspike_out_of_defects(kind):
+    from render_qa.intended import IntendedEvent
+
+    frames = flash(base_frames(30), at=10, rect=(0, 0, W, H), delta=50)
+    ev = IntendedEvent(frame_range=(10, 10), kind=kind, reason="stylistic impact hit", id="hit-1")
+    r = run(frames, intended=[ev])
+    assert r["defect_count"] == 0
+    assert r["source_cut_events"] == []
+    sources = {item["source"] for item in r["intended_events"]}
+    assert sources == {"spike", "gspike"}
+    for item in r["intended_events"]:
+        assert item["frames"] == [10, 10]
+        assert item["kind"] == kind
+        assert item["reason"] == "stylistic impact hit"
+        assert item["id"] == "hit-1"
+
+
+def test_declared_intended_flash_partial_overlap_still_counts_as_defect():
+    from render_qa.intended import IntendedEvent
+
+    frames = flash(base_frames(30), at=10, rect=(40, 20, 120, 80), delta=60, length=2)
+    # Only frame 10 is declared, but the flash spans [10, 11]
+    ev = IntendedEvent(frame_range=(10, 10), kind="flash", reason="single-frame strobe")
+    r = run(frames, intended=[ev])
+    assert r["defect_count"] == 1
+    assert r["intended_events"] == []
+
+
+def test_real_defect_elsewhere_still_fails_when_other_event_is_declared():
+    from render_qa.intended import IntendedEvent
+
+    frames = flash(base_frames(30), at=10, rect=(40, 20, 60, 40), delta=60)
+    frames = flash(frames, at=20, rect=(40, 20, 60, 40), delta=60)
+    ev = IntendedEvent(frame_range=(10, 10), kind="pop", reason="intentional pop", id="pop-10")
+    r = run(frames, intended=[ev])
+    assert len(r["intended_events"]) == 1
+    assert r["intended_events"][0]["frames"] == [10, 10]
+    assert r["defect_count"] == 1
+
+
+def test_declared_source_cut_moves_event_to_source_cut_events():
+    from render_qa.intended import parse_cut_frames
+
+    frames = flash(base_frames(30), at=12, rect=(40, 20, 60, 40), delta=60)
+    r = run(frames, source_cuts=parse_cut_frames("12"))
+    assert r["defect_count"] == 0
+    assert r["intended_events"] == []
+    assert len(r["source_cut_events"]) == 1
+    assert r["source_cut_events"][0] == {
+        "source": "spike",
+        "frames": [12, 12],
+        "kind": "cut",
+        "reason": "declared source cut",
+        "id": None,
+    }
+
+
+@needs_ffmpeg
+def test_cli_intended_json_passes_for_declared_flash_and_fails_for_undeclared(tmp_path):
+    frames = flash(base_frames(30), at=10, rect=(40, 20, 120, 80), delta=70, length=2)
+    d = _cli_dir(tmp_path, frames, "flash_seq")
+
+    rc_fail, data_fail = _cli(d, tmp_path)
+    assert rc_fail == 1
+    assert data_fail["defect_count"] == 1
+
+    intended_file = _write_intended(
+        tmp_path,
+        [{"frame_range": [10, 11], "kind": "flash", "reason": "lightning transition", "id": "fx-1"}],
+    )
+    out = tmp_path / "pass.json"
+    rc_pass = flicker_scan.main([
+        str(d), "--fps", "30", "--width", str(W), "--height", str(H), "--tile", str(TS),
+        "--intended", str(intended_file), "--no-machine", "-o", str(out),
+    ])
+    env = read_envelope(out)
+    assert rc_pass == 0
+    assert env["result"] == "PASS"
+    assert env["data"]["defect_count"] == 0
+    assert len(env["data"]["intended_events"]) == 1
+    assert env["data"]["intended_events"][0]["id"] == "fx-1"
+    assert "INFO" in env["summary"]
+
+
+@needs_ffmpeg
+def test_cli_cuts_and_kind_cut_pass_as_source_cuts(tmp_path):
+    frames = flash(base_frames(30), at=12, rect=(40, 20, 60, 40), delta=60)
+    d = _cli_dir(tmp_path, frames, "cut_seq")
+
+    rc_cuts, data_cuts = _cli(d, tmp_path, "--cuts", "12")
+    assert rc_cuts == 0
+    assert data_cuts["defect_count"] == 0
+    assert len(data_cuts["source_cut_events"]) == 1
+    assert data_cuts["source_cut_events"][0]["kind"] == "cut"
+
+    cut_file = _write_intended(
+        tmp_path,
+        [{"frame_range": [12, 12], "kind": "cut", "reason": "camera cut A->B", "id": "cut-1"}],
+        name="cuts.json",
+    )
+    rc_json, data_json = _cli(d, tmp_path, "--intended", str(cut_file))
+    assert rc_json == 0
+    assert data_json["defect_count"] == 0
+    assert len(data_json["source_cut_events"]) == 1
+    assert data_json["source_cut_events"][0]["id"] == "cut-1"
+
+
+@needs_ffmpeg
+def test_cli_spilling_or_unmatched_defect_still_fails(tmp_path):
+    frames = flash(base_frames(30), at=10, rect=(40, 20, 120, 80), delta=70, length=2)
+    d = _cli_dir(tmp_path, frames, "spill_seq")
+    intended_file = _write_intended(
+        tmp_path,
+        [{"frame_range": [10, 10], "kind": "flash", "reason": "too narrow range"}],
+    )
+    rc, data = _cli(d, tmp_path, "--intended", str(intended_file))
+    assert rc == 1
+    assert data["defect_count"] >= 1
+
+
+@needs_ffmpeg
+def test_cli_intended_abuse_and_errors_exit_2(tmp_path, capsys):
+    d = _cli_dir(tmp_path, base_frames(30), "abuse_seq")
+    base_args = [str(d), "--fps", "30", "--width", str(W), "--height", str(H), "--tile", str(TS), "--no-machine"]
+
+    # Empty reason
+    bad_reason = _write_intended(
+        tmp_path,
+        [{"frame_range": [5, 5], "kind": "flash", "reason": "   "}],
+        name="bad_reason.json",
+    )
+    assert flicker_scan.main([*base_args, "--intended", str(bad_reason)]) == 2
+    assert "reason" in capsys.readouterr().err.lower()
+
+    # Over-long range (> max_frames=15 for flash)
+    too_long = _write_intended(
+        tmp_path,
+        [{"frame_range": [0, 20], "kind": "flash", "reason": "try to mask whole clip"}],
+        name="too_long.json",
+    )
+    assert flicker_scan.main([*base_args, "--intended", str(too_long)]) == 2
+    assert "max_frames" in capsys.readouterr().err
+
+    # Excessive coverage (> 25% of 30 frames = 7.5 frames, using valid 5-frame chunks)
+    too_much_cov = _write_intended(
+        tmp_path,
+        [
+            {"frame_range": [0, 4], "kind": "flash", "reason": "chunk 1"},
+            {"frame_range": [10, 14], "kind": "flash", "reason": "chunk 2"},
+        ],
+        name="too_much_cov.json",
+    )
+    assert flicker_scan.main([*base_args, "--intended", str(too_much_cov)]) == 2
+    assert "coverage" in capsys.readouterr().err.lower()
+
+    # Missing file
+    assert flicker_scan.main([*base_args, "--intended", str(tmp_path / "does_not_exist.json")]) == 2
+    assert capsys.readouterr().err.strip() != ""
+
+    # Malformed --cuts
+    assert flicker_scan.main([*base_args, "--cuts", "10,abc"]) == 2
+    assert capsys.readouterr().err.strip() != ""
+
+    # Empty --intended path must not be silently ignored
+    assert flicker_scan.main([*base_args, "--intended", ""]) == 2
+    assert capsys.readouterr().err.strip() != ""
+
+
+def test_coverage_validation_respects_nonzero_frame_offset():
+    from render_qa.intended import IntendedError, IntendedEvent
+
+    events = [
+        IntendedEvent(frame_range=(105, 109), kind="flash", reason="offset chunk 1"),
+        IntendedEvent(frame_range=(115, 119), kind="flash", reason="offset chunk 2"),
+    ]
+    with pytest.raises(IntendedError, match="coverage"):
+        run(base_frames(30), frame_offset=100, intended=events)

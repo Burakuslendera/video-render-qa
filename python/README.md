@@ -12,11 +12,11 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `audio-sync` | event frames vs. peak times in the mix WAV |
 | `color-check` | decoded colors vs. expected hex (CIEDE2000 + channel difference; `--channel-threshold auto` follows the encode chain, see docs/CONFIG.md) |
 | `cut-jump` | color and position jump at a cut |
-| `flicker-scan` | tile-based flicker scan of a video or image directory: single-frame pops with their extent (tiles, share of the frame, bounding box), global luma zigzags, static floor, tile shimmer |
+| `flicker-scan` | tile-based flicker scan of a video or image directory: single-frame pops with their extent (tiles, share of the frame, bounding box), global luma zigzags, static floor, tile shimmer; supports `--intended <json>` (`intended-events/1`) and `--cuts <frames>` three-way classification (`intended`, `source_cut`, `defect`) |
 | `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
 | `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
 | `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
-| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md |
+| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway` |
 | `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), EBU R128 loudness and true peak (`--target-lufs`, `--lufs-tol`, `--max-true-peak`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`) |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
@@ -29,7 +29,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md).
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
-Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md).
+Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md). Pass `--intended <json>` (`intended-events/1`) to declare intentional S01 `hold` windows or S02 `offscreen`/`cutaway` windows.
 
 ## Flicker, shimmer and frame difference
 
@@ -43,7 +43,7 @@ boundary (the first frame at or after S, ceil(S * fps)); `source.first_frame` in
 (`--fps` must agree with it); `--fps` is for image directories (default 30). Names may be zero-padded to one width
 or unpadded; a `%` in a path is fine.
 
-- `flicker-scan SOURCE [--start S --duration S --tile 30 --width 960 --height 540]`: frames are grey and
+- `flicker-scan SOURCE [--start S --duration S --tile 30 --width 960 --height 540 --intended FILE.json --cuts FRAMES]`: frames are grey and
   area-downscaled to the analysis size. A single-frame pop is a tile whose difference to both neighbours exceeds
   `--spike-min` while the neighbours agree (`--spike-ratio`); each event gives its frame, the tiles hit, the share of
   the frame and the bounding box. Frame numbers are absolute (the `--start` offset is added). PASS needs at most
@@ -72,6 +72,12 @@ or unpadded; a `%` in a path is fine.
   compensation; flashes in tiles next to the path were still found); drift is not flicker; features much smaller
   than a tile barely move the tile mean. Variable frame rate is not supported: frame numbers assume the container's
   constant rate.
+  Intended events and cuts: pass `--intended <json>` (an `intended-events/1` manifest declaring intentional `flash`,
+  `pop`, `glitch` or `cut` events) and/or `--cuts <frames>` (known source cut frames). Every detected event is
+  classified into one of three buckets: `intended`, `source_cut`, or `defect`; only `defect_count` counts toward the
+  PASS/FAIL verdict, while `intended` and `source_cut` events remain reported in the JSON output. To prevent
+  rubber-stamping, `intended-events/1` manifests enforce abuse limits: each entry requires a non-empty `reason`,
+  per-kind maximum frame durations apply, and total intended coverage cannot exceed 25% of the clip.
 - `grid-shimmer SOURCE [--z 0.3 0.6 --bg-std 10 --max-rate N]`: the shimmer rate at three viewing sizes (each tile
   is 60x60 px of a 1080p frame). Result INFO without `--max-rate`; a size with no background tile gives a null rate
   and NOTM (exit 1), never 0.
