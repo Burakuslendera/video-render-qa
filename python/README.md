@@ -16,6 +16,8 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
 | `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
 | `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
+| `insert-check` | checks a Blender insert (PNG RGBA frames plus `insert.json`) against the pinned colour and determinism contract of the 3D bridge: manifest values, frame rate and count, 8-bit RGBA files of the manifest size, no text chunks; reports the covered area per frame as information |
+| `mask-diff` | checks a placed Blender insert against the 2D layer rendered without it: exactly equal on the transparent mask, outside the insert rectangle and outside its frames; opaque and edge pixels within a level of the straight-alpha composite |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway` |
 | `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), EBU R128 loudness and true peak (`--target-lufs`, `--lufs-tol`, `--max-true-peak`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`) |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
@@ -87,6 +89,10 @@ or unpadded; a `%` in a path is fine.
   `video@N`) or two sequences (two videos or two image directories, paired by position). Identical frames have PSNR
   `null` and `identical: true`. A sequence of another length is a FAIL, not a prefix match. The heatmap is black where
   equal and reaches white at `--heatmap-scale` (default 32) channel levels; for a sequence it shows the worst frame.
+- `mask-diff FRAMES REFERENCE INSERT --from N --x X --y Y [--tol 1]`: FRAMES and REFERENCE are directories of PNGs numbered by
+  composition frame (the composition with and without the insert), INSERT the insert's own frames (`f000.png` ...); the
+  placement is a whole-pixel offset. Reports `mask_violations`, `outside_violations` (both must be 0), `opaque_max` and
+  `edge_max` (within `--tol`). Exit 0 PASS, 1 FAIL, 2 unusable inputs (sizes, frame sets, placement outside the frame).
 
 ## Envelope
 

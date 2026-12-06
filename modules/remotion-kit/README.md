@@ -233,3 +233,7 @@ justified in review.
   with and without the hold every frame is byte-identical), so the hold is kept as a harmless guard, not as a proven
   fix. The test only pins the outcome: right buffer and the same bytes whether frame 0 is a still or the first frame
   of a sequence.
+
+## 3D inserts
+
+`Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. `MjbxBody` puts a recorded physics clip, exported as glTF, into a `Stage` and poses it by frame number (a body or insert made from a recording shows the range-clamped pose of the mjbx import, not the recording: see the caveat in the 3D inserts doc). `test/compositions/Bridge2D3D.tsx` shows both between 2D scenes, and `mask-diff` checks a placed insert against the 2D layer. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).

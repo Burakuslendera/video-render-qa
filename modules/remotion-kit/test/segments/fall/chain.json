@@ -1,0 +1,358 @@
+{
+ "label": "I4",
+ "scene_fps": 30,
+ "frames": [
+  26,
+  86
+ ],
+ "steps": [
+  {
+   "step": "cut",
+   "command": "cut_rec <rec> --label I4 steps 520..1720",
+   "exit": 0,
+   "first_step": 520,
+   "last_step": 1720,
+   "samples": 1201,
+   "source_rec_sha256": "4624741f1abf42621610f0cff5336758fbb894f140f348e1f51fe4972f4d0c02"
+  },
+  {
+   "step": "import-rec",
+   "command": "<bin>/mjbx.exe import-rec --rec '<w>\\src\\rec.npz' --label I4 --model '<w>\\src\\model.xml' --foot-flags none --stride 1 --out '<w>\\clip.npz' --overwrite",
+   "exit": 0
+  },
+  {
+   "step": "dump-rig",
+   "command": "uv run --project modules/physanim physanim dump-rig '<w>\\src\\model.xml' '<w>\\rig.json'",
+   "exit": 0
+  },
+  {
+   "step": "apply-clip",
+   "command": "uv run --project python blender-run -o '<w>\\br_apply.json' --quiet -- --python '<repo>\\modules\\mjbx\\blender\\mjbx_blender\\apply_clip.py' -- '<w>\\rig.json' '<w>\\clip.npz' '<w>\\clip.blend' --scene-fps 30 --work '<w>\\plan'",
+   "exit": 0
+  },
+  {
+   "step": "probe",
+   "command": "uv run --project python blender-run --blend '<w>\\clip.blend' -o '<w>\\br_probe.json' --quiet -- -P '<repo>\\modules\\mjbx\\blender\\tests\\probes\\scene_probe_run.py' -- '<repo>\\modules\\mjbx\\blender' '<w>\\scene.json'",
+   "exit": 0
+  },
+  {
+   "step": "check",
+   "command": "<bin>/mjbx.exe check '<w>\\clip.npz' --model '<w>\\src\\model.xml' --source '<w>\\src\\rec.npz' --scene '<w>\\scene.json' --checks X01,X02,X05,X06,X07 --out '<w>\\check.json' --overwrite",
+   "exit": 1
+  },
+  {
+   "step": "export-gltf",
+   "command": "<bin>/mjbx-blender.exe export-gltf --rig '<w>\\rig.json' --plan-dir '<w>\\plan' --out '<w>\\body.glb' --expected-out '<w>\\fk.npz'",
+   "exit": 0
+  },
+  {
+   "step": "fk-json",
+   "command": "fk_to_json fk.npz fk.json",
+   "exit": 0
+  },
+  {
+   "step": "fidelity",
+   "command": "joint_range_report + body_vs_recording (numpy)",
+   "exit": 0
+  }
+ ],
+ "check_gates": [
+  {
+   "id": "X01",
+   "status": "PASS",
+   "coverage": {
+    "compared": 31,
+    "total": 31
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": 5.981445294622745e-08
+  },
+  {
+   "id": "X02",
+   "status": "PASS",
+   "coverage": {
+    "compared": 2,
+    "total": 2
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": null
+  },
+  {
+   "id": "X05",
+   "status": "PASS",
+   "coverage": {
+    "compared": 31,
+    "total": 31
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": 0.0
+  },
+  {
+   "id": "X06",
+   "status": "FAIL",
+   "coverage": {
+    "compared": 37262,
+    "total": 37262
+   },
+   "not_measured": null,
+   "failed": [
+    "ankle_y_left: 3114 value(s) outside the range, worst by 5.716e-1 rad",
+    "ankle_y_right: 3114 value(s) outside the range, worst by 4.701e-1 rad",
+    "elbow_left: 1482 value(s) outside the range, worst by 6.317e-2 rad",
+    "elbow_right: 1524 value(s) outside the range, worst by 1.810e-2 rad",
+    "hip_x_left: 1764 value(s) outside the range, worst by 2.524e-2 rad",
+    "hip_x_right: 1725 value(s) outside the range, worst by 1.659e-2 rad",
+    "hip_y_left: 1248 value(s) outside the range, worst by 5.725e-2 rad",
+    "hip_y_right: 1623 value(s) outside the range, worst by 6.277e-2 rad",
+    "hip_z_left: 2442 value(s) outside the range, worst by 1.464e-1 rad",
+    "hip_z_right: 2589 value(s) outside the range, worst by 1.847e-1 rad",
+    "knee_left: 1551 value(s) outside the range, worst by 7.165e-2 rad",
+    "knee_right: 1746 value(s) outside the range, worst by 6.810e-2 rad",
+    "shoulder2_left: 2199 value(s) outside the range, worst by 2.290e-2 rad",
+    "shoulder2_right: 2175 value(s) outside the range, worst by 1.712e-2 rad"
+   ],
+   "value": 0.5715548805967405
+  },
+  {
+   "id": "X07",
+   "status": "PASS",
+   "coverage": {
+    "compared": 32,
+    "total": 32
+   },
+   "not_measured": null,
+   "failed": null,
+   "value": null
+  }
+ ],
+ "check_exit": 1,
+ "joint_range": {
+  "samples": 1201,
+  "range_tolerance_rad": 1e-06,
+  "source": {
+   "shoulder2_right": {
+    "samples_out": 725,
+    "worst_excess_rad": 0.017122125472422756
+   },
+   "elbow_right": {
+    "samples_out": 508,
+    "worst_excess_rad": 0.01810416575983398
+   },
+   "shoulder2_left": {
+    "samples_out": 733,
+    "worst_excess_rad": 0.022899875747230958
+   },
+   "elbow_left": {
+    "samples_out": 494,
+    "worst_excess_rad": 0.06317047757963246
+   },
+   "hip_x_right": {
+    "samples_out": 575,
+    "worst_excess_rad": 0.01659284083930873
+   },
+   "hip_z_right": {
+    "samples_out": 863,
+    "worst_excess_rad": 0.18466112464271656
+   },
+   "hip_y_right": {
+    "samples_out": 541,
+    "worst_excess_rad": 0.06276979990905163
+   },
+   "knee_right": {
+    "samples_out": 582,
+    "worst_excess_rad": 0.06809646338758629
+   },
+   "ankle_y_right": {
+    "samples_out": 1038,
+    "worst_excess_rad": 0.47010980729735263
+   },
+   "hip_x_left": {
+    "samples_out": 588,
+    "worst_excess_rad": 0.025241431144448018
+   },
+   "hip_z_left": {
+    "samples_out": 814,
+    "worst_excess_rad": 0.14636818984345346
+   },
+   "hip_y_left": {
+    "samples_out": 416,
+    "worst_excess_rad": 0.05724901961481288
+   },
+   "knee_left": {
+    "samples_out": 517,
+    "worst_excess_rad": 0.0716466387419642
+   },
+   "ankle_y_left": {
+    "samples_out": 1038,
+    "worst_excess_rad": 0.5715548686376646
+   }
+  },
+  "chain_clip_vs_source_max_abs_diff_rad": 0.0,
+  "x06_parity": {
+   "ok": true,
+   "problems": [],
+   "range_sources": 3,
+   "worst_rad_raw": 0.5715548686376646,
+   "worst_rad_x06": 0.5715548805967405,
+   "tolerance_rad": 1e-06
+  },
+  "import_clamp": {
+   "gate": "IP03",
+   "status": "WARN",
+   "clamped_samples": {
+    "ankle_y_left": 1038,
+    "ankle_y_right": 1038,
+    "elbow_left": 494,
+    "elbow_right": 508,
+    "hip_x_left": 588,
+    "hip_x_right": 575,
+    "hip_y_left": 416,
+    "hip_y_right": 541,
+    "hip_z_left": 814,
+    "hip_z_right": 863,
+    "knee_left": 517,
+    "knee_right": 582,
+    "shoulder2_left": 733,
+    "shoulder2_right": 725
+   },
+   "clamped_total": 9432,
+   "max_excess_rad": {
+    "ankle_y_left": 0.5715548686376646,
+    "ankle_y_right": 0.47010980729735263,
+    "elbow_left": 0.06317047757963246,
+    "elbow_right": 0.01810416575983398,
+    "hip_x_left": 0.025241431144448018,
+    "hip_x_right": 0.01659284083930873,
+    "hip_y_left": 0.05724901961481288,
+    "hip_y_right": 0.06276979990905163,
+    "hip_z_left": 0.14636818984345346,
+    "hip_z_right": 0.18466112464271656,
+    "knee_left": 0.0716466387419642,
+    "knee_right": 0.06809646338758629,
+    "shoulder2_left": 0.022899875747230958,
+    "shoulder2_right": 0.017122125472422756
+   },
+   "equals_raw_recording": true,
+   "meaning": "every sample outside its range is written at the range edge: the glTF body and the Blender insert show that clamped pose, not the recorded value"
+  }
+ },
+ "body_vs_recording": {
+  "frames": 61,
+  "leaves": 22,
+  "worst_mm": 49.94613341768428,
+  "worst_leaf": "foot1_left",
+  "worst_frame": 41,
+  "frames_over_1mm": 52,
+  "foot_below_floor": {
+   "capsule_radius_m": 0.03024,
+   "tolerance_m": 0.001,
+   "frames_body": 22,
+   "frames_recording": 1
+  },
+  "foot_slip_body": {
+   "band_m": 0.03,
+   "pairs": 39,
+   "max_mm_per_frame": 25.860147379962836,
+   "p95_mm_per_frame": 13.002157476337203
+  },
+  "foot_slip_recording": {
+   "band_m": 0.03,
+   "pairs": 45,
+   "max_mm_per_frame": 22.257367674360037,
+   "p95_mm_per_frame": 10.69445783333479
+  }
+ },
+ "foot_slip_fk": {
+  "band_m": 0.03,
+  "pairs": 39,
+  "max_mm_per_frame": 25.860147379962836,
+  "p95_mm_per_frame": 13.002157476337203
+ },
+ "check_excluded": {
+  "X03": "no producer: the clip carries no model_digest (CHECK.md)",
+  "X04": "agreement is always NOTM: no independent flag source (CHECK.md)",
+  "X08": "needs --com; the Rust side has no mass model (CHECK.md)",
+  "X09": "the 600 Hz import-rec sidecar has no scene_density against a 30 fps scene",
+  "X10": "needs --axis-test / --bin / --bin-json"
+ },
+ "transfer_gates": {
+  "gates": [
+   {
+    "detail": {
+     "all_ticks_max_mm": 0.006412995714117892,
+     "compared": 26422,
+     "fail_mm": 1.0,
+     "half_frame_max_mm": 0.00615669345456475,
+     "mean_mm": 0.0012625771183862344,
+     "objects": 22,
+     "on_frame_max_mm": 0.00423252401918856,
+     "stride": 20,
+     "ticks": 1201,
+     "total": 26422,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT01",
+    "name": "dense transfer all-ticks max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.006412995714117892
+   },
+   {
+    "detail": {
+     "compared": 1320,
+     "fail_mm": 1.0,
+     "mean_mm": 0.0012582620856885214,
+     "stride": 20,
+     "total": 1320,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT02",
+    "name": "dense transfer half-frame max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.00615669345456475
+   },
+   {
+    "detail": {
+     "compared": 1342,
+     "fail_mm": 1.0,
+     "mean_mm": 0.0012830383944611727,
+     "stride": 20,
+     "total": 1342,
+     "unit": "mm",
+     "warn_mm": 0.02
+    },
+    "id": "DT03",
+    "name": "dense transfer on-frame max error (mm)",
+    "status": "PASS",
+    "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+    "value": 0.00423252401918856
+   }
+  ],
+  "inputs": {
+   "transfer_blender.npz": "8672b9633de72260f984bdb4e18d95754adc871fd0e760d003afa40f9b31fd3c",
+   "transfer_truth.npz": "a8d48d698a75f884bb151b0d01086d29576abb6996dff4e12e3dfb1366f22834"
+  },
+  "schema": "gate-result/1",
+  "tool": "mjbx-blender check-transfer",
+  "tool_version": "0.1.0"
+ },
+ "outputs_sha256": {
+  "src/rec.npz": "560e52cb7b576ff3fa535b219c9247f365334b835c355bdbe50d939ef308e2fa",
+  "src/model.xml": "cc0052e26c0d297742d292aa8e73c8cdf2d8fe52c1f05ddfb2787d7dc733be13",
+  "clip.npz": "a35ba43139ea1af28f7cb24a9418fd423e8f30c391c8529f652c591dd45218a6",
+  "clip.json": "832509e68e9b125e5e36559e9dfb07db47091f0b703b5bf7a05d44d5324f5d5f",
+  "rig.json": "2036349e51fc3bda043aacfe22d78f18196ffc39a4ccbf3c3880b9b08fae3718",
+  "body.glb": "8e66bf47c6d3165d827a98528ae58ad0cebc00ce04bfc45888a57d62f1df9785",
+  "fk.npz": "a984b35ee98bd0859709c2d7c74d1399b9e86d83967717b6dde9cb4645408ba3",
+  "fk.json": "2761c2bf98d7c4a3ee52548d063385920637ba4c7203c5ca261f224691a0629d",
+  "check.json": "596554f147d512ead7e4a37d8ab5ba78247813208e8f88e13ca8138b5409a1ee",
+  "scene.json": "587a10d3ab9534fe49c9f0a3c5c49a6841d7d29f1fd66a20445388ba8098fe31",
+  "plan/transfer_gates.json": "833201b479732f22e3335dcab0a507a437195795d393f0d0c14647dcda346cb0"
+ }
+}

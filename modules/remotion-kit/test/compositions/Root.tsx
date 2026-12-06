@@ -9,6 +9,9 @@ import { ArrowSlide, CaretProbe, CursorWarnProbe, HandSizes } from './InkProbes.
 import { HAND_SIZES } from './constants.js';
 import { SLIDE } from './slide.js';
 import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
+import { InsertProbe } from './InsertProbes.js';
+import { Bridge2D3D } from './Bridge2D3D.js';
+import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
 import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
 
 const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
@@ -35,6 +38,20 @@ export const Root: React.FC = () => (
     <Composition id="CursorWarnProbe" component={CursorWarnProbe} durationInFrames={5} fps={30} width={800} height={200} defaultProps={{ jump: true, limit: undefined as number | undefined }} />
     <Composition id="HandSizes" component={HandSizes} durationInFrames={1} fps={30} width={HAND_SIZES.cell * 3} height={500} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
     <Composition id="CursorSheet" component={CursorSheet} durationInFrames={1} fps={30} width={300} height={320} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
+    <Composition id="InsertProbe" component={InsertProbe} durationInFrames={60} fps={30} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
+    <Composition id="InsertProbe24" component={InsertProbe} durationInFrames={60} fps={24} width={640} height={360} defaultProps={{ fixture: 'insert-unit' as const, from: 5, x: 100, y: 50, mode: 'checked' as const }} />
+    {(['jump', 'fall', 'both'] as BridgeVariant[]).map((variant) => (
+      <Composition
+        key={variant}
+        id={`Bridge2D3D-${variant}`}
+        component={Bridge2D3D as unknown as React.FC<Record<string, unknown>>}
+        durationInFrames={bridgeDuration(variant)}
+        fps={BRIDGE.fps}
+        width={BRIDGE.w}
+        height={BRIDGE.h}
+        defaultProps={{ variant }}
+      />
+    ))}
     <Composition id="StartFrameProbe" component={StartFrameProbe} durationInFrames={START_FRAME_PROBE.frames} fps={30} width={START_FRAME_PROBE.width} height={START_FRAME_PROBE.height} defaultProps={{ composited: 'none' as StartFrameComposited, parts: 'text' as StartFrameParts }} />
   </>
 );

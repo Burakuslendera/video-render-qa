@@ -91,7 +91,26 @@ provisioned is recorded in the studio guide; the rendering rules that depend on 
 
 ## 3D and Blender
 
-<!-- Reserved: the 3D bridge change adds the pinned Blender build, its hash and the chain of build commands here. -->
+Needed only for the Blender tests, the insert renders and the real-physics segment chain; without Blender those tests skip
+with a reason and the committed fixtures keep the rest of the 3D tests runnable.
+
+- **Blender build.** Use one pinned build and record it with its hash; do not use a self-updating install. The inserts
+  committed so far were rendered with Blender 5.3.0 (build date 2026-11-10, hash `02f0899d78e3`), written into each
+  `insert.json`; `insert-check --expect-blender 5.3.0` warns on a different build. That 5.3.0 is the local Steam
+  install, which updates itself: no build was pinned or downloaded (not approved), so the inserts are not tied to a
+  recorded build. The sha256 of the binary used was `6670c69fbb562c0fd1fae1e35f5413a90781cdf7d44af151ee4c9c3b82a38174`. Which build becomes the pinned one
+  (the 5.2.4 LTS was the tested candidate) is not decided in the repository yet. Point `RENDER_QA_BLENDER` (or
+  `blender-run --blender`) at it. Do not download a build as part of the tests.
+- **Chain tools.** `cargo build -p mjbx-cli -p mjbx-blender` (see `modules/mjbx/README.md`), `MJBX_BLENDER_BIN`, and the
+  physanim environment (`uv sync` in `modules/physanim`).
+- **Regenerate a segment.** `modules/remotion-kit/tools/regenerate_segment.py` runs the whole chain (cut, `import-rec`,
+  `dump-rig`, `apply_clip.py`, scene probe, `mjbx check`, `export-gltf`, forward-kinematics JSON, optionally the insert
+  render); each segment's `PROVENANCE.md` has the exact commands. The recordings come from a studio run that is not in
+  the repositories and was made from a dirty source tree, so a segment is regenerated from its committed cut.
+- **Browser and python tools for the QA.** `KIT_BROWSER_EXECUTABLE` (a chrome-headless-shell for Remotion) enables the
+  kit's browser tests; the 3D QA tests also need a python with `render_qa` (`RENDER_QA_PYTHON`, or `python/.venv`) and
+  ffmpeg on PATH.
+- **Demo.** `node modules/remotion-kit/tools/render-bridge-demo.mjs --out DIR` (outside the repository).
 
 ## Not in the repositories
 

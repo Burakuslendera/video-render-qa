@@ -1,0 +1,88 @@
+{
+ "gates": [
+  {
+   "detail": {
+    "coverage": {
+     "compared": 31,
+     "total": 31
+    }
+   },
+   "id": "X01",
+   "lesson": "R7,A09",
+   "name": "clip range matches the rig range",
+   "status": "PASS",
+   "threshold": "clip range_rad equals the rig range, |delta| <= 1e-6 rad, for every hinge",
+   "value": 5.981445294622745e-8
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 2,
+     "total": 2
+    }
+   },
+   "id": "X02",
+   "lesson": "R7",
+   "name": "clip and source hashes match the sidecar",
+   "status": "PASS",
+   "threshold": "sidecar clip_npz_sha256 equals sha256 of the .npz; source_sha256 (or import.rec_sha256) equals sha256 of the source record"
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 31,
+     "total": 31
+    },
+    "site_world": "absent: not checked, nothing to compare"
+   },
+   "id": "X05",
+   "lesson": "R7,A10",
+   "name": "qpos0 equals ref and site_world matches the model",
+   "status": "PASS",
+   "threshold": "scene qpos0 equals the model ref per hinge (1e-6 rad); site_world equals model forward kinematics at every frame (1 mm)",
+   "value": 0.0
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 37262,
+     "total": 37262
+    },
+    "failed": [
+     "hip_y_left: 54 value(s) outside the range, worst by 1.111e-1 rad",
+     "hip_y_right: 57 value(s) outside the range, worst by 1.490e-1 rad",
+     "lumbar_y: 96 value(s) outside the range, worst by 1.431e-1 rad"
+    ]
+   },
+   "id": "X06",
+   "lesson": "R7,A17",
+   "name": "values inside the limits, limits away from the flip",
+   "status": "FAIL",
+   "threshold": "every value inside the joint range (1e-6 rad); |limit - qpos0| < pi - 0.1 for both limits",
+   "value": 0.14902074129940251
+  },
+  {
+   "detail": {
+    "coverage": {
+     "compared": 32,
+     "total": 32
+    }
+   },
+   "id": "X07",
+   "lesson": "R7",
+   "name": "rotation mode matches the key path",
+   "status": "PASS",
+   "threshold": "every key path of a bone is readable and its rotation property matches the bone's rotation mode; no position keys on a connected bone"
+  }
+ ],
+ "inputs": {
+  "clip.json": "47bda987dd4418d6136c59aa1209b8d68f48071c05e99ec5473804ad941c3b13",
+  "clip.npz": "bd903ca6f5e43429e1355670f9a2348c11e722a002d47bb903e0e16febb6c5c4",
+  "model.xml": "fae6499e727fc762bd1b8c5f02800e12f8532124285a17211c3de972708e4c1c",
+  "rec.npz": "bb80b1498081d2fde0d3630753825c3d0d912e57b9bdac755a4ab6a431ad73b0",
+  "scene.json": "b179e766b3448112a0c83b727ac3d07975da69d8380f31dbaa917b5889ab5bef"
+ },
+ "schema": "gate-result/1",
+ "tool": "mjbx check",
+ "tool_version": "0.1.0"
+}

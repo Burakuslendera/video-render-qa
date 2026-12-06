@@ -1,0 +1,64 @@
+{
+ "gates": [
+  {
+   "detail": {
+    "all_ticks_max_mm": 0.006412995714117892,
+    "compared": 26422,
+    "fail_mm": 1.0,
+    "half_frame_max_mm": 0.00615669345456475,
+    "mean_mm": 0.0012625771183862344,
+    "objects": 22,
+    "on_frame_max_mm": 0.00423252401918856,
+    "stride": 20,
+    "ticks": 1201,
+    "total": 26422,
+    "unit": "mm",
+    "warn_mm": 0.02
+   },
+   "id": "DT01",
+   "name": "dense transfer all-ticks max error (mm)",
+   "status": "PASS",
+   "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+   "value": 0.006412995714117892
+  },
+  {
+   "detail": {
+    "compared": 1320,
+    "fail_mm": 1.0,
+    "mean_mm": 0.0012582620856885214,
+    "stride": 20,
+    "total": 1320,
+    "unit": "mm",
+    "warn_mm": 0.02
+   },
+   "id": "DT02",
+   "name": "dense transfer half-frame max error (mm)",
+   "status": "PASS",
+   "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+   "value": 0.00615669345456475
+  },
+  {
+   "detail": {
+    "compared": 1342,
+    "fail_mm": 1.0,
+    "mean_mm": 0.0012830383944611727,
+    "stride": 20,
+    "total": 1342,
+    "unit": "mm",
+    "warn_mm": 0.02
+   },
+   "id": "DT03",
+   "name": "dense transfer on-frame max error (mm)",
+   "status": "PASS",
+   "threshold": "<= 1.0 mm (FAIL > 1.0 mm; WARN > 0.02 mm)",
+   "value": 0.00423252401918856
+  }
+ ],
+ "inputs": {
+  "transfer_blender.npz": "8672b9633de72260f984bdb4e18d95754adc871fd0e760d003afa40f9b31fd3c",
+  "transfer_truth.npz": "a8d48d698a75f884bb151b0d01086d29576abb6996dff4e12e3dfb1366f22834"
+ },
+ "schema": "gate-result/1",
+ "tool": "mjbx-blender check-transfer",
+ "tool_version": "0.1.0"
+}
