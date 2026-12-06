@@ -120,6 +120,19 @@ export const RULES = [
   { id: 'text-transform-case', category: 'technical', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', re: /text-?transform["']?\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i },
   { id: 'math-random', category: 'technical', why: 'Math.random breaks frame determinism; use the seeded generator', re: /\bMath\s*\.\s*random\s*\(/ },
   { id: 'mascot', category: 'style', why: 'no mascot / character imagery', re: /mascot|maskot/i },
+  // #137: a composited layer keeps raster from earlier frames of the same tab, so a frame depends on the render start
+  {
+    id: 'will-change-transform',
+    category: 'technical',
+    why: 'will-change: transform composites the layer; its raster is reused across frames, so pixels depend on the render start frame (#137)',
+    re: /will-?change["']?\s*:\s*[`'"]?[^;}\n:'"]*\btransform/i,
+  },
+  {
+    id: 'transform-3d',
+    category: 'technical',
+    why: '3D transform functions composite the layer; its raster is reused across frames, so pixels depend on the render start frame (#137)',
+    re: /\b(?:translate3d|translateZ|scale3d|scaleZ|rotate3d|matrix3d|perspective)\s*\(/,
+  },
 ];
 
 export const ASSET_NAME_BANNED = /mascot|maskot|character|karakter|ai[-_]?gen/i;

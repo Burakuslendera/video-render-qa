@@ -9,6 +9,7 @@ import { ArrowSlide, CaretProbe, CursorWarnProbe, HandSizes } from './InkProbes.
 import { HAND_SIZES } from './constants.js';
 import { SLIDE } from './slide.js';
 import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
+import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
 
 const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
 
@@ -34,5 +35,6 @@ export const Root: React.FC = () => (
     <Composition id="CursorWarnProbe" component={CursorWarnProbe} durationInFrames={5} fps={30} width={800} height={200} defaultProps={{ jump: true, limit: undefined as number | undefined }} />
     <Composition id="HandSizes" component={HandSizes} durationInFrames={1} fps={30} width={HAND_SIZES.cell * 3} height={500} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
     <Composition id="CursorSheet" component={CursorSheet} durationInFrames={1} fps={30} width={300} height={320} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />
+    <Composition id="StartFrameProbe" component={StartFrameProbe} durationInFrames={START_FRAME_PROBE.frames} fps={30} width={START_FRAME_PROBE.width} height={START_FRAME_PROBE.height} defaultProps={{ composited: 'none' as StartFrameComposited, parts: 'text' as StartFrameParts }} />
   </>
 );
