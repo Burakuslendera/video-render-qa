@@ -22,6 +22,7 @@ use crate::rig::RigDesc;
 /// Schema string of `plan.json`.
 pub const PLAN_SCHEMA: &str = "mjbx-blender-plan/1";
 /// A joint value farther outside its range than this is counted as clamped.
+// threshold-source: M (float64 rounding slack when counting joint-range clamps at import)
 pub const CLAMP_COUNT_TOL: f64 = 1e-9;
 
 /// Options of an import.

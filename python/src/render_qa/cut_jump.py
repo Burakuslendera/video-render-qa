@@ -17,6 +17,11 @@ from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, ciede2000, envel
                      rgb_hex, srgb_to_lab, utf8_stdout, write_json)
 from .config import guard as _config_guard
 
+DEFAULT_COLOR_THRESHOLD = 2.0  # threshold-source: S (owner, 2026-12-06, default mean per-pixel dE00 cut-jump limit)
+DEFAULT_SHIFT_THRESHOLD = 1.0  # threshold-source: S (owner, 2026-12-06, default edge-shift cut-jump limit in px)
+MIN_PHASE_SHARPNESS = 5.0      # threshold-source: S (owner, 2026-12-06, minimum phase-correlation peak sharpness for reliable shift)
+JND_DE2000 = 2.3               # threshold-source: M (CIE 2000 standard just-noticeable difference threshold)
+
 
 def edge_map(lab_L: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     gx = ndimage.sobel(lab_L, axis=1)
@@ -64,8 +69,8 @@ def main(argv=None):
         description="Color and position jump at a cut (A = last frame before the cut, B = first frame after).")
     ap.add_argument("a", help="source A (e.g. frames_dir@last)")
     ap.add_argument("b", help="source B (e.g. other_frames_dir@first)")
-    ap.add_argument("--color-threshold", type=float, default=2.0, help="PASS: mean per-pixel dE00 <= this")
-    ap.add_argument("--shift-threshold", type=float, default=1.0, help="PASS: |shift| (px) <= this")
+    ap.add_argument("--color-threshold", type=float, default=DEFAULT_COLOR_THRESHOLD, help="PASS: mean per-pixel dE00 <= this")
+    ap.add_argument("--shift-threshold", type=float, default=DEFAULT_SHIFT_THRESHOLD, help="PASS: |shift| (px) <= this")
     ap.add_argument("--scale", type=int, default=2,
                     help="downscale for edge/shift computation (speed); the shift is reported at full resolution")
     ap.add_argument("--diff-png", help="write the dE00 difference map as PNG")
@@ -99,7 +104,7 @@ def main(argv=None):
                    "a_to_b_p95_px": round(float(np.percentile(da[ka], 95)) * s, 3)}
     no_edges = not ka.any() and not kb.any()
     shift = float(np.hypot(dx, dy)) * s
-    shift_reliable = not (no_edges or sharp < 5)
+    shift_reliable = not (no_edges or sharp < MIN_PHASE_SHARPNESS)
     if x.diff_png:
         from PIL import Image
         g = np.clip(de * 255 / 10.0, 0, 255).astype(np.uint8)  # 10 dE = white
@@ -115,7 +120,7 @@ def main(argv=None):
                   "pixel_de2000_mean": round(float(de.mean()), 3),
                   "pixel_de2000_p95": round(float(np.percentile(de, 95)), 3),
                   "pixel_de2000_max": round(float(de.max()), 3),
-                  "above_jnd_ratio": round(float((de > 2.3).mean()), 5)},
+                  "above_jnd_ratio": round(float((de > JND_DE2000).mean()), 5)},
         "position": {"shift_dx_px": round(dx * s, 3), "shift_dy_px": round(dy * s, 3), "shift_px": round(shift, 3),
                      "phase_peak_sharpness": round(sharp, 1), "shift_reliable": shift_reliable,
                      "edge_pixels_a": int(ka.sum()), "edge_pixels_b": int(kb.sum()), "chamfer": chamfer,

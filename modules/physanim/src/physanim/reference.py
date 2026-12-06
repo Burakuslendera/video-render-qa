@@ -24,7 +24,9 @@ DIGEST_FORMAT = "physanim-model-digest"      # must equal physanim.model.DIGEST_
 DIGEST_REV = 1
 EVENT_KEYS = ("kind", "t_sim", "frame_sub")
 KIND_RE = re.compile(r"[a-z][a-z0-9_]*(:[a-z0-9_]+)?")      # used with fullmatch
+# threshold-source: M (float64 time-to-600Hz-sample floor slack, docs/REFERENCE600.md)
 SUB_TOL = 1e-6          # tolerance (in samples) when mapping t_sim to frame_sub
+# threshold-source: M (Reference600 unit-quaternion norm tolerance |q| - 1, docs/REFERENCE600.md)
 UNIT_TOL = 1e-6         # tolerance of |root quaternion| - 1
 # meta keys every producer must write (see docs/REFERENCE600.md, "Metadata"); value checks in validate()
 REQUIRED_META = ("source", "joint_names", "model_profile", "model_digest", "clip_sha256", "spline", "pad_s",

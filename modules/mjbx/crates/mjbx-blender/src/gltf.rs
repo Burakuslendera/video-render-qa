@@ -27,6 +27,7 @@ use crate::plan::Plan;
 use crate::reduce::{ROOT_CHANNELS, evaluate_curves};
 
 /// The round trip may differ by at most this many metres.
+// threshold-source: M (glTF float32 accessor quantisation round-trip bound for GT01 and GT04)
 pub const ROUNDTRIP_TOL_M: f64 = 1e-5;
 /// Threshold text of `GT01`.
 pub const GT01_THRESHOLD_TEXT: &str = "<= 1e-5 m (FAIL above; no WARN band)";

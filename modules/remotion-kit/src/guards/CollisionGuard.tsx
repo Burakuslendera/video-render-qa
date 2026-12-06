@@ -18,7 +18,12 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  * `allow` entries `{ pair?, id?, frameRange?, reason }` suppress matching label-label or label-zone violations
  * when `reason` is non-empty and (if given) `frame` lies inside the inclusive `frameRange`.
  */
+// threshold-source: M (2px minimum overlap on both axes; 1px graze is not a collision per guards.test.ts)
 const TOL = 2;
+// threshold-source: S (owner, 2026-12-06, faded-out protected zones below 5% opacity are visually absent)
+const MIN_ZONE_OPACITY = 0.05;
+// threshold-source: M (ignore sub-1px collapsed DOM rects)
+const MIN_BOX_PX = 1;
 
 export interface CollisionAllow {
   pair?: [string, string];
@@ -99,9 +104,9 @@ export function checkCollisions(
   const zones: Array<Item & { kind: string }> = [];
   root.querySelectorAll('[data-hl],[data-lit],[data-protect]').forEach((el) => {
     // like labels: a zone that is faded out, or clipped (a band that is still revealing), counts only as far as it shows
-    if (effOpacity(el) < 0.05) return;
+    if (effOpacity(el) < MIN_ZONE_OPACITY) return;
     const b = el.getBoundingClientRect();
-    if (b.width < 1 || b.height < 1) return;
+    if (b.width < MIN_BOX_PX || b.height < MIN_BOX_PX) return;
     const shown = visibleRect(el, { l: b.left, t: b.top, r: b.right, b: b.bottom });
     if (!shown) return;
     const kind = el.hasAttribute('data-hl') ? 'highlighted capture text' : el.hasAttribute('data-lit') ? 'lit capture text' : 'protected capture region';

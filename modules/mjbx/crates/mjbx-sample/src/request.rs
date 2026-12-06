@@ -7,8 +7,10 @@ use serde_json::Value;
 use crate::error::{Result, SampleError};
 
 /// Allowed deviation of a key quaternion's norm from 1 (`physanim.reference.UNIT_TOL`).
+// threshold-source: M (physanim.reference.UNIT_TOL key quaternion norm tolerance)
 pub const UNIT_TOL: f64 = 1e-6;
 /// Two times closer than this (seconds) are the same knot.
+// threshold-source: M (float64 knot-coincidence and key-range boundary tolerance)
 pub const TIME_EPS: f64 = 1e-9;
 /// Event kinds that describe a phase change; the suffix names a contact column.
 pub const PHASE_KINDS: [&str; 2] = ["takeoff", "touchdown"];

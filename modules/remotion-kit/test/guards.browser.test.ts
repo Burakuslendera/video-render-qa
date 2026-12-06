@@ -32,11 +32,19 @@ test('T10 minGap: labels 4 px apart fail with minGap 8 at frame 50, 12 px apart 
 test('T27 data-protect: a card overlapping a protected capture region from frame 50 fails there', { skip: browserSkip }, async () => {
   await failsAt(['protect'], START.protect, 'collision', /overlaps protected capture region "capture"/);
 });
-test('K-E1 text floor: text that drops to 14 px at frame 50 fails at 50', { skip: browserSkip }, async () => {
-  await failsAt(['floor'], START.floor, 'text-floor', /"floor text" 14\.0px/);
+test('K-E1 text floor: defaults to report (warn) mode without failing the render', { skip: browserSkip }, async () => {
+  const r = await renderRange('GuardFixture', 0, LAST, { cases: ['floor'] });
+  assert.equal(r.error, null, String(r.error));
+  const lines = r.guardLines.filter((l) => l.guard === 'text-floor' && l.kind === 'text');
+  assert.ok(lines.length > 0, 'expected text-floor report lines in default warn mode');
+  assert.equal(Math.min(...lines.map((l) => l.frame)), START.floor);
+  assert.match(String(lines[0].msg), /"floor text" 14\.0px/);
 });
-test('T34 capture text floor: a capture with 14 px source text fails at display scale 1 (frame 50) and passes at scale 2', { skip: browserSkip }, async () => {
-  await failsAt(['capture'], START.capture, 'text-floor', /capture text 14px at display scale 1\.00 is 14\.0px/);
+test('K-E1 text floor: explicit mode="throw" fails at frame 50 when text drops to 14 px', { skip: browserSkip }, async () => {
+  await failsAt(['floor'], START.floor, 'text-floor', /"floor text" 14\.0px/, { mode: 'throw' });
+});
+test('T34 capture text floor: explicit mode="throw" fails at display scale 1 (frame 50) and passes at scale 2', { skip: browserSkip }, async () => {
+  await failsAt(['capture'], START.capture, 'text-floor', /capture text 14px at display scale 1\.00 is 14\.0px/, { mode: 'throw' });
 });
 test('T29 data: a printed value that no longer matches the drawn fraction fails at the first mismatching frame', { skip: browserSkip }, async () => {
   await failsAt(['data'], START.data, 'data', /label "0,40" but segment drawn at 0\.450/);

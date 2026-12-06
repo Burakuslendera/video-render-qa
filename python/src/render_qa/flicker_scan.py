@@ -60,8 +60,8 @@ from .frame_stream import DEFAULT_FPS, gray_frames, resolve_fps, source_kind, wi
 from .intended import (CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, classify_span, load_intended,
                        parse_cut_frames, validate_coverage)
 
-ZZ_SKIP = 0.5          # zigzag: |x(t+1)-x(t-1)| must be below this share of the smaller one-step change
-STRONG_SPIKE_MAD = 3.0
+ZZ_SKIP = 0.5          # threshold-source: S (owner, 2026-12-06, zigzag two-step skip below half of smaller one-step change)
+STRONG_SPIKE_MAD = 3.0  # threshold-source: M (measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes >= 4.0)
 
 
 def zigzag(x: np.ndarray, z: float) -> np.ndarray:
