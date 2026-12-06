@@ -11,6 +11,15 @@ export interface StyleKitConfigOptions {
   lintDirs?: string[];
   /** Base for relative `lintDirs`. Default: the current working directory. */
   root?: string;
+  /**
+   * Lint preset:
+   * - `'technical-only'` (default): determinism and technical rules only; aesthetic rules are opt-in.
+   * - `'strict'`: enables aesthetic rules in addition to technical rules.
+   * - `'off'`: skips the lint (serial `--concurrency=1` enforcement still applies).
+   */
+  lintPreset?: 'technical-only' | 'strict' | 'off';
+  /** Rule ids to disable on top of the selected `lintPreset`. */
+  disableLintRules?: readonly string[];
   /** Your own webpack override, composed after the kit's. */
   webpack?: (config: any) => any;
   /** Command line to inspect for a conflicting `--concurrency`. Default: `process.argv`. Tests inject it. */
@@ -33,9 +42,13 @@ export function concurrencyFromArgv(argv: readonly string[]): string | undefined
 export function collectBundleProblems(options: StyleKitConfigOptions = {}): string[] {
   const root = options.root ?? process.cwd();
   const dirs = options.lintDirs ?? DEFAULT_LINT_DIRS;
+  const preset = options.lintPreset ?? 'technical-only';
   const problems: string[] = [];
-  const findings = lintPaths(dirs, { root });
-  if (findings.length) problems.push(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+  if (preset !== 'off') {
+    const disableRules = options.disableLintRules ? [...options.disableLintRules] : undefined;
+    const findings = lintPaths(dirs, { root, preset, disableRules });
+    if (findings.length) problems.push(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+  }
   const asked = concurrencyFromArgv(options.argv ?? process.argv);
   if (asked !== undefined && asked !== '1') {
     problems.push(`style renders are serial: --concurrency=${asked} on the command line conflicts with the kit config (concurrency 1)`);

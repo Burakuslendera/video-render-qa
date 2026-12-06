@@ -3,6 +3,7 @@
 //! ```text
 //! mjbx-blender plan         --rig R --clip C.npz --out-dir D [--scene-fps F] [--frame-start N] [--stride K]
 //!                           [--name X] [--sidecar S | --no-sidecar] [--report P] [--overwrite]
+//!                           [--joint-range clamp|keep (default clamp; keep needs --mode dense)]
 //!                           [--mode dense|adaptive [--eps-mm E] [--alpha A] [--dp-window W] [--blur-subsamples <m> (default 4)] [--blur-declared on|off] [--no-dense-fallback]]
 //! mjbx-blender verify-apply --plan-dir D --readback-dir D2 [--out P] [--overwrite]
 //! mjbx-blender export-plan  --scene scene.json --density K --out samples.json [--overwrite]
@@ -29,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::adaptive::{AdaptiveOpts, AdaptiveOutcome, AdaptivePlan, plan_adaptive};
 use crate::atransfer::EventTicks;
 use crate::bake::{ExportOpts, SceneRaw, finish_export, gate_doc, parse_raw, sample_frames};
-use crate::plan::{ImportOpts, Plan, plan_import};
+use crate::plan::{ImportOpts, JointRange, Plan, plan_import_with};
 use crate::readback::{parse_readback, verify_apply};
 use crate::reduce::ReduceOpts;
 use crate::rig::RigDesc;
@@ -47,6 +48,7 @@ use serde_json::json;
 const USAGE: &str = "usage:
   mjbx-blender plan --rig <rig.json> --clip <clip.npz> --out-dir <dir> [--scene-fps <fps>] [--frame-start <n>]
                     [--stride <k>] [--name <name>] [--sidecar <file> | --no-sidecar] [--report <file>] [--overwrite]
+                    [--joint-range clamp|keep]
                     [--mode dense|adaptive [--eps-mm <mm>] [--alpha <a>] [--dp-window <ticks>] [--r-floor-m <m>]
                      [--no-dense-fallback]]
   mjbx-blender verify-apply --plan-dir <dir> --readback-dir <dir> [--out <report.json>] [--overwrite]
@@ -236,6 +238,7 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
             "r-floor-m",
             "blur-subsamples",
             "blur-declared",
+            "joint-range",
         ],
         &["no-sidecar", "overwrite", "no-dense-fallback"],
     )?;
@@ -276,6 +279,12 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
         }
     };
     let name = a.opt.get("name").cloned();
+    let joint_range = match a.opt.get("joint-range") {
+        None => JointRange::Clamp,
+        Some(s) => {
+            JointRange::parse(s).ok_or_else(|| Fail::Usage(format!("--joint-range {s:?}: expected clamp or keep")))?
+        }
+    };
     let mut inputs = BTreeMap::new();
     inputs.insert("rig".into(), sha256_hex(&read_file(&rig_p, 1 << 30)?));
     inputs.insert("clip".into(), sha256_hex(&npz));
@@ -293,12 +302,18 @@ fn cmd_plan(args: &[String]) -> Result<i32, Fail> {
                 ));
             }
             let opt = ImportOpts { scene_fps, frame_start, stride, name };
-            let plan = plan_import(&cf, &rig, &opt)?;
+            let plan = plan_import_with(&cf, &rig, &opt, joint_range)?;
             plan_outputs(&plan, &rig, &dir, inputs, None)?
         }
         "adaptive" => {
             if stride != 1 {
                 return Err(Fail::Usage("--mode adaptive keys every tick of the clip; --stride must be 1".into()));
+            }
+            if joint_range == JointRange::Keep {
+                return Err(Fail::Usage(
+                    "--joint-range keep is not supported by --mode adaptive: its reducer measures against clamped forward kinematics"
+                        .into(),
+                ));
             }
             let num = |k: &str, d: f64| -> Result<f64, Fail> {
                 a.opt
@@ -400,13 +415,35 @@ fn ip_gates(
     keys_total: usize,
     hinge_values: usize,
 ) -> Result<Vec<Gate>, IoError> {
-    let clamped = r["clamped_samples_total"]
-        .as_u64()
-        .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamped_samples_total"))?;
+    let keep = props.joint_range == JointRange::Keep;
+    let (count_key, excess_key) = if keep {
+        ("kept_out_of_range_samples_total", "kept_max_excess_rad")
+    } else {
+        ("clamped_samples_total", "clamp_max_excess_rad")
+    };
+    let clamped =
+        r[count_key].as_u64().ok_or_else(|| IoError::data(Stage::Rules, format!("plan report has no {count_key}")))?;
     let clamp_excess = r
-        .get("clamp_max_excess_rad")
+        .get(excess_key)
         .filter(|v| v.is_object())
-        .ok_or_else(|| IoError::data(Stage::Rules, "plan report has no clamp_max_excess_rad"))?;
+        .ok_or_else(|| IoError::data(Stage::Rules, format!("plan report has no {excess_key}")))?;
+    let ip03 = if keep {
+        // the excess is still reported (WARN), only the value is no longer changed
+        Gate::new("IP03", "joint range kept out-of-range", if clamped > 0 { Status::Warn } else { Status::Pass })
+            .rule("samples outside the MuJoCo range are written as recorded (joint_range keep) and counted; nothing is clamped")
+            .with("joint_range", json!("keep"))
+            .with("kept_out_of_range", json!(props.kept_out_of_range))
+            .with("max_excess_rad", clamp_excess.clone())
+            .with("compared", json!(hinge_values))
+            .with("total", json!(hinge_values))
+    } else {
+        Gate::new("IP03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
+            .rule("samples outside the MuJoCo range are written at the range edge and counted")
+            .with("clamped", json!(props.clamped_at_import))
+            .with("max_excess_rad", clamp_excess.clone())
+            .with("compared", json!(hinge_values))
+            .with("total", json!(hinge_values))
+    };
     Ok(vec![
         Gate::new("IP01", "clip and rig accepted", Status::Pass)
             .rule("clip rev 1 or 2 valid, every clip joint is a hinge of the rig")
@@ -416,12 +453,7 @@ fn ip_gates(
             .rule("strictly increasing after the float32 cast Blender stores")
             .with("compared", json!(keys_total))
             .with("total", json!(keys_total)),
-        Gate::new("IP03", "joint range clamp", if clamped > 0 { Status::Warn } else { Status::Pass })
-            .rule("samples outside the MuJoCo range are written at the range edge and counted")
-            .with("clamped", json!(props.clamped_at_import))
-            .with("max_excess_rad", clamp_excess.clone())
-            .with("compared", json!(hinge_values))
-            .with("total", json!(hinge_values)),
+        ip03,
         Gate::new("IP04", "root quaternion hemisphere", Status::Pass)
             .rule("consecutive keys have a non-negative dot product")
             .with("flips", r["quaternion_sign_flips"].clone()),

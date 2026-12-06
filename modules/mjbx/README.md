@@ -225,6 +225,15 @@ measured stops; it never passes. The gates (`DT01` all ticks, `DT02` half-frame 
   "the slice does not exist", not "measured fine".
 - Import truth is the clip clamped to the joint ranges (the import clamps and counts it in `IP03`), so `DT` measures
   the transfer and not the declared clamp.
+- `plan --joint-range keep` (default `clamp`, dense mode only) writes the recorded hinge value instead of the range
+  edge. A recording made with soft limits goes past its ranges, and that excess is real physics. The choice is stored
+  as `props.joint_range` (only for `keep`, so a default plan is byte-identical to one made before the option) and
+  every reader follows it: `IP03` reports the samples as kept out-of-range (still WARN, with the excess), `export-gltf`
+  and `check-gltf` use the recorded angle, `apply_clip.py joint_range="keep"` keys it and sets the influence of the
+  rig's range limit to 0 (the limit and its range stay on the bone), and `DT` measures against the unclamped clip.
+  `mjbx check` `X06` reads the clip, not the plan, so it reports the excess in both modes. `export_clip.py` (`finish`) does
+  not support a keep scene yet: it refuses it up front (exit code 5) because it clamps hinge values to their range
+  (follow-up: #153). Scene probe: a constraint whose influence is not 1 carries `influence` (see `SCENE.md`).
 - Dense-mode sparse keys (`apply_clip --stride k`, `k > 1`, no `--mode adaptive`) on a moving clip fail `DT01` and
   are refused: dense mode has no WARN band and its gate is every tick. The sparse mode the owner allowed on 2 December
   (every render frame within 1 mm against the 600 Hz source, no permanent WARN) is `apply_clip --mode adaptive`

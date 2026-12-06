@@ -75,12 +75,12 @@ frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the 
 | Guard | Marks it reads | Fails on |
 |---|---|---|
 | `OverflowGuard` | `data-card`, `data-fit`, `data-max-lines` | text outside its card, a fitted element wider than its box, more lines than `maxLines` |
-| `CollisionGuard` (`minGap`) | `data-label`, zones `data-hl` / `data-lit` / `data-protect` | overlap (2 px), crowding under `minGap`, a label over a capture region; invisible and fully clipped labels are ignored |
+| `CollisionGuard` (`minGap`) | `data-label`, zones `data-hl` / `data-lit` / `data-protect`, `data-collision-exempt` | overlap (2 px), crowding under `minGap`, a label over a capture region; invisible, fully clipped, and `data-collision-exempt` labels are ignored; `allow` entries suppress intentional overlaps |
 | `TextFloorGuard` | text nodes, `data-capture-text-px` + `data-capture-src-w` | on-screen text below the floor (28 px), a capture whose source text is below it at its display scale |
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
-| `StyleGuard` | computed styles | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives |
+| `StyleGuard` | computed styles, `data-style-exempt` | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives; `data-style-exempt` elements and `allow` entries exempt intentional effects |
 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
@@ -153,23 +153,43 @@ In `remotion.config.ts`:
 import {Config} from '@remotion/cli/config';
 import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
-applyStyleKitConfig(Config);   // concurrency 1 + banned-motion lint during bundling
+applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
+// Opt into aesthetic rules, disable specific rules, or turn lint off:
+// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['spring'] });
+// applyStyleKitConfig(Config, { lintPreset: 'off' });
 ```
 
 The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when the bundle is built, so
-`npx remotion render` and `npx remotion still` fail before the first frame when a banned pattern is present.
-A `--concurrency` other than 1 on the command line also fails the bundle.
+`npx remotion render` and `npx remotion still` fail before the first frame when a matching pattern is present.
+`lintPreset` controls which rules are active:
 
-Standalone: `node tools/kit-lint.mjs <dir|file>...` (exit 1 with findings). An exception is an
-inline `lint-allow: <rule-id>` comment on the same line and must be justified in review.
+- `'technical-only'` (default): runs technical and determinism rules only (`animated-grain`, `math-random`,
+  `text-transform-case`, `asset-without-meta`, `will-change-transform`, `transform-3d`). Aesthetic rules are opt-in.
+- `'strict'`: enables all aesthetic rules (spring, overshoot, blur, shadows, glow, mascot) in addition to
+  technical rules.
+- `'off'`: skips the lint entirely.
+
+`disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
+`disableLintRules: ['math-random']`). A `--concurrency` other than 1 on the command line always fails the
+bundle, even when `lintPreset: 'off'`.
+
+Standalone CLI: `node tools/kit-lint.mjs [--preset=technical-only|strict|off] [--disable=<rule-id,...>] <dir|file>...`
+(exit 1 with findings). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line,
+justified in review.
 
 ## Banned-motion rules
 
-spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail,
-CSS blur filters, drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow),
-animated grain, bloom/chromatic aberration, CSS `text-transform` upper/lower case (locale-wrong for some
-languages; use the locale-aware helper), `Math.random` (breaks determinism; use the seeded generator), mascot
-or character imagery (also as asset file names), raster images without a sidecar `.json` (source, license).
+- **Technical / determinism (default `technical-only` preset):** animated grain (`animated-grain`, grain
+  must be static in screen space), `Math.random` (`math-random`, breaks determinism; use the seeded
+  generator), CSS `text-transform` upper/lower case (`text-transform-case`, locale-wrong for some
+  languages; use `upper(text, locale)`), raster images without a sidecar `.json` (`asset-without-meta`,
+  source and license), `will-change: transform` (`will-change-transform`) and 3D transform functions
+  (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
+  raster is reused across frames so a frame depends on the render start frame (#137).
+- **Aesthetic (opt-in `strict` preset):** spring, elastic/back/bounce easing, overshoot (key, or a
+  `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail, CSS blur filters,
+  drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow), bloom/chromatic
+  aberration, mascot or character imagery (also as asset file names).
 
 ## Blind spots
 
@@ -188,6 +208,7 @@ or character imagery (also as asset file names), raster images without a sidecar
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
 | A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
 | `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| A composited layer made another way: a `will-change` or 3D transform built at runtime, a stylesheet class, an element the browser composites by itself (3D canvas, video) next to per-frame changing content | the lint reads source lines; the runtime style guard does not check `will-change` or 3D transforms | `test/startframe.browser.test.ts` covers the kit Layer only; hash a range of the scene from two start frames against the serial render before a range-split render (render rules 4.1) |
 | Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
 
 ## Decisions recorded in review

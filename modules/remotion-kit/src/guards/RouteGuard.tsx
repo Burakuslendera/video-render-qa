@@ -11,6 +11,7 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  * that contains the route's svg in the DOM. A route drawn over an unrelated label is the "arrow across a label"
  * defect of the reference scenes.
  */
+// threshold-source: M (3px arc-length sampling step along SVG route; finer than smallest label height)
 const STEP = 3;
 
 export function checkRoutes(root: ParentNode = document): Violation[] {

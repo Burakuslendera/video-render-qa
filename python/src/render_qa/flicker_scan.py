@@ -47,8 +47,8 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Iterable
 
 import numpy as np
 from scipy import ndimage
@@ -57,9 +57,11 @@ from .common import (RESULT_FAIL, RESULT_INFO, RESULT_PASS, add_common_args, env
                      machine_record, utf8_stdout, write_json)
 from .config import guard as _config_guard
 from .frame_stream import DEFAULT_FPS, gray_frames, resolve_fps, source_kind, window
+from .intended import (CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, classify_span, load_intended,
+                       parse_cut_frames, validate_coverage)
 
-ZZ_SKIP = 0.5          # zigzag: |x(t+1)-x(t-1)| must be below this share of the smaller one-step change
-STRONG_SPIKE_MAD = 3.0
+ZZ_SKIP = 0.5          # threshold-source: S (owner, 2026-12-06, zigzag two-step skip below half of smaller one-step change)
+STRONG_SPIKE_MAD = 3.0  # threshold-source: M (measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes >= 4.0)
 
 
 def zigzag(x: np.ndarray, z: float) -> np.ndarray:
@@ -127,7 +129,9 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
          spike_min: float = 1.0, spike_ratio: float = 2.5, gspike_min: float = 0.5,
          shimmer_z: tuple[float, ...] = (0.75, 1.5), pop_z: float = 0.5, pop_fraction: float = 0.25,
          max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD, pre_roll: int = 0, window_frames: int | None = None,
-         series: bool = False) -> dict:
+         series: bool = False,
+         intended: Sequence[IntendedEvent] | None = None,
+         source_cuts: Sequence[IntendedEvent] | None = None) -> dict:
     """Analyse an iterable of grey frames (2-D arrays whose sides are multiples of `tile`).
 
     `frame_offset` is the number of the first frame of the analysis window. The first `pre_roll` decoded frames are
@@ -192,6 +196,9 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
     nw = i1 - i0
     if nw < 3:
         raise ValueError(f"need at least 3 frames in the window, got {nw}")
+    all_declared = list(intended or []) + list(source_cuts or [])
+    if all_declared:
+        validate_coverage(all_declared, nw, kinds=FLICKER_KINDS | CUT_KINDS, offset=frame_offset)
     lo, hi = frame_offset, frame_offset + nw - 1
     spikes = [s for s in spikes if lo <= s["frame"] <= hi]
     flashes = [s for s in flashes if s["frame"] <= hi and s["frame"] + s["length_frames"] - 1 >= lo]
@@ -217,6 +224,53 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
     out["flash_count"] = len(flashes)
     out["flashes_top"] = sorted(flashes, key=lambda s: (-s["max_mad"], s["frame"]))[:20]
     out["flash_frames"] = [[s["frame"], s["length_frames"]] for s in flashes]
+
+    intended_hits: list[dict] = []
+    source_cut_hits: list[dict] = []
+    defect_count = 0
+
+    def _record(source: str, start: int, end: int, ev: IntendedEvent, bucket: list[dict]) -> None:
+        bucket.append({
+            "source": source,
+            "frames": [start, end],
+            "kind": ev.kind,
+            "reason": ev.reason,
+            "id": ev.id,
+        })
+
+    for s in spikes:
+        f = s["frame"]
+        label, ev = classify_span(f, f, all_declared)
+        if label == "intended" and ev is not None:
+            _record("spike", f, f, ev, intended_hits)
+        elif label == "source_cut" and ev is not None:
+            _record("spike", f, f, ev, source_cut_hits)
+        elif s["max_mad"] > verdict_min_mad:
+            defect_count += 1
+
+    for fl in flashes:
+        start = fl["frame"]
+        end = fl["frame"] + fl["length_frames"] - 1
+        label, ev = classify_span(start, end, all_declared)
+        if label == "intended" and ev is not None:
+            _record("flash", start, end, ev, intended_hits)
+        elif label == "source_cut" and ev is not None:
+            _record("flash", start, end, ev, source_cut_hits)
+        else:
+            defect_count += 1
+
+    for gf in out["gspike_frames"]:
+        label, ev = classify_span(gf, gf, all_declared)
+        if label == "intended" and ev is not None:
+            _record("gspike", gf, gf, ev, intended_hits)
+        elif label == "source_cut" and ev is not None:
+            _record("gspike", gf, gf, ev, source_cut_hits)
+        else:
+            defect_count += 1
+
+    out["intended_events"] = intended_hits
+    out["source_cut_events"] = source_cut_hits
+    out["defect_count"] = defect_count
 
     shim = {}
     for name, arr in (("tile_std", tsd_a), ("tile_mean", tm_a)):
@@ -284,8 +338,24 @@ def main(argv=None):
                     help="PASS only when counted pops (above --verdict-min-mad) + flash events + global spike frames are at most this many")
     ap.add_argument("--info", action="store_true", help="report only: result INFO, exit 0 whatever is found")
     ap.add_argument("--series", action="store_true", help="include the per-frame diff and static-floor series")
+    ap.add_argument("--intended", help="JSON file of declared intended events (schema intended-events/1)")
+    ap.add_argument("--cuts", help="comma-separated frame indices of declared source cuts (e.g. 120,240)")
     add_common_args(ap)
     x = ap.parse_args(argv)
+
+    intended_events = None
+    source_cuts = None
+    try:
+        if x.intended is not None:
+            intended_events = load_intended(x.intended)
+        if x.cuts is not None:
+            source_cuts = parse_cut_frames(x.cuts)
+    except IntendedError as e:
+        print(f"flicker-scan: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"flicker-scan: cannot read --intended file: {e}", file=sys.stderr)
+        return 2
 
     if x.width % x.tile or x.height % x.tile:
         raise SystemExit(f"--tile {x.tile} must divide --width {x.width} and --height {x.height}")
@@ -301,23 +371,35 @@ def main(argv=None):
         data = scan((f for _, f in gray_frames(x.source, x.width, x.height, fps=fps, start_s=ss,
                                                max_frames=limit)),
                     tile=x.tile, fps=fps, frame_offset=offset, spike_min=x.spike_min, spike_ratio=x.spike_ratio,
-                    gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, verdict_min_mad=x.verdict_min_mad, pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series)
+                    gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, verdict_min_mad=x.verdict_min_mad,
+                    pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series,
+                    intended=intended_events, source_cuts=source_cuts)
+    except IntendedError as e:
+        print(f"flicker-scan: {e}", file=sys.stderr)
+        return 2
     except (ValueError, RuntimeError) as e:
         raise SystemExit(f"flicker-scan: {e}")
     data["source"] = {"kind": kind, "name": Path(x.source).name, "window_start_s": x.start, "first_frame": offset,
                       "window_duration_s": x.duration or None}
     data["ffmpeg"] = ffmpeg_version()
 
-    events = data["spike_counted"] + data["flash_count"] + len(data["gspike_frames"])
+    events = int(data["defect_count"])
     if x.info:
         result = RESULT_INFO
     else:
         result = RESULT_PASS if events <= x.max_events else RESULT_FAIL
     worst = data["spikes_top"][0] if data["spikes_top"] else None
+    declared_parts = []
+    if data["intended_events"]:
+        declared_parts.append(f"{len(data['intended_events'])} intended (INFO)")
+    if data["source_cut_events"]:
+        declared_parts.append(f"{len(data['source_cut_events'])} source cuts (INFO)")
+    declared_suffix = ("; " + ", ".join(declared_parts)) if declared_parts else ""
     summary = (f"{data['frames']} frames: {data['spike_count']} single-frame pops ({data['spike_counted']} above {x.verdict_min_mad} and counted)"
                + (f", worst at frame {worst['frame']} on {worst['tiles']} tiles ({worst['area_fraction']:.1%} of the frame)"
                   if worst else "")
-               + f"; {data['flash_count']} flashes of 2-{x.max_flash_frames} frames; {len(data['gspike_frames'])} global luma zigzags; static floor max {data['static']['floor_max']}")
+               + f"; {data['flash_count']} flashes of 2-{x.max_flash_frames} frames; {len(data['gspike_frames'])} global luma zigzags; static floor max {data['static']['floor_max']}"
+               + declared_suffix)
     z = envelope("flicker-scan", groups=x.group, result=result, summary=summary,
                  criterion=f"pops above {x.verdict_min_mad} MAD + flash events + global spike frames <= {x.max_events}"
                            + (" (reported only, --info)" if x.info else ""),

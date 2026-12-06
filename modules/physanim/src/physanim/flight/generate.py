@@ -51,7 +51,9 @@ from .warp import (
 #: candidate as an error, not measured) instead of returning a weaker (C1, non-monotone) warp. Measured on the keys46
 #: base: none of the 1000 fast-lane draws (seeds 0-49: shift +-20, scale 0.85-1.15, arm +-30) is refused, but this is a
 #: measurement, not a guarantee: other bases and the corners of the accepted range can still be refused.
+# threshold-source: S (owner, 2026-12-06, accepted perturbation range for Perturbation.validate; fast-lane draws use +-20)
 MAX_TAKEOFF_SHIFT = 40
+# threshold-source: S (owner, 2026-12-06, accepted arm phase-warp range for Perturbation.validate; fast-lane draws use +-30)
 MAX_ARM_PHASE = 40
 
 #: Solve-window pad (s) of the generator's candidates is computed from the base clip (:func:`pad_rule`), not set
@@ -67,10 +69,13 @@ MAX_ARM_PHASE = 40
 #: solve (``solve_batch`` with the config as given) is not affected. No headroom is added: a change of the margin
 #: needs new pre-registered held-out sets (issue #89).
 PAD_RULE_SUNK_M = -0.001
+# threshold-source: M (one 30 fps frame = 20 samples at 600 Hz behind sunk sole run, FLIGHT_SOLVER.md Pad rule)
 PAD_RULE_MARGIN = 20
 PAD_RULE_SHIFT = 20
 PAD_RULE_SCALES = (0.85, 1.15)
+# threshold-source: M (0.01 s pad rounding grid at 600 Hz, FLIGHT_SOLVER.md Pad rule)
 PAD_GRID_SAMPLES = 6                    # 0.01 s at 600 Hz
+# threshold-source: M (2-sample solve-window boundary inset shared with perturb, FLIGHT_SOLVER.md Pad rule)
 WINDOW_INSET = 2                        # ``perturb`` default, shared with the rule
 
 AXIS_NAMES = ("takeoff_shift", "flight_scale", "crouch", "arm_phase", "seed")

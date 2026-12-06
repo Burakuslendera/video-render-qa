@@ -14,7 +14,8 @@ tags = ["Animation", "Import-Export"]
 blender_version_min = "5.3.0"
 blender_version_max = "5.4.0"
 
-license = ["SPDX:MIT"]
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 mjbx contributors"]
 
 # One wheel per platform: the abi3 wheel of the crate mjbx-py (tools/build_extension.py puts them in wheels/).
 # `blender --command extension build --split-platforms` writes one zip per platform listed here.

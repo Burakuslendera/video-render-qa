@@ -84,6 +84,8 @@ pub struct Constraint {
     pub kind: String,
     /// The constraint is muted.
     pub mute: Option<bool>,
+    /// `influence` when it is not 1 (a constraint that is kept on the bone but does not act).
+    pub influence: Option<f64>,
     /// `owner_space` of a rotation limit.
     pub owner_space: Option<String>,
     /// `use_legacy_behavior` of a rotation limit.

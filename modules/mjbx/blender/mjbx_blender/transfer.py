@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The dense transfer measurement that every ``apply_clip`` and ``export_clip`` run makes (gates ``DT01``-``DT03``).
 
 What is compared, for every clip tick:
@@ -67,6 +68,12 @@ def object_table(desc):
     for s in desc["sites"]:
         table[s["name"] + "_site"] = (np.asarray(s["pos"], float), chain(s["body"]))
     return table, joints
+
+
+def plan_clamps(head):
+    """Whether the plan limited hinge values to their range: ``False`` only for a plan made with ``joint_range`` ``keep``
+    (``props.joint_range``; a plan without the key was clamped)."""
+    return head["props"].get("joint_range", "clamp") != "keep"
 
 
 def qpos_from_clip(z, desc, clamp=False):
@@ -210,7 +217,7 @@ def measure_apply(exe, work, scene, desc, clip_npz, head):
     """After keying: Blender positions at every tick of the source clip against FK of the source clip."""
     with np.load(clip_npz, allow_pickle=False) as z:
         clip_fps = float(z["fps"])
-        root_pos, root_quat, hinge = qpos_from_clip(z, desc, clamp=True)
+        root_pos, root_quat, hinge = qpos_from_clip(z, desc, clamp=plan_clamps(head))
     s = head["scene"]
     scene_fps = s["fps_num"] / s["fps_den"]
     n = len(root_pos)

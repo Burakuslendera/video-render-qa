@@ -27,6 +27,7 @@ use crate::plan::Plan;
 use crate::reduce::{ROOT_CHANNELS, evaluate_curves};
 
 /// The round trip may differ by at most this many metres.
+// threshold-source: M (glTF float32 accessor quantisation round-trip bound for GT01 and GT04)
 pub const ROUNDTRIP_TOL_M: f64 = 1e-5;
 /// Threshold text of `GT01`.
 pub const GT01_THRESHOLD_TEXT: &str = "<= 1e-5 m (FAIL above; no WARN band)";
@@ -52,7 +53,7 @@ pub struct PoseSample {
     pub root_pos: [f64; 3],
     /// Unit root quaternion `w x y z`.
     pub quat: [f64; 4],
-    /// Bone angle per hinge of the rig (value minus `qpos0`, clamped to the range).
+    /// Bone angle per hinge of the rig (value minus `qpos0`; clamped to the range unless the plan keeps the recording).
     pub theta: Vec<f64>,
 }
 
@@ -88,8 +89,10 @@ pub fn samples_from_adaptive(plan: &AdaptivePlan, fk: &Fk) -> Result<Vec<PoseSam
     Ok(out)
 }
 
-/// Poses of a dense plan at its keys that sit on whole scene frames.
+/// Poses of a dense plan at its keys that sit on whole scene frames. A plan made with `joint_range` `keep` holds the
+/// recorded hinge values, so its bone angles are used as they are; any other plan is limited to the range.
 pub fn samples_from_dense(plan: &Plan, fk: &Fk) -> Result<Vec<PoseSample>> {
+    let keep = plan.props.joint_range == crate::plan::JointRange::Keep;
     let nc = plan.curves.len();
     if nc != ROOT_CHANNELS + fk.hinges.len() {
         return Err(rules("the plan has a different number of channels than the rig has hinges"));
@@ -104,7 +107,9 @@ pub fn samples_from_dense(plan: &Plan, fk: &Fk) -> Result<Vec<PoseSample>> {
             frame: f,
             root_pos: [r[0], r[1], r[2]],
             quat: normalised(&[r[3], r[4], r[5], r[6]])?,
-            theta: (0..fk.hinges.len()).map(|h| fk.theta_of(h, r[ROOT_CHANNELS + h])).collect(),
+            theta: (0..fk.hinges.len())
+                .map(|h| if keep { r[ROOT_CHANNELS + h] } else { fk.theta_of(h, r[ROOT_CHANNELS + h]) })
+                .collect(),
         });
     }
     if out.is_empty() {

@@ -193,17 +193,47 @@ def test_a4_10_one_process_one_lock(world, monkeypatch, tmp_path):
     assert not lockdir.exists()                              # released
 
 
-def test_a4_09_nested_lock_and_busy_lock(world, tmp_path):
+def test_a4_09_nested_lock_and_busy_lock(world, tmp_path, monkeypatch):
+    from render_qa import gpu_lock as gl
     from render_qa.gpu_lock import HELD_ENV, gpu_lock
     lockdir = tmp_path / "gpulock"
     env, mid, arc, _ = world
-    # busy: another holder (this process), no inheritance -> --lock-max-wait 5 -> exit 75 and Blender never started
+    # What the export asks of the lock, and what the lock itself measures (not the wall clock of Python and ffmpeg
+    # start-ups, which takes 2.1 s on a quiet machine and 3.5-9 s on a loaded one): --lock-max-wait 2 must reach the
+    # lock as max_s == 2.0 and the wait inside the lock must end near 2 s (the step is wait_s <= 1 s).
+    seen: list = []
+    real_lock = gl.gpu_lock
+
+    def spy(*a, **k):
+        cm = real_lock(*a, **k)
+        rec = {"kw": dict(k), "entered_after": None}
+        seen.append(rec)
+
+        class Timed:
+            def __enter__(self):
+                t = time.monotonic()
+                try:
+                    return cm.__enter__()
+                finally:
+                    rec["entered_after"] = time.monotonic() - t
+
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return Timed()
+
+    # busy: another holder (this process), no inheritance -> --lock-max-wait 2 -> exit 75 and Blender never started
     with gpu_lock("someone else", wait_s=0.2, max_s=5, lock=lockdir):
+        monkeypatch.setattr(gl, "gpu_lock", spy)
         t0 = time.monotonic()
         argv = ["--archive", str(env.base), "export", mid, "--blender", "--out", str(tmp_path / "b.blend"),
                 "--lock", str(lockdir), "--lock-max-wait", "2"]
         code = cli.main(argv)
-        assert code == EXIT_LOCK and 1.5 < time.monotonic() - t0 < 8
+        waited = time.monotonic() - t0
+        monkeypatch.setattr(gl, "gpu_lock", real_lock)
+        assert code == EXIT_LOCK
+        assert len(seen) == 1 and seen[0]["kw"]["max_s"] == 2.0, seen              # --lock-max-wait reached the lock
+        assert 1.5 < seen[0]["entered_after"] < 4.0, seen                           # the wait inside the lock: ~2 s, plus one step
+        assert waited < 60, waited                                                  # sanity cap against a hang only
         assert not (tmp_path / "b.blend").exists()
     # nested: a holder whose child runs the export: no waiting (< 5 s of lock handling), mode inherited
     with gpu_lock("holder", wait_s=0.2, max_s=5, lock=lockdir) as lk:
@@ -277,7 +307,8 @@ def test_a4_12_receipt_is_reproducible(world, tmp_path):
     sc = exportcmd.blender_scripts_dir()
     for k, f in exportcmd.SCRIPT_FILES.items():
         assert ra["scripts"][k] == hashlib.sha256((sc / f).read_bytes()).hexdigest()
-    assert ra["scripts"]["render_preview"] is None
+    # A6 ships render_preview.py, so its hash is now recorded (it was the A4 placeholder None)
+    assert ra["scripts"]["render_preview"] == hashlib.sha256((sc / "render_preview.py").read_bytes()).hexdigest()
     assert ra["blend_sha256"] == hashlib.sha256((tmp_path / "a.blend").read_bytes()).hexdigest()
     head = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True,
                           text=True).stdout.strip()
@@ -369,7 +400,7 @@ def test_a4_15_for_video_needs_a_recorded_select(tmp_path):
     arc = open_archive(env)
     h = "a" * 64
     with arc.lock():
-        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        pv = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                     "render_receipt_sha256": h})
     r = exportcmd.export_blender(arc, mids[0], tmp_path / "o.blend", for_video="vid", slot="slot1", timeout=200)
@@ -386,7 +417,7 @@ def test_a4_15_for_video_needs_a_recorded_select(tmp_path):
     assert gate(r.doc, "AR27")["detail"]["bound"] == "unbound"
     # a choice recorded for ANOTHER slot of the same video does not bind this slot (audit mutant X08)
     with arc.lock():
-        pv2 = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
+        pv2 = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
                                      "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                      "render_receipt_sha256": h})
         arc.append("select", {**select_fields(pv2, mids[1], [mids[0]], TERMINAL("2")), "slot": "slot2"})

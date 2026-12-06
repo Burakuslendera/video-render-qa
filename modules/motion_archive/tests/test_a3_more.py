@@ -107,11 +107,12 @@ def test_log_mode_approve_needs_quote_and_apply_follows(tmp_path, monkeypatch):
     sha = a.plan_sha(a.plan())
     log = tmp_path / "outside" / "decisions.txt"
     log.parent.mkdir()
-    log.write_text(f"2026-12-02 10:00 I approve the import plan {sha[:8]}\n", encoding="utf-8")
+    row = f"2026-12-02 10:00 approve plan {sha[:12]} ; I approve the import plan"
+    log.write_text(row + "\n", encoding="utf-8")
     assert a.env.run("decisions", "init", log).code == 0
     r = a.env.run("import-legacy", "approve", "--plan", sha)
     assert r.code == 2, r                                         # --quote is required
-    r = a.env.run("import-legacy", "approve", "--plan", sha, "--quote", f"I approve the import plan {sha[:8]}",
+    r = a.env.run("import-legacy", "approve", "--plan", sha, "--quote", row,
                   "--quote-at", "2026-12-02 10:00")
     assert r.code == 0, r
     assert a.apply(sha).code == 0

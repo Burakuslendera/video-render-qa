@@ -624,7 +624,7 @@ def test_a5_11_a_missing_bound_entry_is_a_failure(env):
     arc, mids, pv, sel = choose(env, 3, 1)
     h = "a" * 64
     with arc.lock():                                            # a second slot is previewed and chosen too
-        pv2 = arc.append("preview", {"video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
+        pv2 = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot2", "candidates": mids, "grid_sha256": h,
                                      "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                      "render_receipt_sha256": h})
         arc.append("select", {**select_fields(pv2, mids[2], [mids[0]], TERMINAL("3")), "slot": "slot2"})
@@ -772,7 +772,7 @@ def test_a5_9_real_bind_builds_the_blend_and_a_real_render_check_passes(tmp_path
     arc = open_archive(e)
     h = "a" * 64
     with arc.lock():
-        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": [mid], "grid_sha256": h,
+        pv = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": [mid], "grid_sha256": h,
                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                     "render_receipt_sha256": h})
         arc.append("select", select_fields(pv, mid, [], TERMINAL("1")))

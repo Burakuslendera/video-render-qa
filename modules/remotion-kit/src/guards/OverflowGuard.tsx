@@ -10,7 +10,12 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  * Elements that are effectively invisible (opacity < 0.05, hidden) are skipped. A violation fails the render (throw)
  * or is listed (report), see runtime.ts.
  */
+// threshold-source: M (1.5px subpixel tolerance for glyph bounding rect vs card box)
 const TOL = 1.5;
+// threshold-source: S (owner, 2026-12-06, elements below 5% opacity are effectively invisible)
+const MIN_VISIBLE_OPACITY = 0.05;
+// threshold-source: M (1px integer rounding tolerance between scrollWidth and clientWidth)
+const FIT_TOL_PX = 1;
 
 /** Number of text lines of an element: distinct line boxes of its text, clustered by vertical centre. */
 export function countLines(el: Element): number {
@@ -34,7 +39,7 @@ export function checkOverflow(root: ParentNode = document): Violation[] {
   const bad: Violation[] = [];
   root.querySelectorAll<HTMLElement>('[data-card]').forEach((card) => {
     const cr = card.getBoundingClientRect();
-    if (cr.width === 0 || effOpacity(card) < 0.05) return;
+    if (cr.width === 0 || effOpacity(card) < MIN_VISIBLE_OPACITY) return;
     const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
     let n: Node | null;
     while ((n = walker.nextNode())) {
@@ -51,14 +56,14 @@ export function checkOverflow(root: ParentNode = document): Violation[] {
     }
   });
   root.querySelectorAll<HTMLElement>('[data-fit]').forEach((el) => {
-    if (effOpacity(el) < 0.05) return;
-    if (el.scrollWidth > el.clientWidth + 1) {
+    if (effOpacity(el) < MIN_VISIBLE_OPACITY) return;
+    if (el.scrollWidth > el.clientWidth + FIT_TOL_PX) {
       const text = (el.textContent ?? '').slice(0, 40);
       bad.push({ msg: `data-fit element "${text}" scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`, kind: 'fit', text });
     }
   });
   root.querySelectorAll<HTMLElement>('[data-max-lines]').forEach((el) => {
-    if (effOpacity(el) < 0.05) return;
+    if (effOpacity(el) < MIN_VISIBLE_OPACITY) return;
     const max = parseInt(attr(el, 'data-max-lines') ?? '', 10);
     if (!(max > 0)) return;
     const lines = countLines(el);

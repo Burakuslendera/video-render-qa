@@ -21,6 +21,7 @@ from . import __version__
 from .clip import load_clip, root_local, validate
 from .model import clip_qpos, layout
 
+# threshold-source: M (FK round-trip site position tolerance in mm across Blender/MuJoCo export)
 DEFAULT_TOL_MM = 1.0
 
 

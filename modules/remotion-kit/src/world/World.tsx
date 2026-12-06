@@ -34,6 +34,11 @@ export const World: React.FC<{ track: CameraTrack; background?: string; snap?: b
 /**
  * <Layer depth="far|mid|fg|hud">: children use WORLD coordinates (absolute, origin 0,0).
  * Depth factors come from the motion instance in context.
+ *
+ * The transform is a plain 2D `translate() scale()` with no `will-change`. A composited layer (`will-change:
+ * transform`, or a 3D function such as `translate3d`) keeps raster made at an earlier frame of the same browser tab,
+ * so a frame's pixels depended on the frame the render started at (#137: range-parallel renders differed from the
+ * sequential one). The lint rules `will-change-transform` and `transform-3d` keep it that way.
  */
 export const Layer: React.FC<LayerProps> = ({ depth, children, style }) => {
   const cam = useCamera();
@@ -52,8 +57,7 @@ export const Layer: React.FC<LayerProps> = ({ depth, children, style }) => {
         width: 0,
         height: 0,
         transformOrigin: '0 0',
-        transform: `translate3d(${t.tx}px, ${t.ty}px, 0) scale(${t.scale})`,
-        willChange: 'transform',
+        transform: `translate(${t.tx}px, ${t.ty}px) scale(${t.scale})`,
         ...style,
       }}
     >

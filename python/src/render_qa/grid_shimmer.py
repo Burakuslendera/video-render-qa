@@ -34,6 +34,8 @@ from .frame_stream import gray_frames, resolve_fps, source_kind, window
 
 # (width, height, tile): each tile is 60x60 px of a 1080p frame
 RESOLUTIONS = ((960, 540, 30), (1280, 720, 40), (1920, 1080, 60))
+DEFAULT_BG_STD = 10.0  # threshold-source: S (owner, 2026-12-06, tile standard deviation below this counts as static background)
+DEFAULT_Z_THRESHOLDS = (0.3, 0.6)  # threshold-source: S (owner, 2026-12-06, default tile-std zigzag thresholds in grey levels)
 
 
 def shimmer_rates(tile_stds: np.ndarray, zs: tuple[float, ...], bg_std: float, frame_offset: int = 0) -> dict:
@@ -82,9 +84,9 @@ def main(argv=None):
     ap.add_argument("--start", type=float, default=0.0, help="start of the window, seconds")
     ap.add_argument("--duration", type=float, default=0.0, help="length of the window, seconds (0 = to the end)")
     ap.add_argument("--fps", type=float, help="frame rate (default: read from a video, 30 for image directories)")
-    ap.add_argument("--z", type=float, nargs="+", default=[0.3, 0.6],
+    ap.add_argument("--z", type=float, nargs="+", default=list(DEFAULT_Z_THRESHOLDS),
                     help="tile-std zigzag thresholds, grey levels (the first is the headline rate)")
-    ap.add_argument("--bg-std", type=float, default=10.0, help="a tile is background below this standard deviation")
+    ap.add_argument("--bg-std", type=float, default=DEFAULT_BG_STD, help="a tile is background below this standard deviation")
     ap.add_argument("--max-rate", type=float,
                     help="PASS only when the headline rate is at most this at every resolution (default: report only)")
     add_common_args(ap)

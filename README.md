@@ -188,4 +188,15 @@ a longer bibliography (with the background reading for the planned optimizer) is
 
 ## License
 
-Private, all rights reserved (for now). May be opened later.
+The repository is licensed under the [MIT License](LICENSE), with one exception:
+
+- The Blender side of the bridge, `modules/mjbx/blender/` (the `mjbx` Blender extension in `mjbx_blender/`, its
+  tests, probes and regression experiments), is licensed under the
+  [GNU General Public License v3.0 or later](modules/mjbx/blender/LICENSE) (`GPL-3.0-or-later`). This code uses
+  Blender's Python API, and the Blender Extensions Platform requires add-ons to be GPL-3.0-or-later. The shipped add-on
+  files carry an `SPDX-License-Identifier` line, and `blender_manifest.toml` declares the same licence.
+- The compiled `mjbx` wheel that the extension bundles (crate `mjbx-py`) stays MIT, as do all other crates, packages
+  and tools. MIT is GPL-compatible, so the bundled extension can be distributed under GPL-3.0-or-later as a whole.
+
+Dependencies keep their own licences. Code from other projects is only admitted under the rules in
+[docs/EXTERNAL_CODE.md](docs/EXTERNAL_CODE.md); none has been imported so far.

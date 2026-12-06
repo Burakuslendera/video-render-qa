@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Export the animation on a rig to a ``physanim-clip`` rev 2 ``<name>.npz`` + ``<name>.json`` (inside Blender 5.x).
 Single source of the exporter ("bake").
 
@@ -65,6 +66,12 @@ def _export_clip(out_dir, name, *, site=None, density=1, bin_path=None, work=Non
     sc = bpy.context.scene
     arm = _find_rig(sc)
     props = json.loads(arm["mjbx_props"])
+    if props.get("joint_range", "clamp") != "clamp":
+        # finish clamps the exported clip to the ranges while a keep scene holds the recorded values, so the transfer
+        # gates would fail after the whole pose had been read; refuse before any work (follow-up: finish keeps them)
+        raise bridge.UnsupportedSceneError(
+            f"export_clip: the scene was keyed with joint_range {props['joint_range']!r}; finish does not support "
+            "it yet (it clamps hinge values to their range). Export from a scene applied with the default clamp.")
     site = site or props.get("site")
     site_obj = next((o for o in sc.objects if site and o.get("mujoco_site") == site), None)
     if site and site_obj is None:

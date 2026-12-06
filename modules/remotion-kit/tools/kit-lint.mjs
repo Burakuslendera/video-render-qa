@@ -1,9 +1,50 @@
 #!/usr/bin/env node
-// CLI: node kit-lint.mjs <dir|file>...   Exit 1 with findings, 0 when clean.
+// CLI: node kit-lint.mjs [--preset=technical-only|strict|off] [--disable=id1,id2] <dir|file>...
+// Exit 1 with findings or invalid arguments, 0 when clean.
 import { formatFindings, lintPaths } from './lint-banned-motion.mjs';
 
-const targets = process.argv.slice(2);
-const findings = lintPaths(targets.length ? targets : ['src']);
+const args = process.argv.slice(2);
+const targets = [];
+let preset;
+const disableRules = [];
+
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--preset') {
+    if (i + 1 >= args.length) {
+      console.error('banned-motion lint: --preset requires a value');
+      process.exit(1);
+    }
+    preset = args[++i];
+  } else if (arg.startsWith('--preset=')) {
+    preset = arg.slice('--preset='.length);
+  } else if (arg === '--disable') {
+    if (i + 1 >= args.length) {
+      console.error('banned-motion lint: --disable requires a comma-separated list of rule ids');
+      process.exit(1);
+    }
+    disableRules.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
+  } else if (arg.startsWith('--disable=')) {
+    disableRules.push(...arg.slice('--disable='.length).split(',').map((s) => s.trim()).filter(Boolean));
+  } else if (arg.startsWith('--')) {
+    console.error(`banned-motion lint: unknown option "${arg}"`);
+    process.exit(1);
+  } else {
+    targets.push(arg);
+  }
+}
+
+let findings;
+try {
+  findings = lintPaths(targets.length ? targets : ['src'], {
+    ...(preset !== undefined ? { preset } : {}),
+    ...(disableRules.length ? { disableRules } : {}),
+  });
+} catch (err) {
+  console.error(`banned-motion lint error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
 if (findings.length) {
   console.error(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
   process.exit(1);

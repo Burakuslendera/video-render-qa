@@ -16,10 +16,13 @@ pub const MIN_FLIGHT: usize = 12;
 /// Samples skipped at each end of a flight.
 pub const EDGE_GUARD: usize = 13;
 /// FAIL above this acceleration term, m/s^2 (provisional in C3).
+// threshold-source: S (owner, 2026-12-06, provisional C3 ballistic acceleration kink bound mirrored from physanim.kinks)
 pub const FAIL_ABOVE: f64 = 6.0;
 /// FAIL above this velocity-step term, m/s.
+// threshold-source: S (owner, 2026-12-06, provisional C3 velocity-step kink bound mirrored from physanim.kinks)
 pub const DV_FAIL_ABOVE: f64 = 0.3;
 /// FAIL above this single-sample velocity jump, m/s.
+// threshold-source: S (owner, 2026-12-06, provisional C3 single-sample velocity spike bound mirrored from physanim.kinks)
 pub const SPIKE_FAIL_ABOVE: f64 = 0.5;
 
 /// One judged term.

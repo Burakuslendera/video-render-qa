@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build a Blender rig from a MuJoCo rig description, joint for joint (run inside Blender 5.x).
 
 Input: the rig description written by ``physanim dump-rig <model.xml> <rig.json>`` (MuJoCo environment).

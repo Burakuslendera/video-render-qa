@@ -49,6 +49,7 @@ RATE_HZ = 600.0
 # Provisional limits [T]: nothing here is calibrated on a set of good flights yet. ``air_moment_resid_bwm`` is
 # the largest |dL/dt| in body weights times metres (N m / (m g)); the plan's own measurement of the reference jump
 # is about 1.3 BW m, a clean ballistic synthetic motion is below 1e-6.
+# threshold-source: S (owner, 2026-12-06, provisional [T] flight gate limits pending calibration on validated flight clips)
 DEFAULT_LIMITS = {
     "air_moment_resid_bwm": 0.10,       # |dL/dt| max over every airborne phase, in BW m
     "com_accel_dev_mps2": 0.5,          # |a_fit - g| of the free-acceleration CoM fit (J2)

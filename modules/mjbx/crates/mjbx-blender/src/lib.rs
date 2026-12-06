@@ -21,6 +21,7 @@ pub mod bake;
 pub mod cli;
 pub mod fk;
 pub mod gltf;
+pub mod joint_range;
 pub mod plan;
 pub mod readback;
 pub mod reduce;

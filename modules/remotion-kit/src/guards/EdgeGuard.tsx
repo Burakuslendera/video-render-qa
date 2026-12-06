@@ -41,12 +41,21 @@ export interface EdgeAllow {
   reason: string;
 }
 
+// threshold-source: S (owner, 2026-12-06, converts unit zoom delta to equivalent px/frame camera speed)
+const ZOOM_SPEED_WEIGHT_PX = 1000;
+// threshold-source: S (owner, 2026-12-06, text below 10% opacity is visually absent during fades)
+const DEFAULT_MIN_OPACITY = 0.1;
+// threshold-source: M (1.5px subpixel rounding tolerance for glyph-run rects vs safe area)
+const DEFAULT_EDGE_TOL_PX = 1.5;
+// threshold-source: S (owner, 2026-12-06, camera speed below 0.5 px/frame counts as at rest for holdOnly)
+const DEFAULT_REST_PX = 0.5;
+
 /** Camera speed at `frame` in px/frame (max of the steps before and after; zoom changes count as 1000 px per unit). */
 export function cameraSpeedAt(track: CameraTrack, frame: number): number {
   const sp = (a: number, b: number) => {
     const p = track.at(a);
     const q = track.at(b);
-    return Math.hypot(q.x - p.x, q.y - p.y) * Math.max(p.zoom, q.zoom) + Math.abs(q.zoom - p.zoom) * 1000;
+    return Math.hypot(q.x - p.x, q.y - p.y) * Math.max(p.zoom, q.zoom) + Math.abs(q.zoom - p.zoom) * ZOOM_SPEED_WEIGHT_PX;
   };
   return Math.max(frame > 0 ? sp(frame - 1, frame) : 0, sp(frame, frame + 1));
 }
@@ -68,7 +77,7 @@ export interface EdgeCheckOptions {
 }
 
 export function checkEdges(o: EdgeCheckOptions): Violation[] {
-  const { W, H, origin, frame, safe = {}, occluders = [], allow = [], minOpacity = 0.1, tol = 1.5 } = o;
+  const { W, H, origin, frame, safe = {}, occluders = [], allow = [], minOpacity = DEFAULT_MIN_OPACITY, tol = DEFAULT_EDGE_TOL_PX } = o;
   const S: Rect = { l: safe.l ?? 0, t: safe.t ?? 0, r: W - (safe.r ?? 0), b: H - (safe.b ?? 0) };
   const occ: Array<{ id: string; r: Rect }> = [];
   for (const oc of occluders) {
@@ -120,7 +129,7 @@ export const EdgeGuard: React.FC<{
   /** camera speed (px/frame) below which the camera is at rest */
   restPx?: number;
   minOpacity?: number;
-}> = ({ mode, track, safe, occluders, allow = [], holdOnly = true, restPx = 0.5, minOpacity = 0.1 }) => {
+}> = ({ mode, track, safe, occluders, allow = [], holdOnly = true, restPx = DEFAULT_REST_PX, minOpacity = DEFAULT_MIN_OPACITY }) => {
   const { width, height } = useVideoConfig();
   const ref = React.useRef<HTMLDivElement>(null);
   for (const a of allow) if (!a.reason || !a.reason.trim()) throw new Error(`EdgeGuard: allowlist entry "${a.id}" needs a reason`);

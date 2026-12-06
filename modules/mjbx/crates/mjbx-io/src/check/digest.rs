@@ -15,8 +15,10 @@ use crate::json;
 /// Digest format string.
 pub const FORMAT: &str = "physanim-model-digest";
 /// Absolute tolerance of the compare.
+// threshold-source: M (physanim.model.compare_digests float64 absolute tolerance)
 pub const ATOL: f64 = 1e-12;
 /// Relative tolerance of the compare.
+// threshold-source: M (physanim.model.compare_digests float64 relative tolerance)
 pub const RTOL: f64 = 1e-9;
 const QUAT_FIELDS: [&str; 4] = ["body_iquat", "body_quat", "geom_quat", "site_quat"];
 

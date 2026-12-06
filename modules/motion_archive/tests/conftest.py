@@ -29,6 +29,8 @@ def _isolate(tmp_path, monkeypatch):
     from motion_archive import human
     human._ISSUED.clear()                                   # no issued confirmation leaks from one test to the next
     monkeypatch.setenv("MOTION_ARCHIVE_TEST_HOOKS", "1")    # duck-typed terminals; real-console tests unset it
+    monkeypatch.setenv("MOTION_ARCHIVE_TEST_NO_GRID", "1")  # fixture previews have no grid file; tests of the grid
+                                                            # measurement at select and bind time unset it (real_grid_checks)
     for k in ("MOTION_ARCHIVE", "MOTION_ARCHIVE_TEST_NOW", "MOTION_ARCHIVE_TEST_CRASH_AT"):
         monkeypatch.delenv(k, raising=False)
     yield
@@ -175,7 +177,7 @@ def setup_preview(env: Env, n: int = 3):
     arc = open_archive(env)
     h = "a" * 64
     with arc.lock():
-        pv = arc.append("preview", {"video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
+        pv = arc.append("preview", {"order_verified": True, "video": "vid", "slot": "slot1", "candidates": mids, "grid_sha256": h,
                                     "camera_sha256": h, "display_offsets": {}, "export_receipts": [h],
                                     "render_receipt_sha256": h})
     return arc, mids, pv
@@ -184,6 +186,17 @@ def setup_preview(env: Env, n: int = 3):
 def select_fields(pv: dict, chosen: str, rejected: list[str], conf) -> dict:
     return {"video": "vid", "slot": "slot1", "preview": pv["event_id"], "chosen": chosen,
             "rejected": [{"id": r, "reason": "camera", "note": "no"} for r in rejected], "confirmation": conf}
+
+
+def select_row(pv: dict, number: int, *, video: str = "vid", slot: str = "slot1", at: str | None = None,
+               tail: str = "") -> tuple[str, str]:
+    """``(row, at)``: the decisions-file row a person writes after watching the grid of ``pv``."""
+    from motion_archive import human
+    at = at or pv["created_utc"][:10] + " " + pv["created_utc"][11:16]
+    cands = pv["candidates"]
+    cand = cands[number - 1] if 1 <= number <= len(cands) else "m_" + "f" * 24       # a number outside the list names nothing
+    row = f"{at} " + human.select_row_template(number, pv["event_id"], pv["grid_sha256"], video, slot, cand) + tail
+    return row, at
 
 
 def TERMINAL(typed):  # noqa: N802
@@ -195,3 +208,10 @@ def TERMINAL(typed):  # noqa: N802
 def UNISSUED(typed):  # noqa: N802
     """The same dict, but never produced by a console: the writer must refuse it."""
     return {"schema": "human-confirmation/1", "mode": "terminal", "typed": typed}
+
+
+@pytest.fixture
+def real_grid_checks(monkeypatch):
+    """Select and bind measure the local grid of the preview again; fixture previews have no grid, so the default
+    test environment skips that measurement. A test that builds a real grid asks for the real check with this."""
+    monkeypatch.delenv("MOTION_ARCHIVE_TEST_NO_GRID", raising=False)
