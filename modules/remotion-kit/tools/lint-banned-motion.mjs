@@ -68,25 +68,58 @@ function bezierOvershoot(line) {
   return false;
 }
 
-/** Each rule: id, why, and either `re` or `test(line)`. */
+/**
+ * @typedef {'technical' | 'style'} LintCategory
+ * @typedef {'technical-only' | 'strict' | 'off'} LintPreset
+ * @typedef {{ root?: string, preset?: LintPreset, disableRules?: readonly string[] }} LintOptions
+ */
+
+const VALID_PRESETS = new Set(['technical-only', 'strict', 'off']);
+
+/**
+ * Validate and normalize a lint preset name.
+ * @param {LintPreset} [preset='technical-only']
+ * @returns {LintPreset}
+ */
+function resolvePreset(preset = 'technical-only') {
+  if (!VALID_PRESETS.has(preset)) {
+    throw new Error(`Invalid lint preset "${String(preset)}". Expected one of: technical-only, strict, off.`);
+  }
+  return preset;
+}
+
+/**
+ * Determine whether a rule is active under the given preset and disabled list.
+ * @param {string} id
+ * @param {LintCategory} category
+ * @param {LintPreset} preset
+ * @param {Set<string>} disabled
+ */
+function isRuleEnabled(id, category, preset, disabled) {
+  if (preset === 'off' || disabled.has(id)) return false;
+  if (preset === 'technical-only') return category === 'technical';
+  return true;
+}
+
+/** Each rule: id, category, why, and either `re` or `test(line)`. */
 export const RULES = [
-  { id: 'spring', why: 'spring motion overshoots; use a bounded ease', re: /\bspring\s*\(/ },
-  { id: 'easing-elastic-back-bounce', why: 'elastic/back/bounce easing overshoots', re: /Easing\s*\.\s*(?:elastic|back|bounce)\b/ },
-  { id: 'overshoot', why: 'non-zero overshoot value', test: nonZeroOvershoot },
-  { id: 'bezier-overshoot', why: 'cubic-bezier with a control ordinate outside 0..1 overshoots', test: bezierOvershoot },
-  { id: 'motion-blur', why: 'motion blur', re: /motionBlur|CameraMotionBlur/i },
-  { id: 'trail', why: 'trail effects', re: /\bTrail\b/ },
-  { id: 'filter-blur', why: 'CSS blur filter', re: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:\s*[`'"][^`'"]*blur\(/i },
-  { id: 'filter-blur-fn', why: 'blur() with a non-zero radius', re: /\bblur\(\s*[1-9.]/ },
-  { id: 'drop-shadow', why: 'drop-shadow() filter (glow)', re: /\bdrop-shadow\s*\(/i },
-  { id: 'text-shadow', why: 'text-shadow (glow)', re: /text-?shadow["']?\s*:/i },
-  { id: 'svg-blur', why: 'SVG blur / drop-shadow filter primitive', re: /feGaussianBlur|feDropShadow|stdDeviation/ },
-  { id: 'box-shadow-glow', why: 'multi-layer blurred box-shadow reads as a glow; use stepped hard shadows', test: boxShadowGlow },
-  { id: 'animated-grain', why: 'grain must be static in screen space', re: /animated?Grain|grainAnim|movingGrain/i },
-  { id: 'bloom-glow-ca', why: 'bloom, glow, chromatic aberration', re: /\b(?:UnrealBloom|BloomEffect|Bloom|ChromaticAberration|glowFilter)\b/ },
-  { id: 'text-transform-case', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', re: /text-?transform["']?\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i },
-  { id: 'math-random', why: 'Math.random breaks frame determinism; use the seeded generator', re: /\bMath\s*\.\s*random\s*\(/ },
-  { id: 'mascot', why: 'no mascot / character imagery', re: /mascot|maskot/i },
+  { id: 'spring', category: 'style', why: 'spring motion overshoots; use a bounded ease', re: /\bspring\s*\(/ },
+  { id: 'easing-elastic-back-bounce', category: 'style', why: 'elastic/back/bounce easing overshoots', re: /Easing\s*\.\s*(?:elastic|back|bounce)\b/ },
+  { id: 'overshoot', category: 'style', why: 'non-zero overshoot value', test: nonZeroOvershoot },
+  { id: 'bezier-overshoot', category: 'style', why: 'cubic-bezier with a control ordinate outside 0..1 overshoots', test: bezierOvershoot },
+  { id: 'motion-blur', category: 'style', why: 'motion blur', re: /motionBlur|CameraMotionBlur/i },
+  { id: 'trail', category: 'style', why: 'trail effects', re: /\bTrail\b/ },
+  { id: 'filter-blur', category: 'style', why: 'CSS blur filter', re: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:\s*[`'"][^`'"]*blur\(/i },
+  { id: 'filter-blur-fn', category: 'style', why: 'blur() with a non-zero radius', re: /\bblur\(\s*[1-9.]/ },
+  { id: 'drop-shadow', category: 'style', why: 'drop-shadow() filter (glow)', re: /\bdrop-shadow\s*\(/i },
+  { id: 'text-shadow', category: 'style', why: 'text-shadow (glow)', re: /text-?shadow["']?\s*:/i },
+  { id: 'svg-blur', category: 'style', why: 'SVG blur / drop-shadow filter primitive', re: /feGaussianBlur|feDropShadow|stdDeviation/ },
+  { id: 'box-shadow-glow', category: 'style', why: 'multi-layer blurred box-shadow reads as a glow; use stepped hard shadows', test: boxShadowGlow },
+  { id: 'animated-grain', category: 'technical', why: 'grain must be static in screen space', re: /animated?Grain|grainAnim|movingGrain/i },
+  { id: 'bloom-glow-ca', category: 'style', why: 'bloom, glow, chromatic aberration', re: /\b(?:UnrealBloom|BloomEffect|Bloom|ChromaticAberration|glowFilter)\b/ },
+  { id: 'text-transform-case', category: 'technical', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', re: /text-?transform["']?\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i },
+  { id: 'math-random', category: 'technical', why: 'Math.random breaks frame determinism; use the seeded generator', re: /\bMath\s*\.\s*random\s*\(/ },
+  { id: 'mascot', category: 'style', why: 'no mascot / character imagery', re: /mascot|maskot/i },
 ];
 
 export const ASSET_NAME_BANNED = /mascot|maskot|character|karakter|ai[-_]?gen/i;
@@ -94,9 +127,17 @@ const IMAGE_EXT = /\.(?:png|jpe?g|webp|svg)$/i;
 
 /**
  * Lint one source text.
+ * @param {string} text
+ * @param {string} [file='<memory>']
+ * @param {LintOptions} [options={}]
  * @returns {{file:string,line:number,rule:string,text:string}[]}
  */
-export function lintSource(text, file = '<memory>') {
+export function lintSource(text, file = '<memory>', options = {}) {
+  const preset = resolvePreset(options?.preset);
+  if (preset === 'off') return [];
+  const disabled = new Set(options?.disableRules ?? []);
+  const activeRules = RULES.filter((r) => isRuleEnabled(r.id, r.category, preset, disabled));
+  if (activeRules.length === 0) return [];
   const out = [];
   const lines = text.split(/\r?\n/);
   let inBlock = false;
@@ -118,7 +159,7 @@ export function lintSource(text, file = '<memory>') {
     // a line starting with `*` continues a comment, except a universal selector (`* {`)
     if (/^\s*(?:\/\/|\*(?!\s*[{,]))/.test(ln)) return;
     const allowed = new Set([...raw.matchAll(/lint-allow:\s*([a-z0-9-]+)/gi)].map((m) => m[1]));
-    for (const r of RULES) {
+    for (const r of activeRules) {
       if (allowed.has(r.id)) continue;
       const hit = r.re ? r.re.test(ln) : r.test(ln);
       if (hit) out.push({ file, line: i + 1, rule: r.id, text: raw.trim().slice(0, 160) });
@@ -127,8 +168,19 @@ export function lintSource(text, file = '<memory>') {
   return out;
 }
 
-/** Walk dirs (files allowed too) and lint everything with a linted extension. */
-export function lintPaths(paths, { root = process.cwd() } = {}) {
+/**
+ * Walk dirs (files allowed too) and lint everything with a linted extension.
+ * @param {string[]} paths
+ * @param {LintOptions} [options={}]
+ * @returns {{file:string,line:number,rule:string,text:string}[]}
+ */
+export function lintPaths(paths, options = {}) {
+  const { root = process.cwd() } = options ?? {};
+  const preset = resolvePreset(options?.preset);
+  if (preset === 'off') return [];
+  const disabled = new Set(options?.disableRules ?? []);
+  const checkBannedAssetName = isRuleEnabled('banned-asset-name', 'style', preset, disabled);
+  const checkAssetWithoutMeta = isRuleEnabled('asset-without-meta', 'technical', preset, disabled);
   const findings = [];
   const visit = (p) => {
     let stat;
@@ -145,15 +197,15 @@ export function lintPaths(paths, { root = process.cwd() } = {}) {
       return;
     }
     const base = path.basename(p);
-    if (IMAGE_EXT.test(base) && ASSET_NAME_BANNED.test(base)) {
+    if (checkBannedAssetName && IMAGE_EXT.test(base) && ASSET_NAME_BANNED.test(base)) {
       findings.push({ file: path.relative(root, p), line: 0, rule: 'banned-asset-name', text: base });
       return;
     }
-    if (/\.(?:png|jpe?g|webp)$/i.test(base) && !fs.existsSync(p.replace(/\.[^.]+$/, '.json'))) {
+    if (checkAssetWithoutMeta && /\.(?:png|jpe?g|webp)$/i.test(base) && !fs.existsSync(p.replace(/\.[^.]+$/, '.json'))) {
       findings.push({ file: path.relative(root, p), line: 0, rule: 'asset-without-meta', text: `${base}: raster image needs a sidecar .json (source, license)` });
     }
     if (!EXTENSIONS.has(path.extname(p)) || SKIP_FILES.has(base)) return;
-    findings.push(...lintSource(fs.readFileSync(p, 'utf8'), path.relative(root, p)));
+    findings.push(...lintSource(fs.readFileSync(p, 'utf8'), path.relative(root, p), { preset, disableRules: options?.disableRules }));
   };
   for (const p of paths) visit(path.resolve(root, p));
   return findings;

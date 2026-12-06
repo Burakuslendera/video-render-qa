@@ -84,9 +84,9 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 
 ### 4.1 The same frame must not depend on the start frame
 - Symptom: a render starting at frame 235 drew frames 235 to 239 differently from renders starting at 190 or 205; in a 4-range parallel render 53 of 470 frames differed (worst difference 83, PSNR 42.5). A single process started at 235 showed the same difference, so parallelism is not the cause. A 60-frame warm-up reduces the difference and does not remove it (largest difference 63).
-- Cause: not known. **I**: some component accumulates state from earlier frames. Tracked as an open engine issue.
-- Rule: until it is closed, a parallel (range-split) render is never called identical to a serial one. Compare frame hashes of the same frames rendered from different start frames before trusting a range-split render.
-- Detect: `frame-hash` of the same range from two start frames; `frame-diff` for the worst frame and where it differs.
+- Cause: **M** (#137). Diagnosed as `will-change: transform` combined with `translate3d` on the world layer; the earlier "53 of 470" difference was mostly encoder spread across the affected boundary. Removing both `will-change: transform` and `translate3d` from the world layer produces a 470/470 byte-exact match between 4-range parallel and serial PNG renders.
+- Rule: do not put `will-change: transform` or `translate3d` on the world layer. Even with the #137 root cause diagnosed, a parallel (range-split) render is still not called identical to a serial one until verified: compare PNG frame hashes of the same frames rendered from different start frames before trusting a range-split render.
+- Detect: `frame-hash` of the same range from two start frames (on PNG frames, not encoded video); `frame-diff` for the worst frame and where it differs.
 
 ### 4.2 three.js determinism traps
 - `Math.random` in a shader or an effect (ambient occlusion sampling): use a seeded generator.
@@ -146,8 +146,8 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 ## 8. Motion and cursor
 
 - **Every cursor action has an immediate result.** The cursor must not click an element whose effect already finished; time cursor actions from the result they cause, and size a carried cursor from its content, not from the operating system's scale.
-- **No dead hold without narration.** Three or four fully static seconds at the end read as an error. Keep a minimal, meaningful motion: a soft eased pulse (period about 1.1 s), never a hard blink (a hard blink trips the flash scan).
-- **No single-frame effects.** A one-frame drop counts as a flash in the flicker scan. Use a height drop with shadow compression instead.
+- **Avoid accidental dead holds and unplanned hard blinks.** Three or four unintended static seconds without narration often read as a stall, and an unplanned hard blink trips `flicker-scan`. By default, prefer minimal meaningful motion (such as a soft eased pulse around 1.1 s); if a static hold or hard blink is an intentional creative choice, declare and justify it in the scene's `flicker-scan` / screen-gates allowlist rather than treating the scanner as an aesthetic ban.
+- **Avoid accidental single-frame effects.** An unplanned one-frame drop or pop registers as a flash in `flicker-scan` (for accidental drops, a height drop with shadow compression is a safer default). If a single-frame cut, flash, or impact beat is intentional, declare and justify it in the `flicker-scan` / screen-gates configuration instead of treating the scanner as a blanket ban on single-frame styling.
 - **Easing from measurement.** Fitting a curve to one event of 5 to 15 frames is under-determined and a pixel-difference curve is biased toward ease-out. Estimate with phase correlation over a pooled set of many events and compare candidate curves by their fit error over that set. Neutral engine defaults are standard CSS curves; measured values belong to the project that measured them.
 - A counter and an animation that show one value run on one clock (section 9).
 
@@ -193,7 +193,7 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 | --- | --- | --- |
 | Leftover render processes (#135) | **Mitigated**: `gpu-run` sets `RENDER_QA_JOB`, the Windows job ends the tree, a regression test covers a detached grandchild. | The cause in Remotion or the browser is **not measured**. Processes can still stay behind until the job ends; off Windows or with `--no-job` only linked descendants are ended. |
 | Browser connect timeouts under many parallel renders (T45) | **Mitigated, not by this change alone**: the pinned browser executable and the serial profile live in the studio install (ST1), the kit's `applyStyleKitConfig` (K1, concurrency 1) and the studio render profile (ST2). This document only states the rule. | Many concurrent renders across separate processes can still time out; the GPU lock is opt-in and a render semaphore is not planned (no measured need). |
-| Frames depending on the start frame (4.1, #137) | Open engine issue #137; no cause reported yet. | A range-split render is not identical to a serial one. |
+| Frames depending on the start frame (4.1, #137) | **Root cause diagnosed** (#137): `will-change: transform` + `translate3d` on the world layer (the earlier "53 of 470" difference was mostly encoder spread). Removing both yields 470/470 byte-exact PNG parity between 4-range parallel and serial renders. | Still verify any range-split render with `frame-hash` and `frame-diff` on PNGs before treating it as identical to serial; other stateful components can still introduce start-frame drift. |
 | Hardware-dependent pixels (3.2) | Documented. | Hashes hold only on the same build, `--gl` value and adapter. |
 
 ## 13. 3D inserts
