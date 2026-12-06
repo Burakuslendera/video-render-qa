@@ -8,6 +8,7 @@ import pytest
 import synth_media as sm
 from conftest import needs_ffmpeg
 from render_qa import gates as G
+from render_qa import intended as I
 from render_qa import screen_gates as sg
 
 
@@ -349,3 +350,144 @@ def test_golden_vector_in_camera_dump_md():
     ortho = {"pos": [0, -10, 0], "target": [0, 0, 0], "up": [0, 0, 1], "ortho": {"w": 20, "h": 10}, "rect": [0, 0, 1000, 500]}
     assert sg.project(ortho, [1, 0, 1], (1000, 500))[:2] == pytest.approx((550.0, 200.0))
     assert sg.ball_radius_px(ortho, 10.0, 0.0335, (1000, 500)) == pytest.approx(1.675, abs=1e-3)
+
+
+# ------------------------------------------------------------------ intended events (S01, S02, CLI)
+
+def test_s01_intended_hold_passes_and_undeclared_fails():
+    fps = 30
+    # 200 frames (6.67 s): 155 moving frames + 45 frozen frames (1.5 s hold at end, 22.5% <= 25%)
+    diff = [1.0] * 155 + [0.0] * 44
+    spread = [50.0] * 200
+    assert sg.gate_s01(diff, spread, fps)["status"] == "FAIL"
+
+    hold = [I.IntendedEvent(frame_range=(155, 199), kind="hold", reason="end title card hold")]
+    g = sg.gate_s01(diff, spread, fps, intended=hold)
+    assert g["status"] == "PASS"
+    assert len(g["detail"]["intended_holds"]) == 1
+    assert g["detail"]["intended_holds"][0]["frame_range"] == [155, 199]
+
+
+def test_s01_second_undeclared_freeze_outside_hold_still_fails():
+    fps = 30
+    # 200 frames: undeclared 35-frame freeze at 20..54 + declared 45-frame hold at 155..199
+    diff = [1.0] * 20 + [0.0] * 35 + [1.0] * 100 + [0.0] * 44
+    spread = [50.0] * 200
+    hold = [I.IntendedEvent(frame_range=(155, 199), kind="hold", reason="end title card hold")]
+    g = sg.gate_s01(diff, spread, fps, intended=hold)
+    assert g["status"] == "FAIL"
+    assert len(g["detail"]["intended_holds"]) == 1
+
+
+def test_s01_sprinkled_short_holds_cannot_mask_frozen_clip():
+    fps = 30
+    # 120 frames: brief motion at start (10 steps) followed by a frozen tail, with 2-frame holds every 25 frames
+    # so no raw 30-frame window is hold-free, yet the unheld rolling window is still static and must FAIL.
+    diff = [5.0] * 10 + [0.0] * 109
+    spread = [50.0] * 120
+    holds = [
+        I.IntendedEvent(frame_range=(24, 25), kind="hold", reason="beat 1"),
+        I.IntendedEvent(frame_range=(49, 50), kind="hold", reason="beat 2"),
+        I.IntendedEvent(frame_range=(74, 75), kind="hold", reason="beat 3"),
+        I.IntendedEvent(frame_range=(99, 100), kind="hold", reason="beat 4"),
+    ]
+    g = sg.gate_s01(diff, spread, fps, intended=holds)
+    assert g["status"] == "FAIL"
+    assert g["detail"]["min_window_mean"] == 0.0
+
+
+def test_s01_intended_hold_masks_blank_tail_but_not_undeclared_blank():
+    fps = 30
+    diff = [1.0] * 199
+    spread = [50.0] * 155 + [0.0] * 45
+    assert sg.gate_s01(diff, spread, fps)["status"] == "FAIL"
+
+    hold = [I.IntendedEvent(frame_range=(155, 199), kind="hold", reason="fade to black end slate")]
+    assert sg.gate_s01(diff, spread, fps, intended=hold)["status"] == "PASS"
+
+    spread_extra_blank = [50.0] * 20 + [0.0] * 35 + [50.0] * 100 + [0.0] * 45
+    assert sg.gate_s01(diff, spread_extra_blank, fps, intended=hold)["status"] == "FAIL"
+
+
+@needs_ffmpeg
+def test_s01_intended_hold_video_end_to_end(tmp_path):
+    # 200 frames @ 30 fps with 1.5 s static tail (frames 155..199)
+    good = sm.moving_frames(200)
+    v = sm.write_video(tmp_path / "hold_tail.mp4", sm.frozen_tail(good, 155))
+    assert status(sg.run(v, only=["S01"]), "S01") == "FAIL"
+
+    events_file = tmp_path / "intended.json"
+    events_file.write_text(json.dumps({
+        "schema": "intended-events/1",
+        "events": [{"frame_range": [155, 199], "kind": "hold", "reason": "1.5 s end hold"}],
+    }))
+    out = tmp_path / "out.json"
+    assert sg.main(["--video", str(v), "--intended", str(events_file), "--only", "S01", "-o", str(out)]) == 0
+    doc = G.read(out)
+    assert G.validation_errors(doc) == []
+    assert status(doc, "S01") == "PASS"
+    assert len(gate(doc, "S01")["detail"]["intended_holds"]) == 1
+
+
+@pytest.mark.parametrize("kind", ["offscreen", "cutaway"])
+def test_s02_intended_offscreen_and_cutaway_pass_and_undeclared_fails(kind):
+    # 150 frames @ 30 fps (5 s): ball leaves frame for 1.0 s (frames 60..89, 20% <= 25%)
+    d = sm.good_dump(n=150)
+    for f in d["frames"][60:90]:
+        f["ball"] = [40.0, 0.0, 1.0]
+    assert sg.gate_s02(d)["status"] == "FAIL"
+
+    events = [I.IntendedEvent(frame_range=(60, 89), kind=kind, reason="high lob out of frame")]
+    g = sg.gate_s02(d, intended=events)
+    assert g["status"] == "PASS"
+    assert g["detail"]["intended_offscreen_frames"] == 30
+
+    # A second undeclared 0.7 s gap outside the declared range must still FAIL
+    for f in d["frames"][110:131]:
+        f["ball"] = [40.0, 0.0, 1.0]
+    assert sg.gate_s02(d, intended=events)["status"] == "FAIL"
+
+
+def test_cli_intended_usage_and_io_errors(tmp_path):
+    d = sm.good_dump(n=150)
+    for f in d["frames"][60:90]:
+        f["ball"] = [40.0, 0.0, 1.0]
+    dump_file = tmp_path / "dump.json"
+    dump_file.write_text(json.dumps(d))
+
+    # Invalid JSON -> EXIT_USAGE (2)
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json")
+    assert sg.main(["--dump", str(dump_file), "--intended", str(bad_json), "--only", "S02"]) == G.EXIT_USAGE
+
+    # Empty reason -> EXIT_USAGE (2)
+    empty_reason = tmp_path / "empty_reason.json"
+    empty_reason.write_text(json.dumps({
+        "schema": "intended-events/1",
+        "events": [{"frame_range": [60, 89], "kind": "offscreen", "reason": "   "}],
+    }))
+    assert sg.main(["--dump", str(dump_file), "--intended", str(empty_reason), "--only", "S02"]) == G.EXIT_USAGE
+
+    # Exceeds 25% coverage (45/150 = 30%) -> EXIT_USAGE (2)
+    too_wide = tmp_path / "too_wide.json"
+    too_wide.write_text(json.dumps({
+        "schema": "intended-events/1",
+        "events": [{"frame_range": [50, 94], "kind": "offscreen", "reason": "too long"}],
+    }))
+    assert sg.main(["--dump", str(dump_file), "--intended", str(too_wide), "--only", "S02"]) == G.EXIT_USAGE
+
+    # Missing intended file -> EXIT_IO (3)
+    assert sg.main(["--dump", str(dump_file), "--intended", str(tmp_path / "missing.json"),
+                    "--only", "S02"]) == G.EXIT_IO
+
+    # Valid intended file -> EXIT_OK (0)
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps({
+        "schema": "intended-events/1",
+        "events": [{"frame_range": [60, 89], "kind": "offscreen", "reason": "high lob"}],
+    }))
+    out = tmp_path / "s02.json"
+    assert sg.main(["--dump", str(dump_file), "--intended", str(valid), "--only", "S02", "-o", str(out)]) == G.EXIT_OK
+    doc = G.read(out)
+    assert status(doc, "S02") == "PASS"
+    assert gate(doc, "S02")["detail"]["intended_offscreen_frames"] == 30
