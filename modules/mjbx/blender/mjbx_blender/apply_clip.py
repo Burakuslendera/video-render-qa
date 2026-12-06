@@ -48,7 +48,7 @@ def _load_plan(work):
 
 def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
                name=None, work=None, materials="rgba", mode="dense", eps_mm=None, dense_fallback=True,
-               allow_unknown_contacts=False, motion_blur=None):
+               allow_unknown_contacts=False, motion_blur=None, joint_range="clamp"):
     """Plan with Rust, key the clip, verify the write with Rust, save. Returns a dict of facts.
 
     ``mode="adaptive"`` keys a few Bezier keys per channel instead of one key per tick (opt-in; ``eps_mm`` is the
@@ -62,6 +62,9 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
     bounds the error between ticks (``--blur-subsamples``) and ``MB01`` measures a sample every half tick.
     ``allow_unknown_contacts`` accepts a clip imported without its events: ``AT02`` is then ``WARN`` and says the
     hits are NOT pinned.
+    ``joint_range="keep"`` (dense mode only) keys the recorded hinge values as they are instead of limiting them to the
+    MuJoCo range (``mjbx-blender plan --joint-range keep``; gate ``IP03`` then counts them as kept, not clamped, and the
+    transfer truth is the unclamped recording). The default ``"clamp"`` is what the import always did.
     ``out_blend=None`` keys the clip into the current (fresh) scene and does not save: the caller goes on in the
     same Blender process (motion-archive ``export``: one process builds, keys, reads back and measures; it needs
     ``work``). ``materials`` goes to the rig builder (``"none"`` = texture-free rig).
@@ -73,7 +76,8 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
         return _apply_clip(rig_json, clip_npz, out_blend, bin_path=bin_path, scene_fps=scene_fps,
                            frame_start=frame_start, stride=stride, name=name, work=work, materials=materials,
                            mode=mode, eps_mm=eps_mm, dense_fallback=dense_fallback,
-                           allow_unknown_contacts=allow_unknown_contacts, motion_blur=motion_blur)
+                           allow_unknown_contacts=allow_unknown_contacts, motion_blur=motion_blur,
+                           joint_range=joint_range)
     except BaseException:
         if out_blend:
             bridge.mark_stale([out_blend])
@@ -82,13 +86,17 @@ def apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, 
 
 def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None, frame_start=0, stride=1,
                 name=None, work=None, materials="rgba", mode="dense", eps_mm=None, dense_fallback=True,
-                allow_unknown_contacts=False, motion_blur=None):
+                allow_unknown_contacts=False, motion_blur=None, joint_range="clamp"):
     if mode not in ("dense", "adaptive"):
         raise ValueError(f"apply_clip: mode {mode!r} is not dense or adaptive")
     if mode == "dense" and (eps_mm is not None or not dense_fallback or allow_unknown_contacts
                             or motion_blur is not None):
         raise ValueError("apply_clip: eps_mm, dense_fallback, allow_unknown_contacts and motion_blur need "
                          "mode='adaptive'")
+    if joint_range not in ("clamp", "keep"):
+        raise ValueError(f"apply_clip: joint_range {joint_range!r} is not clamp or keep")
+    if joint_range == "keep" and mode != "dense":
+        raise ValueError("apply_clip: joint_range='keep' needs mode='dense'")
     mb_spec = transfer.parse_motion_blur(motion_blur) if mode == "adaptive" else None
     exe = bridge.find_bin(bin_path)
     if work is None and out_blend is None:
@@ -97,6 +105,8 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     os.makedirs(work, exist_ok=True)
     args = ["plan", "--rig", rig_json, "--clip", clip_npz, "--out-dir", work, "--frame-start", frame_start,
             "--stride", stride, "--overwrite", "--report", os.path.join(work, "plan_gates.json")]
+    if joint_range == "keep":      # the default is not spelled out: a default run's command stays what it was
+        args += ["--joint-range", "keep"]
     if scene_fps is not None:
         args += ["--scene-fps", scene_fps]
     if name:
@@ -155,6 +165,13 @@ def _apply_clip(rig_json, clip_npz, out_blend, *, bin_path=None, scene_fps=None,
     arm["clip_name"] = head["name"]
     arm["mjbx_rig"] = rig_text
     arm["mjbx_props"] = json.dumps(head["props"], sort_keys=True)
+    if head["props"].get("joint_range") == "keep":
+        # the rig's range limit would clamp the pose again at evaluation: it stays on the bone (its range is what the
+        # scene probe and gate X06 read) but no longer acts, so the keyed pose is the recording
+        for pb in arm.pose.bones:
+            for con in pb.constraints:
+                if con.type == "LIMIT_ROTATION" and con.name == "mujoco_range":
+                    con.influence = 0.0
     if adaptive:
         # what the plan assumed about blur: a render with blur can refuse a plan that did not (MB01)
         rep = head["report"]
@@ -212,7 +229,7 @@ def _cli_motion_blur(opt):
 def main(argv=None):
     pos, opt, flg = bridge.split_options(bridge.script_args(argv or sys.argv),
                                        {"scene-fps", "frame-start", "stride", "name", "work", "bin", "mode", "eps-mm", "motion-blur",
-                                        "motion-blur-shutter", "motion-blur-position"},
+                                        "motion-blur-shutter", "motion-blur-position", "joint-range"},
                                        {"no-dense-fallback", "allow-unknown-contacts"})
     if len(pos) != 3:
         raise SystemExit("usage: apply_clip.py -- <rig.json> <clip.npz> <out.blend> [options]")
@@ -221,7 +238,8 @@ def main(argv=None):
                    name=opt.get("name"), work=opt.get("work"), mode=opt.get("mode", "dense"),
                    eps_mm=float(opt["eps-mm"]) if "eps-mm" in opt else None,
                    dense_fallback="no-dense-fallback" not in flg,
-                   allow_unknown_contacts="allow-unknown-contacts" in flg, motion_blur=_cli_motion_blur(opt))
+                   allow_unknown_contacts="allow-unknown-contacts" in flg, motion_blur=_cli_motion_blur(opt),
+                   joint_range=opt.get("joint-range", "clamp"))
     print("applied", r["report"].get("clip_frames"), "clip frames,", r["keys"], "keys,", r["curves"], "curves,",
           json.dumps({"write_s": round(r["write_seconds"], 4), "transfer_s": round(r["transfer_seconds"], 4)}))
     if r["mode_effective"] == "adaptive":

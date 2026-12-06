@@ -25,6 +25,8 @@ def _enum_names(owner, prop):
 
 def _constraint(c):
     d = {"name": c.name, "type": c.type, "mute": bool(c.mute)}
+    if c.influence != 1.0:      # a keep scene: the limit stays on the bone but does not act (written only then)
+        d["influence"] = float(c.influence)
     if c.type == "LIMIT_ROTATION":
         d.update(owner_space=c.owner_space, use_legacy_behavior=bool(c.use_legacy_behavior),
                  limits={ax: {"use": bool(getattr(c, f"use_limit_{ax}")), "min": float(getattr(c, f"min_{ax}")),

@@ -68,6 +68,83 @@ fn plan_writes_two_files_and_a_gate_result_and_refuses_to_overwrite() {
     assert_eq!(code(&run(&b)), 0);
 }
 
+fn out_of_range_fixtures(d: &Path) -> (PathBuf, PathBuf) {
+    let rig = d.join("rig.json");
+    fs::write(&rig, rig_value().to_string()).unwrap();
+    let mut c = clip(12, REV2, false);
+    c.clip.joints.get_mut("hip").unwrap()[3] = 3.5; // the hip range is +-2
+    c.clip.joints.get_mut("hip").unwrap()[4] = -9.0;
+    let (npz, side) = write_clip(&c).unwrap();
+    let clip_p = d.join("clip.npz");
+    fs::write(&clip_p, npz).unwrap();
+    fs::write(d.join("clip.json"), side).unwrap();
+    (rig, clip_p)
+}
+
+fn gate_of<'a>(d: &'a Value, id: &str) -> &'a Value {
+    d["gates"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap_or_else(|| panic!("no gate {id}"))
+}
+
+#[test]
+fn joint_range_default_is_clamp_and_its_files_do_not_change_with_the_flag() {
+    let d = scratch("jr-default");
+    let (rig, clip_p) = out_of_range_fixtures(&d);
+    let (a_dir, b_dir) = (d.join("a"), d.join("b"));
+    let base = ["plan", "--rig", s(&rig), "--clip", s(&clip_p)];
+    let oa = run(&[&base[..], &["--out-dir", s(&a_dir)]].concat());
+    let ob = run(&[&base[..], &["--out-dir", s(&b_dir), "--joint-range", "clamp"]].concat());
+    assert_eq!((code(&oa), code(&ob)), (0, 0));
+    for f in ["plan.json", "plan.npz"] {
+        assert_eq!(fs::read(a_dir.join(f)).unwrap(), fs::read(b_dir.join(f)).unwrap(), "{f}");
+    }
+    let head = fs::read_to_string(a_dir.join("plan.json")).unwrap();
+    assert!(!head.contains("joint_range") && !head.contains("kept_"), "a default plan does not mention the option");
+    let g = gate_of(&doc(&oa), "IP03").clone();
+    assert_eq!(g["name"], "joint range clamp");
+    assert_eq!(g["status"], "WARN");
+    assert_eq!(g["detail"]["clamped"]["hip"], 2);
+}
+
+#[test]
+fn joint_range_keep_is_recorded_in_the_plan_and_ip03_reports_the_excess() {
+    let d = scratch("jr-keep");
+    let (rig, clip_p) = out_of_range_fixtures(&d);
+    let out = d.join("k");
+    let o = run(&["plan", "--rig", s(&rig), "--clip", s(&clip_p), "--out-dir", s(&out), "--joint-range", "keep"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let head: Value = serde_json::from_str(&fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(head["props"]["joint_range"], "keep");
+    assert_eq!(head["props"]["kept_out_of_range"]["hip"], 2);
+    assert_eq!(head["props"]["clamped_at_import"], json!({}));
+    assert_eq!(head["report"]["joint_range"], "keep");
+    let g = gate_of(&doc(&o), "IP03").clone();
+    assert_eq!(g["name"], "joint range kept out-of-range");
+    assert_eq!(g["status"], "WARN", "the excess is still reported, never silently accepted");
+    assert_eq!(g["detail"]["joint_range"], "keep");
+    assert_eq!(g["detail"]["kept_out_of_range"]["hip"], 2);
+    assert_eq!(g["detail"]["max_excess_rad"]["hip"], 7.0);
+    // the other plan files differ only by the stored values
+    let clamp_dir = d.join("c");
+    assert_eq!(code(&run(&["plan", "--rig", s(&rig), "--clip", s(&clip_p), "--out-dir", s(&clamp_dir)])), 0);
+    assert_ne!(fs::read(out.join("plan.npz")).unwrap(), fs::read(clamp_dir.join("plan.npz")).unwrap());
+}
+
+#[test]
+fn joint_range_rejects_an_unknown_value_and_adaptive_mode() {
+    let d = scratch("jr-bad");
+    let (rig, clip_p) = out_of_range_fixtures(&d);
+    let out = d.join("o");
+    let base = ["plan", "--rig", s(&rig), "--clip", s(&clip_p), "--out-dir", s(&out)];
+    for extra in [&["--joint-range", "none"][..], &["--joint-range", "keep", "--mode", "adaptive"][..]] {
+        let o = run(&[&base[..], extra].concat());
+        assert_eq!(code(&o), 2, "{extra:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(!out.join("plan.json").exists(), "nothing was written");
+    }
+    // clamp with adaptive stays valid
+    let o = run(&[&base[..], &["--joint-range", "clamp", "--mode", "adaptive"]].concat());
+    assert_ne!(code(&o), 2, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 #[test]
 fn an_output_is_never_an_input() {
     let d = scratch("same");
