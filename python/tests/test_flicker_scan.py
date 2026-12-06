@@ -646,3 +646,72 @@ def test_coverage_validation_respects_nonzero_frame_offset():
     ]
     with pytest.raises(IntendedError, match="coverage"):
         run(base_frames(30), frame_offset=100, intended=events)
+
+
+def _grid_576_small_pop_frames(n=20):
+    """576-tile (480x270, tile=15 -> 32x18) clip with a 4-tile high-MAD single-frame pop."""
+    w, h = 480, 270
+    frames = [scene(w, h, seed=2).mean(axis=2).astype(np.uint8) for _ in range(n)]
+    return flash(frames, at=9, rect=(30, 15, 60, 45), delta=-40)
+
+
+def test_small_area_high_mad_single_frame_pop_is_listed_but_excluded_by_default_area_floor():
+    frames = _grid_576_small_pop_frames()
+    r = flicker_scan.scan(frames, tile=15)
+    assert r["analysis"]["tiles"] == 576
+    assert r["thresholds"]["verdict_min_spike_area"] == pytest.approx(flicker_scan.STRONG_SPIKE_MIN_AREA)
+    assert r["spike_count"] == 1
+    assert len(r["spikes_top"]) == 1
+    s = r["spikes_top"][0]
+    assert s["frame"] == 9
+    assert s["tiles"] == 4
+    assert s["area_fraction"] < flicker_scan.STRONG_SPIKE_MIN_AREA
+    assert s["max_mad"] > flicker_scan.STRONG_SPIKE_MAD
+    assert r["gspike_frames"] == [] and r["flash_count"] == 0
+    assert r["spike_counted"] == 0
+    assert r["defect_count"] == 0
+
+    r_zero = flicker_scan.scan(frames, tile=15, verdict_min_area=0.0)
+    assert r_zero["thresholds"]["verdict_min_spike_area"] == 0.0
+    assert r_zero["spike_counted"] >= 1
+    assert r_zero["defect_count"] >= 1
+
+
+@needs_ffmpeg
+def test_cli_verdict_min_area_default_passes_and_zero_fails_on_small_area_pop(tmp_path):
+    d = _cli_dir(tmp_path, _grid_576_small_pop_frames(), "small_pop_seq")
+    out = tmp_path / "o.json"
+    base_args = [
+        str(d), "--fps", "30", "--width", "480", "--height", "270", "--tile", "15",
+        "--no-machine", "-o", str(out),
+    ]
+
+    rc_default = flicker_scan.main(base_args)
+    env_default = read_envelope(out)
+    data_default = env_default["data"]
+    assert rc_default == 0 and env_default["result"] == "PASS"
+    assert data_default["thresholds"]["verdict_min_spike_area"] == pytest.approx(flicker_scan.STRONG_SPIKE_MIN_AREA)
+    assert len(data_default["spikes_top"]) == 1
+    assert data_default["spikes_top"][0]["area_fraction"] < flicker_scan.STRONG_SPIKE_MIN_AREA
+    assert data_default["spike_counted"] == 0
+    assert data_default["defect_count"] == 0
+
+    rc_zero = flicker_scan.main([*base_args, "--verdict-min-area", "0.0"])
+    env_zero = read_envelope(out)
+    data_zero = env_zero["data"]
+    assert rc_zero == 1 and env_zero["result"] == "FAIL"
+    assert data_zero["thresholds"]["verdict_min_spike_area"] == 0.0
+    assert data_zero["spike_counted"] >= 1
+    assert data_zero["defect_count"] >= 1
+
+
+@pytest.mark.parametrize("bad_value", ["-0.1", "1.5"])
+def test_cli_verdict_min_area_out_of_range_exits_2(tmp_path, capsys, bad_value):
+    argv = [str(tmp_path), "--verdict-min-area", bad_value, "--no-machine"]
+    try:
+        code = flicker_scan.main(argv)
+    except SystemExit as exc:
+        code = exc.code
+    assert code == 2
+    assert capsys.readouterr().err.strip() != ""
+

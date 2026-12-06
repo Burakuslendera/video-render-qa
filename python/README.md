@@ -55,15 +55,16 @@ or unpadded; a `%` in a path is fine.
   neighbouring tiles (an object that moves on, held frames, 3:2 pulldown and stepped animation are not flashes).
   Ramps, fades and bumps with a moving top are not flashes. The window gets `--max-flash-frames + 4` frames of context
   on each side, so a flash at the start of `--start` is seen; only events that touch the window are reported.
-  A pop counts toward the verdict only when its tile MAD is above `--verdict-min-mad` (default 3.0 grey levels);
-  weaker pops stay in the JSON (`spikes_top`, `spike_count`) as information, and `spike_counted` is the number that
-  counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
+  A pop counts toward the verdict only when its tile MAD is above `--verdict-min-mad` (default 3.0 grey levels) and
+  its affected tile area fraction is at least `--verdict-min-area` (default 0.012, i.e. 1.2% of the frame; pass
+  `--verdict-min-area 0.0` to disable the area floor). Weaker or smaller pops stay in the JSON (`spikes_top`,
+  `spike_count`) as information, and `spike_counted` is the number that counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
   weak pop is MAD 1.84 (1 to 8 tiles); heavy grain (sigma 5, crf 23) reaches 2.55, so the margin is small there.
   Flashes of about +4 grey levels or more that are found give MAD about 4 or more, strong ones 35 to 61.
   Trade-off: a single-frame pop's tile MAD is about amplitude x share of the tile covered. On grain-free renders,
   single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6 to 10 px at 1080p) now PASS; larger sparkles
   and pops of about +4 or more still FAIL. For grain-free renders use `--verdict-min-mad 1.0` (the old behaviour); it
-  is not safe for grainy encodes. The floor applies to single-frame pops only: flash events of 2 to
+  is not safe for grainy encodes. The floors apply to single-frame pops only: flash events of 2 to
   `--max-flash-frames` frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3 still FAILs.
   Motion limit: smooth motion on ones is limited by the single-frame test (no neighbourhood tolerance): a small
   object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large one (radius 40 px) from about

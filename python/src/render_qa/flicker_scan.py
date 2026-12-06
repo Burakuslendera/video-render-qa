@@ -62,6 +62,8 @@ from .intended import (CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, c
 
 ZZ_SKIP = 0.5          # threshold-source: S (owner, 2026-12-06, zigzag two-step skip below half of smaller one-step change)
 STRONG_SPIKE_MAD = 3.0  # threshold-source: M (measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes >= 4.0)
+# threshold-source: M (calibrated on 10-clip local suite; fast-motion turnaround FP max 0.01042 vs smallest local pop 0.01389)
+STRONG_SPIKE_MIN_AREA = 0.012
 
 
 def zigzag(x: np.ndarray, z: float) -> np.ndarray:
@@ -128,7 +130,8 @@ def _flash_event(hit, strength, ratio, first_frame: int, k: int, tile: int) -> d
 def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_FPS, frame_offset: int = 0,
          spike_min: float = 1.0, spike_ratio: float = 2.5, gspike_min: float = 0.5,
          shimmer_z: tuple[float, ...] = (0.75, 1.5), pop_z: float = 0.5, pop_fraction: float = 0.25,
-         max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD, pre_roll: int = 0, window_frames: int | None = None,
+         max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD,
+         verdict_min_area: float = STRONG_SPIKE_MIN_AREA, pre_roll: int = 0, window_frames: int | None = None,
          series: bool = False,
          intended: Sequence[IntendedEvent] | None = None,
          source_cuts: Sequence[IntendedEvent] | None = None) -> dict:
@@ -138,6 +141,8 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
     context before the window and `window_frames` (default: all the rest) frames are the window; frames after it
     are context too. Events are reported only when they touch the window, and the statistics use window frames
     only, so a flash at the very start of a window still sees the frame before it."""
+    if not math.isfinite(verdict_min_area) or verdict_min_area < 0.0 or verdict_min_area > 1.0:
+        raise ValueError(f"verdict_min_area must be a finite number in [0, 1], got {verdict_min_area}")
     lum, tm, tsd, gd, static = [], [], [], [], []
     spikes: list[dict] = []
     flashes: list[dict] = []
@@ -211,14 +216,18 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
         "frames": nw, "fps": fps, "seconds": round(seconds, 3), "frame_offset": frame_offset,
         "context_frames": {"before": i0, "after": n - i1},
         "analysis": {"width": width, "height": height, "tile_px": tile, "tiles": int(tsd_a.shape[1] * tsd_a.shape[2])},
-        "thresholds": {"max_flash_frames": max_flash_frames, "verdict_min_spike_mad": verdict_min_mad, "spike_min_mad": spike_min, "spike_ratio": spike_ratio,
-                       "gspike_min_luma_step": gspike_min, "shimmer_z": list(shimmer_z), "zigzag_skip": ZZ_SKIP},
+        "thresholds": {"max_flash_frames": max_flash_frames, "verdict_min_spike_mad": verdict_min_mad,
+                       "verdict_min_spike_area": verdict_min_area, "spike_min_mad": spike_min,
+                       "spike_ratio": spike_ratio, "gspike_min_luma_step": gspike_min,
+                       "shimmer_z": list(shimmer_z), "zigzag_skip": ZZ_SKIP},
     }
     gz = zigzag(lum_a, gspike_min)
     out["gspike_frames"] = [frame_offset + int(t) + 1 for t in np.nonzero(gz)[0]]
     out["spike_count"] = len(spikes)
     out["spike_strong"] = sum(1 for s in spikes if s["max_mad"] > STRONG_SPIKE_MAD)
-    out["spike_counted"] = sum(1 for s in spikes if s["max_mad"] > verdict_min_mad)    # only these count in the verdict
+    out["spike_counted"] = sum(
+        1 for s in spikes if s["max_mad"] > verdict_min_mad and s["area_fraction"] >= verdict_min_area
+    )    # only these count in the verdict
     out["spikes_top"] = sorted(spikes, key=lambda s: (-s["max_mad"], s["frame"]))[:20]
     out["spike_frames"] = [s["frame"] for s in spikes]
     out["flash_count"] = len(flashes)
@@ -245,7 +254,7 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
             _record("spike", f, f, ev, intended_hits)
         elif label == "source_cut" and ev is not None:
             _record("spike", f, f, ev, source_cut_hits)
-        elif s["max_mad"] > verdict_min_mad:
+        elif s["max_mad"] > verdict_min_mad and s["area_fraction"] >= verdict_min_area:
             defect_count += 1
 
     for fl in flashes:
@@ -334,6 +343,9 @@ def main(argv=None):
     ap.add_argument("--verdict-min-mad", type=float, default=STRONG_SPIKE_MAD,
                     help="a single-frame pop counts toward the verdict only above this tile MAD (grey levels); weaker "
                          "pops are listed in the result but are information only (grain in clean encodes reaches ~2)")
+    ap.add_argument("--verdict-min-area", type=float, default=STRONG_SPIKE_MIN_AREA,
+                    help="a single-frame pop counts toward the verdict only when its area fraction is at least this "
+                         "value (in [0, 1]); smaller pops stay in the result as information only")
     ap.add_argument("--max-events", type=int, default=0,
                     help="PASS only when counted pops (above --verdict-min-mad) + flash events + global spike frames are at most this many")
     ap.add_argument("--info", action="store_true", help="report only: result INFO, exit 0 whatever is found")
@@ -342,6 +354,10 @@ def main(argv=None):
     ap.add_argument("--cuts", help="comma-separated frame indices of declared source cuts (e.g. 120,240)")
     add_common_args(ap)
     x = ap.parse_args(argv)
+
+    if not math.isfinite(x.verdict_min_area) or x.verdict_min_area < 0.0 or x.verdict_min_area > 1.0:
+        print(f"flicker-scan: --verdict-min-area must be between 0 and 1, got {x.verdict_min_area}", file=sys.stderr)
+        return 2
 
     intended_events = None
     source_cuts = None
@@ -372,7 +388,8 @@ def main(argv=None):
                                                max_frames=limit)),
                     tile=x.tile, fps=fps, frame_offset=offset, spike_min=x.spike_min, spike_ratio=x.spike_ratio,
                     gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, verdict_min_mad=x.verdict_min_mad,
-                    pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series,
+                    verdict_min_area=x.verdict_min_area, pre_roll=pre, window_frames=wf,
+                    shimmer_z=tuple(x.shimmer_z), series=x.series,
                     intended=intended_events, source_cuts=source_cuts)
     except IntendedError as e:
         print(f"flicker-scan: {e}", file=sys.stderr)
