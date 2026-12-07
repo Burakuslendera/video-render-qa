@@ -1,0 +1,102 @@
+name: remotion-kit
+
+# modules/remotion-kit: install from the lockfile, build, then `npm test` (which runs the kit lint, the typecheck and
+# every node test). The kit tests that call the render_qa tools (flicker-scan, frame-diff) need python/.venv and ffmpeg;
+# both are provided so they run instead of skipping.
+#
+# The browser tests (`*.browser.test.ts`, the e2e render test) need a Chrome headless shell and are skipped without
+# KIT_BROWSER_EXECUTABLE. They run in the separate, non-blocking `browser` job below: it downloads Chrome through
+# Remotion and can fail for reasons outside the kit (network, missing system libraries).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "modules/remotion-kit/**"
+      - "python/**"
+      - ".github/workflows/remotion-kit.yml"
+  pull_request:
+    paths:
+      - "modules/remotion-kit/**"
+      - "python/**"
+      - ".github/workflows/remotion-kit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remotion-kit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kit:
+    name: kit (build, lint, typecheck, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: modules/remotion-kit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: modules/remotion-kit/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Python environment for the render_qa tools the kit tests call
+        working-directory: python
+        run: uv sync --locked --python 3.13
+      - name: Install the kit (lockfile)
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Lint, typecheck and tests
+        run: npm test
+
+  browser:
+    name: kit browser tests (optional)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Optional on purpose: a failure here is reported but does not turn the workflow red.
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: modules/remotion-kit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: modules/remotion-kit/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - name: System packages (ffmpeg, unzip for the Chrome download, Chrome shared libraries)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg unzip libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev \
+            libasound2t64 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2
+      - name: Python environment for the render_qa tools the kit tests call
+        working-directory: python
+        run: uv sync --locked --python 3.13
+      - name: Install the kit (lockfile)
+        run: npm ci
+      - name: Download the Chrome headless shell
+        run: |
+          npx remotion browser ensure
+          exe="$(find node_modules/.remotion -type f -name chrome-headless-shell | head -n 1)"
+          test -n "$exe"
+          echo "KIT_BROWSER_EXECUTABLE=$PWD/$exe" >> "$GITHUB_ENV"
+      - name: Tests with the browser enabled
+        run: npm test
