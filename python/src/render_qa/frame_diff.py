@@ -132,7 +132,7 @@ def main(argv=None):
                     "Single frame: file.png, dir@N, video.mp4@N. Sequence: two videos or two image directories.")
     ap.add_argument("a", help="source A (reference / golden)")
     ap.add_argument("b", help="source B (candidate)")
-    ap.add_argument("--max-diff", type=int, default=0, help="PASS: largest channel difference <= this (0 = exact)")
+    ap.add_argument("--max-diff", type=int, default=0, help="PASS: largest channel difference <= this (0 = exact)")  # threshold-source: M (0 is the exact-equality contract of golden-frame regression)
     ap.add_argument("--min-psnr", type=float, help="PASS also needs every differing frame at or above this PSNR (dB)")
     ap.add_argument("--heatmap", help="write the difference heatmap as PNG (the pair, or the worst frame of a sequence)")
     ap.add_argument("--heatmap-scale", type=float, default=32.0,

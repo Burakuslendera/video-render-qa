@@ -34,8 +34,8 @@ from .frame_stream import gray_frames, resolve_fps, source_kind, window
 
 # (width, height, tile): each tile is 60x60 px of a 1080p frame
 RESOLUTIONS = ((960, 540, 30), (1280, 720, 40), (1920, 1080, 60))
-DEFAULT_BG_STD = 10.0  # threshold-source: S (owner, 2026-12-06, tile standard deviation below this counts as static background)
-DEFAULT_Z_THRESHOLDS = (0.3, 0.6)  # threshold-source: S (owner, 2026-12-06, default tile-std zigzag thresholds in grey levels)
+DEFAULT_BG_STD = 10.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; tile standard deviation below this counts as static background)
+DEFAULT_Z_THRESHOLDS = (0.3, 0.6)  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default tile-std zigzag thresholds in grey levels)
 
 
 def shimmer_rates(tile_stds: np.ndarray, zs: tuple[float, ...], bg_std: float, frame_offset: int = 0) -> dict:

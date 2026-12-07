@@ -72,7 +72,7 @@ def _cop(x, s, Fz, h):
 
 def plan(c0, L0, z, Fz, cop_ok, N, b, ballistic, L_const, fixed, *, h: float, mass: float,
          sigma_m: float = 0.02, acc_sigma_mps2: float = 2.0, sigma_L: float = 0.5, Ld_sigma: float = 20.0,
-         cop_sigma_m: float = 5e-4, margin_m: float = 0.005, tol_mps2: float = 5e-3, tol_L: float = 1e-4,
+         cop_sigma_m: float = 5e-4, margin_m: float = 0.005, tol_mps2: float = 5e-3, tol_L: float = 1e-4,  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; centroidal planner margin and convergence tolerances)
          max_iter: int = 40, span=None):
     """Plan the horizontal CoM path and the horizontal angular momentum of ``R`` candidates over ``n`` samples.
 

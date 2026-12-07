@@ -22,15 +22,15 @@ from .config import guard as _config_guard
 # Written down BEFORE any measured run was looked at. The numbers and their reasons are in docs/CONFIG.md
 # ("Machine load"). CPU and GPU keep the 20% blockers this module always had; a 1 s window is now read
 # more than once and the worst reading counts, so the rule is never looser than before.
-LOAD_CPU_PCT = 20.0          # threshold-source: S (owner, 2026-12-06, pre-registered external CPU blocker in docs/CONFIG.md)
-LOAD_GPU_PCT = 20.0          # threshold-source: S (owner, 2026-12-06, pre-registered external GPU blocker in docs/CONFIG.md)
-LOAD_RAM_USED_PCT = 90.0     # threshold-source: S (owner, 2026-12-06, pre-registered RAM paging-risk blocker in docs/CONFIG.md)
-LOAD_RAM_FREE_MB = 2048.0    # threshold-source: S (owner, 2026-12-06, pre-registered minimum free RAM blocker in docs/CONFIG.md)
-LOAD_SUSTAINED_S = 2.0       # threshold-source: S (owner, 2026-12-06, pre-registered sustained load window in docs/CONFIG.md)
-LOAD_MIN_COVERAGE = 0.9      # threshold-source: S (owner, 2026-12-06, pre-registered minimum watched time fraction in docs/CONFIG.md)
-MIN_WATCH_FRACTION = 0.25    # threshold-source: S (owner, 2026-12-06, minimum interval fraction for a valid sample row)
-PRE_SAMPLES = 2              # threshold-source: S (owner, 2026-12-06, pre-check sample count in docs/CONFIG.md)
-PRE_INTERVAL_S = 1.0         # threshold-source: S (owner, 2026-12-06, pre-check sample interval in seconds)
+LOAD_CPU_PCT = 20.0          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered external CPU blocker in docs/CONFIG.md)
+LOAD_GPU_PCT = 20.0          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered external GPU blocker in docs/CONFIG.md)
+LOAD_RAM_USED_PCT = 90.0     # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered RAM paging-risk blocker in docs/CONFIG.md)
+LOAD_RAM_FREE_MB = 2048.0    # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered minimum free RAM blocker in docs/CONFIG.md)
+LOAD_SUSTAINED_S = 2.0       # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered sustained load window in docs/CONFIG.md)
+LOAD_MIN_COVERAGE = 0.9      # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered minimum watched time fraction in docs/CONFIG.md)
+MIN_WATCH_FRACTION = 0.25    # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; minimum interval fraction for a valid sample row)
+PRE_SAMPLES = 2              # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-check sample count in docs/CONFIG.md)
+PRE_INTERVAL_S = 1.0         # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-check sample interval in seconds)
 
 # Process names counted as render/measurement jobs (lower case)
 RENDER_NAMES = {"ffmpeg.exe", "chrome-headless-shell.exe", "remotion.exe", "manim.exe", "ffprobe.exe",

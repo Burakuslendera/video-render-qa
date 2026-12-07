@@ -83,7 +83,7 @@ def compare_frame(got: np.ndarray, ref: np.ndarray, src: np.ndarray, x: int, y: 
             "opaque_pixels": int(opaque.sum()), "edge_pixels": int(edge.sum()), "mask_pixels": int((a == 0).sum())}
 
 
-def run(frames_dir, reference_dir, insert_dir, *, start: int, x: int, y: int, tol: int = 1) -> dict:
+def run(frames_dir, reference_dir, insert_dir, *, start: int, x: int, y: int, tol: int = 1) -> dict:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; one 8-bit level allowed on opaque and edge pixels for straight-alpha composite rounding)
     if tol < 0:
         raise ValueError(f"--tol {tol} is negative")
     got, ref, ins = numbered(frames_dir), numbered(reference_dir), numbered(insert_dir)
@@ -134,7 +134,7 @@ def main(argv=None):
     ap.add_argument("--from", dest="start", type=int, required=True, help="composition frame of insert frame 0")
     ap.add_argument("--x", type=int, required=True, help="insert left edge in composition px (whole number)")
     ap.add_argument("--y", type=int, required=True, help="insert top edge in composition px (whole number)")
-    ap.add_argument("--tol", type=int, default=1, help="allowed difference in levels on opaque and edge pixels (default 1)")
+    ap.add_argument("--tol", type=int, default=1, help="allowed difference in levels on opaque and edge pixels (default 1)")  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; one 8-bit level allowed on opaque and edge pixels for straight-alpha composite rounding)
     add_common_args(ap)
     x = ap.parse_args(argv)
     try:

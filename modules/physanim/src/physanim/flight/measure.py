@@ -37,15 +37,15 @@ from .contact import stance_penetration
 SCHEMA = "gate-result/1"
 TOOL = "physanim.flight"
 TOOL_VERSION = "0.2.0"
-# threshold-source: S (owner, 2026-12-06, F01 airborne root force residual limit in BW, FLIGHT_SOLVER.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; F01 airborne root force residual limit in BW, FLIGHT_SOLVER.md)
 AIR_LIMIT_BW = 0.3
-# threshold-source: S (owner, 2026-12-06, F02 max fraction of stance samples with CoP outside support hull)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; F02 max fraction of stance samples with CoP outside support hull)
 COP_LIMIT_FRAC = 0.05
-# threshold-source: S (owner, 2026-12-06, F02 CoP outside-hull margin matching feasibility.CheckConfig.cop_tolerance_m)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; F02 CoP outside-hull margin matching feasibility.CheckConfig.cop_tolerance_m)
 COP_OUT_M = 0.02
-# threshold-source: S (owner, 2026-12-06, F02 minimum stance normal force in BW to evaluate CoP)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; F02 minimum stance normal force in BW to evaluate CoP)
 COP_MIN_FZ_BW = 0.3
-# threshold-source: S (owner, 2026-12-06, F03 unflagged sole minimum height -5 mm, FLIGHT_SOLVER.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; F03 unflagged sole minimum height -5 mm, FLIGHT_SOLVER.md)
 SOLE_LIMIT_M = -0.005
 # threshold-source: M (F05 numerical joint-range float64 tolerance 1e-6 rad, matching flight_metrics)
 RANGE_TOL_RAD = 1e-6
