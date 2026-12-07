@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// CLI: node kit-lint.mjs [--preset=technical-only|strict|off] [--disable=id1,id2] <dir|file>...
+// CLI: node kit-lint.mjs [--profile=default|channel-strict] [--preset=technical-only|strict|off] [--disable=id1,id2] <dir|file>...
 // Exit 1 with findings or invalid arguments, 0 when clean.
 import { formatFindings, lintPaths } from './lint-banned-motion.mjs';
 
 const args = process.argv.slice(2);
 const targets = [];
 let preset;
+let profile;
 const disableRules = [];
 
 for (let i = 0; i < args.length; i++) {
@@ -18,6 +19,14 @@ for (let i = 0; i < args.length; i++) {
     preset = args[++i];
   } else if (arg.startsWith('--preset=')) {
     preset = arg.slice('--preset='.length);
+  } else if (arg === '--profile') {
+    if (i + 1 >= args.length) {
+      console.error('banned-motion lint: --profile requires a value');
+      process.exit(1);
+    }
+    profile = args[++i];
+  } else if (arg.startsWith('--profile=')) {
+    profile = arg.slice('--profile='.length);
   } else if (arg === '--disable') {
     if (i + 1 >= args.length) {
       console.error('banned-motion lint: --disable requires a comma-separated list of rule ids');
@@ -38,6 +47,7 @@ let findings;
 try {
   findings = lintPaths(targets.length ? targets : ['src'], {
     ...(preset !== undefined ? { preset } : {}),
+    ...(profile !== undefined ? { profile } : {}),
     ...(disableRules.length ? { disableRules } : {}),
   });
 } catch (err) {
