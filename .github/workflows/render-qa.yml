@@ -57,6 +57,6 @@ jobs:
           ffprobe -version | head -n 1
       - name: Sync the locked environment
         run: uv sync --locked --python 3.13
-      - name: pytest (full suite, skip reasons listed)
+      - name: pytest (full suite, failures and skip reasons listed)
         # --no-sync: the environment above is the one under test; `uv run` must not change it.
-        run: uv run --no-sync --python 3.13 pytest -q -rs
+        run: uv run --no-sync --python 3.13 pytest -q -rfEs
