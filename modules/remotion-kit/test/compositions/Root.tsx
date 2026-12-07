@@ -4,6 +4,7 @@ import { WorldProbe } from './WorldProbe.js';
 import { GridPan, GRID_PAN_DURATION } from './GridPan.js';
 import { BigSurface, GrainOnly, ScaleProbe } from './SurfaceProbes.js';
 import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
+import { StyleStrictFixture, STYLE_FIXTURE_DURATION } from './StyleStrictFixture.js';
 import { A1Probe, CursorSheet, DepthScene, StageBare, StageProbe } from './DepthProbes.js';
 import { ArrowSlide, CaretProbe, CursorWarnProbe, HandSizes } from './InkProbes.js';
 import { HAND_SIZES } from './constants.js';
@@ -27,6 +28,7 @@ export const Root: React.FC = () => (
     <Composition id="FitProbe" component={FitProbe} durationInFrames={5} fps={30} width={1280} height={360} defaultProps={{ text: 'short', maxW: 600, fontSize: 40 }} />
     <Composition id="CoverageProbe" component={CoverageProbe} durationInFrames={5} fps={30} width={640} height={360} defaultProps={{ variant: 'latin' as const }} />
     <Composition id="GuardFixture" component={GuardFixture} durationInFrames={GUARD_FIXTURE_DURATION} fps={30} width={640} height={720} defaultProps={{ cases: ['clean'] as string[] }} />
+    <Composition id="StyleStrictFixture" component={StyleStrictFixture} durationInFrames={STYLE_FIXTURE_DURATION} fps={30} width={640} height={300} defaultProps={{ cases: ['base'] as string[] }} />
     <Composition id="StageProbe" component={StageProbe} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ variant: 'flat' as 'flat' | 'paper' | 'frac' | 'tone' | 'basic' | 'toon' | 'ink' }} />
     <Composition id="StageBare" component={StageBare} durationInFrames={3} fps={30} width={640} height={360} />
     <Composition id="DepthScene" component={DepthScene} durationInFrames={10} fps={30} width={1280} height={720} />

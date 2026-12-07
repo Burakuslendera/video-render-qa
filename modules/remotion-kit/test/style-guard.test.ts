@@ -2,106 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkStyles,
+  checkStylesDetailed,
   isStyleAllowed,
   type StyleAllow,
   type StyleRuleKind,
 } from '../src/guards/StyleGuard.js';
 import type { Violation } from '../src/guards/runtime.js';
-
-interface MockStyle {
-  filter?: string;
-  backdropFilter?: string;
-  textShadow?: string;
-  boxShadow?: string;
-}
-
-class MockElement {
-  readonly tagName: string;
-  readonly id: string;
-  readonly attrs: Record<string, string>;
-  readonly style: MockStyle;
-  parent: MockElement | null = null;
-  readonly children: MockElement[] = [];
-
-  constructor(
-    tagName: string,
-    opts: {
-      id?: string;
-      attrs?: Record<string, string>;
-      style?: MockStyle;
-      children?: MockElement[];
-    } = {},
-  ) {
-    this.tagName = tagName;
-    this.id = opts.id ?? '';
-    this.attrs = { ...(opts.attrs ?? {}) };
-    if (this.id && !('id' in this.attrs)) this.attrs.id = this.id;
-    this.style = opts.style ?? {};
-    for (const child of opts.children ?? []) {
-      child.parent = this;
-      this.children.push(child);
-    }
-  }
-
-  getAttribute(name: string): string | null {
-    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
-  }
-
-  hasAttribute(name: string): boolean {
-    return Object.prototype.hasOwnProperty.call(this.attrs, name);
-  }
-
-  closest(selector: string): MockElement | null {
-    const attrMatch = /^\[([a-zA-Z0-9_-]+)\]$/.exec(selector.trim());
-    if (!attrMatch) return null;
-    const attrName = attrMatch[1];
-    let cur: MockElement | null = this;
-    while (cur) {
-      if (cur.hasAttribute(attrName)) return cur;
-      cur = cur.parent;
-    }
-    return null;
-  }
-}
-
-function makeRoot(elements: MockElement[]): ParentNode {
-  const flat: MockElement[] = [];
-  const walk = (el: MockElement) => {
-    flat.push(el);
-    for (const child of el.children) walk(child);
-  };
-  for (const el of elements) walk(el);
-
-  return {
-    querySelectorAll(selector: string) {
-      if (selector === '*') return flat as unknown as NodeListOf<Element>;
-      const tags = new Set(selector.split(',').map((s) => s.trim().toLowerCase()));
-      return flat.filter((el) => tags.has(el.tagName.toLowerCase())) as unknown as NodeListOf<Element>;
-    },
-  } as unknown as ParentNode;
-}
-
-function withMockComputedStyle<T>(fn: () => T): T {
-  const prev = (globalThis as { getComputedStyle?: typeof getComputedStyle }).getComputedStyle;
-  (globalThis as { getComputedStyle?: unknown }).getComputedStyle = (el: MockElement) => ({
-    filter: el.style.filter ?? 'none',
-    textShadow: el.style.textShadow ?? 'none',
-    boxShadow: el.style.boxShadow ?? 'none',
-    getPropertyValue(prop: string): string {
-      if (prop === 'backdrop-filter') return el.style.backdropFilter ?? 'none';
-      return '';
-    },
-  });
-  try {
-    return fn();
-  } finally {
-    if (prev === undefined) {
-      delete (globalThis as { getComputedStyle?: typeof getComputedStyle }).getComputedStyle;
-    } else {
-      (globalThis as { getComputedStyle?: typeof getComputedStyle }).getComputedStyle = prev;
-    }
-  }
-}
+import { MockElement, makeRoot, withMockComputedStyle, type MockStyle } from './harness/style-mock.js';
 
 function kindsOf(violations: Violation[]): StyleRuleKind[] {
   return violations.map((v) => {
@@ -130,10 +37,15 @@ test('isStyleAllowed: matches id, wildcard, kinds, inclusive frameRange, and req
   assert.equal(isStyleAllowed(allow, 'card', 'filter', undefined), false);
   assert.equal(isStyleAllowed(allow, 'other', 'filter', 15), false);
 
-  // Wildcard matches any id, including empty id
-  assert.equal(isStyleAllowed([{ id: '*', reason: 'global opt-out' }], '', 'svg-blur'), true);
-  assert.equal(isStyleAllowed([{ id: '*', kinds: ['svg-blur'], reason: 'svg only' }], 'any', 'svg-blur'), true);
-  assert.equal(isStyleAllowed([{ id: '*', kinds: ['svg-blur'], reason: 'svg only' }], 'any', 'filter'), false);
+  // Wildcard matches any id, including empty id, but only together with a frameRange
+  assert.equal(isStyleAllowed([{ id: '*', frameRange: [0, 100], reason: 'scene opt-out' }], '', 'svg-blur', 5), true);
+  assert.equal(isStyleAllowed([{ id: '*', kinds: ['svg-blur'], frameRange: [0, 10], reason: 'svg only' }], 'any', 'svg-blur', 10), true);
+  assert.equal(isStyleAllowed([{ id: '*', kinds: ['svg-blur'], frameRange: [0, 10], reason: 'svg only' }], 'any', 'filter', 5), false);
+  assert.equal(isStyleAllowed([{ id: '*', frameRange: [0, 10], reason: 'range' }], 'any', 'filter', 11), false);
+  assert.equal(isStyleAllowed([{ id: '*', reason: 'global opt-out' }], '', 'svg-blur', 5), false, 'blanket wildcard is rejected');
+  assert.equal(isStyleAllowed([{ id: '*', reason: 'global opt-out' }], 'any', 'filter'), false);
+  assert.equal(isStyleAllowed([{ id: '*', frameRange: [10, 0], reason: 'inverted range' }], 'any', 'filter', 5), false);
+  assert.equal(isStyleAllowed([{ id: '*', frameRange: [Number.NaN, 5], reason: 'nan range' }], 'any', 'filter', 1), false);
 
   // Empty id in entry never matches empty element id
   assert.equal(isStyleAllowed([{ id: '', reason: 'missing id' }], '', 'filter'), false);
@@ -144,7 +56,7 @@ test('isStyleAllowed: matches id, wildcard, kinds, inclusive frameRange, and req
   // Empty or whitespace-only reason is rejected
   assert.equal(isStyleAllowed([{ id: 'card', reason: '' }], 'card', 'filter'), false);
   assert.equal(isStyleAllowed([{ id: 'card', reason: '   \t\n ' }], 'card', 'filter'), false);
-  assert.equal(isStyleAllowed([{ id: '*', reason: '   ' }], 'card', 'filter'), false);
+  assert.equal(isStyleAllowed([{ id: '*', frameRange: [0, 9], reason: '   ' }], 'card', 'filter', 1), false);
 
   // Valid later entry still matches even if an earlier entry has an empty reason
   assert.equal(
@@ -171,22 +83,46 @@ test('checkStyles: reports all four rule kinds without exemptions', () => {
   assert.deepEqual(kindsOf(violations), ['filter', 'text-shadow', 'box-shadow-glow', 'filter', 'svg-blur']);
 });
 
-test('checkStyles: data-style-exempt full exemption with empty, "true", and "*" values', () => {
-  for (const val of ['', 'true', '*']) {
-    const root = makeRoot([
-      new MockElement('div', {
-        id: 'exempt-box',
-        attrs: { 'data-style-exempt': val },
-        style: ALL_CSS_VIOLATIONS,
-      }),
-      new MockElement('feGaussianBlur', {
-        attrs: { 'data-style-exempt': val, stdDeviation: '2' },
-      }),
-    ]);
+test('checkStyles: data-style-exempt with a reason text exempts all four rule kinds', () => {
+  const root = makeRoot([
+    new MockElement('div', {
+      id: 'exempt-box',
+      attrs: { 'data-style-exempt': 'soft focus pull on the hero card' },
+      style: ALL_CSS_VIOLATIONS,
+    }),
+    new MockElement('feGaussianBlur', {
+      attrs: { 'data-style-exempt': 'soft focus pull on the hero card', stdDeviation: '2' },
+    }),
+  ]);
 
-    const violations = withMockComputedStyle(() => checkStyles(root));
-    assert.deepEqual(violations, [], `expected full exemption for data-style-exempt="${val}"`);
+  const res = withMockComputedStyle(() => checkStylesDetailed(root));
+  assert.deepEqual(res.violations, []);
+  assert.deepEqual(res.warnings, [], 'a clean reason text raises no warning');
+});
+
+test('checkStyles: empty, "true" and "*" data-style-exempt exempt nothing and warn (default profile)', () => {
+  for (const val of ['', 'true', 'TRUE', '*', '  ']) {
+    const root = makeRoot([
+      new MockElement('div', { id: 'exempt-box', attrs: { 'data-style-exempt': val }, style: ALL_CSS_VIOLATIONS }),
+      new MockElement('feGaussianBlur', { attrs: { 'data-style-exempt': val, stdDeviation: '2' } }),
+    ]);
+    const res = withMockComputedStyle(() => checkStylesDetailed(root));
+    assert.deepEqual(kindsOf(res.violations), ['filter', 'text-shadow', 'box-shadow-glow', 'svg-blur'], `value "${val}" must not exempt`);
+    assert.equal(res.warnings.length, 2, `value "${val}" warns once per carrying element`);
+    assert.ok(res.warnings.every((w) => w.kind === 'style-escape' && w.severity === 'warn' && /reason/.test(w.msg)));
   }
+});
+
+test('checkStyles: data-style-exempt-kinds narrows a reason text to the listed kinds', () => {
+  const root = makeRoot([
+    new MockElement('div', {
+      attrs: { 'data-style-exempt': 'frosted title plate', 'data-style-exempt-kinds': 'filter' },
+      style: ALL_CSS_VIOLATIONS,
+    }),
+  ]);
+  const res = withMockComputedStyle(() => checkStylesDetailed(root));
+  assert.deepEqual(kindsOf(res.violations), ['text-shadow', 'box-shadow-glow']);
+  assert.deepEqual(res.warnings, []);
 });
 
 test('checkStyles: data-style-exempt partial kind list (whitespace and comma separated)', () => {
@@ -206,13 +142,15 @@ test('checkStyles: data-style-exempt partial kind list (whitespace and comma sep
     }),
   ]);
 
-  const violations = withMockComputedStyle(() => checkStyles(root));
-  assert.deepEqual(kindsOf(violations), ['box-shadow-glow', 'text-shadow', 'svg-blur']);
+  const res = withMockComputedStyle(() => checkStylesDetailed(root));
+  assert.deepEqual(kindsOf(res.violations), ['box-shadow-glow', 'text-shadow', 'svg-blur']);
+  assert.equal(res.warnings.length, 3, 'a bare kind list works (legacy) but warns about the missing reason');
+  assert.ok(res.warnings.every((w) => /without a reason/.test(w.msg)));
 });
 
 test('checkStyles: data-style-exempt inherits from ancestor (full and partial)', () => {
   const fullGroup = new MockElement('section', {
-    attrs: { 'data-style-exempt': '' },
+    attrs: { 'data-style-exempt': 'intentional blur scene, approved' },
     children: [
       new MockElement('div', { style: ALL_CSS_VIOLATIONS }),
       new MockElement('svg', {
@@ -285,7 +223,8 @@ test('checkStyles: allow resolves element id via data-style-id, data-label, id, 
   ]);
   const wildcardMatch = withMockComputedStyle(() =>
     checkStyles(unnamedRoot, {
-      allow: [{ id: '*', kinds: ['filter', 'svg-blur'], reason: 'intentional blur scene' }],
+      frame: 12,
+      allow: [{ id: '*', kinds: ['filter', 'svg-blur'], frameRange: [0, 30], reason: 'intentional blur scene' }],
     }),
   );
   assert.deepEqual(wildcardMatch, []);
