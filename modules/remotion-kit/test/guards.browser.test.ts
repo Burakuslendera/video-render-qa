@@ -8,6 +8,8 @@ after(async () => {
 });
 
 const LAST = GUARD_FIXTURE_DURATION - 1;
+// A style finding throws only under the strict lint preset (#172: StyleGuard follows the preset); these tests state the preset like a strict channel build does.
+const STRICT = { lintPreset: 'strict' };
 
 /** Throw mode over frames 0..79: the render must fail at `frame` and the message must name the guard and `needle`. */
 async function failsAt(cases: string[], frame: number, guard: string, needle: RegExp, extra: Record<string, unknown> = {}) {
@@ -71,13 +73,13 @@ test('F5 route: a route drawn across another label fails at the first frame it r
   await failsAt(['route'], START.route, 'route', /route "r1" crosses label "other"/);
 });
 test('K-E4 runtime style: a blur from frame 20 and a multi-layer glow from frame 30 fail at those frames', { skip: browserSkip }, async () => {
-  await failsAt(['blur'], START.blur, 'style', /uses blur\(4/);
-  await failsAt(['glow'], START.glow, 'style', /2-layer blurred box-shadow/);
+  await failsAt(['blur'], START.blur, 'style', /uses blur\(4/, STRICT);
+  await failsAt(['glow'], START.glow, 'style', /2-layer blurred box-shadow/, STRICT);
 });
 
 test('K-E4 runtime style: a text-shadow from frame 24 and an SVG blur primitive from frame 26 fail at those frames', { skip: browserSkip }, async () => {
-  await failsAt(['tshadow'], START.tshadow, 'style', /has a text-shadow/);
-  await failsAt(['svgblur'], START.svgblur, 'style', /svg feGaussianBlur with stdDeviation 3/);
+  await failsAt(['tshadow'], START.tshadow, 'style', /has a text-shadow/, STRICT);
+  await failsAt(['svgblur'], START.svgblur, 'style', /svg feGaussianBlur with stdDeviation 3/, STRICT);
 });
 test('K-E2 safe insets: a label inside the composition but cut by the top inset fails at frame 32', { skip: browserSkip }, async () => {
   await failsAt(['safe'], START.safe, 'edge', /text "inset".*cut at the safe-area edge \(t/);

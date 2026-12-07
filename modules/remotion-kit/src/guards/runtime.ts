@@ -1,5 +1,6 @@
 import React from 'react';
 import { cancelRender, continueRender, delayRender, getInputProps, useCurrentFrame } from 'remotion';
+import { getActiveLintPreset } from '../profile.js';
 
 /**
  * Shared runtime of the render-time guards. Every guard re-runs its check on EVERY frame (K-E1): it reads the
@@ -26,8 +27,8 @@ import { cancelRender, continueRender, delayRender, getInputProps, useCurrentFra
  *     preset (a readability floor, not a layout defect). It never follows the preset.
  *
  * The preset reaches the browser bundle two ways, first match: the input prop `lintPreset`, else the build-time
- * constant `__STYLE_KIT_LINT_PRESET__` (a bundler `DefinePlugin` value; `applyStyleKitConfig` has to define it from its
- * `lintPreset` option, which config.ts does not do yet). Unknown or invalid values count as `technical-only`.
+ * constant read through `getActiveLintPreset()` (`__REMOTION_KIT_LINT_PRESET__`, defined by the style kit config plugin from
+ * the effective lint preset; `strict` under the `channel-strict` profile). Unknown or invalid values count as `technical-only`.
  */
 export type GuardMode = 'throw' | 'report';
 /** `technical`: layout/data defects, always strict. `style`: aesthetic findings, follow the lint preset. */
@@ -38,9 +39,6 @@ export const GUARD_PREFIX = '[GUARD]';
 /** Guard names (the `name` of `useFrameGuard`) whose findings are aesthetic; every other guard is technical. */
 const STYLE_GUARDS: readonly string[] = ['style'];
 export const guardCategoryOf = (name: string): GuardCategory => (STYLE_GUARDS.includes(name) ? 'style' : 'technical');
-
-/** Build-time lint preset constant; defined by the bundler, absent in unit tests and plain Node. */
-declare const __STYLE_KIT_LINT_PRESET__: unknown;
 
 /** Where the resolver reads from; tests inject these. */
 export interface GuardModeSources {
@@ -60,7 +58,7 @@ export function resolveGuardPreset(sources: GuardModeSources = {}): GuardPreset 
     // outside a Remotion context
   }
   try {
-    const p = sources.buildPreset ? sources.buildPreset() : typeof __STYLE_KIT_LINT_PRESET__ !== 'undefined' ? __STYLE_KIT_LINT_PRESET__ : undefined;
+    const p = sources.buildPreset ? sources.buildPreset() : getActiveLintPreset();
     if (isPreset(p)) return p;
   } catch {
     // constant not defined

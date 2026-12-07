@@ -104,3 +104,18 @@ test('EdgeGuard: an entry without a valid reason suppresses nothing', () => {
   assert.equal(isAllowed([{ id: 'title', frameRange: [30, 45], reason: ' ' }], 'title', 40), false);
   assert.equal(isAllowed([{ id: 'title', frameRange: [30, 45], reason: 'entry slide' }], 'title', 40), true);
 });
+
+test('integration: the style-kit build define reaches the guard resolver (strict profile => style throws)', () => {
+  const globals = globalThis as Record<string, unknown>;
+  const none = { inputProps: () => ({}) };
+  try {
+    globals.__REMOTION_KIT_LINT_PRESET__ = 'strict';
+    assert.equal(resolveGuardPreset(none), 'strict');
+    assert.equal(resolveGuardMode(undefined, 'style', none), 'throw');
+    globals.__REMOTION_KIT_LINT_PRESET__ = 'technical-only';
+    assert.equal(resolveGuardMode(undefined, 'style', none), 'report');
+    assert.equal(resolveGuardMode(undefined, 'technical', none), 'throw');
+  } finally {
+    delete globals.__REMOTION_KIT_LINT_PRESET__;
+  }
+});
