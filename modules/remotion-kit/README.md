@@ -141,19 +141,21 @@ warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
 
 ## Creative Director & Anti-Slop helpers
 
-Pure, deterministic craft helpers that help scenes keep clear focal hierarchy, rhythmic pacing, and explicit QA intent
-without generic AI slop:
+Pure, deterministic craft helpers (`src/creative`). None throws on malformed input.
 
-- `auditCreativeBrief`: validates a scene brief against anti-slop craft checks (focal hierarchy, palette restraint,
-  motion/effect justification, and event declarations) and returns actionable findings before rendering.
-- `parallaxOffset`: computes deterministic 2.5D layer offsets from camera displacement and depth factors.
-- `staggerDelay`: generates rhythmic frame offsets for grouped element entrances instead of uniform simultaneous pops.
-- `contrastSpotlight`: computes focus/recede contrast weights so the active subject stands out while supporting elements step back.
-- `toIntendedEvents`: builds an `intended-events/1` declaration for deliberate flash, pop, glitch, hold, or offscreen
-  beats so downstream QA gates distinguish intentional craft from accidental defects.
+- `auditCreativeBrief(brief, { totalFrames? })`: advisory PASS/WARN. Flags a missing focal hierarchy, vague or empty
+  reasons, irreversible items, more than 3 overlapping decisions, and intended events the QA caps would reject.
+- `parallaxOffset(camX, camY, depth, factor, zoom)`: whole-pixel layer offset on the kit depth contract
+  (`layerTransform`; depth 0 = screen space = no offset; rounded only at scale 1). Use `depthOf` for named layers.
+- `staggerDelay(index, count, totalFrames, curve)`: whole-frame entrance delays (`ease-out`, `beat`, `cascade`).
+- `contrastSpotlight(isFocused, dimOpacity, dimScale)`: focus/recede values; `1` and `1` switch the dim off.
+- `toIntendedEvents(decisions, { totalFrames?, frameOffset? })`: `{ schema, events, rejected, coverageChecked }` for
+  `flicker-scan --intended` and `screen-gates --intended`, with the same per-kind and 25% coverage caps as
+  `python/src/render_qa/intended.py`; invalid or over-cap decisions land in `rejected`, never dropped silently.
 
-See [docs/CREATIVE_DIRECTOR.md](../../docs/CREATIVE_DIRECTOR.md) for the full creative-direction guide and
-[skills/creative-director/SKILL.md](../../skills/creative-director/SKILL.md) for the agent workflow skill.
+See [docs/CREATIVE_DIRECTOR.md](../../docs/CREATIVE_DIRECTOR.md) for the guide and
+[skills/creative-director/SKILL.md](../../skills/creative-director/SKILL.md) for the agent skill (it lives at the repository
+root and is not part of the packed kit tarball).
 
 ## Packing
 

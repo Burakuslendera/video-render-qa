@@ -1,160 +1,118 @@
 # Creative Director Architecture
 
-This document defines how this repository produces high-craft, surprising, and disciplined video visuals without locking every project into a single house style or sliding into generic AI slop.
+How this repository gets high-craft, surprising, disciplined video visuals without locking every project into one house style, without sliding into generic AI slop, and without asking the user to understand the QA plumbing.
 
-## 1. Why This Exists: The Slop vs. Freedom Paradox
+The agent-facing, action-oriented version lives in [skills/creative-director/SKILL.md](../skills/creative-director/SKILL.md) (also at `.claude/skills/creative-director/SKILL.md`, byte-identical, and referenced from the root `AGENTS.md`). This document is the rationale, the rubric, and the reference.
 
-Automated video pipelines fail at both extremes:
+## 1. Why this exists: the slop vs. freedom paradox
 
-- **Hard aesthetic bans** eliminate obvious visual cliches, but they freeze every video inside one rigid look. Any deliberate flash, dramatic hold, bold color contrast, or layered overlap trips a style rule and gets flattened.
-- **Zero creative guidance** defaults AI agents to statistical AI slop: purposeless glow and drop-shadow soup, neon-purple gradients, generic spring bounce on every card, dense text walls with no focal hierarchy, and flat pacing with zero visual contrast.
+- **Hard aesthetic bans** remove obvious cliches but freeze every video inside one look. Any deliberate flash, dramatic hold or layered overlap trips a style rule and gets flattened.
+- **Zero creative guidance** defaults an AI to statistical slop: glow and drop-shadow soup, neon gradients, spring bounce on every card, text walls with no focal point, flat pacing.
 
-Neither extreme scales across different topics, tones, or forked repositories. A technical explainer, a fast-cut product reveal, and a moody data story should not share one frozen template, yet none of them should look like an unedited default prompt output.
+The fix is not a longer ban list. It is separating **technical integrity** (non-negotiable, invisible to the user) from **creative direction** (autonomous, legible, reversible), and giving the agent craft primitives that make disciplined visuals easier to build than slop.
 
-The fix is not a longer list of banned styles. The fix is separating **technical integrity** (non-negotiable, invisible) from **creative direction** (autonomous, legible, and reversible), backed by craft primitives that make disciplined visuals easier to build than slop.
+There is one more failure mode, in the other direction: an agent that meets a failing check and "fixes" it by suppressing the check. The skill therefore does two things at once. It makes the technical plumbing automatic (section 3), and it forbids style escapes outright (section 4).
 
-## 2. Three-Layer Architecture
+## 2. Three layers
 
 ```text
-+-------------------------------------------------------------------+
-| Layer 3: Portable Creative Director Loop                          |
-|   skills/creative-director/SKILL.md                               |
-|   Autonomous 5-step loop (Understand -> Diverge -> Build ->       |
-|   Critique -> Refine) + Reversible Surprise Contract              |
-+-------------------------------------------------------------------+
-| Layer 2: High-Craft 2D/2.5D Primitives + Anti-Slop Critic         |
-|   modules/remotion-kit/src/creative/                              |
-|   auditCreativeBrief, parallaxOffset, staggerDelay,               |
-|   contrastSpotlight, toIntendedEvents                             |
-+-------------------------------------------------------------------+
-| Layer 1: Invisible Technical Floor                                |
-|   technical-only lint preset, final-mux,                          |
-|   flicker-scan --intended, screen-gates --intended,               |
-|   S -> WARN threshold sources (docs/THRESHOLDS.md)                |
-+-------------------------------------------------------------------+
+Layer 3  skills/creative-director/SKILL.md   Step 0 plumbing + short creative loop + no-escape rule
+Layer 2  modules/remotion-kit/src/creative/  auditCreativeBrief, parallaxOffset, staggerDelay,
+                                             contrastSpotlight, toIntendedEvents
+Layer 1  technical floor                     kit lint preset (technical-only by default), final-mux,
+                                             flicker-scan --intended, screen-gates --intended,
+                                             S -> WARN threshold sources (docs/THRESHOLDS.md)
 ```
 
-### Layer 1: Invisible Technical Floor
+Layer 1 catches broken engineering, not taste. Measured or contract limits (`M`) fail hard; style or provisional bounds (`S`) default to `WARN` unless strict mode is requested ([THRESHOLDS.md](THRESHOLDS.md)).
 
-Layer 1 catches broken engineering, not creative taste. It stays out of the way of deliberate visual choices while blocking real delivery defects:
+Layer 2 helpers are pure and deterministic. None throws on malformed input; bad values are reported, clamped, or neutralised (NaN and Infinity included).
 
-- **`technical-only` lint preset:** Blocks real defects (broken imports, unsafe patterns, runtime hazards) without dictating aesthetic style.
-- **`final-mux`:** Enforces audio/video container integrity, sync, and delivery specs on the final render.
-- **`flicker-scan --intended` and `screen-gates --intended`:** Detect accidental strobing, frozen frames, and screen defects while honoring declared creative events (`intended-events/1`).
-- **`S -> WARN` threshold sources:** As defined in `docs/THRESHOLDS.md`, measured physical/contract limits (`M`) fail hard, while style or provisional bounds (`S`) default to `WARN` unless strict mode is explicitly requested.
-
-### Layer 2: High-Craft 2D/2.5D Primitives + Anti-Slop Critic
-
-Located in `modules/remotion-kit` (`creative/`), Layer 2 gives scenes deterministic, composable craft helpers so high-craft composition is cheaper than improvising ad-hoc effects:
-
-| Helper | Role |
+| Helper | What it really does |
 | --- | --- |
-| `auditCreativeBrief` | Checks a scene brief before or during build for missing narrative intent, undeclared flourishes, or anti-slop red flags. |
-| `parallaxOffset` | Computes deterministic 2.5D depth offsets across foreground, midground, and background layers from camera progress. |
-| `staggerDelay` | Produces weighted, rhythm-aware entrance delays instead of flat robotic intervals. |
-| `contrastSpotlight` | Guides viewer focus by dimming and receding supporting elements while elevating the active anchor. |
-| `toIntendedEvents` | Serializes declared flashes, dramatic holds, and intentional transitions into `intended-events/1` JSON for Layer 1 gates. |
+| `auditCreativeBrief(brief, { totalFrames? })` | Advisory, PASS or WARN only. Warns on: no focal hierarchy, empty or vague `reason` (under 12 characters or a generic phrase), irreversible items, more than 3 overlapping decisions, and intended events that `toIntendedEvents` would reject (invalid, over the per-kind cap, over the coverage cap when `totalFrames` is given). It does not judge visual quality. |
+| `parallaxOffset(camX, camY, depth, factor = 1, zoom = 1)` | Uses the kit depth contract (`layerTransform`). Depth `0` (hud, screen space) returns `{x: 0, y: 0}`. Other depths clamp to 0.2..1.6. Rounds to whole pixels only when the layer scale is exactly 1 (the `snapTranslate` rule). Use `depthOf(layer, motion)` to get a depth from a layer name. |
+| `staggerDelay(index, count, totalFrames, curve)` | Whole-frame entrance delay; curves `ease-out`, `beat`, `cascade`. `totalFrames <= 0` turns it off. |
+| `contrastSpotlight(isFocused, dimOpacity = 0.35, dimScale = 0.97)` | Focused: `{opacity: 1, scale: 1}`. Others: clamped dim values. `dimOpacity = 1, dimScale = 1` turns it off. |
+| `toIntendedEvents(decisions, { totalFrames?, frameOffset? })` | Exports `{ schema, events, rejected, coverageChecked }`. See section 3. |
 
-### Layer 3: Portable Creative Director Loop
+### API change note
 
-`skills/creative-director/SKILL.md` packages the creative workflow into a portable skill. Anyone who forks this repository gets surprising, disciplined visual direction out of the box -- without having to prompt "be creative" or hand-hold every transition.
+`toIntendedEvents` used to skip invalid decisions silently and return `{ schema, events }`. It now also returns `rejected` (`[{ decision, code, reason }]`) and `coverageChecked`; an intended decision with no `frames`, a vague reason, a bad range, an unknown kind, or a span over the cap is listed there. `auditCreativeBrief` gained an optional second argument and no longer throws on a missing `reason`. `parallaxOffset` gained an optional fifth argument (`zoom`) and now returns zero for depth 0. `contrastSpotlight` gained `dimScale`.
 
-## 3. The 5-Step Autonomous Loop
+## 3. The "magic": Step 0 the agent does by itself
 
-```text
-[1. Understand] -> [2. Diverge] -> [3. Build with Intent]
-                                            |
-                                            v
-                    [5. Refine] <--- [4. Visual Critique]
-                         |                  ^
-                         +-- slop found? ---+
-```
+A user who hands this kit to an AI should not need to know about presets, guard allow lists, intended-event files or QA flags. The skill makes the agent do the following without asking:
 
-Every visual task runs through five explicit steps before handoff. Each step has a concrete output and exit check:
+1. **Keep the preset.** The kit default is `technical-only`. If the project selects `strict` or a channel profile the agent follows it. It may tighten, never loosen.
+2. **Declare deliberate events** through `toIntendedEvents` into `intended-events.json`, and treat a non-empty `rejected` list as a defect to fix.
+3. **Run the gates with the right flags**: `flicker-scan --intended` and `screen-gates --intended`. Only these two read the file.
 
-1. **Understand**
-   - Extract the core message, audience, beat timing, and hard constraints (aspect ratio, duration, audio cues, brand or technical limits).
-   - Exit check: You can name the single thing the viewer must feel or understand in each beat before choosing any layout.
-2. **Diverge**
-   - Propose 1-2 unexpected, disciplined visual ideas that serve the message (for example: a 2.5D depth reveal, a stark typographic contrast cut, or a spotlighted diagram beat) instead of settling for the first generic card stack.
-   - Exit check: Pick one coherent visual concept and discard competing gimmicks.
-3. **Build with Intent**
-   - Implement the chosen direction using Layer 2 primitives (`parallaxOffset`, `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`).
-   - Exit check: Every motion curve, depth layer, color contrast, and hold maps to a stated narrative job.
-4. **Visual Critique**
-   - Run the Anti-Slop Rubric (Section 4) and `auditCreativeBrief` against the scene.
-   - Exit check: Every decorative element, animation, and layout density choice is audited for clarity and focal hierarchy.
-5. **Refine**
-   - Strip elements that fail critique, tighten beat pacing, declare intentional flashes/holds/overlaps, and verify against Layer 1 technical gates (`technical-only`, `flicker-scan --intended`, `screen-gates --intended`, `final-mux`).
-   - Exit check: Clean technical floor pass plus a concise Reversible Surprise summary.
+Event kinds and caps (mirrors `python/src/render_qa/intended.py`; the kit constants `INTENDED_MAX_FRAMES` and `INTENDED_MAX_COVERAGE_RATIO` are tagged `threshold-source: S` and checked against the Python source by a test):
 
-## 4. Anti-Slop Rubric (Concrete Signals vs. Craft Alternatives)
-
-Use this rubric during Step 4 (Visual Critique). If a slop signal appears without a defensible narrative reason, replace it before shipping.
-
-| Slop Signal | Why It Fails | Craft Alternative |
+| Kind | Max span (frames) | Consumed by |
 | --- | --- | --- |
-| **Purposeless glow / blur** (neon halos, heavy drop shadows, frosted glass everywhere) | Muddy edges, low contrast, looks like a default template. | Create separation through tonal contrast, clean typography, `parallaxOffset` depth, or `contrastSpotlight` dimming. |
-| **Bounce-on-everything** (generic spring overshoot on every card, badge, and label) | Visual fatigue; nothing feels important when everything bounces. | Reserve overshoot for one focal arrival per beat; use damped, weighted easing for secondary elements. |
-| **Crowded layouts with no focal hierarchy** (text walls, equal-weight tiles, competing callouts) | Viewer cannot tell where to look first within a 2-3 second beat. | Pick one primary anchor per beat, cut copy to scannable phrases, use negative space and `contrastSpotlight`. |
-| **Robotic uniform staggers** (identical fixed frame offset on every list item) | Feels mechanical and ignores reading weight or musical pacing. | Use `staggerDelay` with weighted or eased cadence aligned to narration beats and reading order. |
-| **Undeclared flashes / holds** (unexplained strobe cuts, sudden freezes, accidental overlaps) | Indistinguishable from render glitches; breaks QA trust. | Declare deliberate flashes and holds via `toIntendedEvents` (`intended-events/1`) and intentional overlaps via guard `allow` / `data-*-exempt`. |
+| `flash`, `pop`, `glitch` | 15 | `flicker-scan` |
+| `cut` | 3 | `flicker-scan` (classified as a source cut) |
+| `hold` | 180 | `screen-gates` S01 |
+| `offscreen`, `cutaway` | 180 | `screen-gates` S02 |
 
-### Fast Critique Checklist
+Unique covered frames may not exceed 25% of the clip, checked per group (flicker+cut, hold, offscreen+cutaway) and overall, exactly as the Python gates do. Pass `totalFrames` to have the kit apply this check at export time; without it the check only happens later in Python. The cut-jump gate (S07) is not driven by this file; it uses `--cuts` or `--auto-cuts`.
 
-Before treating a scene as done, answer four questions:
+Keep ranges tight and reasons concrete so frames outside the declared window are still caught.
 
-- **Focal point:** Can you point to the single primary anchor in every beat?
-- **Subtraction test:** If you delete a glow, gradient, or secondary animation, does the story get clearer? If yes, delete it.
-- **Pacing contrast:** Is there a clear rhythm between arrival, reading hold, and transition rather than constant uniform motion?
-- **Gate honesty:** Does every unusual flash, hold, or overlap have both a narrative reason and a machine-readable declaration?
+## 4. No style escapes
 
-## 5. Reversible Surprise Contract
+Technical convenience is the agent's. Style exemptions are not. The skill lists these as things never to add, suggest, or use to make a failing check pass:
 
-Autonomous creativity only works when the owner stays in control. Every unrequested creative flourish must satisfy four rules:
-
-1. **1-2 line summary:** Report each unrequested flourish in 1-2 concise lines at handoff so the owner sees what was added without hunting through diffs.
-2. **Non-empty narrative reason:** State why the flourish serves the story or beat (for example: "2-frame contrast flash marks the metric inflection point"). "Looks nicer" or "adds polish" is not a valid reason.
-3. **Explicit QA declaration:** Any unusual flash, dramatic hold, or deliberate layout overlap must be declared through:
-   - `intended-events/1` JSON (produced by `toIntendedEvents` and passed to `flicker-scan --intended` and `screen-gates --intended`), or
-   - explicit guard opt-outs (`allow` props or `data-*-exempt` attributes on the specific element).
-4. **Clean reversibility:** Keep flourishes isolated in clear parameters, tokens, or event declarations so the owner can tone down or revert any surprise in one small edit without breaking layout structure or disabling Layer 1 gates.
-
-### When to Declare vs. When to Fix
-
-Never use `intended-events/1` or guard exemptions to silence an accidental bug. Declare an exception only when the visual effect is intentional and tied to a beat:
+- guard `allow` entries (above all `id: '*'`) and the `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`, `data-floor-exempt` attributes
+- `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, or any loosening of the active preset
+- declaring a bug in `intended-events.json` to silence it
 
 | Situation | Action |
 | --- | --- |
-| Accidental text clip, broken overflow, or unintended element collision | **Fix the layout.** Do not add `allow` or `data-*-exempt`. |
-| Deliberate layered badge, editorial overlap, or depth-stacked graphic | **Declare** via guard `allow` or `data-*-exempt` with a narrative note. |
-| Unintended frame flicker, render glitch, or frozen video stream | **Fix the render or timeline.** Do not mask it in `intended-events/1`. |
-| Intentional contrast flash, impact beat, or reading hold | **Declare** via `toIntendedEvents` (`intended-events/1`) and pass `--intended` to QA gates. |
+| Text clip, overflow, unintended collision, edge breach | Fix the layout. Never exempt it. |
+| Deliberate overlap or exemption that seems needed | Redesign. If it still seems needed, stop and ask the user. |
+| Unintended flicker, render glitch, frozen stream | Fix the render or timeline. Never declare it. |
+| Intentional flash, cut, hold, offscreen beat tied to the story | Declare it with `toIntendedEvents` and run the gates with `--intended`. |
 
-### Declaration and Verification Flow
+Declaring an intended event is not a style exemption. It is bounded (caps above), needs a reason, and still lets the gates catch everything outside the window.
 
-```text
-Scene creative brief -> auditCreativeBrief(...) -> pass/fix slop findings
-Declared flashes/holds -> toIntendedEvents(...) -> intended-events.json
-QA verification -> flicker-scan --intended intended-events.json
-                -> screen-gates --intended intended-events.json
-Deliberate overlaps -> guard `allow` prop or `data-*-exempt` attribute
-```
+## 5. Anti-slop rubric
 
-### Example Handoff Entry
+Use it while critiquing a scene. A slop signal without a defensible narrative reason gets replaced.
+
+| Slop signal | Why it fails | Craft alternative |
+| --- | --- | --- |
+| Purposeless glow or blur (neon halos, heavy shadows, frosted glass) | Muddy edges, low contrast, default-template look | Tonal contrast, clean type, `parallaxOffset` depth, `contrastSpotlight` dimming |
+| Bounce on everything | Fatigue; nothing feels important | Overshoot only for one focal arrival per beat; damped easing elsewhere |
+| Crowded layout with no focal hierarchy | The viewer cannot tell where to look within 2-3 seconds | One anchor per beat, scannable copy, negative space |
+| Robotic uniform staggers | Mechanical, ignores reading weight | `staggerDelay` with eased or beat cadence |
+| Undeclared flashes or holds | Indistinguishable from render glitches | Declare them with `toIntendedEvents` |
+
+Fast critique questions: Can you point to the single anchor in each beat? If you delete a glow or secondary animation, is the story clearer? Is there rhythm between arrival, hold and transition? Does every unusual flash or hold have both a narrative reason and a machine-readable declaration?
+
+The loop (Understand, Diverge, Build, Critique, Refine) is in the skill. The exit check of each step: you can name the one thing the viewer must take away; one concept chosen and the rest discarded; every curve, layer and hold maps to a narrative job; every decorative element audited for clarity; a clean technical floor plus a reversible-surprise summary.
+
+## 6. Reversible surprise contract
+
+Every unrequested flourish must be reported in 1-2 lines (what, why, how to revert), carry a non-empty narrative reason ("looks nicer" is not one), and be isolated in a parameter, token or event entry so it reverts in one small edit.
+
+Revert values: `parallaxOffset` factor `0`; `contrastSpotlight` with `dimOpacity` `1` and `dimScale` `1` (never `0`, which hides the elements); `staggerDelay` with `totalFrames` `0`; remove the decision from the event list.
+
+Example handoff:
 
 ```text
 Creative flourish:
-- Added a 2.5D depth split (`parallaxOffset`) and 18-frame hold on the climax
-  chart to give the viewer time to read the inflection point before the callout.
-- Declared hold in `intended-events/1` via `toIntendedEvents` for
-  `screen-gates --intended`.
-- Revert: set parallax factor to `0` and remove the hold event entry.
+- Added a 2.5D depth split (parallaxOffset) and an 18-frame hold on the climax chart so the viewer can read
+  the inflection point before the callout.
+- Declared the hold through toIntendedEvents (kind hold) for screen-gates --intended.
+- Revert: parallax factor 0 and delete the hold decision.
 ```
 
-## Related Docs
+## Related
 
-- `docs/THRESHOLDS.md` -- `M` vs `S` threshold classification and `S -> WARN` policy.
-- `docs/REMOTION_RENDER_RULES.md` -- Remotion rendering and determinism rules.
-- `docs/GATE_RESULT.md` -- QA gate output contract.
-- `skills/creative-director/SKILL.md` -- Portable Creative Director skill workflow.
+- [THRESHOLDS.md](THRESHOLDS.md): `M` vs `S` classification and the `S -> WARN` policy.
+- [REMOTION_RENDER_RULES.md](REMOTION_RENDER_RULES.md): Remotion rendering and determinism rules.
+- [GATE_RESULT.md](GATE_RESULT.md): QA gate output contract.
+- [../modules/remotion-kit/README.md](../modules/remotion-kit/README.md): kit presets, lint and guards.

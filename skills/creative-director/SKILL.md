@@ -1,107 +1,73 @@
 ---
 name: creative-director
-description: Guide AI agents producing 2D/2.5D video scenes in video-render-qa to avoid AI slop while proactively proposing disciplined, unexpected creative flourishes.
+description: Use when designing, building, or reviewing 2D/2.5D video scenes in video-render-qa or with @video-render-qa/remotion-kit. Handles the QA plumbing (intended events, gate flags) on its own and runs a short creative loop that avoids AI slop without ever bypassing a style rule.
 ---
 
-# Creative Director Skill
+# Creative Director
 
-Use this skill when designing, building, or reviewing 2D/2.5D video scenes in `video-render-qa`
-(especially with `@video-render-qa/remotion-kit`). Your goal is to produce deliberate, memorable
-visual storytelling without generic AI slop (uniform timing, cluttered palettes, gratuitous
-glow/blur/bounce, or flat visual hierarchy).
+Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.md`.
 
-## 5-Step Creative Loop
+## Step 0: plumbing you do yourself (no questions, no announcements)
 
-Run this loop for every scene or sequence:
+The user should not have to know about presets, guards or QA flags. You handle them:
 
-1. **Understand**
-   - Extract the narrative beat, viewer takeaway, target resolution/FPS, and active `NotebookTheme`
-     and motion tokens.
-   - Identify the single primary subject of the shot and the text or data that must stay readable
-     during holds and camera moves.
-   - Confirm technical constraints up front: serial determinism (`concurrency: 1`), active lint
-     preset (`technical-only` vs `strict`), and required per-frame guards.
+1. **Leave the lint preset alone.** The kit default is `technical-only`; keep whatever the project sets. If the
+   project runs `strict` or a channel profile, follow it. You may only tighten, never loosen.
+2. **Declare every deliberate flash, pop, glitch, cut, hold, offscreen or cutaway beat** as a `CreativeDecision`
+   (`intendedKind`, `frames`, concrete `reason`), then export it:
 
-2. **Diverge (1-2 Unexpected Ideas)**
-   - Before writing scene code, propose 1-2 disciplined, unexpected creative flourishes that
-     reinforce the story beat.
-   - Favor structural craft over visual noise: a measured 2.5D depth shift, a rhythmic reveal
-     cadence, a contrast spotlight that guides the eye, or a deliberate visual callback.
-   - Reject flourishes that add clutter, violate theme restraint, or fight typography legibility.
+   ```ts
+   const out = toIntendedEvents(decisions, { totalFrames: durationInFrames });
+   if (out.rejected.length > 0) throw new Error(JSON.stringify(out.rejected.map((r) => r.reason)));
+   fs.writeFileSync('intended-events.json', JSON.stringify({ schema: out.schema, events: out.events }, null, 2));
+   ```
 
-3. **Build with `remotion-kit` Craft Helpers**
-   - Reach for kit helpers before writing ad-hoc inline math:
-     - `parallaxOffset`: deterministic 2.5D layer offsets from camera displacement and depth factors.
-     - `staggerDelay`: rhythmic, non-uniform entrance cadence for grouped elements.
-     - `contrastSpotlight`: focus/recede weights so the primary subject leads while supporting
-       elements step back cleanly.
-     - `toIntendedEvents`: emit an `intended-events/1` declaration for any deliberate flash, pop,
-       glitch, hold, or offscreen beat.
-   - Compose with existing kit primitives (`createMotion`, `compilePath`, `NotebookGrid`,
-     `Highlighter`, `InkRoute`, `Stage`, and layout/style guards).
+   `rejected` must be empty. Fix the cause: shorten the span, write a real reason, drop an event. Never raise a cap.
+3. **Run QA with the matching flags.** Only these two gates read the file:
+   - `uv run flicker-scan <video> --intended intended-events.json` (kinds `flash`, `pop`, `glitch`, `cut`)
+   - `uv run screen-gates --video <video> --intended intended-events.json` (`hold` for S01; `offscreen`, `cutaway`
+     for S02)
 
-4. **Self-Critique (`auditCreativeBrief` + Visual Inspection)**
-   - Run `auditCreativeBrief` on the scene brief and creative parameters to catch structural slop
-     signals before rendering.
-   - Inspect rendered stills at key beats: entry, peak action, steady hold, and transition/exit.
-   - Confirm per-frame guards (`OverflowGuard`, `CollisionGuard`, `TextFloorGuard`, `DataGuard`,
-     `EdgeGuard`, `RouteGuard`, `StyleGuard`) pass with no unintended exemptions.
+   Cut-jump (S07) does not read the file; it takes `--cuts` or `--auto-cuts`.
 
-5. **Refine**
-   - Tighten holds that drag and separate transitions that crowd each other.
-   - Remove any effect that does not serve the beat or fails the anti-slop checklist.
-   - Re-run `auditCreativeBrief` and re-inspect modified frames before handing off.
-
-## Anti-Slop Checklist
-
-Verify every item before considering a scene ready:
-
-- [ ] **Focal hierarchy**: One clear primary subject per beat; supporting elements recede via
-      scale, placement, or `contrastSpotlight` rather than competing at equal visual weight.
-- [ ] **Rhythmic stagger**: Multi-element groups enter with intentional cadence (`staggerDelay`)
-      instead of simultaneous pops or robotic uniform grids.
-- [ ] **Restrained palette**: Colors come from the active `NotebookTheme` mode with controlled
-      accents; no competing highlights, rainbow gradients, or arbitrary hex overrides.
-- [ ] **Justified blur, shadow, and spring**: Default to crisp, overshoot-free motion and flat or
-      paper depth. Introduce blur, drop-shadow, or spring/overshoot only when narratively
-      justified, explicitly permitted by the active lint preset or exemption, and visually checked.
-- [ ] **`intended-events/1` declaration**: Every deliberate flash, pop, glitch, extended hold, or
-      offscreen transition is declared via `toIntendedEvents` so QA gates (`flicker-scan`,
-      `cut-jump`, `EdgeGuard`) separate intentional craft from accidental defects.
-- [ ] **Determinism and legibility**: No `Math.random`, no animated grain, no CSS `text-transform`
-      case hacks, and all rendered copy stays above the `TextFloorGuard` floor.
-
-## Declaring Intentional Events (`intended-events/1`)
-
-When a creative flourish triggers a signal that QA checks normally flag as a defect, declare it
-explicitly with `toIntendedEvents` instead of disabling QA gates globally:
-
-| Event kind | When to declare | Typical QA gate affected |
+| Kind | Max span (frames) | Read by |
 | --- | --- | --- |
-| `flash` | Deliberate exposure/accent pulse on a beat | `flicker-scan` |
-| `pop` | Intentional hard snap or abrupt scale/opacity hit | `flicker-scan`, `cut-jump` |
-| `glitch` | Stylized frame-level disruption with explicit range | `flicker-scan`, `frame-diff` |
-| `hold` | Extended static beat for reading or dramatic pause | `frame-diff`, pacing audit |
-| `offscreen` | Intentional bleed or camera exit outside safe area | `EdgeGuard` |
+| `flash`, `pop`, `glitch` | 15 | `flicker-scan` |
+| `cut` | 3 | `flicker-scan` |
+| `hold` | 180 | `screen-gates` S01 |
+| `offscreen`, `cutaway` | 180 | `screen-gates` S02 |
 
-Keep each declared range tight (exact start and end frames plus a concise reason) so accidental
-regressed frames outside that window are still caught.
+Unique covered frames may not exceed 25% of the clip, checked per group (flicker+cut, hold, offscreen+cutaway) and
+overall. `toIntendedEvents` applies the same caps as `python/src/render_qa/intended.py`.
 
-## Reversible Surprise Rule
+## Never use style escapes
 
-Proactive creativity must always leave the user in control:
+These hide a style problem instead of solving it. Do not add them, suggest them, or reach for them when a check fails:
 
-- Keep every creative flourish modular and easy to revert (isolated props/tokens, theme-safe
-  defaults, zero destructive rewrites of user copy or narrative structure).
-- Summarize any proactive creative addition in **1-2 lines** in your handoff: state what you added,
-  why it serves the beat, and how to tone it down or turn it off.
-- Example: *"Added a 3-frame `staggerDelay` cascade and a subtle `contrastSpotlight` dim on
-  supporting cards to anchor the opening metric; set stagger and dim to `0` to revert."*
+- guard `allow` entries (especially `id: '*'`) and `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`,
+  `data-floor-exempt` attributes
+- `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict`
+- `intended-events` for something that is a bug, only to silence it (a flicker, clip or collision is fixed, not declared)
 
-## Working Norms
+If a deliberate overlap or exemption seems necessary, change the design. If it still seems necessary, stop and
+ask the user; it is their decision, not yours. Technical convenience (Step 0) is yours; style exemptions are not.
 
-- Keep project identity (brand colors, custom copy, measured studio motion tokens) in the
-  consuming repository; keep kit components neutral and prop-driven.
-- Prefer small, testable scene adjustments over speculative full rewrites.
-- See `docs/CREATIVE_DIRECTOR.md` for full craft standards, anti-slop rationale, and schema
-  details.
+## Creative loop (every scene)
+
+1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
+2. **Diverge**: propose 1-2 disciplined, unexpected ideas (a depth shift, a rhythmic reveal, a spotlight, a callback).
+   Pick one, discard the rest.
+3. **Build** with the kit helpers before ad-hoc math: `parallaxOffset` (use `depthOf` for named layers; depth 0 is
+   screen space), `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`.
+4. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
+   and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
+5. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
+
+Checklist: one focal subject per beat; staggered, not simultaneous, entrances; palette from `NotebookTheme`; no blur,
+shadow, glow or spring unless the beat needs it and the active preset allows it; no `Math.random`, no animated grain.
+
+## Handoff: reversible surprise
+
+Report each unrequested flourish in 1-2 lines: what, why, how to revert. Revert values: `parallaxOffset` factor `0`;
+`contrastSpotlight` with `dimOpacity` `1` and `dimScale` `1`; `staggerDelay` with `totalFrames` `0`; delete the
+event from the decision list. Keep brand identity in the consuming repo; keep kit components neutral.

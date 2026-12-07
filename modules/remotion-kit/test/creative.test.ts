@@ -222,6 +222,9 @@ test('parallaxOffset: clamps depth, snaps to whole pixels, avoids -0, and is det
     assert.equal(Object.is(out.y, -0), false, `unexpected -0 for y with (${cx}, ${cy})`);
   }
 
+  // Depth 0 is the screen-space (hud) layer of the kit depth contract: no offset at all, never clamped up.
+  assert.deepEqual(parallaxOffset(500, -300, 0), { x: 0, y: 0 });
+
   // Deterministic across repeated calls.
   const first = parallaxOffset(142.6, -88.4, 0.9, 0.8);
   const second = parallaxOffset(142.6, -88.4, 0.9, 0.8);
@@ -287,7 +290,7 @@ test('contrastSpotlight: distinguishes focused subject from dimmed background', 
   assert.deepEqual(contrastSpotlight(false, 1.8), { opacity: 1, scale: 0.97 });
 });
 
-test('toIntendedEvents: emits intended-events/1 only for decisions with intendedKind, frames, and non-empty reason', () => {
+test('toIntendedEvents: emits valid intended decisions and reports every invalid one in rejected', () => {
   const flashKind: IntendedEventKind = 'flash';
   const holdKind: IntendedEventKind = 'hold';
   const decisions: CreativeDecision[] = [
@@ -364,4 +367,18 @@ test('toIntendedEvents: emits intended-events/1 only for decisions with intended
       reason: 'Deliberate pause to let the audience read the chart.',
     },
   ]);
+
+  // Nothing is dropped silently: every decision with an intendedKind that is not exported is listed with a code.
+  assert.deepEqual(
+    manifest.rejected.map((r) => [r.decision.id, r.code]),
+    [
+      ['skip-no-frames', 'missing-frames'],
+      ['skip-blank-reason', 'vague-reason'],
+      ['skip-non-finite', 'invalid-frames'],
+      ['skip-negative-frames', 'invalid-frames'],
+      ['skip-fractional-frames', 'invalid-frames'],
+    ],
+  );
+  assert.ok(manifest.rejected.every((r) => r.reason.length > 0));
+  assert.equal(manifest.coverageChecked, false);
 });
