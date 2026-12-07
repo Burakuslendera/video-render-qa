@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyStyleKitConfig, collectBundleProblems, concurrencyFromArgv, StyleKitLintPlugin, type StyleKitConfigOptions } from '../src/config.js';
+import { applyStyleKitConfig, collectBundleProblems, concurrencyFromArgv, getActiveLintPreset, getActiveProfile, StyleKitLintPlugin, type StyleKitConfigOptions } from '../src/config.js';
 
 const fixtures = path.join(import.meta.dirname, 'fixtures');
 
@@ -133,4 +133,56 @@ test('a command line concurrency other than 1 fails the bundle; 1 passes', () =>
   assert.equal(concurrencyFromArgv(['render']), undefined);
   assert.equal(collectBundleProblems({ lintDirs: [], root: fixtures, argv: ['--concurrency=4'] }).length, 1);
   assert.equal(collectBundleProblems({ lintDirs: [], root: fixtures, argv: ['--concurrency=1'] }).length, 0);
+});
+
+test('profile channel-strict lints with the strict preset by default and rejects every way around it', () => {
+  const strictProblems = collectBundleProblems({ lintDirs: ['lint/bad.tsx'], root: fixtures, argv: [], profile: 'channel-strict' });
+  assert.equal(strictProblems.length, 1);
+  assert.match(strictProblems[0], /filter-blur/);
+  assert.match(strictProblems[0], /fix: /);
+  for (const options of [{ lintPreset: 'off' }, { lintPreset: 'technical-only' }, { disableLintRules: ['spring'] }] as StyleKitConfigOptions[]) {
+    const problems = collectBundleProblems({ lintDirs: ['lint/good.tsx'], root: fixtures, argv: [], profile: 'channel-strict', ...options });
+    assert.equal(problems.length, 1, JSON.stringify(options));
+    assert.match(problems[0], /lint configuration error: .*channel-strict/);
+    assert.throws(() => applyStyleKitConfig(fakeConfig().config, { profile: 'channel-strict', ...options }), /channel-strict/);
+  }
+  // a technical rule may still be disabled, and strict is accepted explicitly
+  assert.deepEqual(collectBundleProblems({ lintDirs: ['lint/good.tsx'], root: fixtures, argv: [], profile: 'channel-strict', lintPreset: 'strict', disableLintRules: ['math-random'] }), []);
+});
+
+test('an unknown id in disableLintRules fails the bundle and applyStyleKitConfig', () => {
+  const problems = collectBundleProblems({ lintDirs: ['lint/good.tsx'], root: fixtures, argv: [], disableLintRules: ['math-randm'] });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /Unknown lint rule id "math-randm"/);
+  assert.throws(() => applyStyleKitConfig(fakeConfig().config, { disableLintRules: ['math-randm'] }), /Unknown lint rule id/);
+});
+
+test('getActiveProfile and getActiveLintPreset report what applyStyleKitConfig applied', () => {
+  applyStyleKitConfig(fakeConfig().config, { profile: 'channel-strict' });
+  assert.equal(getActiveProfile(), 'channel-strict');
+  assert.equal(getActiveLintPreset(), 'strict');
+  applyStyleKitConfig(fakeConfig().config, { lintPreset: 'off' });
+  assert.equal(getActiveProfile(), 'default');
+  assert.equal(getActiveLintPreset(), 'off');
+  applyStyleKitConfig(fakeConfig().config);
+  assert.equal(getActiveProfile(), 'default');
+  assert.equal(getActiveLintPreset(), 'technical-only');
+});
+
+test('the plugin injects the effective profile and preset into the bundle as webpack defines', () => {
+  const defined: Record<string, string>[] = [];
+  class FakeDefinePlugin {
+    constructor(private readonly defs: Record<string, string>) {}
+    apply(): void {
+      defined.push(this.defs);
+    }
+  }
+  const compiler = { webpack: { DefinePlugin: FakeDefinePlugin }, hooks: { thisCompilation: { tap: () => undefined } } };
+  new StyleKitLintPlugin({ profile: 'channel-strict' }).apply(compiler);
+  new StyleKitLintPlugin({}).apply(compiler);
+  new StyleKitLintPlugin({ profile: 'channel-strict', lintPreset: 'off' }).apply(compiler); // invalid: no define, reported as a problem
+  assert.deepEqual(defined, [
+    { __REMOTION_KIT_PROFILE__: '"channel-strict"', __REMOTION_KIT_LINT_PRESET__: '"strict"' },
+    { __REMOTION_KIT_PROFILE__: '"default"', __REMOTION_KIT_LINT_PRESET__: '"technical-only"' },
+  ]);
 });
