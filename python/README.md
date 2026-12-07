@@ -57,15 +57,25 @@ or unpadded; a `%` in a path is fine.
   on each side, so a flash at the start of `--start` is seen; only events that touch the window are reported.
   A pop counts toward the verdict only when its tile MAD is above `--verdict-min-mad` (default 3.0 grey levels) and
   its affected tile area fraction is at least `--verdict-min-area` (default 0.012, i.e. 1.2% of the frame; pass
-  `--verdict-min-area 0.0` to disable the area floor). Weaker or smaller pops stay in the JSON (`spikes_top`,
-  `spike_count`) as information, and `spike_counted` is the number that counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
+  `--verdict-min-area 0` restores the behaviour from before the floor; the comparison is on the exact tile share, and
+  a pop at exactly the floor counts). Weaker or smaller pops stay in the JSON (`spikes_top`, `spike_count`) as
+  information, each pop carries `counted`, `spikes_top` lists counted pops first, and `spike_counted` is the number
+  that counted. Measured on 54 clean grainy x264 clips (grain sigma 1 to 3, crf 18 to 28, several scenes): the strongest
   weak pop is MAD 1.84 (1 to 8 tiles); heavy grain (sigma 5, crf 23) reaches 2.55, so the margin is small there.
   Flashes of about +4 grey levels or more that are found give MAD about 4 or more, strong ones 35 to 61.
   Trade-off: a single-frame pop's tile MAD is about amplitude x share of the tile covered. On grain-free renders,
   single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6 to 10 px at 1080p) now PASS; larger sparkles
-  and pops of about +4 or more still FAIL. For grain-free renders use `--verdict-min-mad 1.0` (the old behaviour); it
+  and pops of about +4 or more that also reach the area floor still FAIL. For grain-free renders use `--verdict-min-mad 1.0` (the old behaviour); it
   is not safe for grainy encodes. The floors apply to single-frame pops only: flash events of 2 to
   `--max-flash-frames` frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3 still FAILs.
+  Area floor, provisional: the default 0.012 sits just above the largest false-positive pop of the one good
+  fast-motion clip in a synthetic 10-clip local suite (1.042% of the frame, 6 tiles of 576); 7 tiles (1.215%) count.
+  It is agent-set and not calibrated beyond that suite (owner calibration pending, #159). Coverage lost: at the
+  default 960x540 analysis size with tile 30 (576 tiles), a single-frame pop of 6 tiles or fewer is no longer
+  counted whatever its amplitude, so a small real one-frame defect passes (`--verdict-min-area 0` brings it back).
+  The floor is a share of the frame, so a given physical area is judged the same on any grid, but it was only checked
+  at 960x540 / tile 30: another size or `--tile` changes how many tiles a pop covers (tile 15 needs 28 tiles for 1.2%;
+  a 72-tile grid counts a single tile) and the tile MAD it produces, and false positives were not measured there.
   Motion limit: smooth motion on ones is limited by the single-frame test (no neighbourhood tolerance): a small
   object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large one (radius 40 px) from about
   30 px per frame (1 tile). Held content (holds of 2 and 3, 3:2 pulldown) is tolerated up to about 1.33 tiles per

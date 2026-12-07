@@ -715,3 +715,85 @@ def test_cli_verdict_min_area_out_of_range_exits_2(tmp_path, capsys, bad_value):
     assert code == 2
     assert capsys.readouterr().err.strip() != ""
 
+
+
+GW, GH, GTS = 480, 270, 15       # 32 x 18 = 576 tiles; 7 tiles = 1.215% of the frame, 6 tiles = 1.042%
+SEVEN_TILES = 7 / 576
+
+
+def _row_pop_frames(tiles, n=20):
+    """Clip with a one-frame, strong single-frame pop that covers exactly `tiles` tiles in one row."""
+    frames = [scene(GW, GH, seed=2).mean(axis=2).astype(np.uint8) for _ in range(n)]
+    return flash(frames, at=9, rect=(30, 15, 30 + GTS * tiles, 30), delta=-40)
+
+
+def _verdict_via_scan_and_cli(tmp_path, frames, **scan_kw):
+    """Run the same clip through scan() and through the CLI; return (scan result, CLI envelope)."""
+    r = flicker_scan.scan(frames, tile=GTS, **scan_kw)
+    extra = [] if "verdict_min_area" not in scan_kw else ["--verdict-min-area", repr(scan_kw["verdict_min_area"])]
+    d = _cli_dir(tmp_path, frames, "pop_seq")
+    out = tmp_path / "o.json"
+    rc = flicker_scan.main([str(d), "--fps", "30", "--width", str(GW), "--height", str(GH), "--tile", str(GTS),
+                            "--no-machine", "-o", str(out), *extra])
+    env = read_envelope(out)
+    assert (rc == 0) == (env["result"] == "PASS")
+    return r, env
+
+
+@needs_ffmpeg
+def test_six_tile_pop_passes_and_seven_tile_pop_fails_at_the_default_floor(tmp_path):
+    six, env6 = _verdict_via_scan_and_cli(tmp_path, _row_pop_frames(6))
+    assert six["spikes_top"][0]["tiles"] == 6 and six["spikes_top"][0]["area_fraction"] == pytest.approx(6 / 576, abs=1e-5)
+    assert six["spike_counted"] == 0 and six["defect_count"] == 0 and six["spikes_top"][0]["counted"] is False
+    assert env6["result"] == "PASS" and env6["data"]["spike_counted"] == 0
+    assert "(not counted)" in env6["summary"]
+
+    d = tmp_path / "seven"
+    d.mkdir()
+    seven, env7 = _verdict_via_scan_and_cli(d, _row_pop_frames(7))
+    assert seven["spikes_top"][0]["tiles"] == 7 and seven["spikes_top"][0]["area_fraction"] == pytest.approx(SEVEN_TILES, abs=1e-5)
+    assert seven["spike_counted"] == 1 and seven["defect_count"] == 1 and seven["spikes_top"][0]["counted"] is True
+    assert env7["result"] == "FAIL" and env7["data"]["spike_counted"] == 1
+    assert "(not counted)" not in env7["summary"] and "at least 1.2% of the frame" in env7["summary"]
+    assert "at least 1.2% of the frame" in env7["criterion"]
+
+
+def test_area_floor_comparison_is_inclusive_and_exact():
+    frames = _row_pop_frames(7)
+    exact = flicker_scan.scan(frames, tile=GTS, verdict_min_area=SEVEN_TILES)      # tile share equals the floor
+    assert exact["spike_counted"] == 1 and exact["defect_count"] == 1
+    just_above = flicker_scan.scan(frames, tile=GTS, verdict_min_area=float(np.nextafter(SEVEN_TILES, 1.0)))
+    assert just_above["spike_counted"] == 0 and just_above["defect_count"] == 0
+    six = flicker_scan.scan(_row_pop_frames(6), tile=GTS, verdict_min_area=6 / 576)
+    assert six["spike_counted"] == 1                                              # 6 tiles count once the floor is 6 tiles
+
+
+def test_counted_pops_are_listed_before_uncounted_ones_with_higher_mad():
+    frames = _row_pop_frames(7)
+    frames = flash(frames, at=14, rect=(30, 150, 45, 165), delta=-100)             # 1 tile, stronger but below the floor
+    r = flicker_scan.scan(frames, tile=GTS)
+    assert r["spike_count"] == 2 and r["spike_counted"] == 1
+    assert [s["frame"] for s in r["spikes_top"]] == [9, 14]
+    assert r["spikes_top"][0]["counted"] and not r["spikes_top"][1]["counted"]
+    assert r["spikes_top"][1]["max_mad"] > r["spikes_top"][0]["max_mad"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, 1.5])
+def test_scan_rejects_an_invalid_verdict_min_area(bad):
+    with pytest.raises(ValueError, match="verdict_min_area"):
+        flicker_scan.scan(base_frames(), tile=TS, verdict_min_area=bad)
+
+
+def test_area_floor_is_a_share_of_the_frame_so_the_tile_count_follows_the_tile_size():
+    """The floor is 1.2% of the frame, not a tile count: the same physical pop counts on a coarse and on a fine grid,
+    and a pop smaller than the floor does not count on a fine grid (here 10 x 10 px = 0.35% of 240 x 120)."""
+    big = flash(base_frames(), at=9, rect=(40, 20, 60, 40), delta=60)              # 20 x 20 px = 1.39%
+    coarse = flicker_scan.scan(big, tile=20)                                        # 1 of 72 tiles
+    fine = flicker_scan.scan(big, tile=10)                                          # 4 of 288 tiles
+    assert coarse["spikes_top"][0]["tiles"] == 1 and fine["spikes_top"][0]["tiles"] == 4
+    assert coarse["spike_counted"] == 1 and fine["spike_counted"] == 1
+
+    small = flash(base_frames(), at=9, rect=(40, 20, 50, 30), delta=60)            # 10 x 10 px = 0.35%
+    fine_small = flicker_scan.scan(small, tile=10)
+    assert fine_small["spike_count"] == 1 and fine_small["spikes_top"][0]["tiles"] == 1
+    assert fine_small["spike_counted"] == 0 and fine_small["defect_count"] == 0
