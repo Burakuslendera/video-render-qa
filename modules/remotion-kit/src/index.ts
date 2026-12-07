@@ -31,3 +31,5 @@ export * from './ink/index.js';
 export * from './cursor/index.js';
 
 export * from './bridge/index.js';
+
+export * from './creative/index.js';

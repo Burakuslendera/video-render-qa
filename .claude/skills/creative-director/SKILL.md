@@ -1,0 +1,73 @@
+---
+name: creative-director
+description: Use when designing, building, or reviewing 2D/2.5D video scenes in video-render-qa or with @video-render-qa/remotion-kit. Handles the QA plumbing (intended events, gate flags) on its own and runs a short creative loop that avoids AI slop without ever bypassing a style rule.
+---
+
+# Creative Director
+
+Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.md`.
+
+## Step 0: plumbing you do yourself (no questions, no announcements)
+
+The user should not have to know about presets, guards or QA flags. You handle them:
+
+1. **Leave the lint preset alone.** The kit default is `technical-only`; keep whatever the project sets. If the
+   project runs `strict` or a channel profile, follow it. You may only tighten, never loosen.
+2. **Declare every deliberate flash, pop, glitch, cut, hold, offscreen or cutaway beat** as a `CreativeDecision`
+   (`intendedKind`, `frames`, concrete `reason`), then export it:
+
+   ```ts
+   const out = toIntendedEvents(decisions, { totalFrames: durationInFrames });
+   if (out.rejected.length > 0) throw new Error(JSON.stringify(out.rejected.map((r) => r.reason)));
+   fs.writeFileSync('intended-events.json', JSON.stringify({ schema: out.schema, events: out.events }, null, 2));
+   ```
+
+   `rejected` must be empty. Fix the cause: shorten the span, write a real reason, drop an event. Never raise a cap.
+3. **Run QA with the matching flags.** Only these two gates read the file:
+   - `uv run flicker-scan <video> --intended intended-events.json` (kinds `flash`, `pop`, `glitch`, `cut`)
+   - `uv run screen-gates --video <video> --intended intended-events.json` (`hold` for S01; `offscreen`, `cutaway`
+     for S02)
+
+   Cut-jump (S07) does not read the file; it takes `--cuts` or `--auto-cuts`.
+
+| Kind | Max span (frames) | Read by |
+| --- | --- | --- |
+| `flash`, `pop`, `glitch` | 15 | `flicker-scan` |
+| `cut` | 3 | `flicker-scan` |
+| `hold` | 180 | `screen-gates` S01 |
+| `offscreen`, `cutaway` | 180 | `screen-gates` S02 |
+
+Unique covered frames may not exceed 25% of the clip, checked per group (flicker+cut, hold, offscreen+cutaway) and
+overall. `toIntendedEvents` applies the same caps as `python/src/render_qa/intended.py`.
+
+## Never use style escapes
+
+These hide a style problem instead of solving it. Do not add them, suggest them, or reach for them when a check fails:
+
+- guard `allow` entries (especially `id: '*'`) and `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`,
+  `data-floor-exempt` attributes
+- `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict`
+- `intended-events` for something that is a bug, only to silence it (a flicker, clip or collision is fixed, not declared)
+
+If a deliberate overlap or exemption seems necessary, change the design. If it still seems necessary, stop and
+ask the user; it is their decision, not yours. Technical convenience (Step 0) is yours; style exemptions are not.
+
+## Creative loop (every scene)
+
+1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
+2. **Diverge**: propose 1-2 disciplined, unexpected ideas (a depth shift, a rhythmic reveal, a spotlight, a callback).
+   Pick one, discard the rest.
+3. **Build** with the kit helpers before ad-hoc math: `parallaxOffset` (use `depthOf` for named layers; depth 0 is
+   screen space), `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`.
+4. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
+   and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
+5. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
+
+Checklist: one focal subject per beat; staggered, not simultaneous, entrances; palette from `NotebookTheme`; no blur,
+shadow, glow or spring unless the beat needs it and the active preset allows it; no `Math.random`, no animated grain.
+
+## Handoff: reversible surprise
+
+Report each unrequested flourish in 1-2 lines: what, why, how to revert. Revert values: `parallaxOffset` factor `0`;
+`contrastSpotlight` with `dimOpacity` `1` and `dimScale` `1`; `staggerDelay` with `totalFrames` `0`; delete the
+event from the decision list. Keep brand identity in the consuming repo; keep kit components neutral.

@@ -4,11 +4,11 @@ import { attr, effOpacity } from './dom.js';
 import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
 
 /** Smallest on-screen text size (px at the composition's size) the guard accepts by default. */
-// threshold-source: S (owner, 2026-12-06, readability style floor; warns by default)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; readability style floor; warns by default)
 export const TEXT_FLOOR_PX = 28;
 
 /** Minimum effective opacity for text or capture elements to be checked by TextFloorGuard. */
-// threshold-source: S (owner, 2026-12-06, readability style floor; warns by default)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; readability style floor; warns by default)
 export const TEXT_FLOOR_MIN_OPACITY = 0.35;
 
 // threshold-source: M (subpixel rounding tolerance for CSS fontSize * layout scale)
@@ -16,6 +16,8 @@ const TEXT_FLOOR_SUBPIXEL_TOL_PX = 0.25;
 
 // threshold-source: M (ignore zero-width or sub-1px collapsed layout boxes)
 const MIN_VISIBLE_WIDTH_PX = 1;
+const FIX_FLOOR = 'text below the floor is unreadable at video size; raise the font size to the floor or exempt a deliberate small element with data-floor-exempt';
+const FIX_FLOOR_CAPTURE = 'a captured screenshot text below the floor is unreadable at its display scale; show the capture larger or crop to the relevant part';
 
 /**
  * Resolves the effective mode for TextFloorGuard: explicit `mode` prop, else Remotion input prop `guardMode`,
@@ -63,7 +65,7 @@ export function checkTextFloor(W: number, H: number, floor = TEXT_FLOOR_PX, root
     if (effOpacity(el) < TEXT_FLOOR_MIN_OPACITY) continue;
     const scale = (el as HTMLElement).offsetWidth > 0 ? r.width / (el as HTMLElement).offsetWidth : 1;
     const px = parseFloat(getComputedStyle(el).fontSize) * scale;
-    if (px + TEXT_FLOOR_SUBPIXEL_TOL_PX < floor) bad.push({ msg: `"${txt.slice(0, 30)}" ${px.toFixed(1)}px`, kind: 'text', text: txt.slice(0, 30), px: Math.round(px * 10) / 10 });
+    if (px + TEXT_FLOOR_SUBPIXEL_TOL_PX < floor) bad.push({ msg: `"${txt.slice(0, 30)}" ${px.toFixed(1)}px`, kind: 'text', text: txt.slice(0, 30), px: Math.round(px * 10) / 10, fix: FIX_FLOOR });
   }
   (root as ParentNode).querySelectorAll<HTMLElement>('[data-capture-text-px]').forEach((el) => {
     if (el.closest('[data-floor-exempt]')) return;
@@ -74,7 +76,7 @@ export function checkTextFloor(W: number, H: number, floor = TEXT_FLOOR_PX, root
     const srcW = parseFloat(attr(el, 'data-capture-src-w') ?? '');
     if (!(src > 0) || !(srcW > 0)) return;
     const px = src * (r.width / srcW);
-    if (px + TEXT_FLOOR_SUBPIXEL_TOL_PX < floor) bad.push({ msg: `capture text ${src}px at display scale ${(r.width / srcW).toFixed(2)} is ${px.toFixed(1)}px`, kind: 'capture', px: Math.round(px * 10) / 10 });
+    if (px + TEXT_FLOOR_SUBPIXEL_TOL_PX < floor) bad.push({ msg: `capture text ${src}px at display scale ${(r.width / srcW).toFixed(2)} is ${px.toFixed(1)}px`, kind: 'capture', px: Math.round(px * 10) / 10, fix: FIX_FLOOR_CAPTURE });
   });
   return bad;
 }

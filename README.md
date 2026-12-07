@@ -42,6 +42,15 @@ Available now:
   archive of motion clips with an event catalog that merges safely across clones, lint for every line and text
   object, `verify` gates, git-LFS handling, and human confirmation (terminal or user-chosen log file) for every
   recorded decision. Nothing in the archive is ever selected automatically.
+- **Remotion component kit** ([modules/remotion-kit](modules/remotion-kit/README.md)): neutral 2D/2.5D Remotion
+  components, motion instances, camera paths, strict theme schema, per-frame layout/style guards, creative-direction
+  helpers, and a bundler-integrated determinism/style lint.
+- **Creative direction & anti-slop workflow** ([docs/CREATIVE_DIRECTOR.md](docs/CREATIVE_DIRECTOR.md), agent skill
+  [skills/creative-director/SKILL.md](skills/creative-director/SKILL.md), entry point for any agent:
+  [AGENTS.md](AGENTS.md)): an agent that takes the kit sets up the QA plumbing itself (lint preset left alone,
+  `intended-events.json` written with `toIntendedEvents`, `flicker-scan` and `screen-gates` run with `--intended`)
+  and is told never to use style escapes (guard `allow`, `data-*-exempt`, `lint-allow`, `disableLintRules`, preset
+  `off`), plus a 5-step creative loop and an anti-slop rubric.
 - **Screen content gates and provenance**: `screen-gates` (S01, S02, S03, S05, S07 on rendered frames and a camera dump) and
   `provenance` (`record` / `check` of `run.json`), see [python/README.md](python/README.md).
 - **leak-guard**: keeps private material out of the repository and its history (see below).
@@ -92,8 +101,10 @@ pick one); a commit is blocked when no interpreter is found.
 Rendering rules for Remotion scenes (serial native-1080p profile, process and determinism rules, how to measure):
 [docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md). Setting up a fresh machine: [docs/RESTORE.md](docs/RESTORE.md).
 
-Measurement tools: [python/README.md](python/README.md). Physics animation:
-[modules/physanim/README.md](modules/physanim/README.md). MuJoCo-Blender transfer:
+Measurement tools: [python/README.md](python/README.md). Remotion component kit:
+[modules/remotion-kit/README.md](modules/remotion-kit/README.md). Creative direction:
+[docs/CREATIVE_DIRECTOR.md](docs/CREATIVE_DIRECTOR.md) and [skills/creative-director/SKILL.md](skills/creative-director/SKILL.md).
+Physics animation: [modules/physanim/README.md](modules/physanim/README.md). MuJoCo-Blender transfer:
 [modules/mjbx/README.md](modules/mjbx/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md). Running the tests: [docs/TESTING.md](docs/TESTING.md).
 
 ## leak-guard

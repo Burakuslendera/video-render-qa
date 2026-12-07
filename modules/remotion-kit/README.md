@@ -140,6 +140,24 @@ fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist 
 warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
 `CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
 
+## Creative Director & Anti-Slop helpers
+
+Pure, deterministic craft helpers (`src/creative`). None throws on malformed input.
+
+- `auditCreativeBrief(brief, { totalFrames? })`: advisory PASS/WARN. Flags a missing focal hierarchy, vague or empty
+  reasons, irreversible items, more than 3 overlapping decisions, and intended events the QA caps would reject.
+- `parallaxOffset(camX, camY, depth, factor, zoom)`: whole-pixel layer offset on the kit depth contract
+  (`layerTransform`; depth 0 = screen space = no offset; rounded only at scale 1). Use `depthOf` for named layers.
+- `staggerDelay(index, count, totalFrames, curve)`: whole-frame entrance delays (`ease-out`, `beat`, `cascade`).
+- `contrastSpotlight(isFocused, dimOpacity, dimScale)`: focus/recede values; `1` and `1` switch the dim off.
+- `toIntendedEvents(decisions, { totalFrames?, frameOffset? })`: `{ schema, events, rejected, coverageChecked }` for
+  `flicker-scan --intended` and `screen-gates --intended`, with the same per-kind and 25% coverage caps as
+  `python/src/render_qa/intended.py`; invalid or over-cap decisions land in `rejected`, never dropped silently.
+
+See [docs/CREATIVE_DIRECTOR.md](../../docs/CREATIVE_DIRECTOR.md) for the guide and
+[skills/creative-director/SKILL.md](../../skills/creative-director/SKILL.md) for the agent skill (it lives at the repository
+root and is not part of the packed kit tarball).
+
 ## Packing
 
 Consumers take the kit as a packed tarball (`npm pack`); `prepack` builds `dist/`. The package ships `dist/`,

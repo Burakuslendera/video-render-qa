@@ -21,7 +21,7 @@ export function separation(a: Rect, b: Rect): { dx: number; dy: number } {
   return { dx: Math.max(a.l - b.r, b.l - a.r), dy: Math.max(a.t - b.b, b.t - a.b) };
 }
 
-// threshold-source: M (2px minimum overlap on both axes; 1px graze is not an overlap per guards.test.ts)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; 2px minimum overlap on both axes, a 1px graze is not an overlap)
 const DEFAULT_OVERLAP_TOL_PX = 2;
 
 /** True when the rects overlap by at least `tol` px on both axes. */
