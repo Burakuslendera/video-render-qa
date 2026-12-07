@@ -8,7 +8,8 @@ after(async () => {
 });
 
 const LAST = STYLE_FIXTURE_DURATION - 1;
-const render = (cases: string[], extra: Record<string, unknown> = {}) => renderRange('StyleStrictFixture', 0, LAST, { cases, ...extra });
+// channel-strict builds run the strict lint preset (the style kit config defines it), under which StyleGuard throws (#172).
+const render = (cases: string[], extra: Record<string, unknown> = {}) => renderRange('StyleStrictFixture', 0, LAST, { cases, lintPreset: 'strict', ...extra });
 
 async function failsAt(cases: string[], frame: number, needle: RegExp, extra: Record<string, unknown> = {}) {
   const r = await render(cases, extra);

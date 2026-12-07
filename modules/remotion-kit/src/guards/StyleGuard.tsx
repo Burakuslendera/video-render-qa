@@ -362,7 +362,7 @@ export const StyleGuard: React.FC<StyleGuardProps> = ({ mode, allow, profile, pa
     'style',
     (frame) => {
       const result = checkStylesDetailed(document, { frame, allow, profile, palette, shadowOffsets, allowRadius, chamfer, spacingGrid, exceptions });
-      const out = styleFrameOutcome(result, { frame, lastFrame: durationInFrames - 1, mode: resolveGuardMode(mode), strict: profile === 'channel-strict' });
+      const out = styleFrameOutcome(result, { frame, lastFrame: durationInFrames - 1, mode: resolveGuardMode(mode, 'style'), strict: profile === 'channel-strict' });
       for (const line of out.lines) console.warn(line);
       if (out.fail) cancelRender(new Error(out.fail));
       return out.violations;
