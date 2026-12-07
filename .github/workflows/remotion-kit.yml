@@ -98,5 +98,8 @@ jobs:
           exe="$(find node_modules/.remotion -type f -name chrome-headless-shell | head -n 1)"
           test -n "$exe"
           echo "KIT_BROWSER_EXECUTABLE=$PWD/$exe" >> "$GITHUB_ENV"
+      - name: DIAG e2e render test alone
+        continue-on-error: true
+        run: node --import tsx --test test/e2e-render.test.ts
       - name: Tests with the browser enabled
         run: npm test
