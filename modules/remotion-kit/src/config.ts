@@ -1,4 +1,7 @@
-import { formatFindings, lintPaths } from '../tools/lint-banned-motion.mjs';
+import { formatFindings, lintPaths, resolveLintSettings } from '../tools/lint-banned-motion.mjs';
+import { LINT_PRESET_DEFINE, PROFILE_DEFINE, setActiveStyleKitSettings, type StyleKitLintPreset, type StyleKitProfile } from './profile.js';
+
+export { getActiveLintPreset, getActiveProfile, type StyleKitLintPreset, type StyleKitProfile } from './profile.js';
 
 /** The slice of the Remotion `Config` object the helper uses (structural, so no CLI import is needed). */
 export interface RemotionConfigLike {
@@ -16,10 +19,21 @@ export interface StyleKitConfigOptions {
    * - `'technical-only'` (default): determinism and technical rules only; aesthetic rules are opt-in.
    * - `'strict'`: enables aesthetic rules in addition to technical rules.
    * - `'off'`: skips the lint (serial `--concurrency=1` enforcement still applies).
+   *
+   * Under `profile: 'channel-strict'` the preset is `strict`: leave this unset or set `'strict'`; any other value is an error.
    */
-  lintPreset?: 'technical-only' | 'strict' | 'off';
-  /** Rule ids to disable on top of the selected `lintPreset`. */
+  lintPreset?: StyleKitLintPreset;
+  /**
+   * Rule ids to disable on top of the selected `lintPreset`. An unknown id is an error (a typo is never ignored).
+   * Under `profile: 'channel-strict'` a style rule id is an error.
+   */
   disableLintRules?: readonly string[];
+  /**
+   * Kit profile. `'default'` (default): technical-only lint preset, escapes work as configured.
+   * `'channel-strict'`: fixed channel look, no escape for style rules (see `StyleKitProfile`).
+   * Read it back with `getActiveProfile()`.
+   */
+  profile?: StyleKitProfile;
   /** Your own webpack override, composed after the kit's. */
   webpack?: (config: any) => any;
   /** Command line to inspect for a conflicting `--concurrency`. Default: `process.argv`. Tests inject it. */
@@ -42,12 +56,21 @@ export function concurrencyFromArgv(argv: readonly string[]): string | undefined
 export function collectBundleProblems(options: StyleKitConfigOptions = {}): string[] {
   const root = options.root ?? process.cwd();
   const dirs = options.lintDirs ?? DEFAULT_LINT_DIRS;
-  const preset = options.lintPreset ?? 'technical-only';
   const problems: string[] = [];
-  if (preset !== 'off') {
-    const disableRules = options.disableLintRules ? [...options.disableLintRules] : undefined;
-    const findings = lintPaths(dirs, { root, preset, disableRules });
-    if (findings.length) problems.push(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+  try {
+    const lintOptions = {
+      root,
+      profile: options.profile,
+      preset: options.lintPreset,
+      disableRules: options.disableLintRules ? [...options.disableLintRules] : undefined,
+    };
+    // an invalid combination (unknown rule id, channel-strict with another preset) throws here and fails the bundle
+    if (resolveLintSettings(lintOptions).preset !== 'off') {
+      const findings = lintPaths(dirs, lintOptions);
+      if (findings.length) problems.push(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+    }
+  } catch (err) {
+    problems.push(`banned-motion lint configuration error: ${err instanceof Error ? err.message : String(err)}`);
   }
   const asked = concurrencyFromArgv(options.argv ?? process.argv);
   if (asked !== undefined && asked !== '1') {
@@ -56,10 +79,30 @@ export function collectBundleProblems(options: StyleKitConfigOptions = {}): stri
   return problems;
 }
 
+/** The profile and preset that apply to these options. Throws on an invalid combination. */
+function effectiveSettings(options: StyleKitConfigOptions): { profile: StyleKitProfile; preset: StyleKitLintPreset } {
+  const { profile, preset } = resolveLintSettings({
+    profile: options.profile,
+    preset: options.lintPreset,
+    disableRules: options.disableLintRules,
+  });
+  return { profile, preset };
+}
+
 /** Webpack plugin: fails the compilation (before any frame is rendered) when the lint or serial rule is violated. */
 export class StyleKitLintPlugin {
   constructor(private readonly options: StyleKitConfigOptions = {}) {}
   apply(compiler: any): void {
+    // Carry the effective profile and preset into the browser bundle, so guards can read them (`getActiveProfile()`).
+    const DefinePlugin = compiler.webpack?.DefinePlugin;
+    if (DefinePlugin) {
+      try {
+        const { profile, preset } = effectiveSettings(this.options);
+        new DefinePlugin({ [PROFILE_DEFINE]: JSON.stringify(profile), [LINT_PRESET_DEFINE]: JSON.stringify(preset) }).apply(compiler);
+      } catch {
+        // invalid options: no define; collectBundleProblems reports the configuration error as a compilation error
+      }
+    }
     compiler.hooks.thisCompilation.tap('StyleKitLintPlugin', (compilation: any) => {
       for (const message of collectBundleProblems(this.options)) compilation.errors.push(new Error(message));
     });
@@ -71,8 +114,14 @@ export class StyleKitLintPlugin {
  * Pins concurrency 1 and runs the banned-motion lint at bundle time, so the lint and the serial rule hold
  * on `npx remotion render` and `npx remotion still` as well as in a wrapper script.
  * Residual: `renderMedia()` called from your own code does not read `remotion.config.ts`.
+ *
+ * Throws at once for an invalid lint configuration (unknown rule id in `disableLintRules`, `profile: 'channel-strict'`
+ * with a preset other than `strict` or with a style rule disabled). Records the effective profile and preset for
+ * `getActiveProfile()` / `getActiveLintPreset()`.
  */
 export function applyStyleKitConfig(config: RemotionConfigLike, options: StyleKitConfigOptions = {}): { concurrency: 1 } {
+  const { profile, preset } = effectiveSettings(options);
+  setActiveStyleKitSettings(profile, preset);
   config.setConcurrency(1);
   config.overrideWebpackConfig((webpack) => {
     const next = { ...webpack, plugins: [...(webpack.plugins ?? []), new StyleKitLintPlugin(options)] };
