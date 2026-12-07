@@ -74,7 +74,7 @@ from .frame_stream import DEFAULT_FPS, gray_frames, resolve_fps, source_kind, wi
 from .intended import (CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, classify_span, load_intended,
                        parse_cut_frames, validate_coverage)
 
-ZZ_SKIP = 0.5          # threshold-source: S (owner, 2026-12-06, zigzag two-step skip below half of smaller one-step change)
+ZZ_SKIP = 0.5          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; zigzag two-step skip below half of smaller one-step change)
 # threshold-source: S (provisional, agent-set at 3.0 inside the gap measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes found >= 4.0; pending owner calibration per #159)
 STRONG_SPIKE_MAD = 3.0
 # threshold-source: S (provisional, agent-set on a synthetic 10-clip local suite; pending owner calibration per #159)

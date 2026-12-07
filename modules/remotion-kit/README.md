@@ -69,9 +69,18 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 
 Per-frame layout and style asserts. Every guard reads the frame, holds the render with one `delayRender` per frame, and checks the
 DOM after that frame's layout settled (the first frame also waits for `document.fonts.ready`), so a violation that starts at
-frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the guard, frame and element names) or `report`
-(one `[GUARD] {json}` console line per violation, the render completes); the input prop `guardMode` sets it for a whole render.
-**`TextFloorGuard` is the exception: its default is `report` (warn), because the text floor is a readability style floor and not a layout defect.** Pass `mode="throw"` or the input prop `guardMode="throw"` to make it fail the render.
+frame 50 fails at frame 50. `mode` is `throw` (`cancelRender` with the guard, frame and element names) or `report`
+(one `[GUARD] {json}` console line per violation, the render completes). The mode is resolved in this order, first match wins:
+the guard's `mode` prop, the input prop `guardMode` (for a whole render), then the default of the guard's category:
+
+- **Technical guards** (`OverflowGuard`, `CollisionGuard`, `DataGuard`, `EdgeGuard`, `RouteGuard`): default `throw` under every lint preset,
+  also under `lintPreset: 'off'`. Clipped text, overlaps and wrong numbers are layout defects.
+- **`StyleGuard`** (aesthetic findings): the default follows the lint preset (`getActiveLintPreset()`, or the input prop `lintPreset`).
+  Under `strict` it is `throw`; under `technical-only` (also when no preset is known) and `off` it is `report`, so a style finding does not
+  abort the render of a user who took the kit as is. A channel build gets strict style guards by running `lintPreset: 'strict'`, which
+  the `channel-strict` profile forces (see the config section below).
+- **`TextFloorGuard`**: its default is `report` under every preset, because the text floor is a readability style floor and not a layout
+  defect. It never follows the preset. Pass `mode="throw"` or the input prop `guardMode="throw"` to make it fail the render.
 
 | Guard | Marks it reads | Fails on |
 |---|---|---|
@@ -81,7 +90,7 @@ frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the 
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
-| `StyleGuard` | computed styles, `data-style-exempt` | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives; `data-style-exempt` elements and `allow` entries exempt intentional effects |
+| `StyleGuard` | computed styles, `data-style-exempt` | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives. Default profile: `data-style-exempt="<reason text>"` (optionally with `data-style-exempt-kinds`) and `allow` entries `{id, kinds?, frameRange?, reason}` exempt intentional effects; a bare kind list or an empty/`"true"`/`"*"` value warns because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: no escapes (`data-style-exempt` and `allow` are ignored and reported), a single blurred box-shadow layer fails, and the channel tokens are enforced (`palette`, `shadowOffsets`, `allowRadius`/`chamfer`, `spacingGrid` as a warning); only the typed `exceptions` list may excuse a finding |
 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
@@ -176,6 +185,8 @@ applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundl
 // Opt into aesthetic rules, disable specific rules, or turn lint off:
 // applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['spring'] });
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
+// A channel with a fixed look: strict preset, no escapes for style rules:
+// applyStyleKitConfig(Config, { profile: 'channel-strict' });
 ```
 
 The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when the bundle is built, so
@@ -189,12 +200,27 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 - `'off'`: skips the lint entirely.
 
 `disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
-`disableLintRules: ['math-random']`). A `--concurrency` other than 1 on the command line always fails the
+`disableLintRules: ['math-random']`). An unknown rule id (in `disableLintRules`, `--disable` or `lint-allow`) is an error,
+never a silent no-op. A `--concurrency` other than 1 on the command line always fails the
 bundle, even when `lintPreset: 'off'`.
 
+The effective preset and profile reach the browser bundle as the defines `__REMOTION_KIT_LINT_PRESET__` and
+`__REMOTION_KIT_PROFILE__`; read them with `getActiveLintPreset()` and `getActiveProfile()` from the config entry. The guards
+read the preset the same way, so the lint and the runtime `StyleGuard` agree.
+
+`profile` selects the kit profile:
+
+- `'default'` (default): the preset, `disableLintRules` and `lint-allow` work as configured.
+- `'channel-strict'`: for a channel with a fixed look. The preset is forced to `strict` (leave `lintPreset` unset or `'strict'`;
+  `'technical-only'` or `'off'` is an error). Style rules cannot be disabled (`disableLintRules`, `--disable`) or allowed
+  (`lint-allow`). A `lint-allow` for a technical rule is accepted only with a written reason:
+  `lint-allow: <rule-id> -- <reason>`. The runtime `StyleGuard` then runs strict (`throw`) and, with `profile="channel-strict"`
+  on the guard, enforces the channel style tokens (see Guards).
+
 Standalone CLI: `node tools/kit-lint.mjs [--preset=technical-only|strict|off] [--disable=<rule-id,...>] <dir|file>...`
-(exit 1 with findings). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line,
-justified in review.
+(exit 1 with findings). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
+profile it is justified in review; under `channel-strict` the rules above apply (style rule: finding
+`lint-allow-forbidden`; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
 
 ## Banned-motion rules
 
@@ -214,11 +240,11 @@ justified in review.
 
 | What | Why it is not caught | What covers it |
 |---|---|---|
-| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles) |
+| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); it throws only under the strict preset and reports otherwise (see Guards) |
 | `renderMedia()` or `renderStill()` called from your own script | the API does not read `remotion.config.ts` | pass `concurrency: 1` yourself and call the lint first; studio render scripts do |
 | A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |
-| A lint-allow comment | by design | review |
+| A lint-allow comment in the default profile | by design; unknown ids are errors, but a valid id silences that line | review; `channel-strict` forbids it for style rules and requires a reason for technical rules |
 | Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
 | `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
 | Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |

@@ -98,19 +98,19 @@ export interface AuditOptions {
   frameOffset?: number;
 }
 
-// threshold-source: S (owner, 2026-12-07, max simultaneous creative flourishes before visual clutter warning)
+// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; max simultaneous creative flourishes before visual clutter warning)
 export const MAX_OVERLAPPING_FLOURISHES = 3;
 
-// threshold-source: S (owner, 2026-12-07, minimum character length for a non-vague creative decision rationale)
+// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum character length for a non-vague creative decision rationale)
 export const MIN_REASON_LENGTH = 12;
 
-// threshold-source: S (owner, 2026-12-07, lower clamp for parallax depth multiplier to avoid static collapse)
+// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; lower clamp for parallax depth multiplier to avoid static collapse)
 export const MIN_PARALLAX_DEPTH = 0.2;
 
-// threshold-source: S (owner, 2026-12-07, upper clamp for parallax depth multiplier to prevent excessive drift)
+// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; upper clamp for parallax depth multiplier to prevent excessive drift)
 export const MAX_PARALLAX_DEPTH = 1.6;
 
-// threshold-source: S (mirror of python/src/render_qa/intended.py DEFAULT_MAX_FRAMES, owner, 2026-12-06, abuse cap on declared intended-event span lengths)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; mirror of python/src/render_qa/intended.py DEFAULT_MAX_FRAMES, abuse cap on declared intended-event span lengths)
 export const INTENDED_MAX_FRAMES: Readonly<Record<IntendedEventKind, number>> = {
   flash: 15,
   pop: 15,
@@ -121,7 +121,7 @@ export const INTENDED_MAX_FRAMES: Readonly<Record<IntendedEventKind, number>> = 
   cutaway: 180,
 };
 
-// threshold-source: S (mirror of python/src/render_qa/intended.py DEFAULT_MAX_COVERAGE_RATIO, owner, 2026-12-06, abuse cap on declared intended-event coverage)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; mirror of python/src/render_qa/intended.py DEFAULT_MAX_COVERAGE_RATIO, abuse cap on declared intended-event coverage)
 export const INTENDED_MAX_COVERAGE_RATIO = 0.25;
 
 const FLICKER_AND_CUT_KINDS: ReadonlySet<IntendedEventKind> = new Set<IntendedEventKind>(['flash', 'pop', 'glitch', 'cut']);

@@ -123,16 +123,10 @@ TEMPORARY_ALLOWLIST = {
     ),
 }
 
-# Files that still claim an owner confirmation in a tag although none is recorded. They are owned by other
-# change sets; remove each entry when its tags read `S (provisional, agent-set ...)`.
-TEMPORARY_OWNER_CLAIM_ALLOWLIST = {
-    "python/src/render_qa/flicker_scan.py": "owned by the flicker-scan fix PR",
-    "modules/remotion-kit/src/guards/CollisionGuard.tsx": "guards are owned by the guard-mode PR",
-    "modules/remotion-kit/src/guards/EdgeGuard.tsx": "guards are owned by the guard-mode PR",
-    "modules/remotion-kit/src/guards/OverflowGuard.tsx": "guards are owned by the guard-mode PR",
-    "modules/remotion-kit/src/guards/TextFloorGuard.tsx": "guards are owned by the guard-mode PR",
-    "modules/remotion-kit/src/guards/dom.ts": "guards are owned by the guard-mode PR",
-}
+# Files that still claim an owner confirmation in a tag although none is recorded. Currently empty: every tag
+# reads `S (provisional, agent-set ...)` until the owner records a label. Add an entry only with a stated reason
+# and a removal condition.
+TEMPORARY_OWNER_CLAIM_ALLOWLIST: dict[str, str] = {}
 
 OWNER_CLAIM_RE = re.compile(r"threshold-source:\s*S\s*\(\s*owner\b")
 
