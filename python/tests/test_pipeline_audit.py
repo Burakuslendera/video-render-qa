@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline_helpers import PY, SRC, STAGE_PY, Proj, git, start
+from pipeline_helpers import CHILD_PY, PY, SRC, STAGE_PY, Proj, git, start
 from render_qa import gpu_lock as gl
 from render_qa.pipeline import keying, manifest as mf
 
@@ -236,7 +236,7 @@ def test_stage_child_that_follows_the_studio_contract_does_not_wait_on_the_pipel
     inner = _inner_writer()
     # the stage writes out/s1.txt straight away: no {out:} placeholder, so the stage is non-atomic
     proj.write('[pipeline]\nrepo = "."\n' + proj.stage(
-        "s1", prog=[PY, str(replica), lock, "stage", "--", *inner], outputs={"o": "out/s1.txt"}, count=False,
+        "s1", prog=[CHILD_PY, str(replica), lock, "stage", "--", *inner], outputs={"o": "out/s1.txt"}, count=False,
         extra='lock = "gpu"\natomic = false\ntimeout_s = 30\nhash_undeclared = true'))
     t0 = time.monotonic()
     code, out, err = proj.run(capsys, "--lock-wait", "0.2")
@@ -251,7 +251,7 @@ def test_engine_gpu_run_child_does_not_wait_on_the_pipelines_lock(proj, capsys):
     code_text = ("import sys; sys.path.insert(0, " + repr(SRC) + "); from render_qa import gpu_run; "
                  "sys.exit(gpu_run.main(['--owner', 'child', '--wait', '5', '--max-wait', '8', '--', *" + repr(inner) + "]))")
     proj.write('[pipeline]\nrepo = "."\n' + proj.stage(
-        "s1", prog=[PY, "-c", code_text], outputs={"o": "out/s1.txt"}, count=False,
+        "s1", prog=[CHILD_PY, "-c", code_text], outputs={"o": "out/s1.txt"}, count=False,
         extra='lock = "gpu"\natomic = false\ntimeout_s = 30\nhash_undeclared = true'))
     t0 = time.monotonic()
     code, out, err = proj.run(capsys, "--lock-wait", "0.2")
@@ -280,7 +280,7 @@ def test_real_studio_gpu_lock_run_as_a_stage_child(proj, capsys, monkeypatch):
     monkeypatch.setenv("VIDEO_RENDER_QA", str(Path(SRC).parents[1]))
     lock = os.environ["RENDER_QA_GPU_LOCK"]
     proj.write('[pipeline]\nrepo = "."\n' + proj.stage(
-        "s1", prog=[PY, "-I", os.environ["STUDIO_GPU_LOCK_RUN"], lock, "studio", "--", *_inner_writer()],
+        "s1", prog=[CHILD_PY, "-I", os.environ["STUDIO_GPU_LOCK_RUN"], lock, "studio", "--", *_inner_writer()],
         outputs={"o": "out/s1.txt"}, count=False, extra='lock = "gpu"\natomic = false\ntimeout_s = 40\nhash_undeclared = true'))
     t0 = time.monotonic()
     code, out, err = proj.run(capsys, "--lock-wait", "0.2")
