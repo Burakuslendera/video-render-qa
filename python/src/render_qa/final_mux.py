@@ -3,6 +3,7 @@
   FM01  frame count matches contract       ffprobe video frame count vs expected frames
   FM02  A/V duration alignment             |audio_duration - video_duration| <= max_av_diff_frames / fps
   FM03  encoded loudness and true peak     ffmpeg ebur128 integrated LUFS and true peak dBTP
+                                           (default target -14 LUFS is a platform convention, not EBU R128's -23)
   FM04  freeze and duplicate frames (info) ffmpeg freezedetect and mpdecimate (always INFO)
 
 A gate that cannot be measured is NOTM, never PASS.
@@ -34,12 +35,12 @@ LESSON = "#161"
 DEFAULT_GATES = ("FM01", "FM02", "FM03")
 ALL_GATES = ("FM01", "FM02", "FM03", "FM04")
 
-DEFAULT_MAX_AV_DIFF_FRAMES = 1.0      # threshold-source: S (owner, 2026-12-06, default max A/V duration drift in video frames)
-DEFAULT_TARGET_LUFS = -14.0           # threshold-source: M (streaming loudness target -14 LUFS, ITU-R BS.1770 / EBU R128)
-DEFAULT_LUFS_TOL = 1.5                # threshold-source: S (owner, 2026-12-06, default integrated loudness tolerance around target LUFS)
+DEFAULT_MAX_AV_DIFF_FRAMES = 1.0      # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default max A/V duration drift in video frames)
+DEFAULT_TARGET_LUFS = -14.0           # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; common streaming-platform loudness convention, not EBU R128 whose broadcast target is -23 LUFS)
+DEFAULT_LUFS_TOL = 1.5                # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default integrated loudness tolerance around target LUFS)
 DEFAULT_MAX_TRUE_PEAK = -1.0          # threshold-source: M (EBU R128 / ITU-R BS.1770 true-peak ceiling -1.0 dBTP)
-DEFAULT_FREEZE_NOISE_DB = -60.0       # threshold-source: S (owner, 2026-12-06, ffmpeg freezedetect noise floor in dB for FM04)
-DEFAULT_FREEZE_MIN_DURATION_S = 0.5   # threshold-source: S (owner, 2026-12-06, ffmpeg freezedetect minimum freeze duration in seconds for FM04)
+DEFAULT_FREEZE_NOISE_DB = -60.0       # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; ffmpeg freezedetect noise floor in dB for FM04)
+DEFAULT_FREEZE_MIN_DURATION_S = 0.5   # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; ffmpeg freezedetect minimum freeze duration in seconds for FM04)
 
 
 @dataclass(frozen=True)
@@ -385,8 +386,12 @@ def gate_fm03(
     target_lufs: float = DEFAULT_TARGET_LUFS,
     lufs_tol: float = DEFAULT_LUFS_TOL,
     max_true_peak: float = DEFAULT_MAX_TRUE_PEAK,
+    measure_error: str | None = None,
 ) -> dict:
-    """FM03: encoded audio integrated loudness and true peak meet target tolerances."""
+    """FM03: encoded audio integrated loudness and true peak meet target tolerances.
+
+    ``measure_error`` is the ffmpeg failure text when the measurement itself failed; it is copied into the NOTM
+    ``detail.error`` so the cause is visible in the result."""
     name = "encoded loudness and true peak"
     lo = target_lufs - lufs_tol
     hi = target_lufs + lufs_tol
@@ -394,19 +399,14 @@ def gate_fm03(
     lufs = _parse_finite_float(loudness.integrated_lufs)
     peak = _parse_finite_float(loudness.true_peak_dbtp)
     if lufs is None or peak is None:
-        return G.make_gate(
-            "FM03",
-            name,
-            G.NOTM,
-            None,
-            thr,
-            LESSON,
-            {
-                "reason": "loudness or true peak not measurable",
-                "integrated_lufs": lufs,
-                "true_peak_dbtp": peak,
-            },
-        )
+        detail: dict = {
+            "reason": "loudness or true peak not measurable",
+            "integrated_lufs": lufs,
+            "true_peak_dbtp": peak,
+        }
+        if measure_error:
+            detail["error"] = measure_error
+        return G.make_gate("FM03", name, G.NOTM, None, thr, LESSON, detail)
     lufs_ok = abs(lufs - target_lufs) <= lufs_tol
     peak_ok = peak <= max_true_peak
     status = G.PASS if (lufs_ok and peak_ok) else G.FAIL
@@ -515,14 +515,17 @@ def run(
     if "FM02" in selected:
         gate_list.append(gate_fm02(info, max_av_diff_frames))
     if "FM03" in selected:
+        measure_error: str | None = None
         if info.has_audio:
             try:
                 loudness = measure_loudness(path)
-            except RuntimeError:
+            except RuntimeError as e:
                 loudness = LoudnessInfo(None, None)
+                measure_error = str(e)
         else:
             loudness = LoudnessInfo(None, None)
-        gate_list.append(gate_fm03(loudness, target_lufs, lufs_tol, max_true_peak))
+            measure_error = "no audio stream"
+        gate_list.append(gate_fm03(loudness, target_lufs, lufs_tol, max_true_peak, measure_error))
     if "FM04" in selected:
         if info.has_video:
             try:

@@ -470,6 +470,22 @@ def test_s02_intended_offscreen_and_cutaway_pass_and_undeclared_fails(kind):
     assert sg.gate_s02(d, sg.Thresholds(strict_style=True), intended=events)["status"] == "FAIL"
 
 
+def test_s02_notm_reason_names_full_intended_masking():
+    d = sm.good_dump(n=150)
+    # Every frame declared offscreen: nothing is left to measure, and the reason says so (not "no ball positions").
+    events = [I.IntendedEvent(frame_range=(0, 149), kind="offscreen", reason="whole clip off screen")]
+    g = sg.gate_s02(d, intended=events)
+    assert g["status"] == "NOTM"
+    assert "covered by declared offscreen or cutaway events" in g["detail"]["reason"]
+    assert g["detail"]["intended_offscreen_frames"] == 150
+    # A dump that really has no ball keeps the original reason, with or without declarations.
+    for f in d["frames"]:
+        f["ball"] = None
+    assert sg.gate_s02(d)["detail"]["reason"] == "dump has no ball positions"
+    partial = [I.IntendedEvent(frame_range=(0, 9), kind="offscreen", reason="start off screen")]
+    assert sg.gate_s02(d, intended=partial)["detail"]["reason"] == "dump has no ball positions"
+
+
 def test_cli_intended_usage_and_io_errors(tmp_path):
     d = sm.good_dump(n=150)
     for f in d["frames"][60:90]:

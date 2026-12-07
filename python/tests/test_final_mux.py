@@ -192,6 +192,52 @@ def test_gate_fm03_unit():
         assert fm.gate_fm03(bad)["status"] == "NOTM"
 
 
+def test_gate_fm03_notm_carries_measure_error():
+    g = fm.gate_fm03(fm.LoudnessInfo(None, None), measure_error="ffmpeg ebur128 failed (rc=1): boom")
+    assert g["status"] == "NOTM"
+    assert g["detail"]["error"] == "ffmpeg ebur128 failed (rc=1): boom"
+    # No error text when none is given, and a measured gate never carries one.
+    assert "error" not in fm.gate_fm03(fm.LoudnessInfo(None, None))["detail"]
+    assert "error" not in fm.gate_fm03(fm.LoudnessInfo(-14.0, -2.0), measure_error="ignored")["detail"]
+
+
+def _fake_media(has_audio: bool) -> "fm.MediaInfo":
+    return fm.MediaInfo(video_frames=48, video_fps=24.0, video_duration_s=2.0,
+                        audio_duration_s=2.0 if has_audio else None, has_video=True, has_audio=has_audio)
+
+
+def test_run_fm03_notm_detail_names_ffmpeg_failure(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.bin"
+    clip.write_bytes(b"not a real video")
+    monkeypatch.setattr(fm, "probe_media", lambda _p: _fake_media(True))
+
+    def boom(_p):
+        raise RuntimeError("ffmpeg ebur128 failed (rc=1): Invalid data found")
+
+    monkeypatch.setattr(fm, "measure_loudness", boom)
+    doc = fm.run(clip, expected_frames=48, only={"FM03"})
+    g = _gate(doc, "FM03")
+    assert g["status"] == "NOTM"
+    assert "Invalid data found" in g["detail"]["error"]
+
+
+def test_run_fm03_notm_detail_names_missing_audio(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "clip.bin"
+    clip.write_bytes(b"not a real video")
+    monkeypatch.setattr(fm, "probe_media", lambda _p: _fake_media(False))
+    doc = fm.run(clip, expected_frames=48, only={"FM03"})
+    g = _gate(doc, "FM03")
+    assert g["status"] == "NOTM"
+    assert g["detail"]["error"] == "no audio stream"
+
+
+def test_default_target_is_platform_convention_not_r128():
+    assert fm.DEFAULT_TARGET_LUFS == -14.0
+    src = Path(fm.__file__).read_text(encoding="utf-8")
+    line = next(ln for ln in src.splitlines() if ln.startswith("DEFAULT_TARGET_LUFS"))
+    assert "threshold-source: S" in line and "not EBU R128" in line
+
+
 def test_gate_fm04_always_info():
     g_clean = fm.gate_fm04(fm.FreezeInfo(0, 0.0, 0))
     assert g_clean["id"] == "FM04" and g_clean["status"] == "INFO"

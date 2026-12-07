@@ -71,12 +71,13 @@ Per-frame layout and style asserts. Every guard reads the frame, holds the rende
 DOM after that frame's layout settled (the first frame also waits for `document.fonts.ready`), so a violation that starts at
 frame 50 fails at frame 50. `mode` is `throw` (default; `cancelRender` with the guard, frame and element names) or `report`
 (one `[GUARD] {json}` console line per violation, the render completes); the input prop `guardMode` sets it for a whole render.
+**`TextFloorGuard` is the exception: its default is `report` (warn), because the text floor is a readability style floor and not a layout defect.** Pass `mode="throw"` or the input prop `guardMode="throw"` to make it fail the render.
 
 | Guard | Marks it reads | Fails on |
 |---|---|---|
 | `OverflowGuard` | `data-card`, `data-fit`, `data-max-lines` | text outside its card, a fitted element wider than its box, more lines than `maxLines` |
 | `CollisionGuard` (`minGap`) | `data-label`, zones `data-hl` / `data-lit` / `data-protect`, `data-collision-exempt` | overlap (2 px), crowding under `minGap`, a label over a capture region; invisible, fully clipped, and `data-collision-exempt` labels are ignored; `allow` entries suppress intentional overlaps |
-| `TextFloorGuard` | text nodes, `data-capture-text-px` + `data-capture-src-w` | on-screen text below the floor (28 px), a capture whose source text is below it at its display scale |
+| `TextFloorGuard` | text nodes, `data-capture-text-px` + `data-capture-src-w` | on-screen text below the floor (28 px), a capture whose source text is below it at its display scale; reports (does not fail) by default |
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |

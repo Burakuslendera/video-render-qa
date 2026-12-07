@@ -81,13 +81,27 @@ browser consoles print them, and text after the closing brace are accepted.
 
 | Gate | Input | Rule |
 | --- | --- | --- |
-| S01 | video | mean luma difference of consecutive frames (ffmpeg `tblend=all_mode=difference` + `signalstats`), over every 1 s window >= 0.05 (0..255 scale); no run of 1 s of flat frames (`YMAX - YMIN <= 4`, the true extremes, so a plain background with a few objects is not blank) |
-| S02 | dump | ball in frame and at least one player in frame in >= 95 % of the applicable frames, longest gap < 0.5 s |
-| S03 | dump | smallest ball radius over the frames where the ball is in frame >= 3 px |
+| S01 | video | (WARN by default) mean luma difference of consecutive frames (ffmpeg `tblend=all_mode=difference` + `signalstats`), over every 1 s window >= 0.05 (0..255 scale); no run of 1 s of flat frames (`YMAX - YMIN <= 4`, the true extremes, so a plain background with a few objects is not blank) |
+| S02 | dump | (WARN by default) ball in frame and at least one player in frame in >= 95 % of the applicable frames, longest gap < 0.5 s |
+| S03 | dump | (WARN by default) smallest ball radius over the frames where the ball is in frame >= 3 px |
 | S05 | dump or caller, log | every logged `TONE_MAPPING` equals the expected name and exposure |
-| S07 | video, cuts | at each declared cut, mean per-pixel dE00 and edge shift between the two frames exceed the median of the 5 steps on each side by no more than 2.0 dE00 and 1.0 px (the `cut-jump` defaults); cuts found by `--auto-cuts` are editorial and only reported as INFO. A dump without a `cuts` key (and a CLI call without `--cuts`) gives NOTM: nothing says whether a seam exists. An explicit empty list (`cuts: []`, `--cuts ""`) gives SKIP |
+| S07 | video, cuts | (WARN by default) at each declared cut, mean per-pixel dE00 and edge shift between the two frames exceed the median of the 5 steps on each side by no more than 2.0 dE00 and 1.0 px (the `cut-jump` defaults); cuts found by `--auto-cuts` are editorial and only reported as INFO. A dump without a `cuts` key (and a CLI call without `--cuts`) gives NOTM: nothing says whether a seam exists. An explicit empty list (`cuts: []`, `--cuts ""`) gives SKIP |
 
 `S04` (developer text) and `S06` (colour) are reserved ids and are not produced here.
+
+### Style gates warn by default, `--strict-style` fails
+
+S01, S02, S03 and S07 are style gates: their numbers are provisional `S` thresholds (`docs/THRESHOLDS.md`). A violated
+rule is `WARN` by default, which exits 0 (a WARN overall verdict is not a failure, see `docs/GATE_RESULT.md`).
+`--strict-style` (`Thresholds(strict_style=True)`) turns the same violations into `FAIL` and exit 1. This changes the
+status only: the same rule, the same numbers and the same detail are reported either way. Not measurable input is
+still `NOTM` (exit 1) in both modes, and S05 (tone mapping) is an `M` gate that always fails when it differs. A gate
+that was `PASS` stays `PASS`. CI that must block on a style violation has to pass `--strict-style`.
+
+```sh
+screen-gates --video clip.mp4 --dump cam.json --only S02,S03                 # style violation: WARN, exit 0
+screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --strict-style  # same input: FAIL, exit 1
+```
 
 ## Golden vector
 
@@ -110,7 +124,7 @@ Ball radius at depth 10: 2.301 px. With `"ortho": {"w": 20, "h": 10}` instead of
 
 ## Exit codes and unmeasurable input
 
-`screen-gates` follows the gate-result exit rule: 0 for PASS or WARN, 1 for FAIL or any NOTM, 2 for a bad
+`screen-gates` follows the gate-result exit rule: 0 for PASS or WARN (a style violation without `--strict-style` is a WARN), 1 for FAIL or any NOTM, 2 for a bad
 command line, 3 for an unreadable or missing input file, 4 for an internal error. An unreadable (corrupt)
 video, a one-frame video, a malformed dump or a dump that does not match the video are NOTM gates with a
 reason, never a traceback.

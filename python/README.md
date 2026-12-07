@@ -16,10 +16,10 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `grid-shimmer` | background shimmer of a ground (grid, paper) at 540p, 720p and 1080p viewing size, events per 1000 background tile-frames; NOTM when no tile is background |
 | `grid-lineprof` | sub-pixel profile of the vertical grid lines in a lossless grid-only image sequence (integral, peak and energy variation, width histogram) |
 | `frame-diff` | PSNR, largest channel difference, differing-pixel extent and a heatmap between two frames or two sequences (exact match by default; the first block of golden-frame regression) |
-| `insert-check` | checks a Blender insert (PNG RGBA frames plus `insert.json`) against the pinned colour and determinism contract of the 3D bridge: manifest values, frame rate and count, 8-bit RGBA files of the manifest size, no text chunks; reports the covered area per frame as information |
+| `insert-check` | checks a Blender insert (PNG RGBA frames plus `insert.json`) against the pinned colour and determinism contract of the 3D bridge: manifest values, frame rate and count, 8-bit RGBA files of the manifest size, no text chunks; reports the covered area per frame as information; exit 0 PASS or WARN, 1 FAIL, 2 when the manifest is missing, unreadable or not valid JSON |
 | `mask-diff` | checks a placed Blender insert against the 2D layer rendered without it: exactly equal on the transparent mask, outside the insert rectangle and outside its frames; opaque and edge pixels within a level of the straight-alpha composite |
-| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway` |
-| `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), EBU R128 loudness and true peak (`--target-lufs`, `--lufs-tol`, `--max-true-peak`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`) |
+| `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway`; style-threshold violations (S01, S02, S03, S07) are `WARN` (exit 0) unless `--strict-style` makes them `FAIL`, see "Style thresholds and WARN" below |
+| `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), integrated loudness (`--target-lufs`, default -14 LUFS, a common streaming-platform convention and not the EBU R128 broadcast target of -23 LUFS) and true peak (`--max-true-peak`, default -1 dBTP as in EBU R128; `--lufs-tol`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`). Without `--expected-frames` or `--segments`, FM01 is `NOTM` and the run exits 1; a loudness measurement that cannot be made (no audio stream, ffmpeg failure) is FM03 `NOTM` with the reason in `detail.error`. See "final-mux" below |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
@@ -32,6 +32,35 @@ All commands have `--help`. Configuration: [../docs/CONFIG.md](../docs/CONFIG.md
 Origin and renames: [../docs/IMPORT_NOTES.md](../docs/IMPORT_NOTES.md).
 Shared gate result format (`render_qa.gates`): [../docs/GATE_RESULT.md](../docs/GATE_RESULT.md).
 Screen content gates S01, S02, S03, S05, S07 (`render_qa.screen_gates`) and the camera dump they read: [../docs/CAMERA_DUMP.md](../docs/CAMERA_DUMP.md). Pass `--intended <json>` (`intended-events/1`) to declare intentional S01 `hold` windows or S02 `offscreen`/`cutaway` windows.
+
+## Style thresholds and WARN
+
+Every numeric threshold carries a source tag, `M` (measured, physical or standard) or `S` (style or provisional),
+see [../docs/THRESHOLDS.md](../docs/THRESHOLDS.md). The intended policy is that a violated `S` threshold is a `WARN`
+(exit 0) and only an `M` threshold fails by default. Today that policy is **implemented only** in the screen gates
+S01, S02, S03 and S07 (and in the remotion-kit `TextFloorGuard`): there `screen-gates` reports `WARN` by default and
+`--strict-style` turns the same violations into `FAIL` (exit 1). S05 is an `M` gate and always fails. Every other tool
+in this package (`cut-jump`, `audio-sync`, `color-check`, `head-angle-error`, `grid-shimmer`, `final-mux`,
+`flicker-scan`, `machine-idle`) still reports a violated `S` threshold as `FAIL`; they have no `--strict-style` flag.
+The `S` tags there record where the number came from and that it is provisional, not a softer verdict.
+
+```sh
+uv run screen-gates --video clip.mp4 --dump cam.json --only S02,S03          # style violation -> WARN, exit 0
+uv run screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --strict-style   # same input -> FAIL, exit 1
+```
+
+## final-mux
+
+`final-mux VIDEO [--expected-frames N | --segments N1,N2,...]` runs FM01 (frame count), FM02 (A/V duration), FM03
+(loudness and true peak) and, with `--freeze-info`, FM04 (freeze and duplicate frames, always `INFO`).
+
+- FM01 needs the frame count contract. With neither `--expected-frames` nor `--segments` it is `NOTM` and the run
+  exits 1: a frame count that is not compared to anything is not a pass.
+- FM03 defaults to a target of **-14 LUFS** (tolerance 1.5) and a true-peak ceiling of -1 dBTP. -14 LUFS is a
+  streaming-platform convention; EBU R128 broadcast loudness is -23 LUFS, so pass `--target-lufs -23` for broadcast
+  delivery. The -1 dBTP ceiling is the EBU R128 / ITU-R BS.1770 value.
+- FM03 is `NOTM` when the clip has no audio stream or ffmpeg cannot measure it; `detail.error` holds the reason
+  (`no audio stream` or the tail of the ffmpeg error text).
 
 ## Flicker, shimmer and frame difference
 
