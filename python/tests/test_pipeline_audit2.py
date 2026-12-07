@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline_helpers import PY, SRC, STAGE_PY, Proj, git, start
+from pipeline_helpers import CHILD_PY, PY, SRC, STAGE_PY, Proj, git, start
 from render_qa import gpu_lock as gl
 from render_qa.pipeline import keying, manifest as mf, runner
 
@@ -231,20 +231,20 @@ def test_nonce_copied_from_owner_json_does_not_let_an_unrelated_process_in(proj,
     stop.write_text("x")
     script = tmp_path / "holder.py"
     script.write_text(HOLDER.format(src=SRC, nonce=NONCE, probe=PROBE), encoding="utf-8")
-    holder = subprocess.Popen([PY, str(script), str(up), str(stop), str(child_out)], stderr=subprocess.PIPE, text=True)
+    holder = subprocess.Popen([CHILD_PY, str(script), str(up), str(stop), str(child_out)], stderr=subprocess.PIPE, text=True)
     try:
         wait_for(lambda: up.exists(), "the holder to take the lock")
         assert child_out.read_text() == "True"                      # a real descendant of the holder passes
         owner = json.loads((gl.gpu_lock_dir() / "owner.json").read_text(encoding="utf-8"))
         nonce = owner["owner"].rsplit("[", 1)[1].rstrip("]")        # what any local process can read
         env = dict(os.environ, STUDIO_GPU_LOCK_HELD=f"{os.path.abspath(str(gl.gpu_lock_dir()))}|{nonce}")
-        r = subprocess.run([PY, "-c", PROBE], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([CHILD_PY, "-c", PROBE], env=env, capture_output=True, text=True, timeout=60)
         assert r.stdout.strip() == "False", r.stdout + r.stderr    # the test process is not a descendant
         code = ("import sys; sys.path.insert(0, %r); from render_qa import gpu_run; "
                 "sys.exit(gpu_run.main(['--owner', 'thief', '--wait', '0.2', '--max-wait', '1.5', '--', %r, '-c', 'print(1)']))"
-                % (SRC, PY))
+                % (SRC, CHILD_PY))
         t0 = time.monotonic()
-        r = subprocess.run([PY, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([CHILD_PY, "-c", code], env=env, capture_output=True, text=True, timeout=60)
         assert r.returncode == 75 and time.monotonic() - t0 < 30, r.stdout + r.stderr
     finally:
         stop.unlink(missing_ok=True)
@@ -269,7 +269,7 @@ def _engine_gpu_run_cmd(inner: list[str], max_wait=25):
     code = ("import sys; sys.path.insert(0, %r); from render_qa import gpu_run; "
             "sys.exit(gpu_run.main(['--owner', 'outer', '--wait', '0.2', '--max-wait', '%s', '--', *%r]))"
             % (SRC, max_wait, inner))
-    return [PY, "-c", code]
+    return [CHILD_PY, "-c", code]
 
 
 def _replica(tmp_path):
@@ -282,7 +282,7 @@ def _replica(tmp_path):
 def test_engine_gpu_run_exports_the_contract_and_a_studio_style_wrapper_below_it_does_not_wait(proj, tmp_path):
     replica = _replica(tmp_path)
     lock = os.environ["RENDER_QA_GPU_LOCK"]
-    cmd = _engine_gpu_run_cmd([PY, str(replica), lock, "studio", "--", PY, "-c", "print('inner ran')"])
+    cmd = _engine_gpu_run_cmd([CHILD_PY, str(replica), lock, "studio", "--", CHILD_PY, "-c", "print('inner ran')"])
     t0 = time.monotonic()
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and "inner ran" in r.stdout, r.stdout + r.stderr
@@ -291,7 +291,7 @@ def test_engine_gpu_run_exports_the_contract_and_a_studio_style_wrapper_below_it
 
 
 def test_engine_gpu_run_inside_engine_gpu_run_does_not_wait(tmp_path):
-    inner = _engine_gpu_run_cmd([PY, "-c", "print('innermost')"], max_wait=5)
+    inner = _engine_gpu_run_cmd([CHILD_PY, "-c", "print('innermost')"], max_wait=5)
     t0 = time.monotonic()
     r = subprocess.run(_engine_gpu_run_cmd(inner), capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and "innermost" in r.stdout, r.stdout + r.stderr
@@ -307,7 +307,7 @@ def test_pipeline_run_with_a_gpu_stage_below_engine_gpu_run_does_not_wait(proj, 
         SRC, str(proj.manifest_path))
     env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
     t0 = time.monotonic()
-    r = subprocess.run(_engine_gpu_run_cmd([PY, "-c", code]), capture_output=True, text=True, timeout=180, env=env)
+    r = subprocess.run(_engine_gpu_run_cmd([CHILD_PY, "-c", code]), capture_output=True, text=True, timeout=180, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
     assert proj.statuses() == {"s1": "PASS"} and time.monotonic() - t0 < 60
     assert "held by a parent process" in r.stderr
