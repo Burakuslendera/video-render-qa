@@ -18,16 +18,30 @@ square tiles (default 30 px). Per tile and frame the scanner measures:
   threshold in --shimmer-z.
 
 Verdict floor: a single-frame pop counts toward the verdict only above --verdict-min-mad (default 3.0 grey levels
-of tile MAD); weaker pops stay in the result as information (spike_count, spikes_top; spike_counted is the number
+of tile MAD) and at or above --verdict-min-area of the frame (see "Area floor"); weaker or smaller pops stay in the result as information (spike_count, spikes_top; spike_counted is the number
 that counted). Measured: on 54 clean grainy x264 clips (grain sigma 1-3, crf 18-28, several scenes) the strongest
 weak pop is MAD 1.84 (1-8 tiles); flashes of about +4 grey levels or more that are found give about 4 or more (strong
 flashes 35-61). Heavy grain (sigma 5, crf 23) reaches MAD 2.55, so the margin to 3.0 is small there.
 Trade-off: the tile MAD of a single-frame pop is about amplitude x share of the tile covered. On grain-free renders,
 single-frame +1.5, +2 and +3 pops and tiny one-frame sparkles (about 6-10 px at 1080p, 3-5 analysis px) now PASS;
-sparkles of 6 analysis px and larger, and pops of about +4 or more, still FAIL. Use --verdict-min-mad 1.0 (the old
-behaviour) for grain-free renders; it is not safe for grainy encodes. The floor applies to single-frame pops only:
-flash events of 2 to --max-flash-frames frames and global spikes are not floored, so a 2-3-frame flash of +1.5 to +3
-still FAILs.
+larger sparkles and pops of about +4 or more that also reach the area floor below still FAIL. Use --verdict-min-mad 1.0
+(the old behaviour) for grain-free renders; it is not safe for grainy encodes. The floors apply to single-frame pops
+only: flash events of 2 to --max-flash-frames frames and global spikes are not floored, so a 2-3-frame flash of +1.5
+to +3 still FAILs.
+
+Area floor: a single-frame pop must also cover at least --verdict-min-area of the frame (default 0.012, 1.2%);
+smaller pops stay in the result as information (spike_count, spikes_top, spike_counted) and do not count. The
+comparison uses the exact tile share (tiles / all tiles), not the rounded area_fraction in the result. The default is
+provisional: it sits just above the largest false-positive pop of the one good clip with fast motion (a turnaround:
+1.042% of the frame, 6 tiles of 576) in a synthetic 10-clip local suite, and 7 tiles (1.215%) already count. It is not
+calibrated beyond that suite; owner calibration is pending (#159).
+Coverage lost: at the default 960x540 analysis size with tile 30 (32 x 18 = 576 tiles), a single-frame pop of 6 tiles or
+fewer (1.04% of the frame or less) no longer counts whatever its amplitude, so a real but small localized one-frame
+defect now passes; a pop of 7 tiles or more with MAD above --verdict-min-mad still FAILs. The floor is a share of the
+frame, so it is the same physical area on any grid, but it was only checked at 960x540 / tile 30. Another analysis size
+or --tile changes how many tiles a given pop covers (tile 15 needs 28 tiles for the same 1.2%; a coarse grid of 72 tiles
+counts a single tile) and the tile MAD it produces, and the false-positive behaviour was not measured there.
+--verdict-min-area 0 restores the behaviour from before the floor.
 
 Motion limit: smooth motion on ones (every frame is a new pose) is limited by the single-frame test, which has no
 neighbourhood tolerance: a small object (radius 12 px, tile 30) FAILs from about 20 px per frame (0.67 tile), a large
@@ -61,7 +75,10 @@ from .intended import (CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, c
                        parse_cut_frames, validate_coverage)
 
 ZZ_SKIP = 0.5          # threshold-source: S (owner, 2026-12-06, zigzag two-step skip below half of smaller one-step change)
-STRONG_SPIKE_MAD = 3.0  # threshold-source: M (measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes >= 4.0)
+# threshold-source: S (provisional, agent-set at 3.0 inside the gap measured on 54 grainy x264 clips: clean grain max 1.84, heavy grain 2.55, flashes found >= 4.0; pending owner calibration per #159)
+STRONG_SPIKE_MAD = 3.0
+# threshold-source: S (provisional, agent-set on a synthetic 10-clip local suite; pending owner calibration per #159)
+STRONG_SPIKE_MIN_AREA = 0.012
 
 
 def zigzag(x: np.ndarray, z: float) -> np.ndarray:
@@ -128,7 +145,8 @@ def _flash_event(hit, strength, ratio, first_frame: int, k: int, tile: int) -> d
 def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_FPS, frame_offset: int = 0,
          spike_min: float = 1.0, spike_ratio: float = 2.5, gspike_min: float = 0.5,
          shimmer_z: tuple[float, ...] = (0.75, 1.5), pop_z: float = 0.5, pop_fraction: float = 0.25,
-         max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD, pre_roll: int = 0, window_frames: int | None = None,
+         max_flash_frames: int = 3, verdict_min_mad: float = STRONG_SPIKE_MAD,
+         verdict_min_area: float = STRONG_SPIKE_MIN_AREA, pre_roll: int = 0, window_frames: int | None = None,
          series: bool = False,
          intended: Sequence[IntendedEvent] | None = None,
          source_cuts: Sequence[IntendedEvent] | None = None) -> dict:
@@ -138,6 +156,8 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
     context before the window and `window_frames` (default: all the rest) frames are the window; frames after it
     are context too. Events are reported only when they touch the window, and the statistics use window frames
     only, so a flash at the very start of a window still sees the frame before it."""
+    if not math.isfinite(verdict_min_area) or verdict_min_area < 0.0 or verdict_min_area > 1.0:
+        raise ValueError(f"verdict_min_area must be a finite number in [0, 1], got {verdict_min_area}")
     lum, tm, tsd, gd, static = [], [], [], [], []
     spikes: list[dict] = []
     flashes: list[dict] = []
@@ -201,8 +221,13 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
         validate_coverage(all_declared, nw, kinds=FLICKER_KINDS | CUT_KINDS, offset=frame_offset)
     lo, hi = frame_offset, frame_offset + nw - 1
     spikes = [s for s in spikes if lo <= s["frame"] <= hi]
-    flashes = [s for s in flashes if s["frame"] <= hi and s["frame"] + s["length_frames"] - 1 >= lo]
     height, width = shape
+    total_tiles = (height // tile) * (width // tile)
+    for s in spikes:
+        # A pop counts only above the MAD floor and at or above the area floor. The area test uses the exact tile
+        # share, not the rounded area_fraction that is reported.
+        s["counted"] = bool(s["max_mad"] > verdict_min_mad and s["tiles"] / total_tiles >= verdict_min_area)
+    flashes = [s for s in flashes if s["frame"] <= hi and s["frame"] + s["length_frames"] - 1 >= lo]
     lum_a, tm_a, tsd_a = np.array(lum[i0:i1]), np.array(tm[i0:i1]), np.array(tsd[i0:i1])
     gd_a, st_a = np.array(gd[i0:i1]), np.array(static[i0:i1])
     seconds = nw / fps
@@ -211,15 +236,17 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
         "frames": nw, "fps": fps, "seconds": round(seconds, 3), "frame_offset": frame_offset,
         "context_frames": {"before": i0, "after": n - i1},
         "analysis": {"width": width, "height": height, "tile_px": tile, "tiles": int(tsd_a.shape[1] * tsd_a.shape[2])},
-        "thresholds": {"max_flash_frames": max_flash_frames, "verdict_min_spike_mad": verdict_min_mad, "spike_min_mad": spike_min, "spike_ratio": spike_ratio,
-                       "gspike_min_luma_step": gspike_min, "shimmer_z": list(shimmer_z), "zigzag_skip": ZZ_SKIP},
+        "thresholds": {"max_flash_frames": max_flash_frames, "verdict_min_spike_mad": verdict_min_mad,
+                       "verdict_min_spike_area": verdict_min_area, "spike_min_mad": spike_min,
+                       "spike_ratio": spike_ratio, "gspike_min_luma_step": gspike_min,
+                       "shimmer_z": list(shimmer_z), "zigzag_skip": ZZ_SKIP},
     }
     gz = zigzag(lum_a, gspike_min)
     out["gspike_frames"] = [frame_offset + int(t) + 1 for t in np.nonzero(gz)[0]]
     out["spike_count"] = len(spikes)
     out["spike_strong"] = sum(1 for s in spikes if s["max_mad"] > STRONG_SPIKE_MAD)
-    out["spike_counted"] = sum(1 for s in spikes if s["max_mad"] > verdict_min_mad)    # only these count in the verdict
-    out["spikes_top"] = sorted(spikes, key=lambda s: (-s["max_mad"], s["frame"]))[:20]
+    out["spike_counted"] = sum(1 for s in spikes if s["counted"])    # only these count in the verdict
+    out["spikes_top"] = sorted(spikes, key=lambda s: (not s["counted"], -s["max_mad"], s["frame"]))[:20]
     out["spike_frames"] = [s["frame"] for s in spikes]
     out["flash_count"] = len(flashes)
     out["flashes_top"] = sorted(flashes, key=lambda s: (-s["max_mad"], s["frame"]))[:20]
@@ -245,7 +272,7 @@ def scan(frames: Iterable[np.ndarray], *, tile: int = 30, fps: float = DEFAULT_F
             _record("spike", f, f, ev, intended_hits)
         elif label == "source_cut" and ev is not None:
             _record("spike", f, f, ev, source_cut_hits)
-        elif s["max_mad"] > verdict_min_mad:
+        elif s["counted"]:
             defect_count += 1
 
     for fl in flashes:
@@ -334,6 +361,9 @@ def main(argv=None):
     ap.add_argument("--verdict-min-mad", type=float, default=STRONG_SPIKE_MAD,
                     help="a single-frame pop counts toward the verdict only above this tile MAD (grey levels); weaker "
                          "pops are listed in the result but are information only (grain in clean encodes reaches ~2)")
+    ap.add_argument("--verdict-min-area", type=float, default=STRONG_SPIKE_MIN_AREA,
+                    help="a single-frame pop counts toward the verdict only when its area fraction is at least this "
+                         "value (in [0, 1]); smaller pops stay in the result as information only")
     ap.add_argument("--max-events", type=int, default=0,
                     help="PASS only when counted pops (above --verdict-min-mad) + flash events + global spike frames are at most this many")
     ap.add_argument("--info", action="store_true", help="report only: result INFO, exit 0 whatever is found")
@@ -342,6 +372,10 @@ def main(argv=None):
     ap.add_argument("--cuts", help="comma-separated frame indices of declared source cuts (e.g. 120,240)")
     add_common_args(ap)
     x = ap.parse_args(argv)
+
+    if not math.isfinite(x.verdict_min_area) or x.verdict_min_area < 0.0 or x.verdict_min_area > 1.0:
+        print(f"flicker-scan: --verdict-min-area must be between 0 and 1, got {x.verdict_min_area}", file=sys.stderr)
+        return 2
 
     intended_events = None
     source_cuts = None
@@ -372,7 +406,8 @@ def main(argv=None):
                                                max_frames=limit)),
                     tile=x.tile, fps=fps, frame_offset=offset, spike_min=x.spike_min, spike_ratio=x.spike_ratio,
                     gspike_min=x.gspike_min, max_flash_frames=x.max_flash_frames, verdict_min_mad=x.verdict_min_mad,
-                    pre_roll=pre, window_frames=wf, shimmer_z=tuple(x.shimmer_z), series=x.series,
+                    verdict_min_area=x.verdict_min_area, pre_roll=pre, window_frames=wf,
+                    shimmer_z=tuple(x.shimmer_z), series=x.series,
                     intended=intended_events, source_cuts=source_cuts)
     except IntendedError as e:
         print(f"flicker-scan: {e}", file=sys.stderr)
@@ -395,13 +430,18 @@ def main(argv=None):
     if data["source_cut_events"]:
         declared_parts.append(f"{len(data['source_cut_events'])} source cuts (INFO)")
     declared_suffix = ("; " + ", ".join(declared_parts)) if declared_parts else ""
-    summary = (f"{data['frames']} frames: {data['spike_count']} single-frame pops ({data['spike_counted']} above {x.verdict_min_mad} and counted)"
-               + (f", worst at frame {worst['frame']} on {worst['tiles']} tiles ({worst['area_fraction']:.1%} of the frame)"
-                  if worst else "")
+    area_floor = f"{x.verdict_min_area * 100:g}% of the frame"
+    # spikes_top lists counted pops first, so a pop that did not count is named only when none counted.
+    worst_text = ("" if worst is None else
+                  f", worst at frame {worst['frame']} on {worst['tiles']} tiles ({worst['area_fraction']:.1%} of the frame)"
+                  + ("" if worst["counted"] else " (not counted)"))
+    summary = (f"{data['frames']} frames: {data['spike_count']} single-frame pops "
+               f"({data['spike_counted']} counted: above {x.verdict_min_mad} MAD and at least {area_floor})"
+               + worst_text
                + f"; {data['flash_count']} flashes of 2-{x.max_flash_frames} frames; {len(data['gspike_frames'])} global luma zigzags; static floor max {data['static']['floor_max']}"
                + declared_suffix)
     z = envelope("flicker-scan", groups=x.group, result=result, summary=summary,
-                 criterion=f"pops above {x.verdict_min_mad} MAD + flash events + global spike frames <= {x.max_events}"
+                 criterion=f"pops above {x.verdict_min_mad} MAD and at least {area_floor} + flash events + global spike frames <= {x.max_events}"
                            + (" (reported only, --info)" if x.info else ""),
                  machine=machine_record(x, 0.3), data=data)
     write_json(z, x.output)

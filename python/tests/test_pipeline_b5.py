@@ -407,8 +407,15 @@ def test_dotdot_after_a_link_is_not_collapsed_lexically(tree):
         os.symlink(tree / "real" / "sub", tree / "link", target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symbolic links are not available here")
-    assert _key(tree, "link/../x.txt") == _key(tree, "real/x.txt")         # the link's parent is real/
-    assert _key(tree, "link/../x.txt") != _key(tree, "x.txt")              # not the lexical x.txt
+    # The key must name the file the OS really opens for that spelling. A POSIX kernel resolves `link/..` to the
+    # link's parent (real/); the Win32 path normaliser collapses `..` lexically before it looks anything up, so on
+    # Windows the same spelling opens the top x.txt. Either way the two files must keep two different keys.
+    opened = {"in real": "real/x.txt", "top": "x.txt"}[(tree / "link" / ".." / "x.txt").read_text(encoding="utf-8")]
+    other = "x.txt" if opened == "real/x.txt" else "real/x.txt"
+    if sys.platform != "win32":
+        assert opened == "real/x.txt"
+    assert _key(tree, "link/../x.txt") == _key(tree, opened)
+    assert _key(tree, "link/../x.txt") != _key(tree, other)
 
 
 def test_mutant_without_the_normalisation_the_spellings_differ(tree, monkeypatch):

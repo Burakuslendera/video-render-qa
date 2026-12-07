@@ -1,11 +1,11 @@
-export { useFrameGuard, resolveGuardMode, guardMessage, guardReportLine, GUARD_PREFIX } from './runtime.js';
-export type { GuardMode, Violation } from './runtime.js';
+export { useFrameGuard, resolveGuardMode, resolveGuardPreset, defaultGuardMode, guardCategoryOf, guardMessage, guardReportLine, GUARD_PREFIX } from './runtime.js';
+export type { GuardMode, GuardCategory, GuardPreset, GuardModeSources, Violation } from './runtime.js';
 export { OverflowGuard, checkOverflow, countLines } from './OverflowGuard.js';
 export { CollisionGuard, checkCollisions, isCollisionAllowed } from './CollisionGuard.js';
 export type { CollisionAllow, CollisionCheckOptions, CollisionGuardProps } from './CollisionGuard.js';
 export { TextFloorGuard, checkTextFloor, TEXT_FLOOR_PX } from './TextFloorGuard.js';
 export { DataGuard, checkData } from './DataGuard.js';
-export { EdgeGuard, checkEdges, cameraSpeedAt, isAllowed } from './EdgeGuard.js';
+export { EdgeGuard, checkEdges, cameraSpeedAt, isAllowed, allowProblems } from './EdgeGuard.js';
 export type { EdgeInsets, Occluder, EdgeAllow, EdgeCheckOptions } from './EdgeGuard.js';
 export { RouteGuard, checkRoutes } from './RouteGuard.js';
 export { StyleGuard, checkStyles, isStyleAllowed, filterProblem, shadowBlur, splitTopLevel } from './StyleGuard.js';

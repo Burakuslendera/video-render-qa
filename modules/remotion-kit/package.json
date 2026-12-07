@@ -47,7 +47,7 @@
     "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.assets.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "lint": "node tools/kit-lint.mjs src test/compositions assets",
+    "lint": "node tools/kit-lint.mjs --preset=strict src test/compositions assets",
     "test": "npm run lint && npm run typecheck && node --import tsx --test \"test/**/*.test.ts\" \"test/**/*.test.mjs\"",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
