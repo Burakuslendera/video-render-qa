@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline_helpers import PY, SRC, Proj, git
+from pipeline_helpers import CHILD_PY, SRC, Proj, git
 from render_qa import gates
 from render_qa.pipeline import cli, keying, manifest as mf, runner
 from test_pipeline_audit2 import single
@@ -46,7 +46,7 @@ def run_outer(outer, inner, capsys, *flags):
     """A second pipeline whose only stage runs the inner pipeline and uses its gate-result/1 as its own gate."""
     outer.write('[pipeline]\nrepo = "."\n' + outer.stage(
         "wrap", ["--out", "{out:g}"], outputs={"g": "out/inner.gate.json"}, extra='gate = "g"',
-        prog=[PY, "-c", INNER_CALL, str(inner.manifest_path), "{out:g}", *flags]))
+        prog=[CHILD_PY, "-c", INNER_CALL, str(inner.manifest_path), "{out:g}", *flags]))
     code, o, e = outer.run_plain(capsys)
     return code, outer.table()
 
