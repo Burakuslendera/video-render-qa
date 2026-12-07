@@ -12,7 +12,7 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  */
 // threshold-source: M (1.5px subpixel tolerance for glyph bounding rect vs card box)
 const TOL = 1.5;
-// threshold-source: S (owner, 2026-12-06, elements below 5% opacity are effectively invisible)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; elements below 5% opacity are effectively invisible)
 const MIN_VISIBLE_OPACITY = 0.05;
 // threshold-source: M (1px integer rounding tolerance between scrollWidth and clientWidth)
 const FIT_TOL_PX = 1;

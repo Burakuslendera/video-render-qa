@@ -18,9 +18,9 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  * `allow` entries `{ pair?, id?, frameRange?, reason }` suppress matching label-label or label-zone violations
  * when `reason` is non-empty and (if given) `frame` lies inside the inclusive `frameRange`.
  */
-// threshold-source: M (2px minimum overlap on both axes; 1px graze is not a collision per guards.test.ts)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; 2px minimum overlap on both axes, a 1px graze is not a collision)
 const TOL = 2;
-// threshold-source: S (owner, 2026-12-06, faded-out protected zones below 5% opacity are visually absent)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; faded-out protected zones below 5% opacity are visually absent)
 const MIN_ZONE_OPACITY = 0.05;
 // threshold-source: M (ignore sub-1px collapsed DOM rects)
 const MIN_BOX_PX = 1;

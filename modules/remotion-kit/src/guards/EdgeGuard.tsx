@@ -43,13 +43,13 @@ export interface EdgeAllow {
   reason: string;
 }
 
-// threshold-source: S (owner, 2026-12-06, converts unit zoom delta to equivalent px/frame camera speed)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; converts unit zoom delta to equivalent px/frame camera speed)
 const ZOOM_SPEED_WEIGHT_PX = 1000;
-// threshold-source: S (owner, 2026-12-06, text below 10% opacity is visually absent during fades)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; text below 10% opacity is visually absent during fades)
 const DEFAULT_MIN_OPACITY = 0.1;
 // threshold-source: M (1.5px subpixel rounding tolerance for glyph-run rects vs safe area)
 const DEFAULT_EDGE_TOL_PX = 1.5;
-// threshold-source: S (owner, 2026-12-06, camera speed below 0.5 px/frame counts as at rest for holdOnly)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; camera speed below 0.5 px/frame counts as at rest for holdOnly)
 const DEFAULT_REST_PX = 0.5;
 const FIX_CUT = 'text cut by the safe area is unreadable or looks like a mistake; move the text inside the safe area, shrink it, or allow the exact id and frame range with a reason';
 const FIX_OCCLUDED = 'text under an overlay layer is hidden; move the text or the overlay, or allow the exact id and frame range with a reason';

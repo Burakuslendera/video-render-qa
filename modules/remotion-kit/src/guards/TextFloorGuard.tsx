@@ -4,11 +4,11 @@ import { attr, effOpacity } from './dom.js';
 import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
 
 /** Smallest on-screen text size (px at the composition's size) the guard accepts by default. */
-// threshold-source: S (owner, 2026-12-06, readability style floor; warns by default)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; readability style floor; warns by default)
 export const TEXT_FLOOR_PX = 28;
 
 /** Minimum effective opacity for text or capture elements to be checked by TextFloorGuard. */
-// threshold-source: S (owner, 2026-12-06, readability style floor; warns by default)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; readability style floor; warns by default)
 export const TEXT_FLOOR_MIN_OPACITY = 0.35;
 
 // threshold-source: M (subpixel rounding tolerance for CSS fontSize * layout scale)

@@ -5,7 +5,7 @@ const toRect = (b: DOMRect): Rect => ({ l: b.left, t: b.top, r: b.right, b: b.bo
 const MIN_UNION_BOX_PX = 1;
 // threshold-source: M (ignore sub-0.5px collapsed glyph ranges in textBox)
 const MIN_TEXT_BOX_PX = 0.5;
-// threshold-source: S (owner, 2026-12-06, elements below 5% opacity are ignored as visually absent)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; elements below 5% opacity are ignored as visually absent)
 const DEFAULT_LIVE_MIN_OPACITY = 0.05;
 
 /** Product of the opacities from `el` up to the root; 0 for display:none or visibility:hidden. */
