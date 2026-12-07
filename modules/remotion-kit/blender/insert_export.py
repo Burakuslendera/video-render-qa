@@ -287,6 +287,42 @@ def _args():
     return opt, flg
 
 
+FIT_VIEWS = ("front", "side")
+
+
+def _int_option(opt, key):
+    try:
+        return int(opt[key])
+    except ValueError:
+        raise SystemExit(f"insert_export: --{key} needs a whole number, got {opt[key]!r}") from None
+
+
+def validate_options(opt, scene_first, scene_last):
+    """Check the parsed options before any scene change; returns (first, last, margin).
+
+    A usage mistake is a clear message and a stop, never a silent fallback: `--fit` takes `front` or `side` only (any
+    other word used to frame the side view), `--last` must not be below `--first`, sizes are positive whole numbers,
+    and `--margin` is a finite number >= 0."""
+    first = _int_option(opt, "first") if "first" in opt else int(scene_first)
+    last = _int_option(opt, "last") if "last" in opt else int(scene_last)
+    if last < first:
+        raise SystemExit(f"insert_export: --last {last} is below --first {first}; the range needs at least one frame")
+    for key in ("width", "height"):
+        if key in opt and _int_option(opt, key) <= 0:
+            raise SystemExit(f"insert_export: --{key} must be a positive whole number, got {opt[key]!r}")
+    if "fit" in opt and opt["fit"] not in FIT_VIEWS:
+        raise SystemExit(f"insert_export: --fit must be one of {'|'.join(FIT_VIEWS)}, got {opt['fit']!r}")
+    margin = 0.1
+    if "margin" in opt:
+        try:
+            margin = float(opt["margin"])
+        except ValueError:
+            raise SystemExit(f"insert_export: --margin needs a number, got {opt['margin']!r}") from None
+        if not (margin >= 0.0 and margin != float("inf")):
+            raise SystemExit(f"insert_export: --margin must be a finite number >= 0, got {opt['margin']!r}")
+    return first, last, margin
+
+
 def main():
     opt, flg = _args()
     if "out" not in opt:
@@ -294,8 +330,7 @@ def main():
                          "[--hide a,b] [--emission] [--fit front|side] [--margin 0.1] [--note TEXT]")
     contract = load_contract()
     sc = bpy.context.scene
-    first = int(opt.get("first", sc.frame_start))
-    last = int(opt.get("last", sc.frame_end))
+    first, last, margin = validate_options(opt, sc.frame_start, sc.frame_end)
     if "width" in opt:
         sc.render.resolution_x = int(opt["width"])
     if "height" in opt:
@@ -310,7 +345,7 @@ def main():
     if "emission" in flg:
         _to_emission(meshes)
     if "fit" in opt:
-        _fit_camera(sc, meshes, first, last, opt["fit"], float(opt.get("margin", 0.1)))
+        _fit_camera(sc, meshes, first, last, opt["fit"], margin)
     if sc.camera is None:
         raise SystemExit("insert_export: the scene has no camera (pass --fit front|side or add one)")
     m = render_insert(sc, opt["out"], first, last, contract, note=opt.get("note"))

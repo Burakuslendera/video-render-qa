@@ -215,7 +215,9 @@ def main(argv=None):
     try:
         bad, warn, data = run(x.directory, x.manifest, fps=x.fps, frames=x.frames, expect_blender=x.expect_blender)
     except (OSError, ValueError, json.JSONDecodeError) as e:
-        raise SystemExit(f"insert-check: {e}")
+        # an unreadable or malformed manifest is an input the tool cannot use: usage error (2), as the module docstring says
+        print(f"insert-check: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
     result = RESULT_FAIL if bad else (RESULT_WARN if warn else RESULT_PASS)
     cv = data["coverage"]
     summary = (f"{data['frames']} frames {data['size'][0]}x{data['size'][1]}"
