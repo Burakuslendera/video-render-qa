@@ -44,7 +44,7 @@ export function checkRoutes(root: ParentNode = document): Violation[] {
     }
     for (const lid of hit) {
       const lb = labels.find((l) => l.id === lid)!;
-      bad.push({ msg: `route "${id}" crosses label "${lid}" ${fmtRect(lb.r)}`, route: id, label: lid, kind: 'route' });
+      bad.push({ msg: `route "${id}" crosses label "${lid}" ${fmtRect(lb.r)}`, route: id, label: lid, kind: 'route', fix: 'an arrow drawn across an unrelated label hides its text; re-route the path around the label, or move the label' });
     }
   });
   return bad;

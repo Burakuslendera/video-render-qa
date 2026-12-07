@@ -16,6 +16,9 @@ const TOL = 1.5;
 const MIN_VISIBLE_OPACITY = 0.05;
 // threshold-source: M (1px integer rounding tolerance between scrollWidth and clientWidth)
 const FIT_TOL_PX = 1;
+const FIX_CARD = 'text outside its card is clipped or spills onto neighbours; shorten the text, widen the card, or reduce the font size until it fits';
+const FIX_FIT = 'a fitted element wider than its box is cut off; shorten the text, widen the box, or reduce the font size';
+const FIX_LINES = 'a label wrapping past its line limit changes the layout; shorten the text, widen the box, or raise data-max-lines if the extra line is intended';
 
 /** Number of text lines of an element: distinct line boxes of its text, clustered by vertical centre. */
 export function countLines(el: Element): number {
@@ -51,7 +54,7 @@ export function checkOverflow(root: ParentNode = document): Violation[] {
       if (r.width === 0) continue;
       if (r.left < cr.left - TOL || r.right > cr.right + TOL || r.top < cr.top - TOL || r.bottom > cr.bottom + TOL) {
         const id = attr(card, 'data-card') || '?';
-        bad.push({ msg: `text "${txt.slice(0, 40)}" exceeds its card "${id}" (${Math.round(r.right - cr.right)}px right, ${Math.round(cr.left - r.left)}px left)`, id, kind: 'card', text: txt.slice(0, 40) });
+        bad.push({ msg: `text "${txt.slice(0, 40)}" exceeds its card "${id}" (${Math.round(r.right - cr.right)}px right, ${Math.round(cr.left - r.left)}px left)`, id, kind: 'card', text: txt.slice(0, 40), fix: FIX_CARD });
       }
     }
   });
@@ -59,7 +62,7 @@ export function checkOverflow(root: ParentNode = document): Violation[] {
     if (effOpacity(el) < MIN_VISIBLE_OPACITY) return;
     if (el.scrollWidth > el.clientWidth + FIT_TOL_PX) {
       const text = (el.textContent ?? '').slice(0, 40);
-      bad.push({ msg: `data-fit element "${text}" scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`, kind: 'fit', text });
+      bad.push({ msg: `data-fit element "${text}" scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`, kind: 'fit', text, fix: FIX_FIT });
     }
   });
   root.querySelectorAll<HTMLElement>('[data-max-lines]').forEach((el) => {
@@ -69,7 +72,7 @@ export function checkOverflow(root: ParentNode = document): Violation[] {
     const lines = countLines(el);
     if (lines > max) {
       const text = (el.textContent ?? '').trim().slice(0, 40);
-      bad.push({ msg: `"${text}" wraps to ${lines} lines (max ${max})`, kind: 'maxLines', lines, max, text });
+      bad.push({ msg: `"${text}" wraps to ${lines} lines (max ${max})`, kind: 'maxLines', lines, max, text, fix: FIX_LINES });
     }
   });
   return bad;

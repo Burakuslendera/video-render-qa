@@ -128,3 +128,7 @@ test('no false positives: every fixture element present but quiet, plus an unope
   assert.equal(r.error, null, String(r.error));
   assert.equal(r.guardLines.length, 0);
 });
+test('K-E2 allowlist: an entry with an empty reason fails the render with a message naming the entry (throw mode)', { skip: browserSkip }, async () => {
+  const allow = [{ id: 'title', frameRange: [30, 45], reason: '' }];
+  await failsAt(['edge'], 0, 'edge', /allow entry for "title" \(frames 30-45\) rejected: its reason is empty.*Fix: .*non-empty reason/, { allow });
+});
