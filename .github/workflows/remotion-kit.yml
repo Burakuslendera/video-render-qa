@@ -67,6 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Optional on purpose: a failure here is reported but does not turn the workflow red.
+    # Known failure at the time of writing: e2e-render.test.ts 'a fixture with a banned blur exits non-zero' expects the
+    # `filter-blur` style rule, which the default `technical-only` preset stopped enforcing in 0c90c1d.
     continue-on-error: true
     defaults:
       run:
@@ -98,8 +100,5 @@ jobs:
           exe="$(find node_modules/.remotion -type f -name chrome-headless-shell | head -n 1)"
           test -n "$exe"
           echo "KIT_BROWSER_EXECUTABLE=$PWD/$exe" >> "$GITHUB_ENV"
-      - name: DIAG e2e render test alone
-        continue-on-error: true
-        run: node --import tsx --test test/e2e-render.test.ts
       - name: Tests with the browser enabled
         run: npm test
