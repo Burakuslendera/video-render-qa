@@ -1,0 +1,62 @@
+name: render-qa
+
+# Runs the full render_qa pytest suite (python/tests) on Python 3.13 with the dependency set that python/uv.lock pins.
+# `--locked` fails when uv.lock is out of date with pyproject.toml. Windows is part of the matrix on purpose: the
+# process-tree, GPU-lock and pipeline-cache code has Windows-specific paths that a Linux-only run cannot cover.
+# ffmpeg/ffprobe are installed so the tests marked `needs_ffmpeg` really run instead of skipping.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - ".github/workflows/render-qa.yml"
+  pull_request:
+    paths:
+      - "python/**"
+      - ".github/workflows/render-qa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py3.13)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - name: Check ffmpeg and ffprobe
+        run: |
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+      - name: Sync the locked environment
+        run: uv sync --locked --python 3.13
+      - name: pytest (full suite, failures and skip reasons listed)
+        # --no-sync: the environment above is the one under test; `uv run` must not change it.
+        run: uv run --no-sync --python 3.13 pytest -q -rfEs

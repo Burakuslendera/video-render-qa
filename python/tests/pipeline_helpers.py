@@ -14,8 +14,42 @@ from pathlib import Path
 
 from render_qa.pipeline import cli
 
-PY = sys.executable
 SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+# The interpreter that runs the pipeline-run CLI in a child process. It must be able to import render_qa and its
+# dependencies, so it is the interpreter of the test run itself.
+CHILD_PY = sys.executable
+
+
+def _stage_python() -> str:
+    """The interpreter the dummy stages run under.
+
+    A stage is cacheable only when the interpreter's code is keyed. ``.pth`` files and editable installs that point
+    outside the repositories are not keyed (by design, see test_pipeline_audit2), and ``uv sync`` installs render_qa
+    itself editable into the project venv, so under that venv every stage is "not cacheable" and each cache test fails
+    with PASS where CACHE is expected. The documented environment (docs/TESTING.md) has no project install. To make the
+    suite independent of that choice, the stages run under the base interpreter of the venv when the test interpreter
+    reports code paths outside site-packages; the tests that exercise ``.pth`` / editable code build their own
+    interpreter environments and are unaffected."""
+    from render_qa.pipeline import keying
+
+    try:
+        _, extra, _ = keying.python_probe(sys.executable)
+    except Exception:
+        return sys.executable
+    if not extra:
+        return sys.executable
+    base = getattr(sys, "_base_executable", None)
+    if base and os.path.exists(base) and base != sys.executable:
+        try:
+            if not keying.python_probe(base)[1]:
+                return base
+        except Exception:
+            pass
+    return sys.executable
+
+
+PY = _stage_python()
 
 
 def with_cache(args) -> tuple[str, ...]:
@@ -35,7 +69,7 @@ def start_plain(proj, *args, env=None):
     e = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
     e.update(env or {})
     code = f"import sys; sys.path.insert(0, {SRC!r}); from render_qa.pipeline.cli import main; sys.exit(main())"
-    return subprocess.Popen([PY, "-c", code, str(proj.manifest_path), *args], stdout=subprocess.PIPE,
+    return subprocess.Popen([CHILD_PY, "-c", code, str(proj.manifest_path), *args], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env=e,
                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
