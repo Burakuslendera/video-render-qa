@@ -18,12 +18,15 @@ import { useFrameGuard, type GuardMode, type Violation } from './runtime.js';
  * `allow` entries `{ pair?, id?, frameRange?, reason }` suppress matching label-label or label-zone violations
  * when `reason` is non-empty and (if given) `frame` lies inside the inclusive `frameRange`.
  */
-// threshold-source: M (2px minimum overlap on both axes; 1px graze is not a collision per guards.test.ts)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; 2px minimum overlap on both axes, a 1px graze is not a collision)
 const TOL = 2;
-// threshold-source: S (owner, 2026-12-06, faded-out protected zones below 5% opacity are visually absent)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; faded-out protected zones below 5% opacity are visually absent)
 const MIN_ZONE_OPACITY = 0.05;
 // threshold-source: M (ignore sub-1px collapsed DOM rects)
 const MIN_BOX_PX = 1;
+const FIX_OVERLAP = 'overlapping labels hide each other; move one label, shorten the text, or mark an intentional overlap with an allow entry (id, frameRange, reason)';
+const FIX_GAP = 'labels closer than minGap look crowded; move them apart or lower minGap if the tight spacing is intended';
+const FIX_ZONE = 'a label over a highlight, lit or protected zone hides content; move the label out of the zone or mark the overlap with an allow entry (id, frameRange, reason)';
 
 export interface CollisionAllow {
   pair?: [string, string];
@@ -97,8 +100,8 @@ export function checkCollisions(
       const b = labels[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
       if (allow.length > 0 && isCollisionAllowed(allow, a.id, b.id, frame)) continue;
-      if (overlaps(a.r, b.r, TOL)) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} overlaps label "${b.id}" ${fmtRect(b.r)}`, a: a.id, b: b.id, kind: 'overlap' });
-      else if (minGap > 0 && gap(a.r, b.r) < minGap) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} is ${gap(a.r, b.r).toFixed(1)}px from label "${b.id}" ${fmtRect(b.r)} (minGap ${minGap})`, a: a.id, b: b.id, kind: 'gap' });
+      if (overlaps(a.r, b.r, TOL)) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} overlaps label "${b.id}" ${fmtRect(b.r)}`, a: a.id, b: b.id, kind: 'overlap', fix: FIX_OVERLAP });
+      else if (minGap > 0 && gap(a.r, b.r) < minGap) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} is ${gap(a.r, b.r).toFixed(1)}px from label "${b.id}" ${fmtRect(b.r)} (minGap ${minGap})`, a: a.id, b: b.id, kind: 'gap', fix: FIX_GAP });
     }
   }
   const zones: Array<Item & { kind: string }> = [];
@@ -116,7 +119,7 @@ export function checkCollisions(
     for (const z of zones) {
       if (a.el.contains(z.el) || z.el.contains(a.el)) continue;
       if (allow.length > 0 && isCollisionAllowed(allow, a.id, z.id, frame)) continue;
-      if (overlaps(a.r, z.r, TOL)) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} overlaps ${z.kind} "${z.id}" ${fmtRect(z.r)}`, a: a.id, b: z.id, kind: 'zone' });
+      if (overlaps(a.r, z.r, TOL)) bad.push({ msg: `label "${a.id}" ${fmtRect(a.r)} overlaps ${z.kind} "${z.id}" ${fmtRect(z.r)}`, a: a.id, b: z.id, kind: 'zone', fix: FIX_ZONE });
     }
   }
   return bad;

@@ -19,7 +19,9 @@ import { GUARD_PREFIX, useFrameGuard, type GuardMode, type Violation } from './r
  * either side of the frame) are skipped and listed as `[GUARD] {... "skipped": "camera-moving"}` lines; pass false
  * to check every frame. Without a track the camera counts as at rest. Texts with opacity < `minOpacity` are skipped.
  * `allow` entries `{id, frameRange, reason}` suppress violations of the label `id` on exactly that inclusive frame
- * range; a violation outside the range still fails, and `reason` is mandatory.
+ * range; a violation outside the range still fails. `reason` is mandatory: an entry with an empty or blank
+ * `reason` is rejected as a guard violation (`kind: 'allow-reason'`, naming the entry and how to fix it; it fails the
+ * render in `throw` mode, is listed in `report` mode) and suppresses nothing.
  * Limits: reads DOM text only; WebGL/canvas content and CSS clip-paths are invisible to it.
  */
 export interface EdgeInsets {
@@ -41,14 +43,16 @@ export interface EdgeAllow {
   reason: string;
 }
 
-// threshold-source: S (owner, 2026-12-06, converts unit zoom delta to equivalent px/frame camera speed)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; converts unit zoom delta to equivalent px/frame camera speed)
 const ZOOM_SPEED_WEIGHT_PX = 1000;
-// threshold-source: S (owner, 2026-12-06, text below 10% opacity is visually absent during fades)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; text below 10% opacity is visually absent during fades)
 const DEFAULT_MIN_OPACITY = 0.1;
 // threshold-source: M (1.5px subpixel rounding tolerance for glyph-run rects vs safe area)
 const DEFAULT_EDGE_TOL_PX = 1.5;
-// threshold-source: S (owner, 2026-12-06, camera speed below 0.5 px/frame counts as at rest for holdOnly)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; camera speed below 0.5 px/frame counts as at rest for holdOnly)
 const DEFAULT_REST_PX = 0.5;
+const FIX_CUT = 'text cut by the safe area is unreadable or looks like a mistake; move the text inside the safe area, shrink it, or allow the exact id and frame range with a reason';
+const FIX_OCCLUDED = 'text under an overlay layer is hidden; move the text or the overlay, or allow the exact id and frame range with a reason';
 
 /** Camera speed at `frame` in px/frame (max of the steps before and after; zoom changes count as 1000 px per unit). */
 export function cameraSpeedAt(track: CameraTrack, frame: number): number {
@@ -60,8 +64,21 @@ export function cameraSpeedAt(track: CameraTrack, frame: number): number {
   return Math.max(frame > 0 ? sp(frame - 1, frame) : 0, sp(frame, frame + 1));
 }
 
+const hasReason = (a: EdgeAllow) => typeof a.reason === 'string' && a.reason.trim().length > 0;
+
+/** True when a VALID allow entry (non-blank `reason`) covers `id` at `frame`; reasonless entries suppress nothing. */
 export function isAllowed(allow: EdgeAllow[], id: string, frame: number): boolean {
-  return allow.some((a) => a.id === id && frame >= a.frameRange[0] && frame <= a.frameRange[1]);
+  return allow.some((a) => hasReason(a) && a.id === id && frame >= a.frameRange[0] && frame <= a.frameRange[1]);
+}
+
+/** One violation per allow entry with an empty or blank `reason`: which entry, why rejected, how to fix. */
+export function allowProblems(allow: EdgeAllow[]): Violation[] {
+  return allow.filter((a) => !hasReason(a)).map((a) => ({
+    msg: `allow entry for "${a.id}" (frames ${a.frameRange?.[0]}-${a.frameRange?.[1]}) rejected: its reason is empty`,
+    id: a.id,
+    kind: 'allow-reason',
+    fix: 'an exception without a stated reason cannot be reviewed; set a non-empty reason (why this cut or overlap is intended) on that allow entry, or remove the entry and fix the layout',
+  }));
 }
 
 export interface EdgeCheckOptions {
@@ -107,11 +124,11 @@ export function checkEdges(o: EdgeCheckOptions): Violation[] {
       const cut = { l: Math.max(0, S.l - b.l), r: Math.max(0, b.r - S.r), t: Math.max(0, S.t - b.t), b: Math.max(0, b.b - S.b) };
       if (cut.l > tol || cut.r > tol || cut.t > tol || cut.b > tol) {
         const side = Object.entries(cut).filter(([, v]) => v > tol).map(([k, v]) => `${k}${r(v)}`).join(',');
-        bad.push({ msg: `text "${id}" ("${text}") cut at the safe-area edge (${side}px) box ${fmtRect(b)} safe ${fmtRect(S)}`, id, text, kind: 'edge', box: [r(b.l), r(b.t), r(b.r), r(b.b)], cut: side });
+        bad.push({ msg: `text "${id}" ("${text}") cut at the safe-area edge (${side}px) box ${fmtRect(b)} safe ${fmtRect(S)}`, id, text, kind: 'edge', box: [r(b.l), r(b.t), r(b.r), r(b.b)], cut: side, fix: FIX_CUT });
       }
     }
     for (const oc of occ) {
-      if (overlaps(b, oc.r, tol)) bad.push({ msg: `text "${id}" ("${text}") ${fmtRect(b)} is under occluder "${oc.id}" ${fmtRect(oc.r)}`, id, text, kind: 'occluded', occluder: oc.id });
+      if (overlaps(b, oc.r, tol)) bad.push({ msg: `text "${id}" ("${text}") ${fmtRect(b)} is under occluder "${oc.id}" ${fmtRect(oc.r)}`, id, text, kind: 'occluded', occluder: oc.id, fix: FIX_OCCLUDED });
     }
   });
   return bad;
@@ -132,18 +149,18 @@ export const EdgeGuard: React.FC<{
 }> = ({ mode, track, safe, occluders, allow = [], holdOnly = true, restPx = DEFAULT_REST_PX, minOpacity = DEFAULT_MIN_OPACITY }) => {
   const { width, height } = useVideoConfig();
   const ref = React.useRef<HTMLDivElement>(null);
-  for (const a of allow) if (!a.reason || !a.reason.trim()) throw new Error(`EdgeGuard: allowlist entry "${a.id}" needs a reason`);
   const check = (frame: number): Violation[] => {
+    const invalid = allowProblems(allow);
     if (holdOnly && track) {
       const v = cameraSpeedAt(track, frame);
       if (v >= restPx) {
         console.info(`${GUARD_PREFIX} ${JSON.stringify({ guard: 'edge', frame, skipped: 'camera-moving', speed: Math.round(v * 100) / 100 })}`);
-        return [];
+        return invalid;
       }
     }
     const s = ref.current?.getBoundingClientRect();
     const origin = s && s.width > 0 ? { x: s.left, y: s.top, s: s.width / width } : { x: 0, y: 0, s: 1 };
-    return checkEdges({ W: width, H: height, origin, frame, safe, occluders, allow, minOpacity });
+    return [...invalid, ...checkEdges({ W: width, H: height, origin, frame, safe, occluders, allow, minOpacity })];
   };
   useFrameGuard('edge', check, mode, [width, height, track, holdOnly, restPx, minOpacity, JSON.stringify(safe), JSON.stringify(occluders), JSON.stringify(allow)]);
   // composition-sized sentinel: maps client px to composition px (the Studio scales the canvas; a render does not)
