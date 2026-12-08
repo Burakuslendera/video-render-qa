@@ -13,6 +13,7 @@ import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
 import { InsertProbe } from './InsertProbes.js';
 import { Bridge2D3D } from './Bridge2D3D.js';
 import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
+import { BACKDROP_BENCH_FRAMES, BACKDROP_PROBE, BackdropProbe, BackdropTiming, probeRecipe, type BackdropControl } from './BackdropProbes.js';
 import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
 
 const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
@@ -55,5 +56,10 @@ export const Root: React.FC = () => (
       />
     ))}
     <Composition id="StartFrameProbe" component={StartFrameProbe} durationInFrames={START_FRAME_PROBE.frames} fps={30} width={START_FRAME_PROBE.width} height={START_FRAME_PROBE.height} defaultProps={{ composited: 'none' as StartFrameComposited, parts: 'text' as StartFrameParts }} />
+    <Composition id="BackdropProbe" component={BackdropProbe} durationInFrames={BACKDROP_PROBE.frames} fps={BACKDROP_PROBE.fps} width={BACKDROP_PROBE.width} height={BACKDROP_PROBE.height} defaultProps={{ recipe: probeRecipe('plaster'), control: 'none' as BackdropControl }} />
+    <Composition id="BackdropTiming" component={BackdropTiming} durationInFrames={1} fps={30} width={1920} height={1080} defaultProps={{ recipe: probeRecipe('plaster', 'engine') }} />
+    {([[1920, 1080], [2560, 1440], [3840, 2160]] as const).map(([w, h]) => (
+      <Composition key={h} id={`BackdropBench${h}`} component={BackdropProbe} durationInFrames={BACKDROP_BENCH_FRAMES} fps={30} width={w} height={h} defaultProps={{ recipe: probeRecipe('plaster', 'engine'), control: 'none' as BackdropControl }} />
+    ))}
   </>
 );

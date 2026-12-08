@@ -1,5 +1,5 @@
-// Dependency-free validator for notebook-theme.schema.json. It implements the JSON Schema subset the
-// schema uses: type, required, properties, additionalProperties (boolean or schema), items, minItems,
+// Dependency-free validator for notebook-theme.schema.json and shader-backdrop-recipe.schema.json. It implements the JSON Schema subset the
+// schemas use: type (one name or a list, `null` included), required, properties, additionalProperties (boolean or schema), items, minItems,
 // maxItems, enum, pattern, minLength, minimum, maximum, exclusiveMinimum, local $ref (#/definitions/..).
 // Runs under plain `node --test`; the schema is read from disk.
 import fs from 'node:fs';
@@ -11,10 +11,19 @@ export function loadSchema() {
   return cached;
 }
 
+const backdropSchemaUrl = new URL('./shader-backdrop-recipe.schema.json', import.meta.url);
+let cachedBackdrop;
+export function loadShaderBackdropSchema() {
+  cachedBackdrop ??= JSON.parse(fs.readFileSync(backdropSchemaUrl, 'utf8'));
+  return cachedBackdrop;
+}
+
 const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function typeOk(type, v) {
+  if (Array.isArray(type)) return type.some((t) => typeOk(t, v));
   switch (type) {
+    case 'null': return v === null;
     case 'object': return isObj(v);
     case 'array': return Array.isArray(v);
     case 'string': return typeof v === 'string';
@@ -36,7 +45,7 @@ function resolve(root, schema) {
 function walk(root, schemaIn, value, path, errors) {
   const schema = resolve(root, schemaIn);
   if (schema.type && !typeOk(schema.type, value)) {
-    errors.push(`${path || '/'}: expected ${schema.type}`);
+    errors.push(`${path || '/'}: expected ${[].concat(schema.type).join(' or ')}`);
     return;
   }
   if (schema.enum && !schema.enum.includes(value)) errors.push(`${path || '/'}: must be one of ${schema.enum.join(', ')}`);
@@ -59,7 +68,7 @@ function walk(root, schemaIn, value, path, errors) {
     const props = schema.properties ?? {};
     for (const [key, v] of Object.entries(value)) {
       if (Object.hasOwn(props, key)) walk(root, props[key], v, `${path}/${key}`, errors);
-      else if (schema.additionalProperties === false) errors.push(`${path}/${key}: unknown key (put scene specific values in extras)`);
+      else if (schema.additionalProperties === false) errors.push(`${path}/${key}: unknown key${root.$id === 'notebook-theme.schema.json' ? ' (put scene specific values in extras)' : ''}`);
       else if (isObj(schema.additionalProperties)) walk(root, schema.additionalProperties, v, `${path}/${key}`, errors);
     }
   }
@@ -77,4 +86,28 @@ export function assertNotebookTheme(theme, label = 'theme') {
   const { ok, errors } = validateNotebookTheme(theme);
   if (!ok) throw new Error(`${label} is not a valid notebook theme:\n${errors.join('\n')}`);
   return theme;
+}
+
+// Per-mode limits of the ShaderBackdrop recipe that the JSON Schema subset cannot express (contract v1 section 3: p2 above 1
+// only for risograph, p5 at most 90 for risograph). The browser-side twin is `checkBackdropRecipe` in src/backdrop/recipe.ts;
+// test/backdrop.test.ts runs both on the same cases.
+function backdropModeLimits(recipe, errors) {
+  const t = recipe.texture ?? {};
+  if (recipe.mode !== 'risograph' && typeof t.p2 === 'number' && t.p2 > 1) errors.push(`/texture/p2: must be <= 1 for mode ${recipe.mode} (0..2 only for risograph)`);
+  if (recipe.mode === 'risograph' && typeof t.p5 === 'number' && t.p5 > 90) errors.push('/texture/p5: must be <= 90 for mode risograph (screen angle)');
+}
+
+/** @returns {{ok: boolean, errors: string[]}} */
+export function validateShaderBackdropRecipe(recipe) {
+  const schema = loadShaderBackdropSchema();
+  const errors = [];
+  walk(schema, schema, recipe, '', errors);
+  if (errors.length === 0) backdropModeLimits(recipe, errors);
+  return { ok: errors.length === 0, errors };
+}
+
+export function assertShaderBackdropRecipe(recipe, label = 'recipe') {
+  const { ok, errors } = validateShaderBackdropRecipe(recipe);
+  if (!ok) throw new Error(`${label} is not a valid ShaderBackdrop recipe:\n${errors.join('\n')}`);
+  return recipe;
 }

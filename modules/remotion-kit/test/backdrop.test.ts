@@ -1,0 +1,351 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BACKDROP_GLSL_PROVENANCE,
+  BACKDROP_GOBOS,
+  BACKDROP_GRAIN_SOURCES,
+  BACKDROP_MODES,
+  BACKDROP_PARAMS,
+  BACKDROP_RECIPE_SCHEMA,
+  BACKDROP_RIGS,
+  BACKDROP_STOCKS,
+  BACKDROP_UNDERTONES,
+  BACKDROP_UNIFORM_NAMES,
+  backdropFragmentShader,
+  backdropOptionI18nKey,
+  backdropParamI18nKey,
+  backdropUniforms,
+  checkBackdropRecipe,
+  resolveBackdropRecipe,
+  type BackdropRecipeInput,
+} from '../src/backdrop/index.js';
+import { GOBOS, MODES, RIGS, STOCKS, UNDERTONE_KEYS, hashU32 } from '../src/backdrop/core/render.js';
+import { COMMON_GLSL } from '../src/backdrop/glsl/common.js';
+import { VERTEX_GLSL } from '../src/backdrop/glsl/vertex.js';
+import { validateShaderBackdropRecipe, assertShaderBackdropRecipe, loadShaderBackdropSchema } from '../schema/validate.mjs';
+import { probeRecipe } from './compositions/BackdropProbes.js';
+
+const kitRoot = path.resolve(import.meta.dirname, '..');
+/** The smallest valid recipe: required blocks only, every optional key left to its default. */
+const base: BackdropRecipeInput = {
+  schemaVersion: 1,
+  mode: 'plaster',
+  seed: 1,
+  color: { base: { palette: ['#1a3650', '#3b6688', '#719cbb'], second: '#4a6f8a' }, pigment: {} },
+  texture: {},
+  light: {},
+  film: {},
+  motion: {},
+};
+const at = { frame: 0, fps: 30, width: 1920, height: 1080 };
+const drop = (o: unknown) => JSON.parse(JSON.stringify(o)); // removes `undefined` keys the way a JSON file would
+const withPath = (o: unknown, p: string, v: unknown): BackdropRecipeInput => {
+  const r = drop(o);
+  const keys = p.split('.');
+  let node = r;
+  for (const k of keys.slice(0, -1)) node = node[k] ??= {};
+  if (v === undefined) delete node[keys.at(-1)!];
+  else node[keys.at(-1)!] = v;
+  return r;
+};
+
+// ---- recipe: schema (Node) and browser checker agree -------------------------------------------------------------
+
+const full: BackdropRecipeInput = {
+  schemaVersion: 1,
+  generator: 'generator@1',
+  mode: 'risograph',
+  name: 'every key',
+  presetId: 'cobalt_sand',
+  seed: 4294967295,
+  color: {
+    base: { palette: ['#E8E4D6', '#1c46b4', '#2a3c9a'], second: '#c2405a' },
+    pigment: { hue: -180, sat: 1.8, val: 0.4, undertone: 'copper', undertoneAmount: 1, mixSeed: 12 },
+    resolved: { palette: ['#e8e4d6', '#1c46b4', '#2a3c9a'], second: '#c2405a' },
+  },
+  texture: { scale: 3, detail: 1, p1: 0, p2: 2, p3: 1, p4: 0.3, p5: 90, subStyle: 3, frameStyle: 0 },
+  light: { rig: 'graze', exposure: 1.6, contrast: 1, temperatureK: 2700, haze: 1, anchor: { x: 0, y: 1 }, gobo: { type: 'prism', strength: 1, size: 2.5, softness: 0 }, dust: true },
+  film: { stock: '8mm', grain: { amount: 1, source: 'generator' }, halation: 1, vignette: 0 },
+  motion: { speed: 1.5, breath: { enabled: false, amount: 0.15, periodSec: 30 } },
+  output: { width: 3840, height: 2160, fps: 30 },
+};
+
+const validCases: [string, unknown][] = [
+  ['required blocks only', base],
+  ['every key at a range edge', full],
+  ['plaster trowel angle 180', withPath(base, 'texture.p5', 180)],
+  ['null presetId, anchor and mixSeed', withPath(withPath(withPath(base, 'presetId', null), 'light.anchor', null), 'color.pigment.mixSeed', null)],
+  ['unknown keys are kept (the contract only grows)', withPath(withPath(base, 'futureKey', { a: 1 }), 'light.futureLight', 2)],
+  ['grain source engine', withPath(base, 'film.grain.source', 'engine')],
+  // a recipe from a newer contract with additive blocks (for example a display treatment) still validates; v1 ignores them
+  ['additive block of a newer contract', withPath(withPath(base, 'display', { crt: { enabled: true, scanlines: 0.4 } }), 'film.futureKnob', 0.2)],
+  ...BACKDROP_MODES.flatMap((m): [string, unknown][] => [
+    [`probe recipe ${m}`, probeRecipe(m)],
+    [`probe recipe ${m}, engine grain`, probeRecipe(m, 'engine')],
+  ]),
+];
+
+const invalidCases: [string, unknown, RegExp][] = [
+  ['missing seed', withPath(base, 'seed', undefined), /\/seed: required/],
+  ['missing motion block', withPath(base, 'motion', undefined), /\/motion: required/],
+  ['schemaVersion 2', withPath(base, 'schemaVersion', 2), /\/schemaVersion/],
+  ['unknown mode', withPath(base, 'mode', 'marble'), /\/mode/],
+  ['two palette colours', withPath(base, 'color.base.palette', ['#111111', '#222222']), /\/color\/base\/palette/],
+  ['four palette colours', withPath(base, 'color.base.palette', ['#111111', '#222222', '#333333', '#444444']), /\/color\/base\/palette/],
+  ['short hex colour', withPath(base, 'color.base.palette', ['#123', '#222222', '#333333']), /\/color\/base\/palette\/0/],
+  ['named second colour', withPath(base, 'color.base.second', 'red'), /\/color\/base\/second/],
+  ['negative seed', withPath(base, 'seed', -1), /\/seed/],
+  ['fractional seed', withPath(base, 'seed', 1.5), /\/seed/],
+  ['seed above 2^32-1', withPath(base, 'seed', 4294967296), /\/seed/],
+  ['undertone display word instead of id', withPath(base, 'color.pigment.undertone', 'Clay'), /\/color\/pigment\/undertone/],
+  ['sat above 1.8', withPath(base, 'color.pigment.sat', 2), /\/color\/pigment\/sat/],
+  ['p2 above 1 outside risograph', withPath(base, 'texture.p2', 1.5), /\/texture\/p2/],
+  ['p5 above 90 for risograph', withPath(withPath(base, 'mode', 'risograph'), 'texture.p5', 120), /\/texture\/p5/],
+  ['fractional subStyle', withPath(base, 'texture.subStyle', 0.5), /\/texture\/subStyle/],
+  ['rig as a number', withPath(base, 'light.rig', 2), /\/light\/rig/],
+  ['temperature below range', withPath(base, 'light.temperatureK', 1000), /\/light\/temperatureK/],
+  ['anchor without y', withPath(base, 'light.anchor', { x: 0.5 }), /\/light\/anchor\/y: required/],
+  ['anchor outside 0..1', withPath(base, 'light.anchor', { x: 1.2, y: 0.5 }), /\/light\/anchor\/x/],
+  ['gobo type as a number', withPath(base, 'light.gobo.type', 3), /\/light\/gobo\/type/],
+  ['dust not boolean', withPath(base, 'light.dust', 1), /\/light\/dust/],
+  ['film stock as a number', withPath(base, 'film.stock', 35), /\/film\/stock/],
+  ['grain source unknown', withPath(base, 'film.grain.source', 'both'), /\/film\/grain\/source/],
+  ['speed above 1.5', withPath(base, 'motion.speed', 2), /\/motion\/speed/],
+  ['breath amount above 0.15', withPath(base, 'motion.breath.amount', 0.2), /\/motion\/breath\/amount/],
+  ['breath period below 2 s', withPath(base, 'motion.breath.periodSec', 1), /\/motion\/breath\/periodSec/],
+  ['not an object', [base], /expected object/],
+];
+
+for (const [name, r] of validCases) {
+  test(`backdrop recipe valid (schema + checker): ${name}`, () => {
+    assert.deepEqual(validateShaderBackdropRecipe(drop(r)).errors, []);
+    assert.deepEqual(checkBackdropRecipe(drop(r)).errors, []);
+  });
+}
+for (const [name, r, re] of invalidCases) {
+  test(`backdrop recipe rejected (schema + checker): ${name}`, () => {
+    const s = validateShaderBackdropRecipe(r);
+    const c = checkBackdropRecipe(r);
+    assert.equal(s.ok, false, 'schema validator accepted it');
+    assert.equal(c.ok, false, 'browser checker accepted it');
+    assert.ok(s.errors.some((e) => re.test(e)), `schema errors ${JSON.stringify(s.errors)} do not name ${re}`);
+    assert.deepEqual(c.errors, s.errors, 'both validators must report the same errors');
+  });
+}
+
+test('backdrop recipe: assert helpers throw with the error list', () => {
+  assert.throws(() => assertShaderBackdropRecipe(withPath(base, 'seed', -1)), /\/seed/);
+  assert.throws(() => resolveBackdropRecipe(withPath(base, 'seed', -1) as BackdropRecipeInput), /\/seed/);
+  assert.equal(assertShaderBackdropRecipe(base), base);
+});
+
+test('backdrop recipe: the bundled schema object equals schema/shader-backdrop-recipe.schema.json', () => {
+  assert.deepEqual(BACKDROP_RECIPE_SCHEMA, loadShaderBackdropSchema());
+});
+
+test('backdrop recipe: kit enums equal the schema enums and the render core lists', () => {
+  const p = loadShaderBackdropSchema() as any;
+  assert.deepEqual([...BACKDROP_MODES], p.properties.mode.enum);
+  assert.deepEqual([...BACKDROP_MODES], MODES);
+  assert.deepEqual([...BACKDROP_RIGS], p.properties.light.properties.rig.enum);
+  assert.deepEqual([...BACKDROP_RIGS], RIGS);
+  assert.deepEqual([...BACKDROP_GOBOS], p.properties.light.properties.gobo.properties.type.enum);
+  assert.deepEqual([...BACKDROP_GOBOS], GOBOS);
+  assert.deepEqual([...BACKDROP_STOCKS], p.properties.film.properties.stock.enum);
+  assert.deepEqual([...BACKDROP_STOCKS], STOCKS);
+  assert.deepEqual([...BACKDROP_UNDERTONES], p.properties.color.properties.pigment.properties.undertone.enum);
+  assert.deepEqual([...BACKDROP_UNDERTONES], UNDERTONE_KEYS);
+  assert.deepEqual([...BACKDROP_GRAIN_SOURCES].sort(), [...p.properties.film.properties.grain.properties.source.enum].sort());
+  assert.equal(p.properties.film.properties.grain.properties.source.default, 'engine');
+});
+
+test('backdrop recipe: resolve fills the defaults, grain source defaults to engine, explicit generator is kept', () => {
+  const r = resolveBackdropRecipe(base) as any;
+  assert.equal(r.film.grain.source, 'engine');
+  assert.equal(r.film.grain.amount, 0.22);
+  assert.equal(r.texture.scale, 1);
+  assert.equal(r.light.rig, 'softbox');
+  assert.equal(r.light.anchor, null);
+  assert.equal(r.motion.speed, 0.15);
+  assert.equal(r.motion.breath.enabled, true);
+  assert.equal((resolveBackdropRecipe(withPath(base, 'film.grain.source', 'generator') as BackdropRecipeInput) as any).film.grain.source, 'generator');
+  assert.equal(resolveBackdropRecipe(r), r, 'a resolved recipe passes through');
+});
+
+test('backdrop recipe: English undertone ids reach the core unchanged; other ids are rejected', () => {
+  for (const u of BACKDROP_UNDERTONES) {
+    const r = resolveBackdropRecipe(withPath(base, 'color.pigment.undertone', u)) as any;
+    assert.equal(r.color.pigment.undertone, u);
+  }
+  assert.equal(checkBackdropRecipe(withPath(base, 'color.pigment.undertone', 'legacy_id')).ok, false);
+});
+
+// ---- uniform mapping (contract section 5, computed by the core packUniforms) --------------------------------------
+
+test('backdrop uniforms: time = frame / fps * speed, size and scale in u_resTime, pure', () => {
+  const r = resolveBackdropRecipe(withPath(withPath(base, 'motion.speed', 0.4), 'texture.scale', 1.5) as BackdropRecipeInput);
+  for (const [frame, fps] of [[0, 30], [45, 30], [45, 60], [1800, 24]]) {
+    const u = backdropUniforms(r, { frame, fps, width: 1280, height: 720 });
+    assert.deepEqual(u.u_resTime, [1280, 720, (frame / fps) * 0.4, 1.5]);
+  }
+  assert.deepEqual(backdropUniforms(r, { ...at, frame: 77 }), backdropUniforms(r, { ...at, frame: 77 }));
+});
+
+test('backdrop uniforms: every uniform has the component count common.glsl declares', () => {
+  const u = backdropUniforms(resolveBackdropRecipe(full), at);
+  // contract v1 names; a newer contract may append more (additive), never drop these
+  for (const n of ['u_resTime', 'u_col1', 'u_col2', 'u_col3', 'u_col4', 'u_modP', 'u_modP2', 'u_light', 'u_lightP', 'u_lightTint', 'u_goboP', 'u_filmP', 'u_fxP']) {
+    assert.ok(BACKDROP_UNIFORM_NAMES.includes(n), `core lacks ${n}`);
+  }
+  assert.deepEqual(Object.keys(u).sort(), [...BACKDROP_UNIFORM_NAMES].sort(), 'packUniforms packs exactly the listed names');
+  for (const n of BACKDROP_UNIFORM_NAMES) {
+    const m = new RegExp(`uniform (float|vec[234]) ${n};`).exec(COMMON_GLSL);
+    assert.ok(m, `common.glsl does not declare ${n}`);
+    assert.equal(u[n].length, m[1] === 'float' ? 1 : Number(m[1].slice(3)), n);
+    assert.ok(u[n].every(Number.isFinite), `${n} has a non-finite component`);
+  }
+});
+
+test('backdrop uniforms: engine grain draws no shader grain; the grain seed is hashU32(seed, frame) either way', () => {
+  for (const source of ['engine', 'generator'] as const) {
+    const r = resolveBackdropRecipe(withPath(withPath(withPath(base, 'seed', 9), 'film.grain.amount', 0.3), 'film.grain.source', source) as BackdropRecipeInput);
+    const seeds = new Set<number>();
+    for (let f = 0; f < 200; f++) {
+      const u = backdropUniforms(r, { ...at, frame: f });
+      assert.equal(u.u_filmP[1], source === 'engine' ? 0 : 0.3);
+      assert.equal(u.u_filmP[3], (hashU32(9, f) & 65535) / 65536);
+      seeds.add(u.u_filmP[3]);
+    }
+    assert.ok(seeds.size > 195, 'the grain seed must change from frame to frame');
+  }
+});
+
+test('backdrop uniforms: texture seed from the recipe seed only, constant over frames', () => {
+  const r = resolveBackdropRecipe(withPath(base, 'seed', 1234) as BackdropRecipeInput);
+  const want = (hashU32(1234, 0x7e5eed) & 1023) / 1024;
+  for (const f of [0, 1, 99, 5000]) assert.equal(backdropUniforms(r, { ...at, frame: f }).u_modP2[3], want);
+});
+
+test('backdrop uniforms: breathing light is amount * sin(2 pi * seconds / period), 0 when disabled', () => {
+  const on = resolveBackdropRecipe(withPath(base, 'motion.breath', { enabled: true, amount: 0.1, periodSec: 4 }) as BackdropRecipeInput);
+  for (const f of [0, 15, 30, 61]) assert.equal(backdropUniforms(on, { ...at, frame: f }).u_fxP[1], 0.1 * Math.sin((2 * Math.PI * (f / 30)) / 4));
+  const off = resolveBackdropRecipe(withPath(base, 'motion.breath', { enabled: false, amount: 0.1 }) as BackdropRecipeInput);
+  assert.equal(backdropUniforms(off, { ...at, frame: 15 }).u_fxP[1], 0);
+});
+
+test('backdrop uniforms: light, gobo, film, mode code and anchor mapping', () => {
+  const r = resolveBackdropRecipe(full);
+  const u = backdropUniforms(r, at);
+  assert.deepEqual(u.u_light, [3, 0, 1, 1]);
+  assert.deepEqual(u.u_lightP, [1.6, 1, 1, 0]);
+  assert.deepEqual(u.u_goboP, [5, 1, 2.5, 0]);
+  assert.deepEqual(u.u_filmP.slice(0, 3), [1, 1, 1]);
+  assert.deepEqual(u.u_modP, [0, 2, 1, 3]);
+  assert.deepEqual(u.u_modP2.slice(0, 3), [0.3, 90, 1]);
+  assert.equal(u.u_fxP[0], 1);
+  const grid = resolveBackdropRecipe(withPath(withPath(withPath(base, 'mode', 'grid'), 'texture.subStyle', 4), 'texture.frameStyle', 2) as BackdropRecipeInput);
+  assert.equal(backdropUniforms(grid, at).u_modP[3], 42);
+  assert.deepEqual(backdropUniforms(resolveBackdropRecipe(base), at).u_light.slice(1), [0.5, 0.5, 0], 'no anchor: the rig path, mix 0');
+});
+
+test('backdrop uniforms: neutral pigment keeps the colours, 5400 K is a neutral tint', () => {
+  const u = backdropUniforms(resolveBackdropRecipe(withPath(base, 'color.base', { palette: ['#ff0000', '#00ff80', '#0000ff'], second: '#808080' }) as BackdropRecipeInput), at);
+  const near = (a: number[], b: number[]) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < 1e-6, `${a} != ${b}`));
+  near(u.u_col1, [1, 0, 0]);
+  near(u.u_col2, [0, 1, 128 / 255]);
+  near(u.u_col3, [0, 0, 1]);
+  near(u.u_col4, [128 / 255, 128 / 255, 128 / 255]);
+  for (const c of u.u_lightTint) assert.ok(Math.abs(c - 1) < 0.02, `5400 K tint ${u.u_lightTint} is not neutral`);
+});
+
+test('backdrop uniforms: rejects a negative or fractional frame, a zero fps and a zero size', () => {
+  const r = resolveBackdropRecipe(base);
+  assert.throws(() => backdropUniforms(r, { ...at, frame: -1 }), /frame/);
+  assert.throws(() => backdropUniforms(r, { ...at, frame: 1.5 }), /frame/);
+  assert.throws(() => backdropUniforms(r, { ...at, fps: 0 }), /fps/);
+  assert.throws(() => backdropUniforms(r, { ...at, width: 0 }), /width/);
+});
+
+// ---- parameter metadata for a future panel --------------------------------------------------------------------
+
+test('backdrop params: every entry is a schema leaf with a stable English i18n key, no labels', () => {
+  const keys = BACKDROP_PARAMS.map((p) => p.key);
+  assert.equal(new Set(keys).size, keys.length, 'keys are unique');
+  for (const k of ['mode', 'seed', 'color.pigment.undertone', 'texture.p1', 'light.haze', 'light.gobo.type', 'film.grain.source', 'motion.breath.periodSec']) {
+    assert.ok(keys.includes(k), `missing ${k}`);
+  }
+  for (const k of ['schemaVersion', 'name', 'color.base.palette', 'light.anchor', 'output.width']) assert.ok(!keys.includes(k), `${k} is not a panel parameter`);
+  const schema = loadShaderBackdropSchema() as any;
+  for (const p of BACKDROP_PARAMS) {
+    assert.match(p.i18nKey, /^backdrop\.param\.[a-z][A-Za-z0-9.]*$/, p.key);
+    assert.equal(p.i18nKey, `backdrop.param.${p.key}`);
+    assert.ok(['number', 'integer', 'boolean', 'enum'].includes(p.type), `${p.key} type ${p.type}`);
+    assert.ok(!Object.keys(p).some((k) => /label|title|name/i.test(k)), `${p.key} carries a display string`);
+    let node = schema;
+    for (const part of p.key.split('.')) node = node.properties[part];
+    if (node.$ref) node = { ...schema.definitions[node.$ref.split('/').pop()], ...node };
+    if (p.options) assert.deepEqual([...p.options], node.enum, p.key);
+    if (p.min !== undefined) assert.equal(p.min, node.minimum, p.key);
+    if (p.max !== undefined) assert.equal(p.max, node.maximum, p.key);
+  }
+  assert.equal(backdropParamI18nKey('texture.p1', 'risograph'), 'backdrop.param.risograph.texture.p1');
+  assert.equal(backdropParamI18nKey('light.haze', 'risograph'), 'backdrop.param.light.haze');
+  assert.equal(backdropOptionI18nKey('light.gobo.type', 'window'), 'backdrop.option.light.gobo.type.window');
+  assert.deepEqual(BACKDROP_PARAMS.find((p) => p.key === 'texture.p2')!.modeMax!.risograph, 2);
+});
+
+// ---- sources ------------------------------------------------------------------------------------------------------
+
+test('backdrop shaders: every mode compiles from the shared prelude plus one main, and the vertex shader is the quad', () => {
+  for (const m of BACKDROP_MODES) {
+    const src = backdropFragmentShader(m);
+    assert.ok(src.startsWith(COMMON_GLSL), `${m} does not start with common.glsl`);
+    assert.equal((src.match(/void main\s*\(\s*\)/g) ?? []).length, 1, `${m}: one main`);
+    assert.match(src, /gl_FragColor\s*=/, `${m} writes no colour`);
+    assert.doesNotMatch(src, /[^\x00-\x7f]/, `${m} has a non-ASCII character`);
+  }
+  assert.match(VERTEX_GLSL, /attribute vec2 a_position;/);
+});
+
+test('backdrop shaders: generated sources match their recorded sha256 (nobody edited them by hand)', () => {
+  const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+  const outputs = BACKDROP_GLSL_PROVENANCE.outputs as Record<string, string>;
+  assert.equal(outputs['glsl/common'], sha(COMMON_GLSL));
+  assert.equal(outputs['glsl/vertex'], sha(VERTEX_GLSL));
+  for (const m of BACKDROP_MODES) assert.equal(outputs[`glsl/${m}`], sha(backdropFragmentShader(m).slice(COMMON_GLSL.length + 1)), m);
+  const core = fs.readFileSync(path.join(kitRoot, 'src', 'backdrop', 'core', 'render.ts'), 'utf8').split('\n').slice(3).join('\n');
+  assert.equal(outputs['core/render'], sha(core), 'core/render.ts');
+});
+
+/**
+ * The backdrop is a pure function of its inputs. Guard the sources: no clock, random source, animation-frame callback,
+ * timer or pointer event anywhere under src/backdrop (the kit lint bans Math.random everywhere; this adds the rest).
+ */
+test('backdrop sources use no time API, random source or pointer input', () => {
+  const dir = path.join(kitRoot, 'src', 'backdrop');
+  const banned = /\bMath\s*\.\s*random\s*\(|\bDate\s*\.\s*now\s*\(|\bnew\s+Date\b|\bperformance\s*\.\s*now\s*\(|\brequestAnimationFrame\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|['"](mouse|pointer)(move|down|up)['"]|\bclientX\b|\bonMouse|\bonPointer/;
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name));
+      else files.push(path.join(d, e.name));
+    }
+  };
+  walk(dir);
+  assert.ok(files.length >= 15);
+  assert.ok(banned.test('const t = performance.now();') && banned.test('Date.now()') && banned.test("el.addEventListener('pointermove', f)"));
+  for (const f of files) {
+    fs.readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
+      assert.ok(!banned.test(line), `${path.relative(kitRoot, f)}:${i + 1} uses a banned API: ${line.trim()}`);
+    });
+  }
+});
+
+test('the notebook surface does not use the shader backdrop', () => {
+  for (const f of fs.readdirSync(path.join(kitRoot, 'src', 'surface'))) {
+    assert.doesNotMatch(fs.readFileSync(path.join(kitRoot, 'src', 'surface', f), 'utf8'), /backdrop/i, `src/surface/${f} references the backdrop`);
+  }
+});

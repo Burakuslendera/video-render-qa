@@ -3,7 +3,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { bundle } from '@remotion/bundler';
-import { openBrowser, renderFrames, renderStill, selectComposition } from '@remotion/renderer';
+import { openBrowser, renderFrames, renderStill, selectComposition, type ChromiumOptions } from '@remotion/renderer';
 
 /**
  * Browser harness for tests that need a real Chrome: bundles test/compositions once per process and renders
@@ -92,13 +92,23 @@ export const probeJson = (logs: string[]): any[] => logs.map((l) => JSON.parse(l
 
 /**
  * Renders frames [from, to] of a composition into a PNG sequence in `dir` (element-N.png, N = frame number),
- * serially (concurrency 1). Used for tool runs and hash checks.
+ * serially (concurrency 1). Used for tool runs and hash checks. `opts.chromiumOptions` (for example a `gl` value) applies to
+ * the composition selection and the render, `opts.timeoutInMilliseconds` to both as well (Remotion default 30000); default:
+ * neither, as in every other harness call.
  */
-export async function renderSequence(id: string, dir: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<string[]> {
+export async function renderSequence(
+  id: string,
+  dir: string,
+  from: number,
+  to: number,
+  inputProps: Record<string, unknown> = {},
+  opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {},
+): Promise<string[]> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
   fs.rmSync(dir, { recursive: true, force: true });
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, port, chromiumOptions, timeoutInMilliseconds });
   await renderFrames({
     composition,
     serveUrl: url,
@@ -109,6 +119,8 @@ export async function renderSequence(id: string, dir: string, from: number, to: 
     inputProps,
     browserExecutable,
     port,
+    chromiumOptions,
+    timeoutInMilliseconds,
     onStart: () => undefined,
     onFrameUpdate: () => undefined,
   });
