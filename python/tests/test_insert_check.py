@@ -1,6 +1,9 @@
 """insert-check: manifest contract, frame files, information-only coverage, and the Blender-dependent regeneration."""
 import copy
+import importlib.util
 import json
+import sys
+import types
 import struct
 import zlib
 from pathlib import Path
@@ -241,3 +244,61 @@ def test_agx_control_fixture_is_honest_and_refused(tmp_path):
     assert any("viewTransform" in b for b in bad)
     a = np.asarray(Image.open(out / "f000.png").convert("RGBA"))
     assert max(abs(int(a[210, 48, c]) - v) for c, v in enumerate((200, 100, 50))) > 1
+
+
+# ------------------------------------------------------------------ exit codes and insert_export option checks
+
+def test_cli_unreadable_or_malformed_manifest_is_usage_error_2(tmp_path, capsys):
+    out = tmp_path / "r.json"
+    # no insert.json in the folder
+    assert insert_check.main([str(tmp_path), "--no-machine", "-o", str(out)]) == 2
+    assert "insert-check:" in capsys.readouterr().err
+    # not JSON
+    (tmp_path / "insert.json").write_text("{not json", encoding="utf-8")
+    assert insert_check.main([str(tmp_path), "--no-machine", "-o", str(out)]) == 2
+    # not UTF-8
+    (tmp_path / "insert.json").write_bytes(bytes([0xFF, 0xFE, 0x00]))
+    assert insert_check.main([str(tmp_path), "--no-machine", "-o", str(out)]) == 2
+    # explicit manifest path that does not exist
+    assert insert_check.main([str(tmp_path), "--manifest", str(tmp_path / "nope.json"), "--no-machine"]) == 2
+    assert not out.exists()  # nothing is written when the input is unusable
+
+
+def _load_insert_export(monkeypatch):
+    """insert_export imports bpy at module level; a stub module lets the pure option checks run outside Blender."""
+    monkeypatch.setitem(sys.modules, "bpy", types.ModuleType("bpy"))
+    path = KIT / "blender" / "insert_export.py"
+    spec = importlib.util.spec_from_file_location("insert_export_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.syspath_prepend(str(path.parent))
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_insert_export_options_defaults_and_valid_values(monkeypatch):
+    ie = _load_insert_export(monkeypatch)
+    assert ie.validate_options({"out": "x"}, 1, 48) == (1, 48, 0.1)
+    assert ie.validate_options({"first": "5", "last": "5", "fit": "front", "margin": "0.25",
+                                "width": "640", "height": "360"}, 1, 48) == (5, 5, 0.25)
+    assert ie.validate_options({"fit": "side", "margin": "0"}, 3, 9) == (3, 9, 0.0)
+
+
+@pytest.mark.parametrize("opt,needle", [
+    ({"fit": "top"}, "--fit must be one of front|side"),
+    ({"fit": ""}, "--fit must be one of"),
+    ({"first": "10", "last": "9"}, "--last 9 is below --first 10"),
+    ({"first": "60"}, "--last 48 is below --first 60"),
+    ({"last": "0"}, "--last 0 is below --first 1"),
+    ({"first": "abc"}, "--first needs a whole number"),
+    ({"width": "0"}, "--width must be a positive whole number"),
+    ({"height": "-4"}, "--height must be a positive whole number"),
+    ({"margin": "-0.1"}, "--margin must be a finite number >= 0"),
+    ({"margin": "inf"}, "--margin must be a finite number >= 0"),
+    ({"margin": "nan"}, "--margin must be a finite number >= 0"),
+    ({"margin": "wide"}, "--margin needs a number"),
+])
+def test_insert_export_usage_errors_are_explicit(monkeypatch, opt, needle):
+    ie = _load_insert_export(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        ie.validate_options(opt, 1, 48)
+    assert needle in str(e.value) and str(e.value).startswith("insert_export:")

@@ -83,7 +83,7 @@ The pipeline summary (`summarize_gates`) prints `value=NaN` for such a row.
 | `AD01`-`AD08` | `motion-archive doctor` |
 | `SH01`-`SH11` | reference backend shadow run (`physanim.ref_backend`, package D9; document `shadow-ref/1` holds one gate-result per tangent rule) |
 | `QA01`-`QA08` | `modules/mjbx/tools/d8_gate_report.py` (package D8): `QA01` Windows ASan selfcheck (heap, stack, use-after-free), `QA02` Windows ASan workspace run, `QA03` Linux ASan and LSan (selfcheck incl. a leak, workspace), `QA04` Linux Valgrind, `QA05` Miri on a pure-Rust crate, `QA06` PyO3 boundary growth (100 000 calls per call shape, at most 1 MiB, refcount drift 0), `QA07` fuzzing (10 minutes per target), `QA08` all of them. A runtime that is missing, a selfcheck that did not run, or a test count below its floor is `NOTM`, never `PASS`; a tool that does not report its own deliberate bug is `FAIL` |
-| `FM01`-`FM04` | `render_qa final-mux` (encoded deliverable frame count, A/V duration alignment, EBU R128 loudness and true peak, and optional `INFO`-only freeze/duplicate summary) |
+| `FM01`-`FM04` | `render_qa final-mux` (encoded deliverable frame count, A/V duration alignment, integrated loudness against a configurable target (default -14 LUFS, a platform convention, not the EBU R128 broadcast target of -23 LUFS) and true peak (default -1 dBTP, EBU R128 ceiling), and optional `INFO`-only freeze/duplicate summary; FM01 without an expected frame count and FM03 without a measurable loudness are `NOTM`, FM03 carrying the reason in `detail.error`) |
 
 The validator checks the id shape only; it does not enforce the namespace table.
 
@@ -130,6 +130,15 @@ the six words (or a legacy word), is missing, is not a string, or a gate that is
 never 4): invalid JSON, NaN or Infinity, a duplicate key (a second `status` must not overrule the first), nesting that
 exhausts the parser (`RecursionError`), bytes that are not UTF-8.
 `gates.overall(doc)` gives one verdict: FAIL, else NOTM (any NOTM, or nothing measured), else WARN, else PASS.
+
+### WARN from style thresholds, and `--strict-style`
+
+A `WARN` row is how a provisional or style (`S`) threshold reports a violation without failing the run (see
+[THRESHOLDS.md](THRESHOLDS.md)). Today only `render_qa.screen_gates` S01, S02, S03 and S07 (and, outside this format,
+the remotion-kit `TextFloorGuard`) do that: they write `WARN` by default and write `FAIL` for the same violation under
+`--strict-style`; the tool then exits 1. The other `render_qa` tools that carry `S` tags (`cut-jump`, `audio-sync`,
+`color-check`, `head-angle-error`, `grid-shimmer`, `final-mux`) still write `FAIL` and have no `--strict-style` flag.
+Nothing turns a `NOTM` into a `WARN`.
 
 ## resource-sampler gates (`RS01`, `RS02`)
 

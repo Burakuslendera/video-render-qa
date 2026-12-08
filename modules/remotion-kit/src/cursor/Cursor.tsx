@@ -47,9 +47,9 @@ export const NEUTRAL_ARROW: CursorShapeDef = { d: 'M0 0 L0 22 L5.4 16.8 L9.2 25 
 export const BUILTIN_SHAPES: Record<string, CursorShapeDef> = { arrow: NEUTRAL_ARROW };
 
 /** Press defaults (explicit, so a scene that omits `press` still gets a defined animation): frames down / hold / up, dip depth. */
-// threshold-source: S (owner, 2026-12-06, default click press timing and scale dip for 30fps playback)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default click press timing and scale dip for 30fps playback)
 export const CURSOR_PRESS = { down: 2, hold: 2, up: 4, depth: 0.12 } as const;
-// threshold-source: S (owner, 2026-12-06, default click ring expansion duration in frames at 30fps)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default click ring expansion duration in frames at 30fps)
 const RING_FRAMES = 14;
 // threshold-source: M (floating-point epsilon for detecting identical consecutive cursor positions)
 const REST_EPSILON_PX = 1e-6;

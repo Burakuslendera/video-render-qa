@@ -39,7 +39,7 @@ def check_flags(flags) -> np.ndarray:
     return f
 
 
-def flights(flags, min_air_samples: int = 6) -> list[Flight]:
+def flights(flags, min_air_samples: int = 6) -> list[Flight]:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples of a flight, 10 ms at 600 Hz)
     """Closed flights of a (n, feet) flag array. Raises :class:`PhaseError` for an open flight."""
     f = check_flags(flags)
     n = f.shape[0]
@@ -70,7 +70,7 @@ def windows(fl: list[Flight], n: int, pad: int, edge: int) -> list[tuple[int, in
     return [(lo, hi) for lo, hi in out]
 
 
-def shift_flags(flags, shifts: list[tuple[int, int]], min_air_samples: int = 6) -> np.ndarray:
+def shift_flags(flags, shifts: list[tuple[int, int]], min_air_samples: int = 6) -> np.ndarray:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples of a flight, 10 ms at 600 Hz)
     """Move the take-off and landing edge of every flight: ``shifts[i] = (dt_off, dt_land)`` in samples
     (negative = earlier). A sample that becomes airborne loses its flags; a sample that becomes stance takes
     the flags of the stance sample it now continues (the one before the old take-off, or after the old landing).

@@ -68,23 +68,23 @@ UNIT_TOL = 1e-6                 # |norm - 1| of a quaternion (Reference600.UNIT_
 KEY_POS_TOL = 1e-12             # m
 # threshold-source: M (float64 key-node hinge and root rotation reproduction tolerance in radians)
 KEY_ANG_TOL = 1e-12             # rad (hinges and root rotation at a key)
-# threshold-source: M (knot C0 continuity tolerance from mjbx-sample tests/properties.rs)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; knot C0 continuity tolerance, mirrors the mjbx-sample property tests)
 C0_TOL = 1e-12                  # mjbx-sample tests/properties.rs
-# threshold-source: M (knot C1 continuity tolerance from mjbx-sample tests/properties.rs)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; knot C1 continuity tolerance, mirrors the mjbx-sample property tests)
 C1_TOL = 1e-9
 # threshold-source: M (float64 strict-span exact-copy tolerance for C24)
 SPAN_TOL = 1e-12
-# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for root position diff)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] shadow observation WARN limit for root position diff)
 WARN_ROOT_POS_MM = 15.0         # provisional [T]
-# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for root rotation diff)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] shadow observation WARN limit for root rotation diff)
 WARN_ROOT_QUAT_DEG = 2.0
-# threshold-source: S (owner, 2026-12-06, provisional [T] shadow observation WARN limit for hinge angle diff)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] shadow observation WARN limit for hinge angle diff)
 WARN_HINGE_DEG = 3.0
-# threshold-source: S (owner, 2026-12-06, provisional [T] mirrors kinks.DV_FAIL_ABOVE for SH08 regression gate)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] mirrors kinks.DV_FAIL_ABOVE for SH08 regression gate)
 KINK_DV_LIMIT = 0.3             # m/s, kinks.DV_FAIL_ABOVE
-# threshold-source: S (owner, 2026-12-06, provisional [T] mirrors kinks.SPIKE_FAIL_ABOVE for SH08 regression gate)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] mirrors kinks.SPIKE_FAIL_ABOVE for SH08 regression gate)
 KINK_SPIKE_LIMIT = 0.5          # m/s, kinks.SPIKE_FAIL_ABOVE
-# threshold-source: S (owner, 2026-12-06, operational per-clip CLI latency WARN budget for SH10)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; operational per-clip CLI latency WARN budget for SH10)
 CLI_MS_LIMIT = 500.0            # one process start per clip
 # threshold-source: M (numerical floor to detect identical-curve self-comparison on curved clips)
 SELF_COMPARE_EPS = 1e-9         # mm / deg: agreement this close on a curved clip means the same curve, not two methods

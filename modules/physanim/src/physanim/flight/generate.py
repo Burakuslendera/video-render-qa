@@ -51,9 +51,9 @@ from .warp import (
 #: candidate as an error, not measured) instead of returning a weaker (C1, non-monotone) warp. Measured on the keys46
 #: base: none of the 1000 fast-lane draws (seeds 0-49: shift +-20, scale 0.85-1.15, arm +-30) is refused, but this is a
 #: measurement, not a guarantee: other bases and the corners of the accepted range can still be refused.
-# threshold-source: S (owner, 2026-12-06, accepted perturbation range for Perturbation.validate; fast-lane draws use +-20)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; accepted perturbation range for Perturbation.validate; fast-lane draws use +-20)
 MAX_TAKEOFF_SHIFT = 40
-# threshold-source: S (owner, 2026-12-06, accepted arm phase-warp range for Perturbation.validate; fast-lane draws use +-30)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; accepted arm phase-warp range for Perturbation.validate; fast-lane draws use +-30)
 MAX_ARM_PHASE = 40
 
 #: Solve-window pad (s) of the generator's candidates is computed from the base clip (:func:`pad_rule`), not set
@@ -171,7 +171,7 @@ def _flight_shifts(fl0, takeoff_shift: int, flight_scale: float) -> list[tuple[i
     return shifts
 
 
-def pad_rule(low: np.ndarray, flags: np.ndarray, *, min_air: int = 6, edge: int = 3, inset: int = WINDOW_INSET,
+def pad_rule(low: np.ndarray, flags: np.ndarray, *, min_air: int = 6, edge: int = 3, inset: int = WINDOW_INSET,  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples of the pad rule, mirrors the flight phase default)
              margin: int = PAD_RULE_MARGIN, sunk_m: float = PAD_RULE_SUNK_M, shift: int = PAD_RULE_SHIFT,
              scales=PAD_RULE_SCALES) -> dict:
     """The pre-registered pad rule of the generator, computed from the base clip (no gate is involved).
@@ -255,14 +255,14 @@ def perturb(
     *,
     crouch_dofs,
     arm_dofs,
-    min_air: int = 6,
+    min_air: int = 6,  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples kept by a perturbation)
     pad: int = 90,
     edge: int = 3,
     crouch_blend: int = 60,
     arm_blend: int = 80,
     inset: int = 2,
-    crouch_margin: float | None = 0.03,
-    crouch_radius: int = 40,
+    crouch_margin: float | None = 0.03,  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; crouch perturbation margin in metres)
+    crouch_radius: int = 40,  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; crouch perturbation radius in samples)
     feet=None,
     report: dict | None = None,
 ):

@@ -49,7 +49,7 @@ RATE_HZ = 600.0
 # Provisional limits [T]: nothing here is calibrated on a set of good flights yet. ``air_moment_resid_bwm`` is
 # the largest |dL/dt| in body weights times metres (N m / (m g)); the plan's own measurement of the reference jump
 # is about 1.3 BW m, a clean ballistic synthetic motion is below 1e-6.
-# threshold-source: S (owner, 2026-12-06, provisional [T] flight gate limits pending calibration on validated flight clips)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] flight gate limits pending calibration on validated flight clips)
 DEFAULT_LIMITS = {
     "air_moment_resid_bwm": 0.10,       # |dL/dt| max over every airborne phase, in BW m
     "com_accel_dev_mps2": 0.5,          # |a_fit - g| of the free-acceleration CoM fit (J2)
@@ -146,7 +146,7 @@ def air_mask(contact_flags) -> np.ndarray:
     return ~c.any(axis=1)
 
 
-def phases_from_mask(air, min_air_samples: int = 6) -> list[tuple[int, int]]:
+def phases_from_mask(air, min_air_samples: int = 6) -> list[tuple[int, int]]:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples of a flight phase, 10 ms at 600 Hz)
     """Maximal airborne runs ``(k0, k1)`` (inclusive) of at least ``min_air_samples`` samples."""
     a = _arr("air", air, 1, bool)
     out, k, n = [], 0, len(a)
@@ -192,7 +192,7 @@ def _angmom_com(m, d, root_body, q, v, mat):
 
 
 def flight_metrics(model, q, qvel, air, *, t0: float = 0.0, rate_hz: float = RATE_HZ, qacc=None, gravity=None,
-                   min_air_samples: int = 6, edge: int = 1, limit_tol_rad: float = 1e-6) -> FlightMetrics:
+                   min_air_samples: int = 6, edge: int = 1, limit_tol_rad: float = 1e-6) -> FlightMetrics:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum airborne samples and joint-limit tolerance in radians for flight metrics)
     """Flight metrics of ``q`` / ``qvel`` (MuJoCo qpos / qvel layout, one row per sample) where ``air`` is True.
 
     ``edge`` interior samples at each end of a phase are left out of the residual and fit (>= 1: the central

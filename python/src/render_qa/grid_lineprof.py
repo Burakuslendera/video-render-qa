@@ -37,7 +37,7 @@ def read_gray(path) -> np.ndarray:
         return np.asarray(im.convert("L"), dtype=np.float64)
 
 
-def line_samples(g: np.ndarray, min_darkness: float = 0.5, major_factor: float = 1.25):
+def line_samples(g: np.ndarray, min_darkness: float = 0.5, major_factor: float = 1.25):  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; minimum line darkness against the paper level for a vertical minor line)
     """Per-line (integral, peak, energy, width) of the vertical minor lines in one grey frame, or None."""
     paper = np.median(g)
     rows = np.median(paper - g, axis=1)

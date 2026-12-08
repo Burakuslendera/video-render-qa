@@ -28,8 +28,8 @@ from .config import guard as _config_guard
 POSITION_KEYS = ("position", "pos", "p", "x")
 SAMPLE_KEYS = {"samples", "trajectory", "ball", "path"}
 IGNORED_KEYS = {"events", "contacts", "markers", "keyframes"}
-MIN_SAMPLES = 10  # threshold-source: S (owner, 2026-12-06, minimum trajectory samples to distinguish dense path from sparse events)
-DEFAULT_ANGLE_THRESHOLD_DEG = 5.0  # threshold-source: S (owner, 2026-12-06, default crowd head tracking angle error limit in degrees)
+MIN_SAMPLES = 10  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; minimum trajectory samples to distinguish dense path from sparse events)
+DEFAULT_ANGLE_THRESHOLD_DEG = 5.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default crowd head tracking angle error limit in degrees)
 
 
 def _sample_list(o) -> tuple[np.ndarray, np.ndarray] | None:

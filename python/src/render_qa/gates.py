@@ -359,12 +359,39 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
 def _parse_json(text: str) -> Any:
     """Strict JSON text to a value: no NaN / Infinity, no duplicate keys; every failure is a GateError."""
     try:
-        return json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
-                          object_pairs_hook=_no_duplicate_keys)
+        doc = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+                         object_pairs_hook=_no_duplicate_keys)
     except RecursionError as e:
         raise GateError(["invalid JSON: nested too deeply"]) from e
     except ValueError as e:
         raise GateError([f"invalid JSON: {e}"]) from e
+    # The C scanner's own recursion limit differs by platform (Windows raises RecursionError near 1000 levels, Linux
+    # CPython 3.13 parses 5000 levels), so the "too deep is unreadable" contract is enforced here, the same everywhere.
+    if _nesting_exceeds(doc, MAX_DEPTH + _DOC_FRAME_DEPTH):
+        raise GateError(["invalid JSON: nested too deeply"])
+    return doc
+
+
+# A value sits inside the top object, the ``gates`` list and a gate object (3 levels) or ``inputs`` (2 levels), so a
+# legal document is at most MAX_DEPTH + 3 levels deep; allow a little slack so a value just over MAX_DEPTH still gets
+# the specific "nested deeper than" validation error, and only text far beyond it is called unreadable.
+_DOC_FRAME_DEPTH = 8
+
+
+def _nesting_exceeds(doc: Any, limit: int) -> bool:
+    """True if ``doc`` nests lists / dicts deeper than ``limit`` levels. Iterative: never a RecursionError."""
+    stack: list[tuple[Any, int]] = [(doc, 1)]
+    while stack:
+        x, depth = stack.pop()
+        if isinstance(x, dict):
+            if depth > limit:
+                return True
+            stack.extend((y, depth + 1) for y in x.values())
+        elif isinstance(x, list):
+            if depth > limit:
+                return True
+            stack.extend((y, depth + 1) for y in x)
+    return False
 
 
 def loads(text: str) -> dict:

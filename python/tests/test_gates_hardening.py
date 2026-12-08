@@ -559,6 +559,8 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert gates.main(["validate", str(p)]) == 3
     p.write_text(_deep(5000), encoding="utf-8")
     assert gates.main(["validate", str(p)]) == 3                      # exit 3, not 4
+    p.write_text(_deep(200), encoding="utf-8")   # parses on every platform (no RecursionError), still far too deep
+    assert gates.main(["validate", str(p)]) == 3
     p.write_text('{"status": "FAIL", "status": "PASS"}', encoding="utf-8")
     assert gates.main(["validate", str(p)]) == 3
     p.write_text("[]", encoding="utf-8")

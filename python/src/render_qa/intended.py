@@ -16,7 +16,7 @@ HOLD_KINDS: frozenset[str] = frozenset({"hold"})
 OFFSCREEN_KINDS: frozenset[str] = frozenset({"offscreen", "cutaway"})
 ALL_KINDS: frozenset[str] = FLICKER_KINDS | CUT_KINDS | HOLD_KINDS | OFFSCREEN_KINDS
 
-# threshold-source: S (owner, 2026-12-06, abuse cap on declared intended-event span lengths)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; abuse cap on declared intended-event span lengths)
 DEFAULT_MAX_FRAMES: dict[str, int] = {
     "flash": 15,
     "pop": 15,
@@ -27,7 +27,7 @@ DEFAULT_MAX_FRAMES: dict[str, int] = {
     "cutaway": 180,
 }
 
-DEFAULT_MAX_COVERAGE_RATIO: float = 0.25  # threshold-source: S (owner, 2026-12-06, abuse cap on declared intended-event coverage)
+DEFAULT_MAX_COVERAGE_RATIO: float = 0.25  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; abuse cap on declared intended-event coverage)
 
 _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
 

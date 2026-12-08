@@ -35,9 +35,9 @@ AUTO = "auto"
 DEFAULT_ENCODE_FILTER = "scale=out_color_matrix=bt709:out_range=tv"
 _REACH_RADIUS = 4  # threshold-source: M (8-bit YCbCr floor search radius +-4 codes around ideal code)
 _PATCH = 16        # threshold-source: M (realized-chain flat patch size in px; center 8x8 read after 4:2:0)
-DEFAULT_DE_THRESHOLD = 1.0    # threshold-source: S (owner, 2026-12-06, default CIEDE2000 median/mean color tolerance)
-DEFAULT_PALETTE_RADIUS = 10.0  # threshold-source: S (owner, 2026-12-06, default palette mode dE00 pre-selection radius)
-DEFAULT_ERODE_PX = 2          # threshold-source: S (owner, 2026-12-06, default palette core edge erosion in pixels)
+DEFAULT_DE_THRESHOLD = 1.0    # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default CIEDE2000 median/mean color tolerance)
+DEFAULT_PALETTE_RADIUS = 10.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default palette mode dE00 pre-selection radius)
+DEFAULT_ERODE_PX = 2          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default palette core edge erosion in pixels)
 
 
 def _ideal_yuv(rgb, matrix: str, range_: str) -> np.ndarray:

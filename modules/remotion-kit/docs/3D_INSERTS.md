@@ -107,8 +107,10 @@ Known findings recorded with the segments (numbers in each `chain.json` and `PRO
 - **The body and the insert show the range-clamped pose, not the recording.** `mjbx-blender plan` writes every hinge at
   its range edge (gate IP03 WARN: jump 69 samples of 3 joints, fall 9,432 samples of 14 joints). The glTF body, `fk.npz`
   and the Blender insert are that clamped pose; `chain.json` (`body_vs_recording`) holds the gap to the forward kinematics
-  of the unclamped recording. The import has no option to keep the recorded value and `modules/mjbx` is read only here, so
-  the clamp is documented and not removed.
+  of the unclamped recording. `mjbx-blender plan --joint-range keep` (dense mode only; added with #152) can write the
+  recorded value instead of the clamp, but these segments are not planned with it yet (they use the default `clamp`), and
+  `modules/mjbx` is read only here, so the clamp is documented and not removed. Switching the chain to `keep` is a separate
+  change.
 - `import-rec` writes every foot flag false, so `physanim check` and the flight metrics are information only; the fall
   segment has foot slip (see its provenance).
 

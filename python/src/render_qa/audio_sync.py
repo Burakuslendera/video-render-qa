@@ -21,11 +21,11 @@ from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, envelope, machin
                      utf8_stdout, write_json)
 from .config import guard as _config_guard
 
-DEFAULT_WINDOW_FRAMES = 6.0    # threshold-source: S (owner, 2026-12-06, search window around expected event frame)
-DEFAULT_TOLERANCE_FRAMES = 1.0  # threshold-source: S (owner, 2026-12-06, single-frame A/V contact sync tolerance)
-MIN_CORRELATION = 0.5          # threshold-source: S (owner, 2026-12-06, minimum cross-correlation to prefer Method B over envelope)
-MIN_PROMINENCE_DB = 6.0        # threshold-source: S (owner, 2026-12-06, minimum envelope peak prominence above baseline for reliable timing)
-METHOD_DISAGREE_FRAMES = 0.5   # threshold-source: S (owner, 2026-12-06, warning threshold when correlation and envelope methods disagree)
+DEFAULT_WINDOW_FRAMES = 6.0    # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; search window around expected event frame)
+DEFAULT_TOLERANCE_FRAMES = 1.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; single-frame A/V contact sync tolerance)
+MIN_CORRELATION = 0.5          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; minimum cross-correlation to prefer Method B over envelope)
+MIN_PROMINENCE_DB = 6.0        # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; minimum envelope peak prominence above baseline for reliable timing)
+METHOD_DISAGREE_FRAMES = 0.5   # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; warning threshold when correlation and envelope methods disagree)
 
 
 def read_wav(path) -> tuple[int, np.ndarray]:

@@ -42,18 +42,18 @@ ALL_GATES = ("S01", "S02", "S03", "S05", "S07")
 
 @dataclass
 class Thresholds:
-    window_s: float = 1.0          # threshold-source: S (owner, 2026-12-06, S01 window length that must contain motion)
-    motion_min: float = 0.05       # threshold-source: S (owner, 2026-12-06, S01 mean tblend luma diff below this is static)
-    flat_range: float = 4.0        # threshold-source: S (owner, 2026-12-06, S01 YMAX-YMIN at or below this is blank)
-    in_frame_ratio: float = 0.95   # threshold-source: S (owner, 2026-12-06, S02 minimum fraction of frames with subject in frame)
-    max_gap_s: float = 0.5         # threshold-source: S (owner, 2026-12-06, S02 longest continuous gap without ball or players)
+    window_s: float = 1.0          # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S01 window length that must contain motion)
+    motion_min: float = 0.05       # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S01 mean tblend luma diff below this is static)
+    flat_range: float = 4.0        # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S01 YMAX-YMIN at or below this is blank)
+    in_frame_ratio: float = 0.95   # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S02 minimum fraction of frames with subject in frame)
+    max_gap_s: float = 0.5         # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S02 longest continuous gap without ball or players)
     ball_radius_m: float = 0.0335  # threshold-source: M (ITF tennis ball radius)
-    min_ball_px: float = 3.0       # threshold-source: S (owner, 2026-12-06, S03 minimum visible ball radius in pixels)
+    min_ball_px: float = 3.0       # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S03 minimum visible ball radius in pixels)
     exposure_tol: float = 1e-6     # threshold-source: M (exact exposure contract)
-    cut_color_excess: float = 2.0  # threshold-source: S (owner, 2026-12-06, S07 dE00 excess over neighbouring-step median)
-    cut_shift_excess: float = 1.0  # threshold-source: S (owner, 2026-12-06, S07 edge-shift px excess over neighbouring-step median)
-    cut_context: int = 5           # threshold-source: S (owner, 2026-12-06, S07 baseline steps on each side of cut)
-    scene_cut_score: float = 0.3   # threshold-source: S (owner, 2026-12-06, S07 ffmpeg auto-cuts scene score)
+    cut_color_excess: float = 2.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 dE00 excess over neighbouring-step median)
+    cut_shift_excess: float = 1.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 edge-shift px excess over neighbouring-step median)
+    cut_context: int = 5           # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 baseline steps on each side of cut)
+    scene_cut_score: float = 0.3   # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 ffmpeg auto-cuts scene score)
     strict_style: bool = False
 
 
@@ -381,6 +381,7 @@ def gate_s02(doc: dict, th: Thresholds | None = None,
     ball_applicable = list(t["ball_applicable"])
     players_applicable = list(t["players_applicable"])
     offscreen_count: int | None = None
+    ball_before, players_before = sum(ball_applicable), sum(players_applicable)
     if intended is not None:
         off_mask = covered_mask(n_frames, intended, kinds=OFFSCREEN_KINDS)
         offscreen_count = sum(1 for m in off_mask if m)
@@ -391,9 +392,19 @@ def gate_s02(doc: dict, th: Thresholds | None = None,
     ball = _coverage(ball_applicable, t["ball_in"], fps, th)
     pl = _coverage(players_applicable, t["players_in"], fps, th)
     if ball["n"] == 0 or pl["n"] == 0:
-        return G.make_gate("S02", name, G.NOTM, None, thr, LESSON,
-                           {"reason": "dump has no ball positions" if ball["n"] == 0 else "dump has no player positions",
-                            "threshold_source": "S"})
+        # Tell "the dump has none" from "the declared offscreen/cutaway events cover every applicable frame".
+        if ball["n"] == 0:
+            masked = ball_before > 0
+            reason = ("every frame with a ball position is covered by declared offscreen or cutaway events"
+                      if masked else "dump has no ball positions")
+        else:
+            masked = players_before > 0
+            reason = ("every frame with player positions is covered by declared offscreen or cutaway events"
+                      if masked else "dump has no player positions")
+        detail_na: dict[str, Any] = {"reason": reason, "threshold_source": "S"}
+        if offscreen_count is not None:
+            detail_na["intended_offscreen_frames"] = offscreen_count
+        return G.make_gate("S02", name, G.NOTM, None, thr, LESSON, detail_na)
 
     def ok(c):
         return c["ratio"] >= th.in_frame_ratio and c["longest_gap_s"] < th.max_gap_s
@@ -575,7 +586,7 @@ def gate_s07(frames: dict[int, np.ndarray], cuts: Sequence[int], th: Thresholds 
                                 "threshold_source": "S"})
 
 
-def detect_cuts(video: str | Path, score: float = 0.3) -> list[int]:
+def detect_cuts(video: str | Path, score: float = 0.3) -> list[int]:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; ffmpeg scene score for auto-detected cuts, same value as Thresholds.scene_cut_score)
     """Frame indices where ffmpeg's scene score exceeds ``score`` (first frame of the new shot)."""
     cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-i", str(video), "-map", "0:v:0", "-vf",
            f"select='gt(scene\\,{score})',metadata=print:file=-", "-an", "-f", "null", "-"]

@@ -9,11 +9,16 @@ Every threshold constant belongs to exactly one of two classes:
 | Class | Meaning | Default Gate Behavior | Strict Opt-In |
 | --- | --- | --- | --- |
 | `M` | **Measured / physical / numerical contract.** Derived from physics, published standards (for example CIE, ITF, ITU/EBU), floating-point or serialization contracts, or a frozen owner-labeled calibration set. | `FAIL` | `FAIL` |
-| `S` | **Style / aesthetic / provisional `[T]`.** Owner-chosen visual preference, layout guard tolerance, or a provisional `[T]` bound awaiting Phase 2 calibration. | `WARN` | `FAIL` (opt-in strict mode, e.g. `--strict-style` or strict guard mode) |
+| `S` | **Style / aesthetic / provisional `[T]`.** Visual preference, layout guard tolerance, or a provisional `[T]` bound awaiting Phase 2 calibration. Intended default `WARN`; see section 2a for where this is implemented today. | `WARN` (intended; implemented only where section 2a lists it) | `FAIL` (opt-in strict mode, e.g. `--strict-style` or strict guard mode) |
 
 Rules:
 - Do not promote an `S` threshold to `M` without a physical/standard citation or a frozen calibration measurement.
 - Provisional `[T]` thresholds must be tagged `S` until calibrated.
+- An `M` tag must cite something outside the repository's own tests (a standard, a physical constant, a numerical
+  contract, or a frozen calibration set). A tag that only says "per the tests" or "as the test expects" is circular
+  and must be `S`.
+- A repeatable loudness target that is a platform convention (for example `-14 LUFS`) is `S`, not `M`; EBU R128's own
+  broadcast target is `-23 LUFS`, and only its `-1 dBTP` true-peak ceiling is a standard value used here.
 
 ## 2. Mandatory Comment Tag Contract
 
@@ -24,20 +29,44 @@ threshold-source:\s*(M|S)\s*\([^)]+\)
 ```
 
 Comment syntax by language:
-- **Python** (`.py`): `# threshold-source: M (<citation or measurement>)` or `# threshold-source: S (owner, YYYY-MM-DD, <rationale>)`
-- **TypeScript** (`.ts`, `.tsx`): `// threshold-source: M (<citation or measurement>)` or `// threshold-source: S (owner, YYYY-MM-DD, <rationale>)`
-- **Rust** (`.rs`): `// threshold-source: M (<citation or measurement>)` or `// threshold-source: S (owner, YYYY-MM-DD, <rationale>)`
+- **Python** (`.py`): `# threshold-source: M (<citation or measurement>)` or `# threshold-source: S (provisional, agent-set YYYY-MM-DD, pending owner label; <rationale>)`
+- **TypeScript** (`.ts`, `.tsx`): `// threshold-source: M (<citation or measurement>)` or `// threshold-source: S (provisional, agent-set YYYY-MM-DD, pending owner label; <rationale>)`
+- **Rust** (`.rs`): `// threshold-source: M (<citation or measurement>)` or `// threshold-source: S (provisional, agent-set YYYY-MM-DD, pending owner label; <rationale>)`
 
 Placement rule:
 - The tag must appear either on the **same line** as the constant definition (inline comment) or within **up to 2 contiguous comment lines immediately above** the constant (doc comments such as Rust `///` count as comment lines).
-- Do not put personal names in public repository tags; use `owner` for owner-chosen `S` thresholds.
+- Do not put personal names in public repository tags.
+- `S (provisional, agent-set <date>, pending owner label; ...)` means an agent chose the number and no owner
+  confirmation is recorded. A tag may read `S (owner, <date>, ...)` only after the owner has confirmed that value and
+  the confirmation is recorded in the repository (an issue or PR comment link in the rationale). Until then, do not
+  write `owner` in a tag: it would attribute a decision nobody made. Text such as `pre-registered` or `provisional [T]`
+  in the rationale marks a number taken from a pre-registered plan.
+
+## 2a. Where `S` becomes `WARN` today
+
+The `S` -> `WARN` policy of section 1 is **not** applied everywhere. Implemented behaviour:
+
+| Place | `S` violation default | Strict opt-in |
+| --- | --- | --- |
+| `render_qa.screen_gates` S01, S02, S03, S07 | `WARN` (exit 0) | `--strict-style` (`Thresholds(strict_style=True)`) gives `FAIL` (exit 1) |
+| `modules/remotion-kit` `TextFloorGuard` | `report` mode (violations logged, render continues) | `mode="throw"` or input prop `guardMode="throw"` |
+| `render_qa.cut_jump`, `audio_sync`, `color_check`, `head_angle`, `grid_shimmer`, `machine`, `final_mux` (FM01 to FM03) | `FAIL` (or `NOTM`) | not available; the `S` tag only records provenance |
+| `render_qa.flicker_scan` | see its own documentation | see its own documentation |
+| `modules/remotion-kit` `CollisionGuard`, `EdgeGuard`, `OverflowGuard`, `RouteGuard` | `throw` (the first violating frame fails the render) | `mode="report"` softens them |
+| `modules/physanim`, `modules/mjbx` | per gate and per tool; not governed by `--strict-style` (see each tool's own documentation) | none generic |
+
+So an `S` tag means "provisional or style number, not yet calibrated", and does not by itself make a gate soft.
+S05 (tone mapping) is an `M` gate and always fails. Extending `WARN` to the remaining tools would be a behaviour
+change and needs its own decision.
 
 ### Automated Enforcement (Meta-Test)
 
 `python/tests/test_threshold_sources.py` enforces this contract across all four modules:
-- `find_untagged_thresholds(text, suffix)` parses Python files with `ast` (uppercase numeric constants, `Thresholds` dataclass numeric fields, and `DEFAULT_LIMITS`) and scans TypeScript/Rust files with deterministic regular expressions (`const <UPPER_THRESHOLD_NAME> = <num>` and `pub const <UPPER_THRESHOLD_NAME>: f64/f32 = <num>`).
+- `find_untagged_thresholds(text, suffix)` parses Python files with `ast` (uppercase numeric constants, `Thresholds` dataclass numeric fields, `DEFAULT_LIMITS`, and numeric defaults of function parameters and argparse `default=` values; see the test docstring for the scope limits) and scans TypeScript/Rust files with deterministic regular expressions (`const <UPPER_THRESHOLD_NAME> = <num>` and `pub const <UPPER_THRESHOLD_NAME>: f64/f32 = <num>`).
 - Only threshold/tolerance identifiers are targeted so non-threshold constants (such as `EXIT_OK = 0` or `VERSION = 1`) do not trigger false positives.
-- `test_all_repo_thresholds_have_source_tags` fails with `file:line:symbol` for any missing tag.
+- `test_all_repo_thresholds_have_source_tags` fails with `file:line:symbol` for any missing tag. Function parameter defaults and argparse `default=` literals whose names carry a threshold token are checked as well; infrastructure knobs (wait and lock timeouts, sampling cadence, caps) are listed in `NON_THRESHOLD_PARAMS` in the test. The scope limits are written in the test's docstring (TypeScript and Rust function defaults and struct fields are not scanned).
+- `test_no_tag_claims_an_unrecorded_owner_confirmation` fails for any `S (owner, ...)` tag.
+- `TEMPORARY_ALLOWLIST` and `TEMPORARY_OWNER_CLAIM_ALLOWLIST` in the test name files that are excluded for a stated reason (they belong to other open change sets); a stale entry fails the test, so they must be removed as those files are fixed.
 - `test_untagged_threshold_triggers_meta_test` verifies that adding an untagged Python, TypeScript, or Rust threshold fails the scanner and adding a valid tag clears it.
 
 ## 3. Module Inventory Summary
@@ -46,7 +75,7 @@ Placement rule:
 | --- | --- | --- | --- |
 | `python/src/render_qa` | `audio_sync.py`, `color_check.py`, `cut_jump.py`, `flicker_scan.py`, `grid_shimmer.py`, `head_angle.py`, `machine.py`, `screen_gates.py` | `JND_DE2000` (CIE 2000 JND), `ball_radius_m` (ITF), `exposure_tol`, `_REACH_RADIUS`, `MISMATCH_MARGIN` | `ZZ_SKIP`, `STRONG_SPIKE_MAD` (provisional: agent-set at 3.0 inside the gap measured on 54 grainy x264 clips, pending owner calibration per #159), `STRONG_SPIKE_MIN_AREA = 0.012` (provisional: agent-set on a synthetic 10-clip local suite, just above the largest good-clip false-positive pop of 6 of 576 tiles = 1.042%, 7 tiles count; checked only at 960x540 / tile 30; pending owner calibration per #159; `--verdict-min-area 0` restores the old behaviour), `Thresholds.*` (S01/S02/S03/S07 style/provisional bounds), `DEFAULT_WINDOW_FRAMES`, `DEFAULT_DE_THRESHOLD`, `DEFAULT_COLOR_THRESHOLD`, `DEFAULT_BG_STD`, `LOAD_*` machine-idle bounds |
 | `modules/remotion-kit` | `src/guards/CollisionGuard.tsx`, `src/guards/EdgeGuard.tsx`, `src/guards/OverflowGuard.tsx`, `src/guards/RouteGuard.tsx`, `src/guards/TextFloorGuard.tsx`, `src/guards/dom.ts`, `src/guards/geom.ts`, `src/cursor/Cursor.tsx`, `src/motion/tokens.ts`, `src/creative/index.ts` | Sub-pixel / floating-point geometry epsilons (for example `geom.ts`, `Cursor.tsx` position epsilon) | `TEXT_FLOOR_PX`, `CollisionGuard`/`OverflowGuard`/`EdgeGuard` pixel tolerances, `RouteGuard` step, cursor timing defaults, neutral motion camera speed limit, `src/creative/index.ts` creative caps (`MAX_OVERLAPPING_FLOURISHES`, `MIN_REASON_LENGTH`, parallax depth clamps, `INTENDED_MAX_FRAMES` and `INTENDED_MAX_COVERAGE_RATIO` mirroring `python/src/render_qa/intended.py`) |
-| `modules/physanim` | `src/physanim/feasibility.py`, `src/physanim/flight_metrics.py`, `src/physanim/kinks.py`, `src/physanim/model.py`, `src/physanim/ref_backend.py`, `src/physanim/reference.py`, `src/physanim/verify.py`, `src/physanim/walk_gates.py` | Physical inverse-dynamics limits (`feasibility.DEFAULT_LIMITS`, `TORQUE_EPS`), solver/grid/digest tolerances (`DT_TOL`, `UNIT_TOL`, `DIGEST_ATOL`, `DIGEST_RTOL`, `C0_TOL`, `C1_TOL`, `SELF_COMPARE_EPS`) | Provisional `[T]` flight and kink bounds (`flight_metrics.DEFAULT_LIMITS`, `kinks.FAIL_ABOVE`, `DV_FAIL_ABOVE`, `SPIKE_FAIL_ABOVE`), walk-gate slide/loop bounds (`SLIDE_WARN_MM`, `SLIDE_FAIL_MM`), warning bands |
+| `modules/physanim` | `src/physanim/feasibility.py`, `src/physanim/flight_metrics.py`, `src/physanim/kinks.py`, `src/physanim/model.py`, `src/physanim/ref_backend.py`, `src/physanim/reference.py`, `src/physanim/verify.py`, `src/physanim/walk_gates.py` | Physical inverse-dynamics limits (`feasibility.DEFAULT_LIMITS`, `TORQUE_EPS`), solver/grid/digest tolerances (`DT_TOL`, `UNIT_TOL`, `DIGEST_ATOL`, `DIGEST_RTOL`, `SELF_COMPARE_EPS`) | Provisional `[T]` flight and kink bounds (`flight_metrics.DEFAULT_LIMITS`, `kinks.FAIL_ABOVE`, `DV_FAIL_ABOVE`, `SPIKE_FAIL_ABOVE`), knot continuity bounds mirrored from tests (`C0_TOL`, `C1_TOL`), walk-gate slide/loop bounds (`SLIDE_WARN_MM`, `SLIDE_FAIL_MM`), warning bands |
 | `modules/mjbx` | `crates/mjbx-blender/src/{atransfer,bake,gltf,plan,readback,reduce,transfer}.rs`, `crates/mjbx-core/src/{clipdata,time}.rs`, `crates/mjbx-io/src/{clipfile,check/digest,check/kink,check/mod}.rs`, `crates/mjbx-sample/src/{kks,request,tangent}.rs` | World-space transfer/roundtrip contracts (`ADAPTIVE_FAIL_MM`, `ROUNDTRIP_TOL_M`, `QPOS_TOL`, `SITE_TOL_M`), time/quaternion/digest tolerances (`UNIT_TOL`, `TIME_TOL`, `SUB_TOL`, `ATOL`, `RTOL`, `ANTIPODAL_TOL`, `TIME_EPS`) | Mirrored provisional C3 kink bounds (`check/kink.rs`: `FAIL_ABOVE`, `DV_FAIL_ABOVE`, `SPIKE_FAIL_ABOVE`), transfer/readback warning bands (`DENSE_TRANSFER_WARN_MM`, `FRAME_WARN_TICK_FRACTION`) |
 
 ## 4. Phase 2 Calibration Procedure (Section 11.8)
@@ -61,6 +90,6 @@ Provisional `[T]` thresholds tagged `S` are promoted to `M` only through a froze
    - Choose the threshold strictly between the worst `good` clip and the mildest `bad` clip, recording the separation margin.
    - If the distributions overlap, do not force an `M` promotion; either refine the metric or keep the threshold as `S` with the overlap documented.
 5. **Promote tag and record provenance:**
-   - Update the constant's inline/header comment from `S (owner, ..., provisional ...)` to `M (calibrated on <manifest-id> <sha256-prefix>: good max <X>, bad min <Y>)`.
+   - Update the constant's inline/header comment from `S (provisional, agent-set ..., pending owner label; ...)` to `M (calibrated on <manifest-id> <sha256-prefix>: good max <X>, bad min <Y>)`.
    - Update the inventory table in `docs/THRESHOLDS.md`.
    - Add or update unit tests to pin the calibrated constant and verify no regression on synthetic boundary cases.

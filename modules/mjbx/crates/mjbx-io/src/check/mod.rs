@@ -57,7 +57,7 @@ pub const SITE_TOL_MM: f64 = 1.0;
 // threshold-source: M (Blender half-turn display flip guard margin, gate G6)
 pub const FLIP_MARGIN: f64 = 0.1;
 /// The axis test passes up to this many pixels (`frame_metrics.py axis`).
-// threshold-source: M (frame_metrics.py axis 1 px pass bound)
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; 1 px axis pass bound mirrored from the external frame metrics script)
 pub const AXIS_TOL_PX: f64 = 1.0;
 
 /// A named file given to the check.

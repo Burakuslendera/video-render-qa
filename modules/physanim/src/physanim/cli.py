@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("clip")
     s.add_argument("--site", help="contact site name (default: the clip's metadata 'site'; none: joints only)")
     s.add_argument("--keys", help="key table JSON the clip was made from ({'qpos': [[...]]})")
-    s.add_argument("--tol-mm", type=float, default=1.0)
+    s.add_argument("--tol-mm", type=float, default=1.0)  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; verify site tolerance in mm, mirrors verify.DEFAULT_TOL_MM)
     s.add_argument("-o", "--output")
     s.set_defaults(func=_verify)
     s = sub.add_parser("check", help="feasibility metrics (free-floating inverse dynamics)")

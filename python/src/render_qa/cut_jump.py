@@ -17,9 +17,9 @@ from .common import (RESULT_FAIL, RESULT_PASS, add_common_args, ciede2000, envel
                      rgb_hex, srgb_to_lab, utf8_stdout, write_json)
 from .config import guard as _config_guard
 
-DEFAULT_COLOR_THRESHOLD = 2.0  # threshold-source: S (owner, 2026-12-06, default mean per-pixel dE00 cut-jump limit)
-DEFAULT_SHIFT_THRESHOLD = 1.0  # threshold-source: S (owner, 2026-12-06, default edge-shift cut-jump limit in px)
-MIN_PHASE_SHARPNESS = 5.0      # threshold-source: S (owner, 2026-12-06, minimum phase-correlation peak sharpness for reliable shift)
+DEFAULT_COLOR_THRESHOLD = 2.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default mean per-pixel dE00 cut-jump limit)
+DEFAULT_SHIFT_THRESHOLD = 1.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; default edge-shift cut-jump limit in px)
+MIN_PHASE_SHARPNESS = 5.0      # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; minimum phase-correlation peak sharpness for reliable shift)
 JND_DE2000 = 2.3               # threshold-source: M (CIE 2000 standard just-noticeable difference threshold)
 
 

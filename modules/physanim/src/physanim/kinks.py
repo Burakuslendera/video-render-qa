@@ -53,11 +53,11 @@ MIN_FLIGHT = 12                 # samples (20 ms at 600 Hz): shorter runs are fl
 EDGE_GUARD = 13                 # samples skipped at each end of a flight: 30 fps flags round to +-10 samples, plus 3 of stencil
 # FAIL above this (m/s^2). Calibrated on the clean set (docs/KINKS.md, tests/calibrate_kinks.py): 20 take-off phases
 # of a clean ballistic hop put through the 30 fps spline plus real clean references. threshold = max(p95 + 1, 1.2 max).
-# threshold-source: S (owner, 2026-12-06, provisional [T] accel kink gate from docs/KINKS.md and tests/calibrate_kinks.py)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] accel kink gate from docs/KINKS.md and tests/calibrate_kinks.py)
 FAIL_ABOVE = 6.0                # m/s^2 [T: provisional]
-# threshold-source: S (owner, 2026-12-06, provisional [T] velocity-step gate over median window, docs/KINKS.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] velocity-step gate over median window, docs/KINKS.md)
 DV_FAIL_ABOVE = 0.3             # m/s: velocity change over the median window not explained by ballistic flight
-# threshold-source: S (owner, 2026-12-06, provisional [T] single-sample velocity-jump gate, docs/KINKS.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; provisional [T] single-sample velocity-jump gate, docs/KINKS.md)
 SPIKE_FAIL_ABOVE = 0.5          # m/s: single-sample velocity jump
 
 PASS, FAIL, SKIP, NOTM = "PASS", "FAIL", "SKIP", "NOTM"

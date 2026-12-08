@@ -26,7 +26,7 @@ DEFAULT_TOL_MM = 1.0
 
 
 def verify(m: mujoco.MjModel, clip, *, site: str | None = None, keys=None, tol_mm: float = DEFAULT_TOL_MM,
-           range_tol: float = 1e-6) -> dict:
+           range_tol: float = 1e-6) -> dict:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; joint range violation tolerance in radians)
     problems = validate({k: v for k, v in clip.items() if not k.startswith("_")})
     meta = clip.get("_meta", {}) or {}
     site = site or meta.get("site") or None          # no default: without a site only joints are checked

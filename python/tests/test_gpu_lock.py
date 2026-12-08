@@ -303,7 +303,8 @@ def test_ownerless_cleanup_never_removes_a_directory_we_did_not_create(monkeypat
 
     def boom(_lock, _record):
         shutil_rmtree(lock)
-        os.mkdir(lock)  # someone else's fresh directory
+        time.sleep(0.05)  # a real replacement comes later; Linux timestamps tick at about 4 ms
+        os.mkdir(lock)  # someone else's fresh directory (a freed inode number is often reused: same st_ino)
         raise OSError("owner write failed")
 
     import shutil as _sh

@@ -387,12 +387,16 @@ def _timeout_hint(lock: Path) -> str:
 
 
 def _dir_identity(path: Path):
-    """Identity of a directory instance: (device, inode, creation time where the platform reports one).
-    A directory that was deleted and created again by someone else has a different identity."""
+    """Identity of a directory instance: (device, inode, creation or change time).
+    A directory that was deleted and created again by someone else has a different identity.
+    The inode alone is not enough: Linux file systems hand a freed inode number to the next mkdir, so a replaced
+    directory can carry the same (device, inode). Where no creation time exists (Linux) the change time stands in:
+    an ownerless directory we just created is empty and nothing of ours touches it before we write owner.json,
+    so its change time stays put, while a replacement made later gets a later one."""
     st = os.stat(path)
     born = getattr(st, "st_birthtime_ns", None)
-    if born is None and sys.platform == "win32":
-        born = st.st_ctime_ns  # creation time on Windows
+    if born is None:
+        born = st.st_ctime_ns  # creation time on Windows; last change time on Linux
     return (st.st_dev, st.st_ino, born)
 
 

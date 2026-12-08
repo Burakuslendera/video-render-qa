@@ -17,20 +17,20 @@ TOOL_VERSION = "0.1.0"
 PASS, FAIL, WARN, SKIP, NOTM = "PASS", "FAIL", "WARN", "SKIP", "NOTM"
 
 # WK01 (pre-registered, docs/WALK_GATES.md)
-# threshold-source: S (owner, 2026-12-06, pre-registered WK01/WK03 stance foot slide WARN gate, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered WK01/WK03 stance foot slide WARN gate, docs/WALK_GATES.md)
 SLIDE_WARN_MM = 2.0
-# threshold-source: S (owner, 2026-12-06, pre-registered WK01/WK03 stance foot slide FAIL gate, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered WK01/WK03 stance foot slide FAIL gate, docs/WALK_GATES.md)
 SLIDE_FAIL_MM = 10.0
 # threshold-source: M (minimum 2 samples required to define a pairwise horizontal run diameter in WK01)
 MIN_RUN_SAMPLES = 2
-# threshold-source: S (owner, 2026-12-06, pre-registered WK01 Amendment 2 brief stance-flag dropout bridge, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; pre-registered WK01 Amendment 2 brief stance-flag dropout bridge, docs/WALK_GATES.md)
 DROPOUT_S = 0.1            # Amendment 2: a False gap this short between two stance runs of one foot is bridged
 # WK03 (the compute_loop defaults of motion_archive.reuse, issue #79)
-# threshold-source: S (owner, 2026-12-06, WK03 loop lateral/height tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; WK03 loop lateral/height tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
 LOOP_POS_TOL_M = 0.05
-# threshold-source: S (owner, 2026-12-06, WK03 loop root-yaw tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; WK03 loop root-yaw tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
 LOOP_ROT_TOL_RAD = 0.1
-# threshold-source: S (owner, 2026-12-06, WK03 loop hinge-angle tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
+# threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; WK03 loop hinge-angle tolerance from motion_archive.reuse issue #79, docs/WALK_GATES.md)
 LOOP_HINGE_TOL_RAD = 0.1
 
 

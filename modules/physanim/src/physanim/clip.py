@@ -52,7 +52,7 @@ def joint_keys(clip) -> list[str]:
     return sorted(k[len(JOINT_PREFIX):] for k in clip if k.startswith(JOINT_PREFIX))
 
 
-def validate(clip, *, quat_tol: float = 1e-3, time_tol: float = 1e-6) -> list[str]:
+def validate(clip, *, quat_tol: float = 1e-3, time_tol: float = 1e-6) -> list[str]:  # threshold-source: S (provisional, agent-set 2026-12-07, pending owner label; clip validation bounds for unit-quaternion norm and time-step regularity)
     """Return a list of problems (empty when the clip is valid). Never raises for bad content."""
     problems = []
     for k in REQUIRED:
