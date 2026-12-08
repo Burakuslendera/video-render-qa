@@ -57,7 +57,7 @@ test('kit intended caps equal python/src/render_qa/intended.py (source of truth)
   assert.ok(ratio, 'DEFAULT_MAX_COVERAGE_RATIO not found in intended.py');
   assert.equal(INTENDED_MAX_COVERAGE_RATIO, Number(ratio[1]));
   // Both sides carry a threshold-source tag.
-  assert.match(read('modules/remotion-kit/src/creative/index.ts'), /threshold-source:\s*S \(mirror of python\/src\/render_qa\/intended\.py DEFAULT_MAX_FRAMES/);
+  assert.match(read('modules/remotion-kit/src/creative/index.ts'), /threshold-source:\s*S \(provisional, agent-set [0-9-]+, pending owner label; mirror of python\/src\/render_qa\/intended\.py DEFAULT_MAX_FRAMES/);
 });
 
 // ---------------------------------------------------------------- toIntendedEvents behaviour
