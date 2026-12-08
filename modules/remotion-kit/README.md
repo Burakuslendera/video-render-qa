@@ -114,10 +114,13 @@ export const Scene = () => (
   folder; it removes GLSL comments, applies the listed identifier renames and refuses non-ASCII text.
   `BACKDROP_GLSL_PROVENANCE` records the source label, contract and sha256 of every input and output; a sync is a re-run
   plus a diff review.
-- **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in milliseconds, but
-  the first frame compiles the mode's shader, which for `risograph` and `plaster` can exceed Remotion's default 30 s
-  timeout: raise the render timeout (`--timeout` / `timeoutInMilliseconds`) when rendering them with ANGLE. Measurements
-  per mode, GL backend and size, the GPU use and the 4K encode check: [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md);
+- **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in milliseconds and
+  the frame time is capture (about 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the first frame of a tab
+  compiles the mode's shader: 3 to 28 s for most modes and 55 to 78 s for `risograph`, above Remotion's default 30 s
+  timeout. Raise the render timeout to 120 s (`--timeout` / `timeoutInMilliseconds`) for scenes that use it, or render
+  them with `--gl=vulkan` (every mode compiles in under 2 s; 41 % less total time in the bench); frames differ between
+  backends, so keep one backend per video. The repository-wide GL setting is unchanged. Measurements per mode, backend
+  and size, GPU use and the 4K encode check: [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md);
   `tools/bench-shader-backdrop.mjs` repeats them.
 
 ## Type

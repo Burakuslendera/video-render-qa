@@ -9,7 +9,7 @@
 //
 // Defaults are the pinned render profile of this repository (docs/CONFIG.md: `--gl=angle` with
 // `{"force_high_performance_gpu":true}`); `--gl default` passes no GL flag. Needs KIT_BROWSER_EXECUTABLE. Frames are written
-// to DIR/<mode>-<height>/ and deleted after hashing unless named in --keep (for an encode check). DIR must be outside the
+// to DIR/<tag>/<mode>-<height>/ and deleted after hashing unless named in --keep (for an encode check). DIR must be outside the
 // repository. Writes DIR/bench-<tag>.json and prints one line per run. Machine state (power source, power plan, process
 // priority) is read and recorded, never changed.
 import { spawn, spawnSync } from 'node:child_process';
@@ -127,7 +127,7 @@ for (const h of sizes) {
   for (const mode of modes) {
     const id = `BackdropBench${h}`;
     const inputProps = { recipe: recipe(mode), control: 'none' };
-    const dir = path.join(out, `${mode}-${h}`);
+    const dir = path.join(out, tag, `${mode}-${h}`); // per tag: a later run with another tag never deletes kept frames
     fs.rmSync(dir, { recursive: true, force: true });
     const adapters = new Set();
     const stop = gpuSampler();
