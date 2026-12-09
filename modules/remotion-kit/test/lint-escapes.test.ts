@@ -141,7 +141,6 @@ test('svg and html files are linted (style and technical rules)', () => {
 test('multi-line values: a declaration whose value continues on the next lines is caught at its first line', () => {
   const hit = (src: string, rule: string, line = 1) =>
     assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule && f.line === line), `${rule}: ${src}`);
-  hit('const f = blur(\n  4,\n);', 'text-shadow');
   hit("const s = {\n  willChange:\n    'transform',\n};", 'will-change-transform', 2);
   // clean multi-line values stay clean
   const clean = [

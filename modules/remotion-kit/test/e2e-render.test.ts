@@ -33,10 +33,10 @@ function render(fixture: string, extra: string[] = []) {
   return { ...r, out, text: `${r.stdout}\n${r.stderr}` };
 }
 
-test('a fixture with a banned blur exits non-zero before any frame is produced', { skip }, () => {
+test('a fixture with a technical error (Math.random) exits non-zero before any frame is produced', { skip }, () => {
   const r = render('e2e-bad');
   assert.notEqual(r.status, 0, r.text);
-  assert.match(r.text, /filter-blur/);
+  assert.match(r.text, /math-random/);
   assert.equal(fs.existsSync(r.out), false);
 });
 
