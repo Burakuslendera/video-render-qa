@@ -50,6 +50,132 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   pan of the neutral theme, `flicker-scan` reported 0 flashes, 0 pops and 0 zigzags, and `grid-shimmer` reported 0.0 events per 1000
   background tile-frames at 540p, 720p and 1080p (the machine was noisy during the run).
 
+## Shader backdrop
+
+`ShaderBackdrop` draws a full-frame procedural background with a WebGL 1 fragment shader: six modes (`plaster`, `grid`,
+`topo`, `linen`, `glass`, `risograph`). It is a separate, optional background; the notebook surface (`NotebookGrid`,
+`PaperGround`) does not use it and is unchanged, and the shader's `grid` mode is not the notebook grid. Shaders, recipe and
+uniform mapping follow the background generator render contract v1 (2026-12-09, with its same-day additions: English
+keys, the CRT block, plaster `subStyle`, risograph fluid motion, compile-time defines).
+
+```tsx
+import { AbsoluteFill } from 'remotion';
+import { ScreenGrain, ShaderBackdrop, type BackdropRecipeInput } from '@video-render-qa/remotion-kit';
+
+const recipe: BackdropRecipeInput = {
+  schemaVersion: 1,
+  mode: 'plaster',
+  seed: 7,
+  color: { base: { palette: ['#1a3650', '#3b6688', '#719cbb'], second: '#4a6f8a' }, pigment: {} },
+  texture: { p1: 0.56, p2: 0.48, p3: 0.34 },
+  light: { rig: 'softbox' },
+  film: { stock: '35mm' }, // grain.source left out: 'engine', ScreenGrain below is the grain
+  motion: { speed: 0.15 },
+};
+
+export const Scene = () => (
+  <AbsoluteFill>
+    <ShaderBackdrop recipe={recipe} />
+    {/* content */}
+    <ScreenGrain mode="dark" />
+  </AbsoluteFill>
+);
+```
+
+- **Recipe (schemaVersion 1).** `schema/shader-backdrop-recipe.schema.json` (exported as
+  `./shader-backdrop-recipe.schema.json`). Required: `schemaVersion`, `mode`, `seed` (0..2^32-1), `color.base.palette` (three
+  `#rrggbb`) and `color.base.second`, and the blocks `color.pigment`, `texture`, `light`, `film`, `motion` (may be empty: every
+  key in them has a default). Blocks: `color.pigment` (`hue`, `sat`, `val`, `undertone`, `undertoneAmount`, `mixSeed`),
+  `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`, their meaning per mode is in the contract; and the
+  optional risograph `fluid` block, contract section 12, off unless enabled),
+  Plaster's `subStyle` defaults to 1 (marmorino); a recipe that sets `subStyle: 0` keeps the original look, and a plaster recipe
+  without `subStyle` renders marmorino (it rendered the original look before 2026-12-09). Every other mode defaults to 0.
+  Light below 5400 K keeps a saturated wall's hue within 20 degrees (contract section 13b: a blue wall goes blue-grey at 2700 K,
+  not olive); 5400 K and cool light are unchanged.
+  `light` (`rig`, `exposure`, `contrast`, `temperatureK`, `haze`, `anchor`, `gobo.{type,strength,size,softness}`, `dust`),
+  `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, the optional `textureSpeed` and
+  `lightSpeed`, `breath.{enabled,amount,periodSec}`),
+  and the optional `crt` block (`enabled`, `enabledBy`, `scanlines`, `lines`, `mask`, `maskStrength`, `curvature`, `edge`,
+  `bloom`, `convergence`, `flicker`, `roll`; contract section 11): without the block, or with `enabled: false`, the CRT
+  uniforms are zero and the frame is the same as without it. CRT flicker is seeded by the seed and the frame and the hum
+  bar moves with time, so it stays frame-deterministic.
+  Every key and enum value is a stable English id (`plaster`, `softbox`, `35mm`, `clay`), never a display string. Unknown
+  keys are allowed (the contract only grows). Validate a file in Node with `validateShaderBackdropRecipe` /
+  `assertShaderBackdropRecipe` from `./validate`; the component runs the same check (`checkBackdropRecipe`, plus the
+  per-mode limits: `p2` above 1 only for `risograph`, `p5` at most 90 for it) and fails the render with every error listed.
+- **Grain source.** `film.grain.source: 'engine'` is the kit default (also when the key is missing; the generator's own
+  default is `'generator'`): the shader draws no film grain, the kit `ScreenGrain` is the single grain source of the frame;
+  the stock's tone curve and halation still apply, and so does the 1/255 dither, seeded by the recipe seed only (the
+  contract's `STATIC_DITHER` define, section 13): a fixed pattern, so the backdrop has no temporal noise of its own and
+  `ScreenGrain` is the only one. `'generator'`: the shader draws its own grain, seeded by `hashU32(seed, frame)` (the
+  dither follows the frame too); do not add `ScreenGrain` on top. Generator grain changes every frame, which the
+  screen-grain rule (render rules 5.2, lint `animated-grain`) avoids for the engine's own grain: use it only when that look
+  is wanted. This is a dated, additive contract change (the generator's CONTRACT.md section 13), opt-in per program;
+  the generator's own standalone page, which embeds the earlier GLSL, is unaffected.
+- **Determinism.** The image is a pure function of (recipe, frame, fps, width, height): texture time
+  `t = frame / fps * speed * textureSpeed`, breathing light `amount * sin(2 pi * seconds / periodSec)`, the rig light path a
+  function of the light time `frame / fps * speed * lightSpeed` (or a fixed `light.anchor`), no pointer input, no clock. Uniforms come from the contract's own `packUniforms`
+  (`backdropUniforms`), called without the live-preview options. Each frame is drawn synchronously in a layout effect into
+  a canvas that keeps its drawing buffer. `test/backdrop.browser.test.ts` renders every mode twice and from two start
+  frames and requires byte-identical PNG frames; that time advances is checked against a frozen-time control of the same
+  recipe (frames 0 and 23 must differ by more than the grain and dither noise floor, and the frozen control must fail the
+  same rule); two more negative controls (clock-seeded noise, time accumulated per drawn frame) must fail the determinism
+  check. `test/backdrop.test.ts` bans time APIs, random sources, deferred callbacks (`requestAnimationFrame`,
+  `requestIdleCallback`, `queueMicrotask`, timers), `Date`, `crypto.getRandomValues`, `randomUUID` and pointer, touch and
+  wheel input in `src/backdrop`.
+- **Split clocks (texture time and light time).** `motion.textureSpeed` and `motion.lightSpeed` (optional, 0 to 4, missing
+  = 1) multiply the base clock `frame / fps * speed`: the texture motion (pattern flow, risograph fluid) runs on
+  `base * textureSpeed`, the light motion (rig drift, gobo sway, dust) on `base * lightSpeed`; breathing stays on frame time. Plaster has no texture motion (all of its motion is light), so
+  `textureSpeed` does not change a plaster wall.
+  This is how a calm zone behind text keeps its light in step with the rest of the frame: give the layer behind the text
+  `textureSpeed: 0` (or a small value) and leave `lightSpeed` and `speed` as in the other layers, and its light drifts
+  with theirs while its pattern holds still. Slowing `speed` instead slows the light too, and the light of that zone then
+  no longer matches the frame around it. Without the fields both clocks equal the earlier single clock bit for bit (same
+  uniforms, same frame hashes). Packing: the texture time stays in `u_resTime.z`; the light time is a new
+  `uniform float u_lightTime`. The shaders already used 16 uniform vectors (the WebGL 1 minimum), but the GLSL ES 1.00
+  packing rules (Appendix A) put a float into the free fourth column of a `vec3` row, and the five `vec3` uniforms leave
+  five such columns: 17 uniforms, still 16 rows (a test runs the packing algorithm and its negative controls). Contract
+  section 14 in the generator output; details in docs/SHADER_BACKDROP.md.
+- **Capture path.** `preserveDrawingBuffer` and the draw in a layout effect are defensive under Remotion 4.0.547, which
+  captures a frame only after the commit; a test checks what they protect: the PNG of the frame capture holds the same bytes
+  that `readPixels` returns in the commit. The drawing buffer must be the composition size: if the browser clamps a large
+  canvas the render stops with `cancelRender` and a message naming both sizes, instead of stretching a smaller frame.
+  Frames above 1.5 Mpx are drawn in bands (the band size is injectable, `createBackdropRenderer(canvas, { bandPixels })`; a
+  test draws every mode in tiny bands and compares the `readPixels` of the banded draw with the single pass).
+- **WebGL context.** The canvas is created by the layout effect and, when the effect is cleaned up (unmount, StrictMode's
+  simulated remount, a hidden subtree), its WebGL context is released with `WEBGL_lose_context`; an effect that runs again
+  starts with a new canvas. A video of many scenes stays under the browser's 16 active contexts (a test renders 24
+  sequential scenes, with canvases kept alive, and a control that does not release must warn "Too many active WebGL
+  contexts").
+- **Panel metadata.** `BACKDROP_PARAMS` lists every panel parameter of the schema (dotted key, group, type, range, default,
+  options) with an i18n key instead of a label: `backdrop.param.<key>` (`backdrop.param.light.haze`), options
+  `backdrop.option.<key>.<value>`, and for the per-mode texture parameters `backdrop.param.<mode>.<key>`
+  (`backdropParamI18nKey`). Translations live with the panel, not in this repository.
+- **Sources.** `src/backdrop/glsl/` (one TypeScript string module per shader) and `src/backdrop/core/render.ts` (the
+  contract's render core, copied byte for byte) are generated by `tools/import-backdrop-glsl.mjs` from a generator output
+  folder; it removes GLSL comments, applies the listed identifier renames and refuses non-ASCII text.
+  `BACKDROP_GLSL_PROVENANCE` records the source label, contract and sha256 of every input and output; a sync is a re-run
+  plus a diff review. The sources carry optional compile-time `#define`s (contract section 13: `RISO_STYLE`, `RISO_FLUID`,
+  `PLASTER_MARM`, `STATIC_DITHER`, and section 13b's `WARM_GUARD` for light below 5400 K); the renderer prepends them (`backdropShaderDefines`) and keeps one program per
+  (mode, sub-style, fluid on or off); without a define a program is the plain contract one (`specialize: false`).
+- **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in 2 to 50 ms at
+  1080p and the frame time is capture (about 0.17 to 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the
+  first frame of a tab compiles the mode's shader inside the browser. The renderer compiles one program per (mode,
+  sub-style, fluid on or off), with the branches the frame never takes made compile-time constants (contract section 13),
+  which on the test laptop gives (first draw, 1080p): grid, linen, glass 1.1 to 1.6 s, topo 3.8 to 4.4 s, plaster 10.5 to
+  11.4 s (marmorino 3.4 to 3.9 s), risograph ring, rectangle and gradient 1.6 to 2.3 s, risograph sand flow 19 to 20 s and
+  sand flow with fluid motion 34 to 35 s; the plain contract program took 22 to 56 s for plaster and the risograph variants
+  (47 to 48 s for the three risograph sub-styles that now compile in about 2 s). Remotion's default timeout is 30 s, so the
+  sand flow with fluid motion still fails at the default under angle, and a slower machine or a busy GPU can push the
+  others over it: raise the timeout to 120 s (`--timeout=120000` / `timeoutInMilliseconds`; for seek-parity
+  `--remotion-arg=--timeout=120000`) for scenes that use plaster or risograph, or render them with `--gl=vulkan` (every
+  variant compiles in 0.02 to 1.2 s there; 41 % less total time in the full bench). The component prints a
+  `console.warn` with this advice when the adapter is Direct3D 11 and the mode is plaster or risograph. Frames differ
+  between backends, so keep one backend per video. The repository-wide GL setting is unchanged. Measurements per mode,
+  variant, backend and size (with the version of the sources each table was measured on), GPU use and the 4K encode check:
+  [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md); `tools/bench-shader-backdrop.mjs` and
+  `tools/bench-backdrop-compile.mjs` repeat them.
+
 ## Type
 
 - `Highlighter` draws one rough marker band per text line (colour, opacity and blend from the theme mode; the blend matters on dark

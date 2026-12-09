@@ -3,7 +3,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { bundle } from '@remotion/bundler';
-import { openBrowser, renderFrames, renderStill, selectComposition } from '@remotion/renderer';
+import { openBrowser, renderFrames, renderStill, selectComposition, type ChromiumOptions } from '@remotion/renderer';
 
 /**
  * Browser harness for tests that need a real Chrome: bundles test/compositions once per process and renders
@@ -57,11 +57,12 @@ export interface ProbeResult {
 }
 
 /** Renders one frame of a test composition. Rejects with the composition's thrown error message. */
-async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false): Promise<ProbeResult> {
+async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false, opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {}): Promise<ProbeResult> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
   const puppeteerInstance = shared ? await getSharedBrowser() : undefined;
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port, chromiumOptions, timeoutInMilliseconds });
   const logs: string[] = [];
   const all: { type: string; text: string }[] = [];
   const dir = path.join(kitRoot, '.kit-test-out');
@@ -77,6 +78,8 @@ async function renderFrameOnce(id: string, frame: number, inputProps: Record<str
     puppeteerInstance,
     port,
     scale,
+    chromiumOptions,
+    timeoutInMilliseconds,
     onBrowserLog: (log) => {
       all.push({ type: log.type, text: log.text });
       if (log.text.startsWith('probe:')) logs.push(log.text.slice('probe:'.length));
@@ -92,13 +95,23 @@ export const probeJson = (logs: string[]): any[] => logs.map((l) => JSON.parse(l
 
 /**
  * Renders frames [from, to] of a composition into a PNG sequence in `dir` (element-N.png, N = frame number),
- * serially (concurrency 1). Used for tool runs and hash checks.
+ * serially (concurrency 1). Used for tool runs and hash checks. `opts.chromiumOptions` (for example a `gl` value) applies to
+ * the composition selection and the render, `opts.timeoutInMilliseconds` to both as well (Remotion default 30000); default:
+ * neither, as in every other harness call.
  */
-export async function renderSequence(id: string, dir: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<string[]> {
+export async function renderSequence(
+  id: string,
+  dir: string,
+  from: number,
+  to: number,
+  inputProps: Record<string, unknown> = {},
+  opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {},
+): Promise<string[]> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
   fs.rmSync(dir, { recursive: true, force: true });
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, port, chromiumOptions, timeoutInMilliseconds });
   await renderFrames({
     composition,
     serveUrl: url,
@@ -109,19 +122,25 @@ export async function renderSequence(id: string, dir: string, from: number, to: 
     inputProps,
     browserExecutable,
     port,
+    chromiumOptions,
+    timeoutInMilliseconds,
     onStart: () => undefined,
     onFrameUpdate: () => undefined,
   });
   return fs.readdirSync(dir).filter((f) => f.endsWith('.png')).sort().map((f) => path.join(dir, f));
 }
 
-/** Renders one frame; retries once when the browser page crashes (observed rarely after many renders in one process). */
-export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1): Promise<ProbeResult> {
+/**
+ * Renders one frame; retries once when the browser page crashes (observed rarely after many renders in one process).
+ * `opts.chromiumOptions` (a `gl` value, flags) and `opts.timeoutInMilliseconds` apply to the composition selection and the
+ * render; default: neither, as in every other harness call.
+ */
+export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {}): Promise<ProbeResult> {
   try {
-    return await renderFrameOnce(id, frame, inputProps, scale);
+    return await renderFrameOnce(id, frame, inputProps, scale, false, opts);
   } catch (e) {
     if (!String((e as Error).message).includes('Page crashed')) throw e;
-    return renderFrameOnce(id, frame, inputProps, scale);
+    return renderFrameOnce(id, frame, inputProps, scale, false, opts);
   }
 }
 
@@ -164,11 +183,20 @@ export interface RangeOutcome {
  * Renders frames [from, to] serially (no image output) in the shared browser and reports how it ended: the error
  * message of a failed render (a guard in throw mode) and every console line, guard report lines parsed.
  */
-export async function renderRange(id: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<RangeOutcome> {
+export async function renderRange(
+  id: string,
+  from: number,
+  to: number,
+  inputProps: Record<string, unknown> = {},
+  opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {},
+): Promise<RangeOutcome> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
-  const puppeteerInstance = await getSharedBrowser();
+  // the shared browser has the default launch flags; a `gl` value or flags are launch arguments, so they get their own browser
+  const own = chromiumOptions ? await openBrowser('chrome', { browserExecutable, chromiumOptions }) : undefined;
+  const puppeteerInstance = own ?? (await getSharedBrowser());
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port, chromiumOptions, timeoutInMilliseconds });
   const all: { type: string; text: string }[] = [];
   let error: string | null = null;
   try {
@@ -183,12 +211,16 @@ export async function renderRange(id: string, from: number, to: number, inputPro
       browserExecutable,
       puppeteerInstance,
       port,
+      chromiumOptions,
+      timeoutInMilliseconds,
       onBrowserLog: (log) => all.push({ type: log.type, text: log.text }),
       onStart: () => undefined,
       onFrameUpdate: () => undefined,
     });
   } catch (e) {
     error = String((e as Error).message ?? e);
+  } finally {
+    await own?.close({ silent: true });
   }
   const guardLines = all
     .map((c) => c.text.indexOf('[GUARD] '))

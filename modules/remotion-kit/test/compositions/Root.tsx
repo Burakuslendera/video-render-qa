@@ -13,6 +13,8 @@ import { CoverageProbe, FitProbe, HighlightProbe } from './TypeProbes.js';
 import { InsertProbe } from './InsertProbes.js';
 import { Bridge2D3D } from './Bridge2D3D.js';
 import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
+import { BACKDROP_BENCH_FRAMES, BACKDROP_PROBE, BackdropPixels, BackdropProbe, BackdropReadback, BackdropReshown, BackdropScenes, BackdropTiming, probeRecipe, type BackdropControl, type PixelCase } from './BackdropProbes.js';
+import { BackdropClocks, type ClockCase } from './BackdropClocks.js';
 import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
 
 const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
@@ -55,5 +57,15 @@ export const Root: React.FC = () => (
       />
     ))}
     <Composition id="StartFrameProbe" component={StartFrameProbe} durationInFrames={START_FRAME_PROBE.frames} fps={30} width={START_FRAME_PROBE.width} height={START_FRAME_PROBE.height} defaultProps={{ composited: 'none' as StartFrameComposited, parts: 'text' as StartFrameParts }} />
+    <Composition id="BackdropProbe" component={BackdropProbe} durationInFrames={BACKDROP_PROBE.frames} fps={BACKDROP_PROBE.fps} width={BACKDROP_PROBE.width} height={BACKDROP_PROBE.height} defaultProps={{ recipe: probeRecipe('plaster'), control: 'none' as BackdropControl }} />
+    <Composition id="BackdropPixels" component={BackdropPixels} durationInFrames={1} fps={30} width={96} height={54} defaultProps={{ cases: [] as PixelCase[] }} />
+    <Composition id="BackdropReadback" component={BackdropReadback} durationInFrames={BACKDROP_PROBE.frames} fps={BACKDROP_PROBE.fps} width={BACKDROP_PROBE.width} height={BACKDROP_PROBE.height} defaultProps={{ recipe: probeRecipe('grid') }} />
+    <Composition id="BackdropReshown" component={BackdropReshown} durationInFrames={4} fps={30} width={64} height={36} defaultProps={{ recipe: probeRecipe('grid', 'engine') }} />
+    <Composition id="BackdropScenes" component={BackdropScenes} durationInFrames={24} fps={30} width={64} height={36} defaultProps={{ recipe: probeRecipe('grid', 'engine'), count: 24, control: 'kit' as 'kit' | 'strict' | 'leak' }} />
+    <Composition id="BackdropTiming" component={BackdropTiming} durationInFrames={1} fps={30} width={1920} height={1080} defaultProps={{ recipe: probeRecipe('plaster', 'engine'), specialize: true }} />
+    {([[1920, 1080], [2560, 1440], [3840, 2160]] as const).map(([w, h]) => (
+      <Composition key={h} id={`BackdropBench${h}`} component={BackdropProbe} durationInFrames={BACKDROP_BENCH_FRAMES} fps={30} width={w} height={h} defaultProps={{ recipe: probeRecipe('plaster', 'engine'), control: 'none' as BackdropControl }} />
+    ))}
+    <Composition id="BackdropClocks" component={BackdropClocks} durationInFrames={1} fps={30} width={160} height={90} defaultProps={{ cases: [] as ClockCase[] }} />
   </>
 );

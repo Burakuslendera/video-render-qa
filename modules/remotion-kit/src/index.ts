@@ -33,3 +33,5 @@ export * from './cursor/index.js';
 export * from './bridge/index.js';
 
 export * from './creative/index.js';
+
+export * from './backdrop/index.js';

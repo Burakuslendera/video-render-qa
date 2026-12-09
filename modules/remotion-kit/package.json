@@ -2,7 +2,7 @@
   "name": "@video-render-qa/remotion-kit",
   "version": "0.1.0",
   "private": true,
-  "description": "Neutral Remotion component kit: motion, theme, notebook surface, type, per-frame layout guards, 2.5D depth, ink and cursor.",
+  "description": "Neutral Remotion component kit: motion, theme, notebook surface, type, per-frame layout guards, 2.5D depth, ink, cursor and a WebGL shader backdrop.",
   "license": "UNLICENSED",
   "type": "module",
   "sideEffects": false,
@@ -35,6 +35,7 @@
       "import": "./dist/assets/os-pointer/index.js"
     },
     "./theme.schema.json": "./schema/notebook-theme.schema.json",
+    "./shader-backdrop-recipe.schema.json": "./schema/shader-backdrop-recipe.schema.json",
     "./package.json": "./package.json"
   },
   "bin": {
