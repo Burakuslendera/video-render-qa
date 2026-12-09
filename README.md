@@ -21,7 +21,8 @@ Available now:
 
 - **Measurement tools** (`python/`, package `render-qa`): `frame-hash` (per-frame pixel md5, two-run
   compare), `seek-parity`, `resource-sampler`, `audio-sync`, `color-check`, `cut-jump`, `flicker-scan`, `grid-shimmer`, `grid-lineprof`, `frame-diff`,
-  `head-angle-error`, `summary`, `machine-idle`. See [python/README.md](python/README.md).
+  `head-angle-error`, `summary`, `machine-idle`, plus `mask-diff` and `insert-check` (3D inserts), `final-mux`
+  (final-deliverable mux gates) and `blender-run` (headless Blender with a timeout). See [python/README.md](python/README.md).
 - **GPU lock (opt-in, off by default)**: when a lock folder is set, one GPU job at a time across agents and
   checkouts, with process-tree tracking; `gpu-run` runs any command (for example a Blender or Remotion render)
   while holding it. With no setting `gpu-run` runs the command unlocked.
@@ -44,7 +45,16 @@ Available now:
   recorded decision. Nothing in the archive is ever selected automatically.
 - **Remotion component kit** ([modules/remotion-kit](modules/remotion-kit/README.md)): neutral 2D/2.5D Remotion
   components, motion instances, camera paths, strict theme schema, per-frame layout/style guards, creative-direction
-  helpers, and a bundler-integrated determinism/style lint.
+  helpers, and a bundler-integrated determinism/style lint. It also holds:
+  - **`ShaderBackdrop`**: a full-frame procedural background drawn by a WebGL 1 fragment shader, with six modes
+    (`plaster`, `grid`, `topo`, `linen`, `glass`, `risograph`), a recipe schema v1 (`schemaVersion: 1`), split clocks
+    (`motion.textureSpeed` / `motion.lightSpeed`), an optional CRT block, risograph fluid motion, plaster that defaults to
+    the marmorino look, and `film.grain.source` (`'engine'` by default: the kit `ScreenGrain` is the only grain). Each frame
+    is a pure function of (recipe, frame, fps, size); reference and measurements:
+    [modules/remotion-kit/README.md](modules/remotion-kit/README.md#shader-backdrop) and
+    [modules/remotion-kit/docs/SHADER_BACKDROP.md](modules/remotion-kit/docs/SHADER_BACKDROP.md).
+  - **3D inserts**: `Insert3D` places Blender clips with alpha frame by frame, checked by `insert-check` and
+    `mask-diff`; `MjbxBody` poses a glTF body by frame number inside a `Stage`: [modules/remotion-kit/docs/3D_INSERTS.md](modules/remotion-kit/docs/3D_INSERTS.md).
 - **Creative direction & anti-slop workflow** ([docs/CREATIVE_DIRECTOR.md](docs/CREATIVE_DIRECTOR.md), agent skill
   [skills/creative-director/SKILL.md](skills/creative-director/SKILL.md), entry point for any agent:
   [AGENTS.md](AGENTS.md)): an agent that takes the kit sets up the QA plumbing itself (lint preset left alone,
@@ -80,8 +90,8 @@ above have no status there yet.
 ## Status
 
 Milestone 1 (import of the measurement tools) is done; the physanim module (milestone 1b) holds the stable
-parts of the physics-animation work, and mjbx, the motion archive, the pipeline runner and the shared gate-result
-format have been added since. Milestones 2-6 of the plan are not started. See [docs/PLAN.md](docs/PLAN.md),
+parts of the physics-animation work, and mjbx, the motion archive, the pipeline runner, the shared gate-result
+format, and the Remotion component kit (with `ShaderBackdrop` and the 3D inserts) have been added since. Milestones 2-6 of the plan are not started. See [docs/PLAN.md](docs/PLAN.md),
 [docs/IMPORT_NOTES.md](docs/IMPORT_NOTES.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Setup
@@ -93,7 +103,13 @@ git config core.hooksPath .githooks   # enables leak-guard
 (cd modules/motion_archive && uv sync) # motion archive (Python 3.13; git and git-lfs for sync tests)
 (cd modules/mjbx && cargo build -p mjbx-cli -p mjbx-blender)  # mjbx and mjbx-blender (Rust >= 1.88; see modules/mjbx/README.md)
 npm test                              # leak-guard tests (Node >= 20)
+npm run test:kit                      # remotion-kit: npm ci, then kit lint, typecheck and tests
+npm --prefix modules/remotion-kit run build   # kit dist/ (ESM + d.ts)
 ```
+
+The kit tests that drive a real browser (`*.browser.test.ts`, the end-to-end render test) are skipped, with a stated reason,
+unless `KIT_BROWSER_EXECUTABLE` points to a Chrome headless shell (`npx remotion browser ensure` downloads one). The tests that
+call the `render_qa` tools need `python/.venv` (`uv sync`) and ffmpeg.
 
 The pre-commit hook also runs the external-code guard with any Python >= 3.9 (set `EXTERNAL_CODE_GUARD_PYTHON` to
 pick one); a commit is blocked when no interpreter is found.
@@ -106,6 +122,38 @@ Measurement tools: [python/README.md](python/README.md). Remotion component kit:
 [docs/CREATIVE_DIRECTOR.md](docs/CREATIVE_DIRECTOR.md) and [skills/creative-director/SKILL.md](skills/creative-director/SKILL.md).
 Physics animation: [modules/physanim/README.md](modules/physanim/README.md). MuJoCo-Blender transfer:
 [modules/mjbx/README.md](modules/mjbx/README.md). Configuration: [docs/CONFIG.md](docs/CONFIG.md). Running the tests: [docs/TESTING.md](docs/TESTING.md).
+
+## Rendering notes
+
+- **GL backend.** The pinned profile for Remotion renders is `--gl=angle` (on Windows Direct3D 11) with
+  `{"force_high_performance_gpu":true}`; the browser's own adapter report decides what drew, and frames differ between
+  backends, so compare only runs that use the same `--gl` value and flags ([docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md),
+  section 3.2; [docs/CONFIG.md](docs/CONFIG.md)). Keep one backend per video.
+- **Determinism.** Rules for byte-identical frames (no dependence on the start frame, no time or random sources, no
+  per-frame composited layers) are in [docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md), section 4, and enforced
+  by the kit lint and its browser tests. `ShaderBackdrop` frames are checked as byte-identical across reruns and start
+  frames, per mode, in `modules/remotion-kit/test/backdrop.browser.test.ts`.
+- **Shader compile time.** The first frame of a tab compiles the mode's shader inside the browser. Under `angle` on Direct3D 11
+  plaster takes about 3-11 s depending on its look (the default marmorino is the faster one) and risograph up to about 35 s
+  (sand flow with fluid motion, on the measuring laptop), so raise the Remotion timeout for scenes that use them (the kit advice is 120 s, for example
+  `--timeout=120000`), or render them with `--gl=vulkan`. The component warns in the console in that case; numbers per
+  mode and backend are in [modules/remotion-kit/docs/SHADER_BACKDROP.md](modules/remotion-kit/docs/SHADER_BACKDROP.md).
+
+## Continuous integration
+
+Workflows in `.github/workflows/`; all are path-filtered except `external-code-guard`, which runs on every pull request and
+every push to main:
+
+| Workflow | What it runs |
+| --- | --- |
+| `render-qa` | the full `python/` pytest suite on Python 3.13 (locked environment, ffmpeg installed), on Linux and Windows |
+| `physanim` | the `modules/physanim` tests on Python 3.11 (locked environment) |
+| `remotion-kit` | job `kit` (build, lint, typecheck, tests; no browser) and job `browser` (all kit tests with a downloaded Chrome headless shell; optional, a failure does not turn the workflow red) |
+| `external-code-guard` | the external-code guard and its tests ([docs/EXTERNAL_CODE.md](docs/EXTERNAL_CODE.md)) |
+
+The leak-guard tests (`npm test`), the `modules/motion_archive` tests, the mjbx Rust tests and the Blender-dependent suites
+have no workflow; run them locally
+([docs/TESTING.md](docs/TESTING.md)).
 
 ## leak-guard
 

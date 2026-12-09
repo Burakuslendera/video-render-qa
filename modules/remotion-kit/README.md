@@ -88,10 +88,6 @@ export const Scene = () => (
   key in them has a default). Blocks: `color.pigment` (`hue`, `sat`, `val`, `undertone`, `undertoneAmount`, `mixSeed`),
   `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`, their meaning per mode is in the contract; and the
   optional risograph `fluid` block, contract section 12, off unless enabled),
-  Plaster's `subStyle` defaults to 1 (marmorino); a recipe that sets `subStyle: 0` keeps the original look, and a plaster recipe
-  without `subStyle` renders marmorino (it rendered the original look before 2026-12-09). Every other mode defaults to 0.
-  Light below 5400 K keeps a saturated wall's hue within 20 degrees (contract section 13b: a blue wall goes blue-grey at 2700 K,
-  not olive); 5400 K and cool light are unchanged.
   `light` (`rig`, `exposure`, `contrast`, `temperatureK`, `haze`, `anchor`, `gobo.{type,strength,size,softness}`, `dust`),
   `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, the optional `textureSpeed` and
   `lightSpeed`, `breath.{enabled,amount,periodSec}`),
@@ -103,6 +99,10 @@ export const Scene = () => (
   keys are allowed (the contract only grows). Validate a file in Node with `validateShaderBackdropRecipe` /
   `assertShaderBackdropRecipe` from `./validate`; the component runs the same check (`checkBackdropRecipe`, plus the
   per-mode limits: `p2` above 1 only for `risograph`, `p5` at most 90 for it) and fails the render with every error listed.
+- **Plaster look and warm light.** Plaster's `subStyle` defaults to 1 (marmorino); a recipe that sets `subStyle: 0` keeps the
+  original look, and a plaster recipe without `subStyle` renders marmorino (it rendered the original look before 2026-12-09).
+  Every other mode defaults to 0. Light below 5400 K keeps a saturated wall's hue within 20 degrees (contract section 13b: a
+  blue wall goes blue-grey at 2700 K, not olive); 5400 K and cool light are unchanged.
 - **Grain source.** `film.grain.source: 'engine'` is the kit default (also when the key is missing; the generator's own
   default is `'generator'`): the shader draws no film grain, the kit `ScreenGrain` is the single grain source of the frame;
   the stock's tone curve and halation still apply, and so does the 1/255 dither, seeded by the recipe seed only (the
@@ -148,7 +148,7 @@ export const Scene = () => (
   sequential scenes, with canvases kept alive, and a control that does not release must warn "Too many active WebGL
   contexts").
 - **Panel metadata.** `BACKDROP_PARAMS` lists every panel parameter of the schema (dotted key, group, type, range, default,
-  options) with an i18n key instead of a label: `backdrop.param.<key>` (`backdrop.param.light.haze`), options
+  options; `modeDefault` where a mode differs: plaster `texture.subStyle` is 1) with an i18n key instead of a label: `backdrop.param.<key>` (`backdrop.param.light.haze`), options
   `backdrop.option.<key>.<value>`, and for the per-mode texture parameters `backdrop.param.<mode>.<key>`
   (`backdropParamI18nKey`). Translations live with the panel, not in this repository.
 - **Sources.** `src/backdrop/glsl/` (one TypeScript string module per shader) and `src/backdrop/core/render.ts` (the
