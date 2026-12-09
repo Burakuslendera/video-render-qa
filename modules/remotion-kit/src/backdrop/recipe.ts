@@ -78,8 +78,12 @@ export interface BackdropRecipeInput {
     halation?: number;
     vignette?: number;
   };
-  /** Texture time t = frame / fps * speed; breath = amount * sin(2 pi * seconds / periodSec). */
-  motion: { speed?: number; breath?: { enabled?: boolean; amount?: number; periodSec?: number } };
+  /**
+   * Base clock = frame / fps * speed; texture time = base * textureSpeed, light time = base * lightSpeed (contract
+   * section 14; both multipliers optional, missing = 1, range 0 to 4). `textureSpeed: 0` holds the texture still while the
+   * light keeps the frame's clock: a calm zone behind text. Breath = amount * sin(2 pi * seconds / periodSec), on frame time.
+   */
+  motion: { speed?: number; textureSpeed?: number; lightSpeed?: number; breath?: { enabled?: boolean; amount?: number; periodSec?: number } };
   /** Optional CRT display treatment (contract section 11); missing or `enabled: false` = off. */
   crt?: {
     enabled?: boolean;
@@ -110,7 +114,7 @@ export interface BackdropRecipe {
   readonly mode: BackdropMode;
   readonly seed: number;
   readonly film: { readonly grain: { readonly amount: number; readonly source: BackdropGrainSource } };
-  readonly motion: { readonly speed: number };
+  readonly motion: { readonly speed: number; readonly textureSpeed?: number; readonly lightSpeed?: number };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);

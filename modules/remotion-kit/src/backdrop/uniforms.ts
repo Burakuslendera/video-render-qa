@@ -13,14 +13,15 @@ export interface BackdropFrame {
   height: number;
 }
 
-/** Uniform names of the vendored render core, in its order (13 in contract v1). */
+/** Uniform names of the vendored render core, in its order (17 with the 2026-12-09 additions; `u_lightTime` is a float). */
 export const BACKDROP_UNIFORM_NAMES: readonly string[] = UNIFORM_NAMES;
 
 /**
  * Uniforms of one frame: the render core's own `packUniforms` (never re-implemented here), called without the
  * interactive preview options, so the result is a pure function of (recipe, frame, fps, width, height):
- * time = frame / fps * speed, grain seed = hashU32(seed, frame), breath = amount * sin(2 pi * seconds / periodSec),
- * grain amount 0 when `film.grain.source` is `'engine'`.
+ * texture time `u_resTime[2]` = frame / fps * speed * textureSpeed, light time `u_lightTime[0]` = frame / fps * speed *
+ * lightSpeed (both multipliers 1 when the recipe leaves them out), grain seed = hashU32(seed, frame),
+ * breath = amount * sin(2 pi * seconds / periodSec), grain amount 0 when `film.grain.source` is `'engine'`.
  */
 export function backdropUniforms(recipe: BackdropRecipe, f: BackdropFrame): BackdropUniforms {
   // The core floors a fractional frame and clamps a negative one; the kit refuses both instead of hiding a caller bug.

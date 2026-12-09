@@ -378,7 +378,21 @@ export const BACKDROP_RECIPE_SCHEMA = {
           "minimum": 0,
           "maximum": 1.5,
           "default": 0.15,
-          "description": "Texture time t = frame / fps * speed."
+          "description": "Base clock frame / fps * speed. Texture time = base clock * textureSpeed, light time = base clock * lightSpeed."
+        },
+        "textureSpeed": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 1,
+          "description": "Optional multiplier of the base clock for the texture motion (contract section 14, additive). 0 holds the texture still while the light keeps moving: a calm zone behind text. Missing = 1 (the single clock of earlier recipes)."
+        },
+        "lightSpeed": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 1,
+          "description": "Optional multiplier of the base clock for the light motion: rig drift, gobo sway, dust (contract section 14, additive). Missing = 1. Breathing follows the frame time, not this clock."
         },
         "breath": {
           "type": "object",

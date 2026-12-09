@@ -9,6 +9,7 @@ import { browserSkip, closeSharedBrowser, probeJson, renderFrame, renderRange, r
 import { decodePng } from './harness/png.js';
 import { BACKDROP_PROBE, fnvRgb, probeRecipe, type BackdropControl, type PixelCase, type PixelOutcome } from './compositions/BackdropProbes.js';
 import { BACKDROP_MODES, type BackdropMode, type BackdropRecipeInput } from '../src/backdrop/index.js';
+import type { ClockCase, ClockOutcome } from './compositions/BackdropClocks.js';
 
 /**
  * ShaderBackdrop determinism, the #137 way: the probe is rendered sequentially twice (0..23, two fresh browsers) and
@@ -131,6 +132,71 @@ test(`ShaderBackdrop risograph sand flow with fluid motion: every frame byte-ide
   const recipe = { ...p, texture: { ...p.texture, subStyle: 0, fluid: { enabled: true, speed: 1 } } } satisfies BackdropRecipeInput;
   assertDeterministic(await measure(recipe, 'none', 'risograph/fluid'), 'risograph fluid');
 });
+
+// Split clocks (contract section 14): a calm texture with a faster light is still a function of the frame only.
+test(`ShaderBackdrop plaster with split clocks (textureSpeed 0.05, lightSpeed 1.5): every frame byte-identical across reruns and starts ${STARTS.join(', ')}`, { skip: browserSkip }, async () => {
+  const p = probeRecipe('plaster', 'engine');
+  const recipe = { ...p, motion: { ...p.motion, textureSpeed: 0.05, lightSpeed: 1.5 } } satisfies BackdropRecipeInput;
+  assertDeterministic(await measure(recipe, 'none', 'plaster/split-clocks'), 'plaster split clocks');
+});
+
+// ---- split clocks in pixels (160 x 90, the kit renderer, uniforms from the core) ---------------------------------------
+// With `textureSpeed: 0` the texture time stays 0 while the light time follows the frame. Breathing is off here so that
+// every change between frames comes from the light time. N is frame 240 at 30 fps (base clock 12 at speed 1.5).
+
+const N = 240;
+async function clockCases(cases: ClockCase[]): Promise<Map<string, ClockOutcome>> {
+  const r = await renderFrame('BackdropClocks', 0, { cases }, 1, renderOpts);
+  const all = probeJson(r.logs);
+  const lines = (all[all.length - 1] ?? []) as ClockOutcome[];
+  assert.equal(lines.length, cases.length, `the page reported ${lines.length} of ${cases.length} cases: ${JSON.stringify(r.console.filter((c) => c.type === 'error'))}`);
+  if (hashLog) fs.appendFileSync(hashLog, JSON.stringify({ label: 'split-clocks', gl: gl ?? 'default', lines }) + '\n');
+  return new Map(lines.map((l) => [l.label, l]));
+}
+
+for (const mode of ['plaster', 'glass'] as const) {
+  test(`ShaderBackdrop ${mode} split clocks: textureSpeed 0 keeps the light moving as in the default, the texture held; controls detected`, { skip: browserSkip }, async () => {
+    const p = probeRecipe(mode, 'engine');
+    const single = { ...p, motion: { speed: 1.5, breath: { enabled: false } } } satisfies BackdropRecipeInput;
+    const calm = { ...single, motion: { ...single.motion, textureSpeed: 0 } } satisfies BackdropRecipeInput;
+    const ones = { ...single, motion: { ...single.motion, textureSpeed: 1, lightSpeed: 1 } } satisfies BackdropRecipeInput;
+    const stopped = { ...single, motion: { ...single.motion, speed: 0 } } satisfies BackdropRecipeInput; // one clock slowed to 0
+    const o = await clockCases([
+      // the fields absent and set to 1 draw the same pixels
+      { label: 'ones', a: { recipe: single, frame: N }, b: { recipe: ones, frame: N } },
+      // textureSpeed 0 at frame N = the default recipe at frame N with only its texture time held at frame 0
+      { label: 'calm=default-texture-held', a: { recipe: calm, frame: N }, b: { recipe: single, frame: N, textureTimeOf: 0 } },
+      // the light part moves between frames 0 and N, in the calm recipe and in the default with its texture held
+      { label: 'calm 0->N', a: { recipe: calm, frame: 0 }, b: { recipe: calm, frame: N } },
+      { label: 'default light 0->N', a: { recipe: single, frame: 0 }, b: { recipe: single, frame: N, textureTimeOf: 0 } },
+      // frozen-time control (every uniform of frame 0): the calm recipe at N must not look like it
+      { label: 'calm vs frozen', a: { recipe: calm, frame: N }, b: { recipe: single, frame: N, allOf: 0 } },
+      // negative control: slowing the single clock (speed 0) also stops the light; it equals the frozen control and
+      // differs from the calm recipe, so a light that read the texture time would be caught here
+      { label: 'one clock stopped vs frozen', a: { recipe: stopped, frame: N }, b: { recipe: single, frame: N, allOf: 0 } },
+      { label: 'one clock stopped vs calm', a: { recipe: stopped, frame: N }, b: { recipe: calm, frame: N } },
+      // the texture does move in the default: the held texture is a real difference
+      { label: 'default vs calm', a: { recipe: single, frame: N }, b: { recipe: calm, frame: N } },
+      // lightSpeed 0 holds the light the same way
+      { label: 'still-light=default-light-held', a: { recipe: { ...single, motion: { ...single.motion, lightSpeed: 0 } }, frame: N }, b: { recipe: single, frame: N, lightTimeOf: 0 } },
+    ]);
+    const at = (label: string) => o.get(label)!;
+    const ctx = JSON.stringify([...o.values()].map(({ label, diffValues, maxDiff, meanAbs }) => ({ label, diffValues, maxDiff, meanAbs: +meanAbs.toFixed(3) })));
+    assert.equal(at('ones').diffValues, 0, `explicit multipliers of 1 changed pixels: ${ctx}`);
+    assert.equal(at('calm=default-texture-held').diffValues, 0, `textureSpeed 0 is not "texture held, light live": ${ctx}`);
+    assert.deepEqual(at('calm=default-texture-held').clocks.a, [0, (N / 30) * 1.5]);
+    assert.equal(at('still-light=default-light-held').diffValues, 0, `lightSpeed 0 is not "light held, texture live": ${ctx}`);
+    // the light part of the frame changes as in the default (same pixels, so the same change), and by a visible amount
+    assert.equal(at('calm 0->N').diffValues, at('default light 0->N').diffValues, ctx);
+    assert.equal(at('calm 0->N').meanAbs, at('default light 0->N').meanAbs, ctx);
+    assert.ok(at('calm 0->N').meanAbs > 0.5, `the light barely moves between frames 0 and ${N}: ${ctx}`);
+    assert.ok(at('calm vs frozen').meanAbs > 0.5, `the calm recipe looks frozen: ${ctx}`);
+    // controls: one stopped clock is the frozen image, and it is told apart from the calm recipe
+    assert.equal(at('one clock stopped vs frozen').diffValues, 0, `speed 0 is not the frozen image: ${ctx}`);
+    assert.ok(at('one clock stopped vs calm').meanAbs > 0.5, `the check cannot tell a stopped light from a live one: ${ctx}`);
+    assert.ok(at('default vs calm').meanAbs > 0.5, `the texture does not move in the default, so holding it proves nothing: ${ctx}`);
+  });
+}
 
 // Negative controls: the source tool's clock-seeded noise and accumulated time must fail the same check.
 test('ShaderBackdrop negative control: grain seeded from the page clock differs between reruns and starts', { skip: browserSkip }, async () => {

@@ -89,7 +89,8 @@ export const Scene = () => (
   `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`, their meaning per mode is in the contract; and the
   optional risograph `fluid` block, contract section 12, off unless enabled),
   `light` (`rig`, `exposure`, `contrast`, `temperatureK`, `haze`, `anchor`, `gobo.{type,strength,size,softness}`, `dust`),
-  `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, `breath.{enabled,amount,periodSec}`),
+  `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, the optional `textureSpeed` and
+  `lightSpeed`, `breath.{enabled,amount,periodSec}`),
   and the optional `crt` block (`enabled`, `enabledBy`, `scanlines`, `lines`, `mask`, `maskStrength`, `curvature`, `edge`,
   `bloom`, `convergence`, `flicker`, `roll`; contract section 11): without the block, or with `enabled: false`, the CRT
   uniforms are zero and the frame is the same as without it. CRT flicker is seeded by the seed and the frame and the hum
@@ -108,8 +109,8 @@ export const Scene = () => (
   is wanted. This is a dated, additive contract change (the generator's CONTRACT.md section 13), opt-in per program;
   the generator's own standalone page, which embeds the earlier GLSL, is unaffected.
 - **Determinism.** The image is a pure function of (recipe, frame, fps, width, height): texture time
-  `t = frame / fps * speed`, breathing light `amount * sin(2 pi * seconds / periodSec)`, the rig light path a function of
-  `t` (or a fixed `light.anchor`), no pointer input, no clock. Uniforms come from the contract's own `packUniforms`
+  `t = frame / fps * speed * textureSpeed`, breathing light `amount * sin(2 pi * seconds / periodSec)`, the rig light path a
+  function of the light time `frame / fps * speed * lightSpeed` (or a fixed `light.anchor`), no pointer input, no clock. Uniforms come from the contract's own `packUniforms`
   (`backdropUniforms`), called without the live-preview options. Each frame is drawn synchronously in a layout effect into
   a canvas that keeps its drawing buffer. `test/backdrop.browser.test.ts` renders every mode twice and from two start
   frames and requires byte-identical PNG frames; that time advances is checked against a frozen-time control of the same
@@ -118,6 +119,18 @@ export const Scene = () => (
   check. `test/backdrop.test.ts` bans time APIs, random sources, deferred callbacks (`requestAnimationFrame`,
   `requestIdleCallback`, `queueMicrotask`, timers), `Date`, `crypto.getRandomValues`, `randomUUID` and pointer, touch and
   wheel input in `src/backdrop`.
+- **Split clocks (texture time and light time).** `motion.textureSpeed` and `motion.lightSpeed` (optional, 0 to 4, missing
+  = 1) multiply the base clock `frame / fps * speed`: the texture motion (pattern flow, risograph fluid) runs on
+  `base * textureSpeed`, the light motion (rig drift, gobo sway, dust) on `base * lightSpeed`; breathing stays on frame time.
+  This is how a calm zone behind text keeps its light in step with the rest of the frame: give the layer behind the text
+  `textureSpeed: 0` (or a small value) and leave `lightSpeed` and `speed` as in the other layers, and its light drifts
+  with theirs while its pattern holds still. Slowing `speed` instead slows the light too, and the light of that zone then
+  no longer matches the frame around it. Without the fields both clocks equal the earlier single clock bit for bit (same
+  uniforms, same frame hashes). Packing: the texture time stays in `u_resTime.z`; the light time is a new
+  `uniform float u_lightTime`. The shaders already used 16 uniform vectors (the WebGL 1 minimum), but the GLSL ES 1.00
+  packing rules (Appendix A) put a float into the free fourth column of a `vec3` row, and the five `vec3` uniforms leave
+  five such columns: 17 uniforms, still 16 rows (a test runs the packing algorithm and its negative controls). Contract
+  section 14 in the generator output; details in docs/SHADER_BACKDROP.md.
 - **Capture path.** `preserveDrawingBuffer` and the draw in a layout effect are defensive under Remotion 4.0.547, which
   captures a frame only after the commit; a test checks what they protect: the PNG of the frame capture holds the same bytes
   that `readPixels` returns in the commit. The drawing buffer must be the composition size: if the browser clamps a large

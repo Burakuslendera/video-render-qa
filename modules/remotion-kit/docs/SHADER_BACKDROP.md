@@ -22,6 +22,36 @@ spot bench and the determinism hashes are S3 (the shipped sources, see `BACKDROP
   halation and a moving rig light on).
 - GPU idle before the runs (nvidia-smi): 7 % utilisation, 470 MiB, 5.7 W, P8.
 
+## Split clocks: texture time and light time (2026-12-09)
+
+One clock used to drive both the texture motion (pattern flow, risograph fluid) and the light motion (rig drift, gobo
+sway, dust). A calm layer behind text needs its texture almost still while its light stays in step with the rest of the
+frame; slowing `motion.speed` slowed both, and the light of that layer then drifted out of step with the frame around it.
+
+- Recipe (additive to schema v1, contract section 14 in the generator output): `motion.textureSpeed` and
+  `motion.lightSpeed`, optional, 0 to 4, missing = 1. Base clock `frame / fps * speed`; texture time = base *
+  `textureSpeed`, light time = base * `lightSpeed`. Breathing and the CRT hum bar stay on frame time `frame / fps`.
+  Calm text zone: `textureSpeed: 0` (or a small value) on the layer behind the text, `speed` and `lightSpeed` as in the
+  other layers.
+- Defaults: without the fields `normalizeRecipe` writes no new keys and both clocks are `base * 1`, which is `base` bit
+  for bit, so every uniform of an earlier recipe is unchanged.
+- Packing: texture time stays in `u_resTime.z`; light time is a new `uniform float u_lightTime` (`packUniforms` returns it
+  as `[value]`, appended to `UNIFORM_NAMES`; both renderers set one-component uniforms with `uniform1f`). This corrects the
+  note above that every component of the 16 vectors is taken: under the GLSL ES 1.00 packing rules (Appendix A, section 7)
+  a float goes into the free fourth column of a `vec3` row, and the five `vec3` uniforms leave five such columns, so the 17
+  uniforms still fit 16 rows. Four float columns remain; a new vector still does not fit. `test/backdrop.test.ts` runs
+  that packing algorithm on the declarations (16 rows) with negative controls (one more `vec4` or `vec2`, or a fifth
+  float, needs a 17th row).
+- Shader change: the declaration and four call sites (`F.t` to `u_lightTime`): the rig anchor in `studioLight` and in the
+  plaster sheen, `goboMask` and `bokehDust`. A source test checks that these are the only reads of `u_lightTime` and that
+  no light function reads the texture time.
+- Tests: uniforms (both clocks equal the old clock without the fields, explicit 1 and 1 equal absent, `textureSpeed: 0`
+  changes only `u_resTime.z`, `lightSpeed: 0` only `u_lightTime`, breathing unchanged); in the browser, per mode (plaster,
+  glass), at frame 240: `textureSpeed: 0` draws exactly the default recipe with only its texture time held at frame 0, the
+  light part changes between frames 0 and 240 exactly as in the default, the frame differs from a frozen-time control, and
+  a single clock slowed to 0 (the negative control) equals the frozen control and is told apart from the calm recipe; the
+  rerun and start-frame determinism check runs for `textureSpeed: 0.05, lightSpeed: 1.5`.
+
 ## Shader compile and draw time per backend
 
 Source versions. Four sets of sources appear in this note; each table says which one it was measured on:

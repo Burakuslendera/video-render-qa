@@ -14,6 +14,7 @@ import { InsertProbe } from './InsertProbes.js';
 import { Bridge2D3D } from './Bridge2D3D.js';
 import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
 import { BACKDROP_BENCH_FRAMES, BACKDROP_PROBE, BackdropPixels, BackdropProbe, BackdropReadback, BackdropReshown, BackdropScenes, BackdropTiming, probeRecipe, type BackdropControl, type PixelCase } from './BackdropProbes.js';
+import { BackdropClocks, type ClockCase } from './BackdropClocks.js';
 import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
 
 const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
@@ -65,5 +66,6 @@ export const Root: React.FC = () => (
     {([[1920, 1080], [2560, 1440], [3840, 2160]] as const).map(([w, h]) => (
       <Composition key={h} id={`BackdropBench${h}`} component={BackdropProbe} durationInFrames={BACKDROP_BENCH_FRAMES} fps={30} width={w} height={h} defaultProps={{ recipe: probeRecipe('plaster', 'engine'), control: 'none' as BackdropControl }} />
     ))}
+    <Composition id="BackdropClocks" component={BackdropClocks} durationInFrames={1} fps={30} width={160} height={90} defaultProps={{ cases: [] as ClockCase[] }} />
   </>
 );

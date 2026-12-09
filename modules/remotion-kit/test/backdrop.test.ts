@@ -26,6 +26,8 @@ import {
 } from '../src/backdrop/index.js';
 import { GOBOS, MODES, RIGS, STOCKS, UNDERTONE_KEYS, hashU32 } from '../src/backdrop/core/render.js';
 import { COMMON_GLSL } from '../src/backdrop/glsl/common.js';
+import { PLASTER_FRAG } from '../src/backdrop/glsl/plaster.js';
+import { normalizeRecipe } from '../src/backdrop/core/render.js';
 import { VERTEX_GLSL } from '../src/backdrop/glsl/vertex.js';
 import { validateShaderBackdropRecipe, assertShaderBackdropRecipe, loadShaderBackdropSchema } from '../schema/validate.mjs';
 import { probeRecipe } from './compositions/BackdropProbes.js';
@@ -86,6 +88,7 @@ const validCases: [string, unknown][] = [
   ['CRT block off with null enabledBy', withPath(base, 'crt', { enabled: false, enabledBy: null })],
   ['plaster subStyle 1', withPath(base, 'texture.subStyle', 1)],
   ['risograph fluid block', withPath(withPath(base, 'mode', 'risograph'), 'texture.fluid', { enabled: true, speed: 1, curlScale: 0, viscosity: 1, mergeSplit: 0 })],
+  ['split clocks at the range edges', withPath(withPath(base, 'motion.textureSpeed', 0), 'motion.lightSpeed', 4)],
   // a recipe from a newer contract with additive blocks (for example a display treatment) still validates; v1 ignores them
   ['additive block of a newer contract', withPath(withPath(base, 'display', { crt: { enabled: true, scanlines: 0.4 } }), 'film.futureKnob', 0.2)],
   ...BACKDROP_MODES.flatMap((m): [string, unknown][] => [
@@ -122,6 +125,9 @@ const invalidCases: [string, unknown, RegExp][] = [
   ['speed above 1.5', withPath(base, 'motion.speed', 2), /\/motion\/speed/],
   ['breath amount above 0.15', withPath(base, 'motion.breath.amount', 0.2), /\/motion\/breath\/amount/],
   ['breath period below 2 s', withPath(base, 'motion.breath.periodSec', 1), /\/motion\/breath\/periodSec/],
+  ['textureSpeed above 4', withPath(base, 'motion.textureSpeed', 4.5), /\/motion\/textureSpeed/],
+  ['negative lightSpeed', withPath(base, 'motion.lightSpeed', -0.1), /\/motion\/lightSpeed/],
+  ['textureSpeed as a string', withPath(base, 'motion.textureSpeed', '0'), /\/motion\/textureSpeed/],
   ['fluid speed above 1', withPath(base, 'texture.fluid', { speed: 2 }), /\/texture\/fluid\/speed/],
   ['CRT lines below 120', withPath(base, 'crt.lines', 60), /\/crt\/lines/],
   ['CRT mask unknown', withPath(base, 'crt.mask', 'trinitron'), /\/crt\/mask/],
@@ -293,6 +299,105 @@ test('backdrop uniforms: risograph fluid motion is off unless enabled, and only 
   assert.deepEqual(fluid(withPath(riso, 'texture.fluid', { enabled: false, speed: 1 })), [0, 0, 0, 0]);
   assert.ok(fluid(withPath(riso, 'texture.fluid', { enabled: true })).some((v) => v !== 0));
   assert.deepEqual(fluid(withPath(base, 'texture.fluid', { enabled: true })), [0, 0, 0, 0], 'plaster ignores the fluid block');
+});
+
+// ---- split clocks (contract section 14): texture time and light time ------------------------------------------------
+
+test('backdrop uniforms: split clocks, texture time = base * textureSpeed, light time = base * lightSpeed; absent = the single clock', () => {
+  const single = withPath(base, 'motion.speed', 0.4);
+  const r0 = resolveBackdropRecipe(single);
+  // a recipe without the fields normalises to the same object as before (no default keys are written out)
+  assert.ok(!('textureSpeed' in r0.motion) && !('lightSpeed' in r0.motion), 'absent fields must stay absent');
+  assert.deepEqual(normalizeRecipe(drop(single)).motion, { speed: 0.4, breath: { enabled: true, amount: 0.04, periodSec: 9 } });
+  const ones = resolveBackdropRecipe(withPath(withPath(single, 'motion.textureSpeed', 1), 'motion.lightSpeed', 1));
+  const calm = resolveBackdropRecipe(withPath(single, 'motion.textureSpeed', 0));
+  const still = resolveBackdropRecipe(withPath(withPath(single, 'motion.lightSpeed', 0), 'motion.textureSpeed', 0.25));
+  for (const [frame, fps] of [[0, 30], [45, 30], [45, 60], [1800, 24], [7, 29.97]]) {
+    const f = { ...at, frame, fps };
+    const u0 = backdropUniforms(r0, f);
+    const baseClock = (frame / fps) * 0.4;
+    // absent fields: both clocks are the old single clock, bit for bit
+    assert.equal(u0.u_resTime[2], baseClock);
+    assert.deepEqual(u0.u_lightTime, [baseClock]);
+    assert.deepEqual(backdropUniforms(ones, f), u0, 'explicit 1 and 1 give the uniforms of a recipe without the fields');
+    // textureSpeed 0: the texture clock stops, the light clock and every other uniform are those of the single-clock recipe
+    const uc = backdropUniforms(calm, f);
+    assert.equal(uc.u_resTime[2], 0);
+    assert.deepEqual(uc.u_lightTime, u0.u_lightTime, 'the light keeps the frame clock');
+    assert.deepEqual({ ...uc, u_resTime: u0.u_resTime }, u0, 'only the texture time differs');
+    // lightSpeed 0 with a slow texture
+    const us = backdropUniforms(still, f);
+    assert.deepEqual(us.u_lightTime, [0]);
+    assert.equal(us.u_resTime[2], baseClock * 0.25);
+  }
+  // breathing and the CRT hum bar follow frame time, not either clock
+  const crt = { enabled: true, roll: 1 };
+  const a = backdropUniforms(resolveBackdropRecipe(withPath(single, 'crt', crt)), { ...at, frame: 50 });
+  const b = backdropUniforms(resolveBackdropRecipe(withPath(withPath(withPath(single, 'crt', crt), 'motion.textureSpeed', 0), 'motion.lightSpeed', 3)), { ...at, frame: 50 });
+  assert.deepEqual(b.u_fxP, a.u_fxP);
+  // the clamp of the core matches the schema range
+  const clamped = resolveBackdropRecipe(withPath(single, 'motion.lightSpeed', 4)).motion;
+  assert.equal(clamped.lightSpeed, 4);
+});
+
+test('backdrop shaders: light drift, gobo sway and dust read the light time, nothing else does', () => {
+  const sources = { common: COMMON_GLSL, plaster: PLASTER_FRAG };
+  assert.match(COMMON_GLSL, /^uniform float u_lightTime;$/m);
+  assert.match(COMMON_GLSL, /lightAnchor\(rig, u_lightTime, F\.hw\)/);
+  assert.match(COMMON_GLSL, /goboMask\(F\.rawC, u_lightTime\)/);
+  assert.match(COMMON_GLSL, /bokehDust\(F\.rawC, u_lightTime\)/);
+  assert.match(PLASTER_FRAG, /lightAnchor\(u_light\.x, u_lightTime, F\.hw\)/);
+  for (const [name, src] of Object.entries(sources)) {
+    assert.doesNotMatch(src, /(lightAnchor|goboMask|goboShape|bokehDust)\([^;]*\bF\.t\b/, `${name}: a light function still reads the texture time`);
+    const reads = src.match(/\bu_lightTime\b/g) ?? [];
+    assert.equal(reads.length, name === 'common' ? 4 : 1, `${name}: u_lightTime is read outside the light call sites`);
+  }
+});
+
+/**
+ * GLSL ES 1.00 Appendix A (section 7, "Counting of varyings and uniforms"): variables are packed into a 4-column grid,
+ * 4-column ones first, then 2-column ones (columns 0-1, then 2-3), then 3-column ones (columns 0-2), then 1-column ones
+ * (column 3 first, then the other free cells). The shader fits the WebGL 1 minimum when it needs at most 16 rows.
+ */
+function packedRows(decls: string[]): number {
+  const rows: boolean[][] = [];
+  const free = (r: number, c0: number, n: number) => [...Array(n).keys()].every((k) => !rows[r][c0 + k]);
+  const mark = (r: number, c0: number, n: number) => {
+    for (let k = 0; k < n; k++) rows[r][c0 + k] = true;
+  };
+  // first free cell range in the rows used so far, trying the column positions in order; otherwise a new row
+  const take = (c0s: number[], n: number) => {
+    for (const c0 of c0s) {
+      for (let r = 0; r < rows.length; r++) {
+        if (free(r, c0, n)) return mark(r, c0, n);
+      }
+    }
+    rows.push([false, false, false, false]);
+    mark(rows.length - 1, c0s[0], n);
+  };
+  const size = (t: string) => (t === 'float' ? 1 : Number(t.slice(3)));
+  const order = [4, 2, 3, 1];
+  for (const want of order) {
+    for (const t of decls.filter((d) => size(d) === want)) {
+      if (want === 4) take([0], 4);
+      else if (want === 2) take([0, 2], 2);
+      else if (want === 3) take([0], 3);
+      else take([3, 2, 1, 0], 1);
+    }
+  }
+  return rows.length;
+}
+
+test('backdrop uniforms: the 17 uniforms pack into 16 rows (the WebGL 1 minimum); the check rejects one vector more', () => {
+  const decls = [...COMMON_GLSL.matchAll(/^uniform (float|vec[234]) (\w+);$/gm)].map((m) => m[1]);
+  assert.equal(decls.length, BACKDROP_UNIFORM_NAMES.length);
+  assert.deepEqual(decls.filter((d) => d === 'float'), ['float'], 'u_lightTime is the one float');
+  assert.equal(packedRows(decls), 16);
+  // negative controls: the same counter must reject what does not fit
+  assert.equal(packedRows([...decls, 'vec4']), 17, 'a vec4 more needs a 17th row');
+  assert.equal(packedRows([...decls, 'vec2']), 17, 'a vec2 more needs a 17th row');
+  assert.equal(packedRows([...decls, 'float', 'float', 'float', 'float']), 16, 'four float columns are left');
+  assert.equal(packedRows([...decls, 'float', 'float', 'float', 'float', 'float']), 17, 'a fifth float does not fit');
 });
 
 test('backdrop uniforms: rejects a negative or fractional frame, a zero fps and a zero size', () => {
