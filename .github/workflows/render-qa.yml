@@ -57,6 +57,7 @@ jobs:
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
       - name: Lock files are current (a drifting lock fails here instead of being rewritten)
+        working-directory: .
         run: |
           uv --directory python lock --check
           uv --directory modules/physanim lock --check
