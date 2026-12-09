@@ -10,7 +10,7 @@ All thresholds are starting values [T] and can be overridden (``Thresholds`` / C
 could not be measured is NOTM, never PASS.
 
   python -m render_qa.screen_gates --video clip.mp4 [--dump cam.json] [--log render.log] [--cuts 120,240]
-         [--auto-cuts] [--intended events.json] [--only S01,S05,S07] [-o result.json]
+         [--auto-cuts] [--intended events.json] [--words words.json] [--only S01,S05,S07] [-o result.json]
 """
 from __future__ import annotations
 
@@ -26,11 +26,12 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from .pathscrub import scrub_text
+from .pathscrub import safe_name, scrub_text
 from . import gates as G
 from .common import (ciede2000, decode_filter, ffmpeg_path, read_video_frames, srgb_to_lab, video_frame_count,
                      video_info)
 from .config import guard as _config_guard
+from .word_timings import WordTiming, load_word_timings, overlap_mask, speech_intervals
 from .intended import (HOLD_KINDS, OFFSCREEN_KINDS, IntendedError, IntendedEvent, covered_mask, load_intended,
                        validate_coverage)
 
@@ -55,6 +56,7 @@ class Thresholds:
     cut_shift_excess: float = 1.0  # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 edge-shift px excess over neighbouring-step median)
     cut_context: int = 5           # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 baseline steps on each side of cut)
     scene_cut_score: float = 0.3   # threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; S07 ffmpeg auto-cuts scene score)
+    speech_pad_s: float = 0.15     # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; S01 with --words: padding around each word before a static window counts as under speech)
     strict_style: bool = False
 
 
@@ -114,8 +116,57 @@ def _longest_run(mask: Sequence[bool]) -> tuple[int, int]:
     return best
 
 
+def _merge_spans(spans: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    out: list[list[float]] = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
+
+
+_UNDER_SPEECH_CAP = 50
+
+
+def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], words_name: str | None,
+                   static_spans: Sequence[tuple[float, float]], flat_spans: Sequence[tuple[float, float]]) -> bool:
+    """Split the static and flat window spans into silent (violations) and under speech (informational), record
+    both in ``detail`` and return True when at least one window is silent."""
+    ivs = speech_intervals(words, th.speech_pad_s)
+    spans = list(static_spans) + list(flat_spans)
+    silent_n = 0
+    under: list[tuple[float, float]] = []
+    if spans:
+        sp = np.asarray(spans, float)
+        hit = overlap_mask(sp[:, 0], sp[:, 1], ivs)
+        silent_n = int((~hit).sum())
+        under = [(float(a), float(b)) for (a, b), h in zip(spans, hit) if h]
+    merged = _merge_spans(under)
+    detail["words_input"] = words_name
+    detail["words_count"] = len(words)
+    detail["speech_intervals"] = len(ivs)
+    detail["speech_pad_s"] = th.speech_pad_s
+    detail["static_windows_silent"] = silent_n
+    detail["static_windows_under_speech"] = len(under)
+    detail["static_under_speech_count"] = len(merged)
+    detail["static_under_speech"] = [{"start_s": round(a, 3), "end_s": round(b, 3)}
+                                     for a, b in merged[:_UNDER_SPEECH_CAP]]
+    return silent_n > 0
+
+
+def _flat_window_spans(flat: Sequence[bool], w: int, fps: float) -> list[tuple[float, float]]:
+    """Spans of every w-frame window whose frames are all flat."""
+    if len(flat) < w:
+        return []
+    c = np.concatenate([[0], np.cumsum(np.asarray(flat, dtype=np.int64))])
+    full = np.flatnonzero(c[w:] - c[:-w] == w)
+    return [(i / fps, (i + w) / fps) for i in full]
+
+
 def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thresholds | None = None,
-             intended: Sequence[IntendedEvent] | None = None) -> dict:
+             intended: Sequence[IntendedEvent] | None = None, words: Sequence[WordTiming] | None = None,
+             words_name: str | None = None) -> dict:
     th = th or Thresholds()
     name = "blank or static frames"
     viol = G.FAIL if th.strict_style else G.WARN
@@ -141,6 +192,12 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
             "median_step_mean": round(float(np.median(diff)), 4),
             "threshold_source": "S",
         }
+        if words is not None:
+            sspans = [(i / fps, (i + w) / fps) for i in np.flatnonzero(means < th.motion_min)]
+            if _words_verdict(detail, th, words, words_name, sspans, _flat_window_spans(flat, w, fps)):
+                static_fail = blank_fail = True
+            else:
+                static_fail = blank_fail = False
         return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
                            f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
 
@@ -160,6 +217,7 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
         min_mean = float(means[lo])
         win_start_s = round(lo / fps, 3)
         static_fail = min_mean < th.motion_min
+        static_spans = [(int(i) / fps, (int(i) + w) / fps) for i in active if means[i] < th.motion_min]
     else:
         unheld_diff = [d for d, h in zip(diff, step_held) if not h]
         if not unheld_diff:
@@ -170,6 +228,13 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
         min_mean = float(np.min(unheld_means)) if len(unheld_means) > 0 else float(np.mean(unheld_diff))
         win_start_s = None
         static_fail = min_mean < th.motion_min
+        # windows of consecutive un-held steps: the span runs from the first to the last step of the window
+        uidx = [j for j, h in enumerate(step_held) if not h]
+        if len(unheld_means) > 0:
+            static_spans = [(uidx[k] / fps, (uidx[k + w - 1] + 1) / fps)
+                            for k in range(len(unheld_means)) if unheld_means[k] < th.motion_min]
+        else:
+            static_spans = [(uidx[0] / fps, (uidx[-1] + 1) / fps)] if static_fail else []
 
     detail = {
         "min_window_mean": round(min_mean, 4), "window_start_s": win_start_s,
@@ -180,6 +245,12 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
         "intended_holds": hold_events,
         "threshold_source": "S",
     }
+    if words is not None:
+        if _words_verdict(detail, th, words, words_name, static_spans,
+                          _flat_window_spans(unintended_flat, w, fps)):
+            static_fail = blank_fail = True
+        else:
+            static_fail = blank_fail = False
     return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
                        f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
 
@@ -638,9 +709,10 @@ def _dump_video_mismatch(doc: dict, v: dict) -> str | None:
 def run(video: str | Path | None = None, dump: str | Path | dict | None = None, log: str | Path | None = None,
         cuts: Iterable[int] | None = None, auto_cuts: bool = False, only: Iterable[str] = ALL_GATES,
         th: Thresholds | None = None, tone_expected: dict | None = None,
-        intended: str | Path | Sequence[IntendedEvent] | None = None) -> dict:
-    """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids
-    or invalid intended events; everything that cannot be measured is a NOTM gate with a reason."""
+        intended: str | Path | Sequence[IntendedEvent] | None = None,
+        words: str | Path | Sequence[WordTiming] | None = None) -> dict:
+    """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids,
+    invalid intended events or malformed word timings; everything that cannot be measured is a NOTM gate with a reason."""
     th = th or Thresholds()
     only = set(only)
     unknown = only - set(ALL_GATES)
@@ -649,7 +721,8 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
     gates: list[dict] = []
     inputs: dict[str, str] = {}
     intended_path = intended if isinstance(intended, (str, Path)) else None
-    for p in (video, dump if not isinstance(dump, dict) else None, log, intended_path):
+    words_path = words if isinstance(words, (str, Path)) else None
+    for p in (video, dump if not isinstance(dump, dict) else None, log, intended_path, words_path):
         if p:
             inputs[Path(p).name] = G.sha256_file(p)  # raises OSError when missing
     intended_events: list[IntendedEvent] | None = None
@@ -657,6 +730,12 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
         intended_events = load_intended(intended_path)
     elif intended is not None:
         intended_events = list(intended)
+
+    word_list: list[WordTiming] | None = None
+    if words_path is not None:
+        word_list = load_word_timings(words_path)
+    elif words is not None:
+        word_list = list(words)
 
     def notm(gid: str, reason: str, **extra):
         gates.append(G.make_gate(gid, NAMES[gid], G.NOTM, None, None, LESSON, {"reason": reason, **extra}))
@@ -695,7 +774,8 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
             if video_err:
                 notm("S01", video_err)
             else:
-                gates.append(gate_s01(diff, spread, facts["fps"], th, intended=intended_events))
+                gates.append(gate_s01(diff, spread, facts["fps"], th, intended=intended_events, words=word_list,
+                                      words_name=safe_name(words_path) if words_path is not None else None))
     for gid in ("S02", "S03"):
         if gid not in only:
             continue
@@ -768,6 +848,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="when no cuts are declared, measure ffmpeg scene cuts and report them as INFO "
                          "(editorial cuts are intended jumps)")
     ap.add_argument("--intended", help="JSON file of declared intended events (intended-events/1)")
+    ap.add_argument("--words", help="word timings JSON (word-timings/1): S01 then flags a static window only when "
+                                    "it is also silent; static windows under speech are reported as information")
+    ap.add_argument("--speech-pad-s", type=float, help="padding around each word for --words (default 0.15 s)")
     ap.add_argument("--only", help="comma separated gate ids (default: all five)")
     ap.add_argument("--motion-min", type=float)
     ap.add_argument("--min-ball-px", type=float)
@@ -780,11 +863,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         th.motion_min = x.motion_min
     if x.min_ball_px is not None:
         th.min_ball_px = x.min_ball_px
+    if x.speech_pad_s is not None:
+        th.speech_pad_s = x.speech_pad_s
     try:
         tone = _parse_tone(x.tone_mapping) if x.tone_mapping else None
         cuts = None if x.cuts is None else [int(c) for c in x.cuts.split(",") if c.strip()]
         doc = run(x.video, x.dump, x.log, cuts, x.auto_cuts, x.only.split(",") if x.only else ALL_GATES, th, tone,
-                  intended=x.intended)
+                  intended=x.intended, words=x.words)
     except (ValueError, IntendedError) as e:
         print(f"usage error: {e}", file=sys.stderr)
         return G.EXIT_USAGE

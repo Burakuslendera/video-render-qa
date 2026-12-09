@@ -352,3 +352,25 @@ def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, 
     d = machine.machine_state(interval=0.1)
     assert d["gpu"].get("error")
     assert_no_leak(d, tmp_path, extra=(account,))
+
+
+# ---------------------------------------------------------------- screen-gates --words
+
+def test_screen_gates_words_input_is_stored_by_name_only(tmp_path):
+    import synth_media as sm
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not available")
+    (tmp_path / "clips").mkdir()
+    v = sm.write_video(tmp_path / "clips" / "clip_a.mp4", sm.frozen_tail(sm.moving_frames(100), 40))
+    w = tmp_path / "narration" / "words_a.json"
+    w.parent.mkdir()
+    w.write_text(json.dumps({"schema": "word-timings/1", "words": [{"start_s": 1.0, "end_s": 2.0, "word": "x"}]}),
+                 encoding="utf-8")
+    out = tmp_path / "res" / "sg.json"
+    out.parent.mkdir()
+    run_cli("render_qa.screen_gates", "--video", v, "--words", w, "--only", "S01", "-o", out)
+    z = load(out)
+    s01 = z["gates"][0]
+    assert s01["detail"]["words_input"] == "words_a.json"
+    assert "words_a.json" in z["inputs"] and "clip_a.mp4" in z["inputs"]
+    assert_no_leak(z, tmp_path)

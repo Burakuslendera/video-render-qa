@@ -81,7 +81,7 @@ browser consoles print them, and text after the closing brace are accepted.
 
 | Gate | Input | Rule |
 | --- | --- | --- |
-| S01 | video | (WARN by default) mean luma difference of consecutive frames (ffmpeg `tblend=all_mode=difference` + `signalstats`), over every 1 s window >= 0.05 (0..255 scale); no run of 1 s of flat frames (`YMAX - YMIN <= 4`, the true extremes, so a plain background with a few objects is not blank) |
+| S01 | video | (WARN by default) mean luma difference of consecutive frames (ffmpeg `tblend=all_mode=difference` + `signalstats`), over every 1 s window >= 0.05 (0..255 scale); no run of 1 s of flat frames (`YMAX - YMIN <= 4`, the true extremes, so a plain background with a few objects is not blank). Optional `--words <word-timings/1 json>` (`{"schema": "word-timings/1", "words": [{"start_s", "end_s", "word"}]}`): a static or flat window counts as a violation only when no word, padded by 0.15 s, overlaps it; windows under speech are listed in `detail.static_under_speech` and do not change the status |
 | S02 | dump | (WARN by default) ball in frame and at least one player in frame in >= 95 % of the applicable frames, longest gap < 0.5 s |
 | S03 | dump | (WARN by default) smallest ball radius over the frames where the ball is in frame >= 3 px |
 | S05 | dump or caller, log | every logged `TONE_MAPPING` equals the expected name and exposure |
