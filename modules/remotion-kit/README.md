@@ -14,7 +14,7 @@ npm run test:kit                  # from the repository root: npm ci + lint + ty
 npm --prefix modules/remotion-kit run build   # dist/ (ESM + d.ts), also run by `prepack`
 ```
 
-The kit has its own lockfile. Versions are the studio's: remotion 4.0.547, react 19.2, three 0.187,
+The kit has its own lockfile. Versions are the studio's: remotion 4.0.549, react 19.2, three 0.187,
 @react-three/fiber 9.8.2, typescript 5.9.3.
 
 Tests that drive a real Remotion CLI or browser need a Chrome headless shell: set `KIT_BROWSER_EXECUTABLE`
