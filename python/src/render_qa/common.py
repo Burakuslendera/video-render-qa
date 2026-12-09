@@ -123,12 +123,35 @@ def _account_names() -> set[str]:
     return names
 
 
+def _short_home_patterns() -> list:
+    """Windows 8.3 short spellings of the home folder (such as ``ABCDEF~1``): the real short name when the OS
+    gives one, and the ``PREFIX~N`` form derived from the home-folder name (first six letters or digits)."""
+    pats = []
+    try:
+        home = Path.home()
+        prefix = re.sub(r"[^A-Za-z0-9]", "", home.name)[:6]
+        if len(prefix) >= 3:
+            pats.append(re.compile(re.escape(prefix) + r"~\d+", re.I))
+        if os.name == "nt":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(str(home), buf, 1024):
+                short = Path(buf.value).name
+                if len(short) >= 3 and short.lower() != home.name.lower():
+                    pats.append(re.compile(re.escape(short), re.I))
+    except Exception:
+        pass
+    return pats
+
+
 def redact_command(argv) -> list[str]:
     """``_redact_tokens`` plus a scrub: the home-folder or account name may survive as a base name (a path whose
     last part is the home folder, ``HOME=...``, ``~name``), so it is replaced by ``<user>`` in every token."""
     out = _redact_tokens(argv)
     for n in sorted(_account_names(), key=len, reverse=True):
         pat = re.compile(re.escape(n), re.I)
+        out = [pat.sub("<user>", t) for t in out]
+    for pat in _short_home_patterns():
         out = [pat.sub("<user>", t) for t in out]
     return out
 

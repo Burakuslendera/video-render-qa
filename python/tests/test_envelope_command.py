@@ -137,3 +137,11 @@ def test_trajectory_path_value_is_redacted_only_when_it_is_an_absolute_path():
     assert redact_command(["t", "--trajectory-path", key, "--trajectory-path=" + key]) ==         ["t", "--trajectory-path", key, "--trajectory-path=" + key]
     assert redact_command(["t", "--trajectory-path", posix("home", "x", "k.json"),
                            "--trajectory-path=" + win("d", "k.json")]) ==         ["t", "--trajectory-path", "k.json", "--trajectory-path=k.json"]
+
+
+def test_windows_short_name_of_the_home_folder_is_scrubbed(monkeypatch):
+    monkeypatch.setattr(getpass, "getuser", lambda: "someone")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path(posix("Users", "Some One"))))
+    got = redact_command(["t", "--cwd", win("Users", "SOMEON~1"), "--out", win("Users", "someon~2") + BS, "x" + BS + "SOMEON~1"])
+    assert not any("someon~" in t.lower() for t in got), got
+    assert got[2] == "<user>" and got[4] == "<user>"

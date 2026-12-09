@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
+          version: "0.13.10"
           enable-cache: true
           cache-dependency-glob: python/uv.lock
       - name: Install ffmpeg (Linux)
@@ -55,6 +56,12 @@ jobs:
         run: |
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
+      - name: Lock files are current (a drifting lock fails here instead of being rewritten)
+        working-directory: .
+        run: |
+          uv --directory python lock --check
+          uv --directory modules/physanim lock --check
+          uv --directory modules/motion_archive lock --check
       - name: Sync the locked environment
         run: uv sync --locked --python 3.13
       - name: pytest (full suite, failures and skip reasons listed)

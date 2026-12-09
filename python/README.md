@@ -45,8 +45,8 @@ in this package (`cut-jump`, `audio-sync`, `color-check`, `head-angle-error`, `g
 The `S` tags there record where the number came from and that it is provisional, not a softer verdict.
 
 ```sh
-uv run screen-gates --video clip.mp4 --dump cam.json --only S02,S03          # style violation -> WARN, exit 0
-uv run screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --strict-style   # same input -> FAIL, exit 1
+uv run --locked screen-gates --video clip.mp4 --dump cam.json --only S02,S03          # style violation -> WARN, exit 0
+uv run --locked screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --strict-style   # same input -> FAIL, exit 1
 ```
 
 ## final-mux
@@ -177,7 +177,7 @@ Files in `--output-dir`: `measurement.json` (envelope, backward compatible, `dat
 ## gpu-run
 
 ```sh
-uv run gpu-run --owner "blender preview" -- blender -b scene.blend -a --next-- ffmpeg -i ... out.mp4
+uv run --locked gpu-run --owner "blender preview" -- blender -b scene.blend -a --next-- ffmpeg -i ... out.mp4
 ```
 
 Runs every command in order as a tracked process tree. The GPU lock is **opt-in**: gpu-run takes it only when a
@@ -200,7 +200,7 @@ measured; this is a mitigation, see [../docs/REMOTION_RENDER_RULES.md](../docs/R
 ## blender-run
 
 ```sh
-RENDER_QA_BLENDER=/path/to/blender uv run blender-run --timeout 300 -o run.json -- -P script.py -- script args
+RENDER_QA_BLENDER=/path/to/blender uv run --locked blender-run --timeout 300 -o run.json -- -P script.py -- script args
 ```
 
 Starts Blender with `-b --factory-startup -noaudio --python-exit-code 1` on every call, so a script that
@@ -215,8 +215,8 @@ killed), 75 GPU lock not acquired. From Python: `render_qa.blender_run.run_blend
 
 ```sh
 cd python
-uv sync --offline
-uv run --offline pytest      # pytest comes from the dev dependency group
+uv sync --locked --offline
+uv run --locked --offline pytest      # pytest comes from the dev dependency group
 ```
 
 Without uv, run `.venv/Scripts/python -m pytest` (Windows) or `.venv/bin/python -m pytest`.
