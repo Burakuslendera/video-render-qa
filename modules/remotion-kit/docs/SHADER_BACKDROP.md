@@ -239,7 +239,7 @@ a frozen-time control of the same recipe (the mean absolute RGB difference of it
 a rule the frozen control itself fails. The in-page checks (specialised against plain program, banded against single-pass
 draw, PNG capture against `readPixels`) run on the same backend as the case: the specialised programs stay within one 8-bit
 level on at most 0.01 % of the values on all three, the banded draw is exact. All 20 tests pass on each backend (`KIT_BACKDROP_GL=angle|vulkan|` unset,
-`KIT_BACKDROP_TIMEOUT_MS=240000`), S3 sources. Combined sha256 of the 24 frame hashes (first 16 hex digits):
+`KIT_BACKDROP_TIMEOUT_MS=300000`), S3 sources. Combined sha256 of the 24 frame hashes (first 16 hex digits):
 
 | case | angle | vulkan | SwiftShader | differing frames (rerun / start 8 / start 16) | vs S2 hashes |
 |---|---|---|---|---|---|
@@ -254,11 +254,10 @@ level on at most 0.01 % of the values on all three, the banded draw is exact. Al
 | topo/crt | `479886cd6ef37977` | `e26f8907b79b9ae2` | `de2e36d0d2928741` | 0 / 0 / 0 | unchanged |
 | risograph/fluid | `4d72c8d7740c226a` | `0caa76faa4c681b3` | `024fd96a101eb56e` | 0 / 0 / 0 | changed on all (specialisation) |
 | plaster/clock | `bb7f4c2bc117b09e` | `c0260d6dbade9127` | `8b9093a48738d732` | 24 / 16 / 8 | changed on all (control, differs every run) |
-
 | glass/accumulated | `f521f809cf032bd2` | `d857e1970cc1f789` | `66a21dbee4ef57e0` | 0 / 16 / 8 | changed on all (static dither) |
 
 Round 2 (2026-12-09) changes to these rows: `plaster/generator` and `plaster/clock` have new frames because an unpinned plaster
-recipe now renders marmorino (the old look is the new row `plaster/original`, `subStyle: 0`); the other rows draw from programs
+recipe now renders marmorino (the old look is covered by the new test case `plaster/original`, `subStyle: 0`, whose hashes are not in this table yet); the other rows draw from programs
 without a define changed (the `PLASTER_MARM` guard was rewritten as `#ifdef`, which leaves the pixels as they were on the
 Direct3D 11 workbench check) and the warm-light guard is define-gated (`WARM_GUARD`, light below 5400 K only, no row here uses it).
 The hash columns above were not regenerated in round 2: the angle, vulkan and SwiftShader values for the plaster rows are stale, and the
@@ -290,5 +289,5 @@ node tools/bench-shader-backdrop.mjs --out /tmp/backdrop-bench --gl angle --keep
 node tools/bench-shader-backdrop.mjs --out /tmp/backdrop-bench --gl vulkan --tag vulkan
 node tools/bench-backdrop-compile.mjs --out /tmp/backdrop-bench/compile-angle.json --gl angle
 node tools/bench-backdrop-compile.mjs --out /tmp/backdrop-bench/compile-vulkan.json --gl vulkan
-KIT_BACKDROP_GL=angle KIT_BACKDROP_TIMEOUT_MS=240000 node --import tsx --test test/backdrop.browser.test.ts
+KIT_BACKDROP_GL=angle KIT_BACKDROP_TIMEOUT_MS=300000 node --import tsx --test test/backdrop.browser.test.ts
 ```

@@ -53,8 +53,8 @@ Available now:
     is a pure function of (recipe, frame, fps, size); reference and measurements:
     [modules/remotion-kit/README.md](modules/remotion-kit/README.md#shader-backdrop) and
     [modules/remotion-kit/docs/SHADER_BACKDROP.md](modules/remotion-kit/docs/SHADER_BACKDROP.md).
-  - **3D inserts** (`Insert3D`, `MjbxBody`): Blender clips with alpha placed frame by frame, checked by `insert-check`
-    and `mask-diff`: [modules/remotion-kit/docs/3D_INSERTS.md](modules/remotion-kit/docs/3D_INSERTS.md).
+  - **3D inserts**: `Insert3D` places Blender clips with alpha frame by frame, checked by `insert-check` and
+    `mask-diff`; `MjbxBody` poses a glTF body by frame number inside a `Stage`: [modules/remotion-kit/docs/3D_INSERTS.md](modules/remotion-kit/docs/3D_INSERTS.md).
 - **Creative direction & anti-slop workflow** ([docs/CREATIVE_DIRECTOR.md](docs/CREATIVE_DIRECTOR.md), agent skill
   [skills/creative-director/SKILL.md](skills/creative-director/SKILL.md), entry point for any agent:
   [AGENTS.md](AGENTS.md)): an agent that takes the kit sets up the QA plumbing itself (lint preset left alone,
@@ -91,7 +91,7 @@ above have no status there yet.
 
 Milestone 1 (import of the measurement tools) is done; the physanim module (milestone 1b) holds the stable
 parts of the physics-animation work, and mjbx, the motion archive, the pipeline runner, the shared gate-result
-format, the Remotion component kit (with `ShaderBackdrop` and the 3D inserts) have been added since. Milestones 2-6 of the plan are not started. See [docs/PLAN.md](docs/PLAN.md),
+format, and the Remotion component kit (with `ShaderBackdrop` and the 3D inserts) have been added since. Milestones 2-6 of the plan are not started. See [docs/PLAN.md](docs/PLAN.md),
 [docs/IMPORT_NOTES.md](docs/IMPORT_NOTES.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Setup
@@ -134,14 +134,15 @@ Physics animation: [modules/physanim/README.md](modules/physanim/README.md). MuJ
   by the kit lint and its browser tests. `ShaderBackdrop` frames are checked as byte-identical across reruns and start
   frames, per mode, in `modules/remotion-kit/test/backdrop.browser.test.ts`.
 - **Shader compile time.** The first frame of a tab compiles the mode's shader inside the browser. Under `angle` on Direct3D 11
-  the plaster and risograph modes can take over 10 s (the risograph sand flow with fluid motion about 35 s on the
-  measuring laptop), so raise the Remotion timeout for scenes that use them (the kit advice is 120 s, for example
+  plaster takes about 3-11 s depending on its look (the default marmorino is the faster one) and risograph up to about 35 s
+  (sand flow with fluid motion, on the measuring laptop), so raise the Remotion timeout for scenes that use them (the kit advice is 120 s, for example
   `--timeout=120000`), or render them with `--gl=vulkan`. The component warns in the console in that case; numbers per
   mode and backend are in [modules/remotion-kit/docs/SHADER_BACKDROP.md](modules/remotion-kit/docs/SHADER_BACKDROP.md).
 
 ## Continuous integration
 
-Workflows in `.github/workflows/`, each started by changes to its own paths:
+Workflows in `.github/workflows/`; all are path-filtered except `external-code-guard`, which runs on every pull request and
+every push to main:
 
 | Workflow | What it runs |
 | --- | --- |
@@ -150,7 +151,8 @@ Workflows in `.github/workflows/`, each started by changes to its own paths:
 | `remotion-kit` | job `kit` (build, lint, typecheck, tests; no browser) and job `browser` (all kit tests with a downloaded Chrome headless shell; optional, a failure does not turn the workflow red) |
 | `external-code-guard` | the external-code guard and its tests ([docs/EXTERNAL_CODE.md](docs/EXTERNAL_CODE.md)) |
 
-The leak-guard tests (`npm test`), the mjbx Rust tests and the Blender-dependent suites have no workflow; run them locally
+The leak-guard tests (`npm test`), the `modules/motion_archive` tests, the mjbx Rust tests and the Blender-dependent suites
+have no workflow; run them locally
 ([docs/TESTING.md](docs/TESTING.md)).
 
 ## leak-guard
