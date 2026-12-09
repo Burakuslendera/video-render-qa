@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from . import gates as G
+from .config import guard as _config_guard
 from .pathscrub import safe_name, scrub_text
 
 TOOL = "render_qa.glyph_check"
@@ -335,6 +336,7 @@ def run(fonts: Sequence[str | Path], *, chars: str = "", text: str = "", face: i
     return G.make_result(TOOL, TOOL_VERSION, gate_list, inputs)
 
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="glyph-check", description="Check that font cmaps cover the Turkish letters "
                                  "and any extra text (gates GL01-GL02).")
