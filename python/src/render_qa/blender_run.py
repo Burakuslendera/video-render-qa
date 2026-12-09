@@ -40,7 +40,7 @@ import psutil
 
 from . import config
 from .common import RESULT_FAIL, RESULT_PASS, envelope, redact_command, utf8_stdout, write_json
-from .pathscrub import scrub_text, scrub_value
+from .pathscrub import safe_name, scrub_text, scrub_value
 from .proctree import tree_records
 from .winjob import popen_in_job
 from .config import guard as _config_guard
@@ -258,12 +258,12 @@ def result_data(res: BlenderResult, *, timeout_s, exit_code: int, gpu_lock, gpu_
     paths stay in memory (`res`)."""
     blender = scrub_value(dict(res.blender))      # a probe error text can name the folder too
     if res.blender.get("path"):
-        blender["path"] = Path(str(res.blender["path"])).name
+        blender["path"] = safe_name(res.blender["path"])
     return {"blender": blender, "cmd": redact_command(res.cmd), "flags": FIXED_FLAGS,
             "returncode": res.returncode, "timed_out": res.timed_out,
             "timeout_s": timeout_s, "duration_s": round(res.duration_s, 3),
             "exit_code": exit_code, "gpu_lock": gpu_lock, "gpu_lock_mode": gpu_lock_mode,
-            "stdout_tail": res.stdout[-TAIL_CHARS:], "stderr_tail": res.stderr[-TAIL_CHARS:]}
+            "stdout_tail": scrub_text(res.stdout[-TAIL_CHARS:]), "stderr_tail": scrub_text(res.stderr[-TAIL_CHARS:])}
 
 
 def _failure(a, rc: int, summary: str) -> int:

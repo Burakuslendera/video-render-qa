@@ -143,11 +143,11 @@ def test_summary_stores_paths_relative_to_the_summarised_folder(tmp_path):
     md.parent.mkdir()
     run_cli("render_qa.summary", root, outside, missing, "-o", md, "--json", js, "--info")
     z = load(js)
-    assert sorted(r["file"] for r in z["records"]) == ["one/m.json", "single.json", "two/m.json"]
+    assert sorted(r["file"] for r in z["records"]) == ["results/one/m.json", "results/two/m.json", "single.json"]
     assert sorted((k["file"], k["reason"].split(" (")[0]) for k in z["skipped"]) == [
         ("gone.json", "not found"),
-        ("one/notes.json", "not a measurement envelope"),
-        ("two/broken.json", "unreadable JSON"),
+        ("results/one/notes.json", "not a measurement envelope"),
+        ("results/two/broken.json", "unreadable JSON"),
     ]
     assert_no_leak(z, tmp_path)
     assert_no_leak({"markdown": md.read_text(encoding="utf-8")}, tmp_path)
@@ -243,3 +243,112 @@ def test_machine_record_game_and_busy_process_names_with_a_path_are_reduced(acco
 def test_scrub_text_keeps_plain_text_and_ratios():
     assert scrub_text("held: pid 4, 3/4 done, GPU 90%") == "held: pid 4, 3/4 done, GPU 90%"
     assert scrub_text("lock " + win("a b", "c d", "m.lock") + " busy") == "lock m.lock busy"
+
+
+# ---------------------------------------------------------------- audit follow-ups
+
+def test_summary_two_roots_with_the_same_relative_file_do_not_collide(tmp_path):
+    ok = {"tool": "t", "result": "PASS", "groups": ["g"], "summary": "ok", "criterion": "c", "measured_at": "x"}
+    for r in ("run_a", "run_b"):
+        (tmp_path / r / "sub").mkdir(parents=True)
+        (tmp_path / r / "sub" / "m.json").write_text(json.dumps(ok), encoding="utf-8")
+    js = tmp_path / "s.json"
+    run_cli("render_qa.summary", tmp_path / "run_a", tmp_path / "run_b", "--json", js, "-o", tmp_path / "s.md")
+    z = load(js)
+    assert sorted(r["file"] for r in z["records"]) == ["run_a/sub/m.json", "run_b/sub/m.json"]
+    assert_no_leak(z, tmp_path)
+
+
+def test_summary_root_named_like_the_account_is_scrubbed(account, tmp_path):
+    from render_qa import summary
+    root = tmp_path / account
+    root.mkdir()
+    (root / "m.json").write_text(json.dumps({"tool": "t", "result": "PASS"}), encoding="utf-8")
+    recs = summary.collect([str(root)])
+    assert recs[0]["file"] == "<user>/m.json"
+
+
+def test_scrub_text_short_home_name_in_a_path_and_alone(account):
+    short = account[:6].upper() + "~1"
+    label = "job in " + win("Users", short)
+    out = scrub_text(label)
+    assert short not in out and "<user>" in out
+    assert short not in scrub_text("see " + short.lower() + " and " + account[:6] + "~2 here")
+
+
+def test_scrub_text_file_urls_drive_after_colon_and_plain_urls(account):
+    u = account
+    assert scrub_text("label:" + win("work", "x.json")) == "label:x.json"
+    got = scrub_text("file" + ":///" + "C" + ":/" + "Us" + "ers/" + u + "/my%20clips/a%20b.png")
+    assert got == "a b.png" and u not in got
+    assert scrub_text("file:///home/" + u + "/c/d.png") == "d.png"
+    assert scrub_text("see https://example.org/docs/page?x=1 now") == "see https://example.org/docs/page?x=1 now"
+    assert scrub_text("https://example.org/~" + u + "/p") == "https://example.org/~<user>/p"
+
+
+def test_safe_name_scrubs_the_account_name(account, tmp_path, monkeypatch):
+    from render_qa.pathscrub import safe_name
+    assert safe_name(win("a", account)) == "<user>"
+    d = tmp_path / account
+    d.mkdir()
+    monkeypatch.chdir(d)
+    assert safe_name(".") == "<user>"
+
+
+def test_blender_run_tails_are_scrubbed(account, tmp_path):
+    out = "Saved: " + win("Users", account, "render", "frame.png") + " by " + account
+    res = BlenderResult(["blender"], 0, False, out, "err at " + win("Users", account, "x", "s.py") + ":4", 0.1,
+                        {"path": "blender", "version": "5.3.0"})
+    d = result_data(res, timeout_s=1.0, exit_code=0, gpu_lock=False, gpu_lock_mode="off")
+    assert "frame.png" in d["stdout_tail"] and "s.py" in d["stderr_tail"]
+    assert_no_leak(d, tmp_path, extra=(account,))
+
+
+def test_frame_hash_pixel_compare_of_a_stored_json_does_not_read_the_cwd(tmp_path, monkeypatch):
+    r1, r3 = tmp_path / "runs" / "run_one", tmp_path / "runs" / "run_three"
+    write_sequence(r1, 2)
+    shutil.copytree(r1, r3)
+    img = scene(seed=1).copy()
+    img[5:9, 5:9] = 0
+    Image.fromarray(img).save(r3 / "frame-001.png")
+    res = tmp_path / "res"
+    res.mkdir()
+    run_cli("render_qa.frame_hash", "hash", r1, "--no-machine", "-o", res / "h1.json")
+    shutil.copytree(r1, res / "run_one")                # a same-named folder in the cwd must not be read
+    monkeypatch.chdir(res)
+    run_cli("render_qa.frame_hash", "compare", res / "h1.json", r3, "--pixel", "--no-machine", "-o", res / "c.json")
+    d = load(res / "c.json")["data"]
+    assert d["first_differing_pixels"] is None and "stored hash JSON" in d["first_differing_pixels_reason"]
+    assert any("--pixel" in w for w in d["warnings"])
+    assert_no_leak(load(res / "c.json"), tmp_path)
+
+
+def test_gate_result_ffmpeg_texts_are_scrubbed(account, tmp_path, monkeypatch):
+    import subprocess as sp
+    from render_qa import final_mux
+    bad = SimpleNamespace(returncode=1, stderr="Error opening " + win("Users", account, "clips", "v.mp4") + ": no")
+    monkeypatch.setattr(sp, "run", lambda *a, **k: bad)
+    with pytest.raises(RuntimeError) as ei:
+        final_mux.measure_loudness(tmp_path / "v.mp4")
+    assert_no_leak({"e": str(ei.value)}, tmp_path, extra=(account,))
+    assert "v.mp4" in str(ei.value)
+
+
+def test_screen_gates_ffmpeg_texts_are_scrubbed(account, tmp_path, monkeypatch):
+    import subprocess as sp
+    from render_qa import screen_gates
+    bad = SimpleNamespace(returncode=1, stderr="Error opening " + win("Users", account, "clips", "v.mp4") + ": no",
+                          stdout="")
+    monkeypatch.setattr(sp, "run", lambda *a, **k: bad)
+    for fn in (screen_gates._signalstats, screen_gates.detect_cuts):
+        with pytest.raises(RuntimeError) as ei:
+            fn(tmp_path / "v.mp4")
+        assert_no_leak({"e": str(ei.value)}, tmp_path, extra=(account,))
+
+
+def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, tmp_path, monkeypatch):
+    err = "OSError: cannot start " + win("Users", account, "tools", "nvidia-smi.exe")
+    monkeypatch.setattr(machine, "_gpu_query", lambda: {"error": err})
+    d = machine.machine_state(interval=0.1)
+    assert d["gpu"].get("error")
+    assert_no_leak(d, tmp_path, extra=(account,))

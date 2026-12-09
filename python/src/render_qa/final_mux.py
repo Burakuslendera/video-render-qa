@@ -27,6 +27,7 @@ from typing import Sequence
 
 from . import gates as G
 from .common import ffmpeg_path, ffprobe_path
+from .pathscrub import scrub_text
 from .config import guard as _config_guard
 
 TOOL = "render_qa.final_mux"
@@ -205,7 +206,7 @@ def measure_loudness(video_path: Path) -> LoudnessInfo:
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg ebur128 failed (rc={r.returncode}): {r.stderr.strip()[-300:]}")
+        raise RuntimeError(scrub_text(f"ffmpeg ebur128 failed (rc={r.returncode}): {r.stderr.strip()[-300:]}"))
     return parse_ebur128(r.stderr)
 
 
@@ -256,7 +257,7 @@ def measure_freeze_dups(
     ]
     r_freeze = subprocess.run(cmd_freeze, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if r_freeze.returncode != 0:
-        raise RuntimeError(f"ffmpeg freezedetect failed (rc={r_freeze.returncode}): {r_freeze.stderr.strip()[-300:]}")
+        raise RuntimeError(scrub_text(f"ffmpeg freezedetect failed (rc={r_freeze.returncode}): {r_freeze.stderr.strip()[-300:]}"))
     freeze_events, freeze_total_s = parse_freezedetect(r_freeze.stderr, total_duration_s=video_duration_s)
 
     cmd_dup = [
@@ -274,7 +275,7 @@ def measure_freeze_dups(
     ]
     r_dup = subprocess.run(cmd_dup, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if r_dup.returncode != 0:
-        raise RuntimeError(f"ffmpeg mpdecimate failed (rc={r_dup.returncode}): {r_dup.stderr.strip()[-300:]}")
+        raise RuntimeError(scrub_text(f"ffmpeg mpdecimate failed (rc={r_dup.returncode}): {r_dup.stderr.strip()[-300:]}"))
     dup_frames = len(_MPDECIMATE_DROP_RE.findall(r_dup.stderr))
 
     return FreezeInfo(
@@ -521,7 +522,7 @@ def run(
                 loudness = measure_loudness(path)
             except RuntimeError as e:
                 loudness = LoudnessInfo(None, None)
-                measure_error = str(e)
+                measure_error = scrub_text(str(e))
         else:
             loudness = LoudnessInfo(None, None)
             measure_error = "no audio stream"
@@ -539,7 +540,7 @@ def run(
                         None,
                         "informational only",
                         LESSON,
-                        {"error": str(e)},
+                        {"error": scrub_text(str(e))},
                     )
                 )
             else:

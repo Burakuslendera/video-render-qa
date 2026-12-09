@@ -45,6 +45,7 @@ import psutil
 from . import __version__, gates, machine
 from .common import RESULT_FAIL, RESULT_NOTM, RESULT_PASS, RESULT_WARN, envelope, font, gpu_lock, redact_command, utf8_stdout, write_json
 from .gpu_lock import RC_LOCK_SETUP, LockSetupError
+from .pathscrub import scrub_text
 from .proctree import identity
 from .winjob import popen_in_job
 from .config import guard as _config_guard
@@ -379,7 +380,7 @@ def _measure(a, cmd, lock=None):
             machine_before = machine.machine_state(machine.PRE_INTERVAL_S, samples=machine.PRE_SAMPLES,
                                                    read_gpu=True)
         except Exception as e:      # a machine check that cannot run is "unknown", never "clean"
-            before_error = f"{type(e).__name__}: {e}"
+            before_error = scrub_text(f"{type(e).__name__}: {e}")
     pre = machine.machine_load(machine_before, None, allow_busy=a.allow_busy, no_machine=a.no_machine,
                                gpu_watched=watch_gpu, before_error=before_error)
     if pre["label"] != "clean" and not a.allow_busy:
@@ -404,7 +405,7 @@ def _measure(a, cmd, lock=None):
             pdh = PdhGpu()
             adapters = adapter_names()
         except Exception as e:  # no PDH: nvidia-smi only; the load of other processes' GPU use is then not observed
-            pdh_init_error = f"PDH unavailable: {e}"
+            pdh_init_error = scrub_text(f"PDH unavailable: {e}")
             print(f"[sampler] PDH GPU counters unavailable: {e}", file=sys.stderr)
 
     def short(luid: str) -> str:
@@ -569,7 +570,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
                 try:
                     data = pdh.collect()
                 except Exception as e:
-                    pdh_error = f"PDH read failed: {e}"
+                    pdh_error = scrub_text(f"PDH read failed: {e}")
                     data = None
                 if data is not None:
                     ext_vram = 0.0

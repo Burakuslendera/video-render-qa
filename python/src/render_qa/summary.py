@@ -8,21 +8,23 @@ import sys
 from pathlib import Path
 
 from .common import RESULT_FAIL, RESULT_INFO, RESULT_NOTM, RESULT_PASS, RESULT_WARN, font, utf8_stdout
+from .pathscrub import safe_name, scrub_text
 from .config import guard as _config_guard
 
 NOT_MEASURED = "not measured"
 
 
 def _stored_name(f: Path, root: Path | None) -> str:
-    """How a file is stored in a result: its path relative to the summarised folder `root` (forward slashes, so
-    same-named files in different sub-folders stay distinguishable) when it lies under it, else its file name.
-    Never an absolute path."""
+    """How a file is stored in a result: the summarised folder's name plus the path relative to it (forward
+    slashes, so same-named files in different sub-folders or in two summarised folders stay distinguishable) when
+    it lies under it, else its file name. Never an absolute path; the account name is scrubbed."""
     if root is not None:
         try:
-            return f.relative_to(root).as_posix()
+            rel = f.relative_to(root).as_posix()
+            return scrub_text(f"{root.name or root.resolve().name}/{rel}")
         except ValueError:
             pass
-    return f.name or str(f)
+    return safe_name(f)
 
 
 def collect(paths: list[str], skipped: list[dict] | None = None) -> list[dict]:

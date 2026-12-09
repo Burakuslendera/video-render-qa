@@ -18,6 +18,7 @@ import numpy as np
 from scipy import ndimage
 
 from . import config
+from .pathscrub import safe_name
 from .common import (IMAGE_EXTENSIONS, RESULT_FAIL, RESULT_PASS, VIDEO_EXTENSIONS, add_common_args, bt709_tv_yuv,
                      ciede2000, de2000_rgb, decode_filter, envelope, ffmpeg_path, hex_rgb, image_sequence, machine_record,
                      read_image_rgb, read_video_frames, read_video_yuv420, rgb_hex, srgb_to_lab, utf8_stdout,
@@ -268,7 +269,7 @@ def main(argv=None):
     if not regions and not targets:
         ap.error("nothing to check: give --region, --palette, or [color_check.palette] in render-qa.toml")
 
-    meta = {"input": p.name or p.resolve().name}   # the name only: a stored result never carries the folder
+    meta = {"input": safe_name(p)}   # the name only: a stored result never carries the folder
     frames: dict[int, np.ndarray] = {}
     yuvs = {}
     default_dec = {}

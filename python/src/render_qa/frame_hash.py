@@ -19,7 +19,7 @@ import numpy as np
 from .common import (IMAGE_EXTENSIONS, RESULT_FAIL, RESULT_INFO, RESULT_PASS, VIDEO_EXTENSIONS,
                      add_common_args, envelope, ffmpeg_path, image_sequence, machine_record, png_bit_depth,
                      read_image_rgb, read_json, utf8_stdout, video_info, write_json)
-from .common import _path_basename
+from .pathscrub import safe_name
 from .config import guard as _config_guard
 
 PIL_MODES = {"rgb24": "RGB", "rgba": "RGBA", "gray": "L"}
@@ -124,7 +124,7 @@ def hash_input(src: str, pix: str = "auto", pattern: str = "*.png", threads: int
         v = d.get("data", d)
         if "frames" not in v:
             raise SystemExit(f"{p}: not a frame-hash JSON")
-        return v
+        return {**v, "_from_json": True}      # a stored result: names only, its frames cannot be re-read
     if suf in (".md5", ".txt"):
         return {"input": str(p), "kind": "md5_list(file_bytes)", "pix": ["file-bytes"],
                 "frames": parse_md5_list(p.read_text(encoding="utf-8", errors="replace"))}
@@ -134,9 +134,10 @@ def hash_input(src: str, pix: str = "auto", pattern: str = "*.png", threads: int
 def stored_input(v: dict) -> dict:
     """`v` as it is stored in a result: `input` reduced to its name (a stored result never carries the user's
     folders). The in-memory dict keeps the real path, which `pixel_diff` needs."""
+    v = {k: x for k, x in v.items() if k != "_from_json"}
     if not v.get("input"):
         return v
-    return {**v, "input": _path_basename(str(v["input"])) or str(v["input"])}
+    return {**v, "input": safe_name(v["input"])}
 
 
 def combined_md5(frames: list[dict]) -> str:
@@ -179,7 +180,7 @@ def compare(A: dict, B: dict, pixel: bool = False) -> dict:
         warnings.append(f"pixel formats differ: {A.get('pix')} / {B.get('pix')} (hashes may not be comparable)")
     for G in (A, B):
         if "file_bytes" in str(G.get("kind")):
-            warnings.append(f"{_path_basename(str(G.get('input')))}: file-byte md5 list (metadata included); not a pixel hash")
+            warnings.append(f"{safe_name(G.get('input'))}: file-byte md5 list (metadata included); not a pixel hash")
     out = {
         "identical": identical,
         "frames_a": len(ma), "frames_b": len(mb), "common_frames": len(common),
@@ -196,7 +197,14 @@ def compare(A: dict, B: dict, pixel: bool = False) -> dict:
         n = differ[0]
         out["first_differing_names"] = [ma[n].get("name"), mb[n].get("name")]
         if pixel:
-            out["first_differing_pixels"] = pixel_diff(ma[n], mb[n], A, B)
+            if A.get("_from_json") or B.get("_from_json"):
+                # a stored result holds names only; resolving a bare name against the current folder could read
+                # an unrelated folder, so the pixels are not compared
+                out["first_differing_pixels"] = None
+                out["first_differing_pixels_reason"] = "an input is a stored hash JSON (names only); pass the folders to compare pixels"
+                warnings.append("--pixel: " + out["first_differing_pixels_reason"])
+            else:
+                out["first_differing_pixels"] = pixel_diff(ma[n], mb[n], A, B)
     return out
 
 
@@ -245,7 +253,7 @@ def main(argv=None):
     A = hash_input(a.a, a.pix, a.pattern, a.threads)
     B = hash_input(a.b, a.pix, a.pattern, a.threads)
     s = compare(A, B, a.pixel)
-    s["a"], s["b"] = (_path_basename(str(A.get("input", a.a))), _path_basename(str(B.get("input", a.b))))
+    s["a"], s["b"] = (safe_name(A.get("input", a.a)), safe_name(B.get("input", a.b)))
     if s["identical"]:
         summary = f"{s['common_frames']}/{s['common_frames']} frames have identical pixel hashes"
     else:

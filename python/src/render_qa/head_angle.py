@@ -19,6 +19,8 @@ import argparse
 import sys
 from pathlib import Path
 
+from .pathscrub import safe_name
+
 import numpy as np
 
 from . import config
@@ -268,7 +270,7 @@ def main(argv=None):
                         "delay_s": float(K["delay"][i])})
     G = np.concatenate(err_delayed)
     I = np.concatenate(err_instant)
-    data = {"dump": Path(str(a.dump)).name, "trajectory": Path(a.trajectory).name if a.trajectory else None,
+    data = {"dump": safe_name(a.dump), "trajectory": safe_name(a.trajectory) if a.trajectory else None,
             "frame_count": len(frames),
             "delayed": stats(G, a.threshold), "instant": stats(I, a.threshold), "frames": frame_summary,
             "worst_first50": sorted(bad, key=lambda r: -r["error_deg"])[:50],

@@ -13,7 +13,7 @@ import psutil
 
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, envelope, gpu_lock_dir, lock_is_stale, read_lock_owner,
                      redact_command, utf8_stdout, write_json)
-from .pathscrub import scrub_text, scrub_value
+from .pathscrub import safe_name, scrub_text, scrub_value
 from .gpu_lock import RC_LOCK_SETUP, UNREADABLE, LockSetupError
 from .config import ConfigError
 from .config import guard as _config_guard
@@ -571,14 +571,14 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
         "cpu_cores": ncpu,
         "ram_used_pct": mem.percent,
         "ram_free_mb": ram_free_mb,
-        "gpu": gpu_last,
+        "gpu": scrub_value(gpu_last),
         "gpu_readable": gpu_readable,
         "gpu_presence": presence,
         "gpu_utilization_peak_pct": gpu_util,
         "gpu_util_samples": [round(u, 1) for u in gpu_util_samples],
         "gpu_processes": _gpu_processes() if read_gpu else [],
         "gpu_lock": lock_state,
-        "gpu_lock_folder": Path(str(lock)).name if lock is not None else None,   # the folder name only; None: no lock opted in
+        "gpu_lock_folder": safe_name(lock) if lock is not None else None,   # the folder name only; None: no lock opted in
         "gpu_lock_config_error": scrub_text(lock_config_error) if lock_config_error is not None else None,
         "render_processes": render,
         "blender_gui": blender_gui,

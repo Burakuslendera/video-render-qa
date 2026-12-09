@@ -8,6 +8,9 @@ from pathlib import Path
 ABS = re.compile(r"[A-Za-z]:[\\/]|\\\\[\w$.-]+\\|(?<![\w.])/(?:home|tmp|var|usr|Users|private|mnt|hm)/")
 
 
+URL = re.compile(r"https?://\S+", re.I)      # a stored web address is not a local path
+
+
 def strings(obj):
     """Every string in a nested structure, dict keys included."""
     if isinstance(obj, str):
@@ -24,9 +27,12 @@ def strings(obj):
 def assert_no_leak(obj, tmp_path: Path, extra=()):
     found = list(strings(obj))
     for s in found:
-        assert not ABS.search(s), f"an absolute path is stored: {s!r}"
+        assert not ABS.search(URL.sub("", s)), f"an absolute path is stored: {s!r}"
     blob = "\n".join(found).lower()
     segs = [str(tmp_path), tmp_path.parent.name, "pytest-of", Path.home().name, getpass.getuser(), *extra]
+    from render_qa.common import _short_home_patterns
+    for pat in _short_home_patterns():
+        assert not pat.search(blob), "the home folder's 8.3 short name is stored"
     for seg in segs:
         if len(seg) >= 3:
             assert seg.lower() not in blob, "a temp-dir segment, home-folder or account name is stored"
