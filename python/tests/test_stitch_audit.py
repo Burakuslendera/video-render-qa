@@ -429,3 +429,81 @@ def test_cli_usage_errors():
     assert sa.main([]) == 2
     assert sa.main(["--sections", "a.mp4", "--expected-frames", "1,2"]) == 2
     assert sa.main(["--input", "a.mp4", "--grid", "12"]) == 2
+
+
+# ------------------------------------------------------------------ joins on a static background, holds, unknown joins
+
+def _disc(i, x0=20, step=3):
+    f = np.zeros((H, W, 3), np.uint8)
+    yy, xx = np.mgrid[0:H, 0:W]
+    f[(xx - (x0 + step * i)) ** 2 + (yy - 40) ** 2 < 100] = 255
+    return f
+
+
+def _square(i):
+    f = np.zeros((H, W, 3), np.uint8)
+    f[60:80, 120 + 2 * i:140 + 2 * i] = (200, 40, 40)
+    return f
+
+
+def _join_summary(tmp_path, A, B, crf, tag):
+    a, b = _clip(tmp_path / f"{tag}a.mp4", A), _clip(tmp_path / f"{tag}b.mp4", B)
+    if crf != 8:
+        a, b = _recode(a, tmp_path / f"{tag}a2.mp4", crf), _recode(b, tmp_path / f"{tag}b2.mp4", crf)
+    return _gate(sa.run(sections=[a, b], only={"ST03"}), "ST03")
+
+
+@pytest.mark.parametrize("crf", [8, 23])
+def test_st03_clean_joins_over_a_static_background_are_not_duplicates(tmp_path, crf):
+    mf = moving_frames(40, w=W, h=H)                     # small moving disc on a static background
+    g = _join_summary(tmp_path, mf[:20], mf[20:], crf, "disc")
+    assert g["detail"]["joins"][0]["duplicate"] is False and g["detail"]["full_frame_duplicates"] == 0
+    # two different low-detail shots; one ordinary duplicate at the start of shot B must not become a 2-run
+    g = _join_summary(tmp_path, [_disc(i) for i in range(20)], [_square(0)] + [_square(i) for i in range(20)], crf, "shots")
+    d = g["detail"]
+    assert d["joins"][0]["duplicate"] is False
+    assert d["run_length_histogram"] == {"1": 1} and d["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
+
+
+@pytest.mark.parametrize("crf", [8, 23])
+def test_st03_repeated_frame_over_a_static_background_is_still_a_duplicate(tmp_path, crf):
+    A = [_disc(i) for i in range(20)]
+    for k, stop in ((1, False), (2, True)):
+        g = _join_summary(tmp_path, A, [A[-1]] * k + [_disc(i, 20 + 3 * 20) for i in range(20)], crf, f"rep{k}")
+        d = g["detail"]
+        assert d["joins"][0]["duplicate"] is True and d["run_length_histogram"] == {str(k): 1}
+        assert (g["status"] == "WARN") is stop
+
+
+def test_st03_join_between_two_static_scenes_is_not_judged(tmp_path):
+    still_a, still_b = np.full((H, W, 3), 30, np.uint8), np.full((H, W, 3), 200, np.uint8)
+    g = _join_summary(tmp_path, [still_a] * 10, [still_b] * 10, 8, "static")
+    j = g["detail"]["joins"][0]
+    assert j["duplicate"] is False and j["active_cells"] == 0 and "static scene" in j["note"]
+    assert g["detail"]["mid_motion_stop_count"] == 0
+
+
+def test_st02_declared_hold_across_a_join_is_excluded(tmp_path):
+    still = _texture(0)
+    a = _clip(tmp_path / "a.mp4", _moving(15) + [still] * 24)
+    b = _clip(tmp_path / "b.mp4", [still] * 24 + _moving(15, 40))
+    assert _gate(sa.run(sections=[a, b], only={"ST02"}), "ST02")["status"] == "WARN"
+    hold = sa.load_intended([{"frame_range": [10, 70], "kind": "hold", "reason": "title card"}])
+    g = _gate(sa.run(sections=[a, b], only={"ST02"}, intended=hold), "ST02")
+    assert g["status"] == "PASS" and g["detail"]["declared_holds"][0]["event_kind"] == "hold"
+    short = sa.load_intended([{"frame_range": [20, 30], "kind": "hold", "reason": "does not cover the freeze"}])
+    assert _gate(sa.run(sections=[a, b], only={"ST02"}, intended=short), "ST02")["status"] == "WARN"
+    flash = sa.load_intended([{"frame_range": [38, 40], "kind": "flash", "reason": "wrong kind"}])
+    assert _gate(sa.run(sections=[a, b], only={"ST02"}, intended=flash), "ST02")["status"] == "WARN"
+
+
+def test_st03_st04_say_so_when_the_joins_cannot_be_located(tmp_path):
+    a, b = _clip(tmp_path / "a.mp4", _moving(20)), _clip(tmp_path / "b.mp4", _moving(20, 20))
+    whole = _clip(tmp_path / "w.mp4", _moving(41))
+    doc = sa.run(sections=[a, b], input_path=whole, only={"ST03", "ST04"})
+    for gid in ("ST03", "ST04"):
+        g = _gate(doc, gid)
+        assert g["status"] == "WARN" and g["detail"]["joins_unknown"] == "joins unknown: input has 41 frames, sections sum to 40"
+    assert _gate(doc, "ST03")["detail"]["joins"] == []
+    ok = sa.run(sections=[a, b], input_path=_clip(tmp_path / "w2.mp4", _moving(40)), only={"ST03", "ST04"})
+    assert all("joins_unknown" not in g["detail"] and g["status"] == "PASS" for g in ok["gates"])

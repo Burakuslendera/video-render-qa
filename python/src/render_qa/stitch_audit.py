@@ -47,7 +47,7 @@ from .common import decode_filter, ffmpeg_path, ffprobe_path, read_video_frames,
 from .config import guard as _config_guard
 from .final_mux import DEFAULT_FREEZE_MIN_DURATION_S, probe_media
 from .frame_stream import _stream, rgb_frames
-from .intended import CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, classify_span, load_intended
+from .intended import CUT_KINDS, FLICKER_KINDS, HOLD_KINDS, IntendedError, IntendedEvent, classify_span, load_intended
 from .pathscrub import safe_name, scrub_text
 
 TOOL = "render_qa.stitch_audit"
@@ -72,7 +72,7 @@ OUTLIER_NEIGHBOUR_RATIO = 0.5          # threshold-source: S (provisional, agent
 OUTLIER_SELF_RATIO = 0.5               # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; frames inside the run must differ from each other by less than this fraction of the jump into and out of the run)
 JOIN_MARGIN_FRAMES = 2                 # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a freeze touches a join when its first or last frozen frame lies within this many frames of the join, counted the same on both sides)
 STITCH_FREEZE_NOISE_DB = -45.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; freezedetect noise floor for ST02, 1.4 levels of 255: every section starts on a keyframe whose first frame differs from the frame before by more than the 0.255 levels of -60 dB, which splits a freeze at the join into two halves shorter than the minimum duration; measured detecting a 24-frame freeze across the join at crf 8, 18 and 23)
-JOIN_DUP_CELL_SHARE = 0.5              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a join transition counts as a duplicate when at least this share of grid cells repeat, measured 79 to 96 of 96 cells at crf 8, 18 and 23 for a boundary frame repeated across the join while the frame-level test sees the keyframe step and reports none)
+JOIN_DUP_CELL_SHARE = 0.5              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a join transition counts as a duplicate when at least this share of the cells that are active in the transitions before and after it repeat across the join; judged on active cells only because a static background repeats at any clean join, measured 79 to 96 of 96 cells repeating for a repeated boundary frame at crf 8, 18 and 23 while the frame-level test sees the keyframe step and reports none)
 MOTION_MIN_ACTIVE_CELLS = 2            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a transition is real motion only when at least this many grid cells changed by more than the cell duplicate level, so 8-bit rounding steps of a slow fade, which change no cell by that much, are not motion)
 SOURCE_FPS_REL_TOL = 1e-3              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative tolerance when comparing two frame rates)
 PATTERN_MIN_DUPS = 4                   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; fewest duplicates (three gaps) needed to call a duplicate pattern regular)
@@ -124,6 +124,11 @@ def _status(strict: bool, found: bool) -> str:
     if not found:
         return G.PASS
     return G.FAIL if strict else G.WARN
+
+
+def _joins_unknown_status(status: str) -> str:
+    """Joins that were asked for but could not be located: the result is not a clean PASS (never FAIL on its own)."""
+    return G.WARN if status == G.PASS else status
 
 
 def edges(n: int, parts: int) -> list[int]:
@@ -180,6 +185,7 @@ class ScanResult:
     diffs: list[float] = field(default_factory=list)          # mean absolute difference per transition
     active_cells: list[int] = field(default_factory=list)     # cells above the cell duplicate level per transition
     joins: list[dict] = field(default_factory=list)           # one record per join transition
+    joins_unknown: str | None = None                          # why the joins could not be located, when asked for
 
     @property
     def transitions(self) -> int:
@@ -194,6 +200,7 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
     cols, rows = grid
     res = ScanResult(grid=grid)
     join_at = {int(j): i for i, j in enumerate(joins)}
+    join_t: list[int] = []
     ring: deque[tuple[int, np.ndarray]] = deque(maxlen=OUTLIER_MAX_RUN_FRAMES + 3)
     d: list[float] = []                  # d[t-1] = mean abs difference between frame t-1 and t (all pixels)
     prev: np.ndarray | None = None
@@ -218,10 +225,7 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
             res.cell_dup.append(cd)
             dup = bool(cd.all() and mean <= DUP_EPS_LEVELS)
             if t in join_at:
-                share = float(cd.mean())
-                dup = share >= JOIN_DUP_CELL_SHARE
-                res.joins.append({"join": join_at[t] + 1, "first_frame": t, "mean_difference": round(mean, 4),
-                                  "duplicate_cells": int(cd.sum()), "cells": int(cd.size), "duplicate": dup})
+                join_t.append(t)       # judged after the scan: it needs the transition after it
             res.full_dup.append(dup)
             res.diffs.append(mean)
             res.active_cells.append(int((~cd).sum()))
@@ -231,7 +235,33 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
         res.frames = t + 1
         if outliers and len(d) >= 2:
             _check_outlier(res, d, ring, t, seen)
+    for t in join_t:
+        _judge_join(res, t, join_at[t] + 1)
     return res
+
+
+def _judge_join(res: ScanResult, t: int, number: int) -> None:
+    """Is the transition into frame `t` (a join) a repeated frame? Only cells that are active (not a duplicate) in the
+    transition before or after it can say: a static background repeats at every clean join. When no cell is active on
+    either side the scene is static there and the join is not a defect (never a duplicate)."""
+    jt = t - 1
+    cd = res.cell_dup[jt]
+    active = np.zeros(cd.shape, bool)
+    for k in (jt - 1, jt + 1):
+        if 0 <= k < len(res.cell_dup):
+            active |= ~res.cell_dup[k]
+    n_active = int(active.sum())
+    rec = {"join": number, "first_frame": t, "mean_difference": round(res.diffs[jt], 4),
+           "duplicate_cells": int(cd.sum()), "cells": int(cd.size), "active_cells": n_active}
+    if n_active:
+        rec["active_duplicate_cells"] = int((cd & active).sum())
+        dup = rec["active_duplicate_cells"] / n_active >= JOIN_DUP_CELL_SHARE
+    else:
+        dup = False
+        rec["note"] = "no active cells on either side: static scene, not judged as a repeated frame"
+    rec["duplicate"] = dup
+    res.full_dup[jt] = dup
+    res.joins.append(rec)
 
 
 def _check_outlier(res: ScanResult, d: list[float], ring: deque, t: int, seen: set) -> None:
@@ -381,7 +411,8 @@ def parse_freezes(stderr: str, total_s: float) -> list[tuple[float, float]]:
     return out
 
 
-def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, strict: bool) -> dict:
+def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, strict: bool,
+              intended: Sequence[IntendedEvent] = ()) -> dict:
     name = "freeze at a join"
     thr = (f"no freeze (freezedetect n={noise_db}dB d={min_duration_s}s) with a frozen frame within "
            f"{JOIN_MARGIN_FRAMES} frames of a join")
@@ -417,7 +448,7 @@ def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, str
                            {"reason": scrub_text(f"ffmpeg concat/freezedetect failed (rc={r.returncode}): "
                                                  f"{r.stderr.strip()}")[-300:]})
     freezes = parse_freezes(r.stderr, total)
-    touching, other = [], []
+    touching, other, declared = [], [], []
     for s, e in freezes:
         # frame indices: the first frozen frame and the last one (the freeze ends at the first moving frame); a join
         # is touched when a frozen frame lies in the JOIN_MARGIN_FRAMES frames before it or after it, counted alike
@@ -425,8 +456,13 @@ def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, str
         hit = [i for i, jf in enumerate(join_frames)
                if last_f >= jf - JOIN_MARGIN_FRAMES and first_f <= jf + JOIN_MARGIN_FRAMES - 1]
         row = {"start_s": round(s, 4), "end_s": round(e, 4), "joins": hit}
+        kind, ev = classify_span(first_f, last_f, intended, intended_kinds=HOLD_KINDS, cut_kinds=frozenset())
+        if hit and ev is not None:               # a declared hold covering the whole freeze
+            declared.append({**row, "event_kind": ev.kind, "event_frames": [ev.start, ev.end]})
+            continue
         (touching if hit else other).append(row)
     detail = {"joins_s": [round(j, 4) for j in joins], "freezes_at_joins": touching[:MAX_EVENTS],
+              "declared_holds": declared[:MAX_EVENTS],
               "freezes_elsewhere": len(other), "margin_frames": JOIN_MARGIN_FRAMES, "note": MEASUREMENT_NOTE}
     return G.make_gate("ST02", name, _status(strict, bool(touching)), len(touching), thr, LESSON, detail)
 
@@ -439,7 +475,11 @@ def gate_st03(res: ScanResult, strict: bool) -> dict:
            "reported either way")
     det = duplicate_summary(res)
     found = det["mid_motion_stop_count"] > 0
-    return G.make_gate("ST03", name, _status(strict, found), det["full_frame_duplicate_ratio"], thr, LESSON, det)
+    status = _status(strict, found)
+    if res.joins_unknown:
+        det["joins_unknown"] = res.joins_unknown
+        status = _joins_unknown_status(status)
+    return G.make_gate("ST03", name, status, det["full_frame_duplicate_ratio"], thr, LESSON, det)
 
 
 def gate_st04(res: ScanResult, strict: bool, intended: Sequence[IntendedEvent] = ()) -> dict:
@@ -457,7 +497,11 @@ def gate_st04(res: ScanResult, strict: bool, intended: Sequence[IntendedEvent] =
             declared.append({**o, "event_kind": ev.kind, "event_frames": [ev.start, ev.end]})
     det = {"outlier_runs": defects[:MAX_EVENTS], "declared_runs": declared[:MAX_EVENTS], "frames": res.frames,
            "note": MEASUREMENT_NOTE}
-    return G.make_gate("ST04", name, _status(strict, bool(defects)), len(defects), thr, LESSON, det)
+    status = _status(strict, bool(defects))
+    if res.joins_unknown:
+        det["joins_unknown"] = res.joins_unknown
+        status = _joins_unknown_status(status)
+    return G.make_gate("ST04", name, status, len(defects), thr, LESSON, det)
 
 
 def gate_st05(sources: Sequence[Path], comp_fps: float | None, strict: bool) -> dict:
@@ -530,25 +574,26 @@ def gate_st06(paths: Sequence[Path]) -> dict:
 
 # ------------------------------------------------------------------ driver
 
-def _join_frames(sections: Sequence[Path], input_path: Path | None) -> list[int]:
-    """Frame index of the first frame of every section after the first, in the scanned stream; empty when the
-    section frame counts are unreadable or do not add up to the joined `--input`."""
+def _join_frames(sections: Sequence[Path], input_path: Path | None) -> tuple[list[int], str | None]:
+    """(frame index of the first frame of every section after the first, why they are unknown or None). With a joined
+    `--input` the section frame counts must add up to the input's, otherwise the joins cannot be located."""
     if len(sections) < 2:
-        return []
+        return [], None
     try:
         counts = [probe_media(p).video_frames for p in sections]
         if any(not c for c in counts):
-            return []
-        if input_path is not None and probe_media(input_path).video_frames != sum(counts):
-            return []
+            return [], "joins unknown: a section frame count is unreadable"
+        if input_path is not None:
+            n_in = probe_media(input_path).video_frames
+            if n_in != sum(counts):
+                return [], f"joins unknown: input has {n_in} frames, sections sum to {sum(counts)}"
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
-        return []
+        return [], "joins unknown: a frame count could not be read"
     out, acc = [], 0
     for c in counts[:-1]:
         acc += c
         out.append(acc)
-    return out
-
+    return out, None
 
 def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None = None, input_path: Path | None = None,
         sources: Sequence[Path] = (), fps: float | None = None, grid: tuple[int, int] = DEFAULT_GRID,
@@ -575,7 +620,7 @@ def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None 
     if sections and want("ST01"):
         out.append(gate_st01(sections, expected_frames))
     if sections and want("ST02"):
-        out.append(gate_st02(sections, freeze_noise_db, freeze_min_duration_s, strict))
+        out.append(gate_st02(sections, freeze_noise_db, freeze_min_duration_s, strict, intended))
     scan_inputs = [input_path] if input_path else list(sections)
     if scan_inputs and (want("ST03") or want("ST04")):
         why = None
@@ -584,8 +629,10 @@ def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None 
         res = None
         if why is None:
             try:
+                join_frames, unknown = _join_frames(sections, input_path)
                 res = scan_frames(concat_frames(scan_inputs), grid, outliers=want("ST04"),
-                                  joins=_join_frames(sections, input_path))
+                                  joins=join_frames)
+                res.joins_unknown = unknown
             except (RuntimeError, ValueError, subprocess.CalledProcessError) as e:
                 why = scrub_text(str(e))
         for gid, fn, nm in (("ST03", gate_st03, "duplicate frames"), ("ST04", gate_st04, "outlier runs")):
