@@ -56,7 +56,7 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 `topo`, `linen`, `glass`, `risograph`). It is a separate, optional background; the notebook surface (`NotebookGrid`,
 `PaperGround`) does not use it and is unchanged, and the shader's `grid` mode is not the notebook grid. Shaders, recipe and
 uniform mapping follow the background generator render contract v1 (2026-12-09, with its same-day additions: English
-keys, the CRT block, plaster `subStyle`, risograph fluid motion).
+keys, the CRT block, plaster `subStyle`, risograph fluid motion, compile-time defines).
 
 ```tsx
 import { AbsoluteFill } from 'remotion';
@@ -100,17 +100,35 @@ export const Scene = () => (
   per-mode limits: `p2` above 1 only for `risograph`, `p5` at most 90 for it) and fails the render with every error listed.
 - **Grain source.** `film.grain.source: 'engine'` is the kit default (also when the key is missing; the generator's own
   default is `'generator'`): the shader draws no film grain, the kit `ScreenGrain` is the single grain source of the frame;
-  the stock's tone curve, halation and the 1/255 dither still apply. `'generator'`: the shader draws its own grain, seeded by
-  `hashU32(seed, frame)`; do not add `ScreenGrain` on top. Generator grain changes every frame, which the screen-grain rule
-  (render rules 5.2, lint `animated-grain`) avoids for the engine's own grain: use it only when that look is wanted.
+  the stock's tone curve and halation still apply, and so does the 1/255 dither, seeded by the recipe seed only (the
+  contract's `STATIC_DITHER` define, section 13): a fixed pattern, so the backdrop has no temporal noise of its own and
+  `ScreenGrain` is the only one. `'generator'`: the shader draws its own grain, seeded by `hashU32(seed, frame)` (the
+  dither follows the frame too); do not add `ScreenGrain` on top. Generator grain changes every frame, which the
+  screen-grain rule (render rules 5.2, lint `animated-grain`) avoids for the engine's own grain: use it only when that look
+  is wanted. This is a dated, additive contract change (the generator's CONTRACT.md section 13), opt-in per program;
+  the generator's own standalone page, which embeds the earlier GLSL, is unaffected.
 - **Determinism.** The image is a pure function of (recipe, frame, fps, width, height): texture time
   `t = frame / fps * speed`, breathing light `amount * sin(2 pi * seconds / periodSec)`, the rig light path a function of
   `t` (or a fixed `light.anchor`), no pointer input, no clock. Uniforms come from the contract's own `packUniforms`
   (`backdropUniforms`), called without the live-preview options. Each frame is drawn synchronously in a layout effect into
   a canvas that keeps its drawing buffer. `test/backdrop.browser.test.ts` renders every mode twice and from two start
-  frames and requires byte-identical PNG frames, with two negative controls (clock-seeded noise, time accumulated per drawn
-  frame) that must fail the same check; `test/backdrop.test.ts` bans time APIs, random sources and pointer events in
-  `src/backdrop`.
+  frames and requires byte-identical PNG frames; that time advances is checked against a frozen-time control of the same
+  recipe (frames 0 and 23 must differ by more than the grain and dither noise floor, and the frozen control must fail the
+  same rule); two more negative controls (clock-seeded noise, time accumulated per drawn frame) must fail the determinism
+  check. `test/backdrop.test.ts` bans time APIs, random sources, deferred callbacks (`requestAnimationFrame`,
+  `requestIdleCallback`, `queueMicrotask`, timers), `Date`, `crypto.getRandomValues`, `randomUUID` and pointer, touch and
+  wheel input in `src/backdrop`.
+- **Capture path.** `preserveDrawingBuffer` and the draw in a layout effect are defensive under Remotion 4.0.547, which
+  captures a frame only after the commit; a test checks what they protect: the PNG of the frame capture holds the same bytes
+  that `readPixels` returns in the commit. The drawing buffer must be the composition size: if the browser clamps a large
+  canvas the render stops with `cancelRender` and a message naming both sizes, instead of stretching a smaller frame.
+  Frames above 1.5 Mpx are drawn in bands (the band size is injectable, `createBackdropRenderer(canvas, { bandPixels })`; a
+  test draws every mode in tiny bands and compares the `readPixels` of the banded draw with the single pass).
+- **WebGL context.** The canvas is created by the layout effect and, when the effect is cleaned up (unmount, StrictMode's
+  simulated remount, a hidden subtree), its WebGL context is released with `WEBGL_lose_context`; an effect that runs again
+  starts with a new canvas. A video of many scenes stays under the browser's 16 active contexts (a test renders 24
+  sequential scenes, with canvases kept alive, and a control that does not release must warn "Too many active WebGL
+  contexts").
 - **Panel metadata.** `BACKDROP_PARAMS` lists every panel parameter of the schema (dotted key, group, type, range, default,
   options) with an i18n key instead of a label: `backdrop.param.<key>` (`backdrop.param.light.haze`), options
   `backdrop.option.<key>.<value>`, and for the per-mode texture parameters `backdrop.param.<mode>.<key>`
@@ -119,15 +137,26 @@ export const Scene = () => (
   contract's render core, copied byte for byte) are generated by `tools/import-backdrop-glsl.mjs` from a generator output
   folder; it removes GLSL comments, applies the listed identifier renames and refuses non-ASCII text.
   `BACKDROP_GLSL_PROVENANCE` records the source label, contract and sha256 of every input and output; a sync is a re-run
-  plus a diff review.
-- **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in milliseconds and
-  the frame time is capture (about 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the first frame of a tab
-  compiles the mode's shader: 2 to 28 s for most modes and 55 to 78 s for `risograph` and `plaster`, above Remotion's
-  default 30 s timeout. Raise the render timeout to 120 s (`--timeout` / `timeoutInMilliseconds`) for scenes that use it, or render
-  them with `--gl=vulkan` (every mode compiles in under 2 s; 41 % less total time in the bench); frames differ between
-  backends, so keep one backend per video. The repository-wide GL setting is unchanged. Measurements per mode, backend
-  and size, GPU use and the 4K encode check: [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md);
-  `tools/bench-shader-backdrop.mjs` repeats them.
+  plus a diff review. The sources carry optional compile-time `#define`s (contract section 13: `RISO_STYLE`, `RISO_FLUID`,
+  `PLASTER_MARM`, `STATIC_DITHER`); the renderer prepends them (`backdropShaderDefines`) and keeps one program per
+  (mode, sub-style, fluid on or off); without a define a program is the plain contract one (`specialize: false`).
+- **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in 2 to 50 ms at
+  1080p and the frame time is capture (about 0.17 to 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the
+  first frame of a tab compiles the mode's shader inside the browser. The renderer compiles one program per (mode,
+  sub-style, fluid on or off), with the branches the frame never takes made compile-time constants (contract section 13),
+  which on the test laptop gives (first draw, 1080p): grid, linen, glass 1.1 to 1.6 s, topo 3.8 to 4.4 s, plaster 10.5 to
+  11.4 s (marmorino 3.4 to 3.9 s), risograph ring, rectangle and gradient 1.6 to 2.3 s, risograph sand flow 19 to 20 s and
+  sand flow with fluid motion 34 to 35 s; the plain contract program took 22 to 56 s for plaster and the risograph variants
+  (47 to 48 s for the three risograph sub-styles that now compile in about 2 s). Remotion's default timeout is 30 s, so the
+  sand flow with fluid motion still fails at the default under angle, and a slower machine or a busy GPU can push the
+  others over it: raise the timeout to 120 s (`--timeout=120000` / `timeoutInMilliseconds`; for seek-parity
+  `--remotion-arg=--timeout=120000`) for scenes that use plaster or risograph, or render them with `--gl=vulkan` (every
+  variant compiles in 0.02 to 1.2 s there; 41 % less total time in the full bench). The component prints a
+  `console.warn` with this advice when the adapter is Direct3D 11 and the mode is plaster or risograph. Frames differ
+  between backends, so keep one backend per video. The repository-wide GL setting is unchanged. Measurements per mode,
+  variant, backend and size (with the version of the sources each table was measured on), GPU use and the 4K encode check:
+  [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md); `tools/bench-shader-backdrop.mjs` and
+  `tools/bench-backdrop-compile.mjs` repeat them.
 
 ## Type
 

@@ -2,13 +2,13 @@
 
 `ShaderBackdrop` (see the kit README) draws a full-frame WebGL 1 fragment shader per frame. This note records what it
 costs to render, which Chrome GL backend it needs, and how its frames survive the encode. All numbers are from one
-laptop on 2026-12-09; rerun `tools/bench-shader-backdrop.mjs` on the render machine before relying on them.
+laptop on 2026-12-09; rerun `tools/bench-shader-backdrop.mjs` and `tools/bench-backdrop-compile.mjs` on the render machine
+before relying on them.
 
-The generator's shaders changed during the day. The full backend comparison and the 120-frame runs below were measured
-on the earlier sources (plaster v1, no CRT or fluid path) and before the renderer drew large frames in bands; the
-shipped sources (plaster v2, the CRT path and risograph fluid motion, see `BACKDROP_GLSL_PROVENANCE`) were measured
-again for compile and draw time under angle and vulkan, and their determinism was checked again on all three backends
-used here (angle, vulkan, SwiftShader).
+The generator's shaders changed during the day, and the audit round added compile-time specialisation. Each table below
+names the sources it was measured on (S1 to S3, defined in the compile section): the backend comparison and the 120-frame
+runs are S1 (before plaster v2, the CRT path, risograph fluid motion and banded drawing), the compile and draw table, the
+spot bench and the determinism hashes are S3 (the shipped sources, see `BACKDROP_GLSL_PROVENANCE`).
 
 ## Setup
 
@@ -24,25 +24,54 @@ used here (angle, vulkan, SwiftShader).
 
 ## Shader compile and draw time per backend
 
-`BackdropTiming` at 1920x1080: the first draw includes compiling and linking the mode's program; the next five draws are
-timed with a 1-pixel `readPixels` so they finish on the GPU. First draw / mean of the next five.
+Source versions. Four sets of sources appear in this note; each table says which one it was measured on:
+- **S1, earlier sources** (plaster v1, no CRT or fluid path, whole frame in one draw): the backend comparison and the
+  120-frame runs.
+- **S2, sources of the first ShaderBackdrop commit set** (plaster v2, CRT path, risograph fluid motion; every program is the
+  plain contract program, switches are uniforms): the first "shipped sources" compile table.
+- **S3, sources of this round** (the same shaders with the optional compile-time defines of contract section 13; the
+  renderer compiles one program per mode, sub-style and fluid switch): the compile table below, the spot bench and the
+  determinism hashes. `BACKDROP_GLSL_PROVENANCE` holds the sha256 of every source file.
+- `specialize: false` (renderer option) compiles the plain contract program of S3, which is S2 plus the `STATIC_DITHER`
+  switch (off by default); it is the "plain" column.
 
-Shipped sources (two runs each under angle; the vulkan column is the second run):
+`BackdropTiming` at 1920x1080 (`tools/bench-backdrop-compile.mjs`, one fresh browser per measurement): the first draw
+includes compiling and linking the program of the variant (programs are built lazily, one per mode, sub-style and fluid
+switch); the draw time is the mean of the next five draws, each finished with a 1-pixel `readPixels`. S3 sources, 2026-12-09,
+same laptop and power settings as below.
 
-| mode | angle (D3D11) | vulkan (ANGLE Vulkan, NVIDIA) |
-|---|---|---|
-| plaster | 39.6 to 55.1 s / 32 ms | 0.1 s / 6 ms |
-| grid | 1.6 to 2.9 s / 2 to 9 ms | 0.0 s / 2 ms |
-| topo | 5.5 to 9.6 s / 9 to 34 ms | 0.0 s / 5 ms |
-| linen | 1.6 to 2.9 s / 3 to 4 ms | 0.0 s / 2 ms |
-| glass | 1.4 to 2.2 s / 3 to 4 ms | 0.0 s / 2 ms |
-| risograph | 65.6 to 69.2 s / 14 to 32 ms | 0.1 s / 4 ms |
+| variant | angle, specialised (2 runs) | angle, plain contract program | vulkan, specialised, 1st / 2nd run | draw ms angle / vulkan |
+|---|---|---|---|---|
+| plaster, venetian (subStyle 0) | 10.5 to 11.4 s | 31.5 s | 1.18 / 0.04 s | 43.5 to 47 / 5.5 to 5.7 |
+| plaster, marmorino (subStyle 1) | 3.4 to 3.9 s | 21.7 s | 0.63 / 0.04 s | 44.2 to 48.3 / 7.8 to 8.3 |
+| grid | 1.5 to 1.6 s | same program | 0.03 / 0.03 s | 1.9 to 2 / 2.2 |
+| topo | 3.8 to 4.4 s | same program | 0.59 / 0.04 s | 28.2 to 31.5 / 4.8 to 5.4 |
+| linen | 1.3 to 1.5 s | same program | 0.33 / 0.03 s | 2.2 / 2.5 to 2.6 |
+| glass | 1.1 to 1.3 s | same program | 0.02 / 0.02 s | 1.9 to 2.4 / 2.2 to 2.5 |
+| risograph, sand flow (subStyle 0) | 19.3 to 20.2 s | 49.0 s | 0.73 / 0.04 s | 36.9 to 39.1 / 10.2 to 10.7 |
+| risograph, sand flow with fluid motion | 33.8 to 35.2 s | 55.9 s | 1.09 / 0.05 s | 20.7 to 40.4 / 16.5 to 16.6 |
+| risograph, ring (subStyle 1) | 2.3 s | 46.9 s | 0.04 / 0.04 s | 3.4 to 3.8 / 3.2 to 4 |
+| risograph, rectangle (subStyle 2) | 1.6 to 1.8 s | 48.2 s | 0.45 / 0.04 s | 2.1 to 2.3 / 2.3 to 2.8 |
+| risograph, gradient (subStyle 3) | 2.0 s | 48.0 s | 0.47 / 0.04 s | 2.9 to 3.1 / 2.4 to 3.2 |
 
-The vulkan first draws of 0.1 s or less are most likely served from the NVIDIA driver's on-disk shader cache (the same
-shaders had been compiled in earlier runs); the cold compiles measured earlier were 0.5 to 1.8 s. Under angle the HLSL
-compile runs inside the browser every time.
+- The specialisation turns the risograph sub-style and fluid switch and the plaster sub-style into compile-time constants,
+  so the compiler drops the branches the frame never takes. On angle (Direct3D 11) it cuts the three smaller risograph
+  sub-styles from 47 to 48 s to 1.6 to 2.3 s, plaster from 31.5 to 10.5 to 11.4 s (marmorino 21.7 to 3.4 to 3.9 s), the sand
+  flow from 49 to 19 to 20 s and the sand flow with fluid motion from 56 to 34 to 35 s. S2 (the same plain program as the
+  "plain" column, measured at the time) took 39.6 to 55.1 s (plaster) and 65.6 to 69.2 s (risograph).
+- What is left is the sand flow: about half of its code is a 12-sample estimate of the field's mean (`fMean`) that is the
+  same for every pixel of a frame. Moving it into a uniform was not done: the contract is at 16 uniform vectors, the WebGL 1
+  minimum (every component of the 16 is taken), and a CPU copy of the shader's float noise is not bit-identical to the GPU,
+  so frames would change and shader code would be re-implemented in the core. See CONTRACT.md section 13 in the generator
+  output. The sand flow with fluid motion is therefore still above Remotion's default 30 s timeout under angle: raise it.
+- Vulkan: the second run of a program (0.02 to 0.05 s) is served from the NVIDIA driver's on-disk shader cache, and so are
+  the first runs of programs whose source text had been compiled before (grid, glass and others: 0.02 to 0.03 s); the cold
+  numbers are the first-run values of the plaster and risograph rows (0.6 to 1.2 s), which carry new `#define` lines. A
+  render machine's first run of a program is the cold number.
+- The compiled programs are not shared between tabs: every parallel tab and every new browser pays the compile again.
+- The specialised and the plain program give the same image up to compiler rounding, not bit for bit (see Determinism).
 
-Earlier sources, all backends:
+S1 (earlier sources), all backends:
 
 | mode | angle (D3D11) | vulkan (ANGLE Vulkan, NVIDIA) | default (SwiftShader, CPU) | swangle (SwiftShader, CPU) | egl (Microsoft Basic Render Driver) |
 |---|---|---|---|---|---|
@@ -54,21 +83,17 @@ Earlier sources, all backends:
 | risograph | 77.5 s / 7.7 ms | 1.8 s / 4.3 ms | 3.9 s / 3219 ms | 1.8 s / 3160 ms | 57.5 s / 546 ms |
 
 - On the GPU backends a frame draws in milliseconds; on the software backends it takes seconds.
-- Under ANGLE's Direct3D 11 backend the first frame of a mode pays the HLSL compile of its shader: 1.4 to 12 s for most
-  modes, 55 to 78 s for `risograph` (six measurements) and, with the shipped plaster v2, 40 to 55 s for `plaster`.
-  Remotion's default timeout (30 s) covers "rendering the component initially", so a `risograph` or `plaster` render
-  with the pinned profile fails with `Timeout (30000ms) exceeded rendering the component initially` unless the timeout
-  is raised. The Vulkan backend compiles the same shader in under 2 s.
-- The compile happens once per browser tab, so it is paid again by every parallel tab and by every render that opens a
-  new browser.
+- Under ANGLE's Direct3D 11 backend the first frame of a mode pays the HLSL compile of its shader (S1: 1.4 to 12 s for most
+  modes, 55 to 78 s for `risograph`; S2 and S3: the table above). Remotion's default timeout (30 s) covers "rendering the
+  component initially", so a render whose compile is longer fails with `Timeout (30000ms) exceeded rendering the
+  component initially` unless the timeout is raised. The Vulkan backend compiles the same shader in under 2 s.
 
 ## Render cost: 120 frames per mode and size
 
 `tools/bench-shader-backdrop.mjs` (renderFrames, PNG, concurrency 1, `--timeout-ms 240000`), angle (pinned) and vulkan,
-earlier sources. With the shipped plaster v2 the angle first frame of `plaster` grows by the longer compile (40 to 55 s
-instead of 9 to 28 s); the steady frame time is capture-bound (see below) and is expected to stay close (not
-re-measured; frames above 1.5 Mpx are now drawn in bands with a `finish` between them, which adds a few synchronisations
-per frame). "s/frame" is the wall time of the whole run (browser start, first frame with compile, capture) divided by
+S1 (earlier sources). The first-frame column is the S1 compile; the shipped sources compile as in the table above. The
+steady frame time is capture-bound (see below); the spot bench further down re-measures two modes on S3, where frames above
+1.5 Mpx are drawn in bands with a `finish` between them. "s/frame" is the wall time of the whole run (browser start, first frame with compile, capture) divided by
 120; "steady" is the mean frame time after the first frame; GPU utilisation is sampled by nvidia-smi once per second
 during the run.
 
@@ -104,16 +129,35 @@ peaked at 845 MiB (angle) and 938 MiB (vulkan), board power at 44 W.
   software rasteriser on Windows) in 0.3 to 2.6 s with a 57 s `risograph` compile; none of them is a render setting for
   this component. The headless default (no `--gl`) is SwiftShader, which is what the kit's browser tests use.
 
+## Spot bench on the shipped sources (S3)
+
+`tools/bench-shader-backdrop.mjs --modes plaster,risograph --sizes 1080` (120 frames, PNG, concurrency 1, 240 s timeout),
+angle (pinned) then vulkan, 2026-12-09, same machine and settings as above (on AC power, Balanced plan, Normal priority).
+
+| mode (1920x1080, engine grain) | angle total (s) | angle s/frame | angle steady s/frame | angle first frame (s) | vulkan total (s) | vulkan s/frame | vulkan steady s/frame | vulkan first frame (s) |
+|---|---|---|---|---|---|---|---|---|
+| plaster (venetian) | 30.19 | 0.252 | 0.168 | 8.9 | 21.11 | 0.176 | 0.161 | 0.564 |
+| risograph (ring) | 26.46 | 0.22 | 0.194 | 2.239 | 24.3 | 0.203 | 0.187 | 0.62 |
+
+These are single runs. The 1080p steady frame time is 0.16 to 0.19 s here against 0.23 to 0.29 s in the S1 table: the
+machine was quieter (the S1 note on run-to-run spread applies), so compare backends within one table only. The first-frame
+column is the compile of the first program of the run (venetian plaster 8.9 s and risograph ring 2.2 s under angle, 0.6 s
+under vulkan).
+
 ## Recommendation (repository setting unchanged)
 
-The pinned `--gl=angle` renders every mode correctly and deterministically, but needs a render timeout of at least 120 s
-(`--timeout=120000` / `timeoutInMilliseconds`; the longest compile observed was 78 s) for `risograph` and `plaster`, and
-spends up to 78 s per tab on first-frame compiles. `--gl=vulkan` on this machine compiles every mode in under 2 s and
-renders the 18 runs in 1068 s instead of 1823 s (41 % less), with the same determinism result (see below). For scenes
-that use `ShaderBackdrop`, either raise the timeout under the pinned profile or render those scenes with `--gl=vulkan`
-after checking the adapter line (`GL_ADAPTER ANGLE (NVIDIA, Vulkan ...)`) on the render machine. Frames differ between
-backends (different shader compilers): golden frames and hashes are per backend, so do not mix backends inside one
-video. The repository-wide setting (docs/CONFIG.md) is not changed by this component.
+The pinned `--gl=angle` renders every mode correctly and deterministically. With the specialised programs the first-frame
+compile on this laptop is 1.1 to 4.4 s for grid, topo, linen and glass, 1.6 to 2.3 s for the three smaller risograph
+sub-styles, 3.4 to 11.4 s for plaster and 19 to 35 s for the risograph sand flow (35 s with fluid motion), against Remotion's
+default timeout of 30 s. Raise the render timeout to 120 s (`--timeout=120000` / `timeoutInMilliseconds`; for seek-parity
+`--remotion-arg=--timeout=120000`) for scenes that use plaster or risograph: the sand flow with fluid motion fails at the
+default here, and a slower machine or a busy GPU moves the others toward it. `--gl=vulkan` on this machine compiles every
+variant in under 2 s (cold) and rendered the 18 S1 runs in 1068 s instead of 1823 s (41 % less), with the same determinism
+result (see below); for scenes that use `ShaderBackdrop`, either raise the timeout under the pinned profile or render those
+scenes with `--gl=vulkan` after checking the adapter line (`GL_ADAPTER ANGLE (NVIDIA, Vulkan ...)`) on the render machine.
+The component prints a `console.warn` with this advice when the adapter is Direct3D 11 and the mode is plaster or
+risograph. Frames differ between backends (different shader compilers): golden frames and hashes are per backend, so do not
+mix backends inside one video. The repository-wide setting (docs/CONFIG.md) is not changed by this component.
 
 ## Encode check (4K)
 
@@ -133,29 +177,44 @@ decoded back to RGB with the matching `in_color_matrix=bt709:in_range=tv` filter
 
 `test/backdrop.browser.test.ts` (the pattern of `startframe.browser.test.ts`): per case, frames 0..23 at 480x270 are
 rendered twice in two fresh browsers and from start frames 8 and 16 (concurrency 1); every frame's PNG must be
-byte-identical, frame 0 must not be black and the frames must change. Shipped sources, all 12 tests pass on each backend
-(`KIT_BACKDROP_GL=angle|vulkan|` unset, `KIT_BACKDROP_TIMEOUT_MS=240000`). Combined sha256 of the 24 frame hashes
-(first 16 hex digits):
+byte-identical, frame 0 must not be black, and time must advance: frames 0 and 23 must differ by more than the noise floor of
+a frozen-time control of the same recipe (the mean absolute RGB difference of its frames 0 and 1, plus 0.5 levels or 20 %),
+a rule the frozen control itself fails. The in-page checks (specialised against plain program, banded against single-pass
+draw, PNG capture against `readPixels`) run on the same backend as the case: the specialised programs stay within one 8-bit
+level on at most 0.01 % of the values on all three, the banded draw is exact. All 20 tests pass on each backend (`KIT_BACKDROP_GL=angle|vulkan|` unset,
+`KIT_BACKDROP_TIMEOUT_MS=240000`), S3 sources. Combined sha256 of the 24 frame hashes (first 16 hex digits):
 
-| case | angle | vulkan | SwiftShader | differing frames (rerun / start 8 / start 16) |
-|---|---|---|---|---|
-| plaster/generator | `e986e0082f29f71f` | `3967b89bab7eae8c` | `0b0a6495ff5b9c06` | 0 / 0 / 0 |
-| grid/generator | `945073b3119b60b6` | `5710f8eb390b515c` | `02dcc864ac9ea621` | 0 / 0 / 0 |
-| topo/generator | `a12602765ba6d836` | `ecf32cc960335d56` | `4ab747a55da2301b` | 0 / 0 / 0 |
-| linen/generator | `3d2866e468caf808` | `1f80c8df6d63bd41` | `5699b9df105363ba` | 0 / 0 / 0 |
-| glass/generator | `4c1dceb2df90b7d9` | `a1ee18434552560c` | `23319dcd7e920584` | 0 / 0 / 0 |
-| risograph/generator | `3dc9cfafc3aaa98c` | `8a2779c0c7d275a1` | `563d1d3800198d0b` | 0 / 0 / 0 |
-| grid/engine | `688b2914f529beb6` | `2cdf53e6d49405ab` | `6723340b9c32e621` | 0 / 0 / 0 |
-| risograph/engine | `27a507e8fdc7ebcb` | `d3e4bc23c0426a29` | `ebc31a19a5eee82f` | 0 / 0 / 0 |
-| topo/crt | `479886cd6ef37977` | `e26f8907b79b9ae2` | `de2e36d0d2928741` | 0 / 0 / 0 |
-| risograph/fluid | `654fc8b1c7ca1860` | `be17d077416f45d9` | `d8bdd10514498597` | 0 / 0 / 0 |
-| plaster/clock | `8f24ba956de9020a` | `83153e6846d23370` | `6aa86d2e02271799` | 24 / 16 / 8 |
-| glass/accumulated | `9d5e45a8a8739366` | `db7e9318c34dac3b` | `3ade4dca172e3d2f` | 0 / 16 / 8 |
+| case | angle | vulkan | SwiftShader | differing frames (rerun / start 8 / start 16) | vs S2 hashes |
+|---|---|---|---|---|---|
+| plaster/generator | `e986e0082f29f71f` | `3967b89bab7eae8c` | `0b0a6495ff5b9c06` | 0 / 0 / 0 | unchanged |
+| grid/generator | `945073b3119b60b6` | `5710f8eb390b515c` | `02dcc864ac9ea621` | 0 / 0 / 0 | unchanged |
+| topo/generator | `a12602765ba6d836` | `ecf32cc960335d56` | `4ab747a55da2301b` | 0 / 0 / 0 | unchanged |
+| linen/generator | `3d2866e468caf808` | `1f80c8df6d63bd41` | `5699b9df105363ba` | 0 / 0 / 0 | unchanged |
+| glass/generator | `4c1dceb2df90b7d9` | `a1ee18434552560c` | `23319dcd7e920584` | 0 / 0 / 0 | unchanged |
+| risograph/generator | `3dc9cfafc3aaa98c` | `91faece8c458b346` | `563d1d3800198d0b` | 0 / 0 / 0 | changed on vulkan only (specialisation) |
+| grid/engine | `cc1cf12bdb56d6e2` | `561a5063bfafdc4b` | `f1da0a8b44bc50d5` | 0 / 0 / 0 | changed on all (static dither) |
+| risograph/engine | `422ea1a326591147` | `b075bd80e6197054` | `2901e215e052a4e4` | 0 / 0 / 0 | changed on all (static dither) |
+| topo/crt | `479886cd6ef37977` | `e26f8907b79b9ae2` | `de2e36d0d2928741` | 0 / 0 / 0 | unchanged |
+| risograph/fluid | `4d72c8d7740c226a` | `0caa76faa4c681b3` | `024fd96a101eb56e` | 0 / 0 / 0 | changed on all (specialisation) |
+| plaster/clock | `bb7f4c2bc117b09e` | `c0260d6dbade9127` | `8b9093a48738d732` | 24 / 16 / 8 | changed on all (control, differs every run) |
+| glass/accumulated | `f521f809cf032bd2` | `d857e1970cc1f789` | `66a21dbee4ef57e0` | 0 / 16 / 8 | changed on all (static dither) |
 
-The last two rows are the negative controls, which re-create the generator's interactive behaviour (noise seeded from
-the page clock; time accumulated per drawn frame); the test asserts that they differ. The hashes differ between backends
-(different shader compilers), so golden hashes are per backend. Set `KIT_BACKDROP_HASH_LOG` to a file to get the
-per-frame hashes.
+- The hashes differ between backends (different shader compilers), so golden hashes are per backend. Set
+  `KIT_BACKDROP_HASH_LOG` to a file to get the per-frame hashes.
+- **Why hashes changed against the previous table (S2 sources).** (1) `static dither`: with `grain.source = 'engine'` the
+  shader's 1/255 dither is now seeded by the recipe seed only (contract section 13, `STATIC_DITHER`), so the engine-grain
+  cases (`grid/engine`, `risograph/engine`, and the `glass/accumulated` control, which uses engine grain) have a different
+  constant dither pattern on every backend; generator-grain cases keep the per-frame dither and did not change. (2)
+  `specialisation`: the compile-time constants let the compiler round differently in the sand flow with fluid motion:
+  `risograph/fluid` changed on all three backends (on SwiftShader the specialised and the plain program differ by one 8-bit
+  level in 1 to 2 of 518 400 values in 4 of 24 frames: frames 6, 9, 16 and 21; the other 20 frames are byte-identical to
+  a render of the S2 sources on SwiftShader), and `risograph/generator` (ring sub-style) changed on vulkan only. Every other specialised variant that
+  the cases cover (plaster, grid, topo, linen, glass, CRT, and the ring sub-style on angle and SwiftShader) kept its hash.
+  `plaster/clock` is the clock-seeded negative control and differs on every run by design.
+- **Noise floor of the time check** (mean absolute RGB difference, 0..255, frames 0 and 23 of the real backdrop, against the
+  frozen-time control of frames 0 and 1): plaster generator 9.8 / 6.4, grid 14.8 / 4.0, topo 18.2 / 4.3, linen 14.2 / 4.5,
+  glass 9.7 / 6.8, risograph 10.2 / 6.6; with engine grain the control is exactly 0 (static dither) against 14.4 (grid) and
+  8.6 (risograph); the previous check (more than half of the frame hashes distinct) passed on grain alone.
 
 ## Reproduce
 
@@ -163,5 +222,7 @@ per-frame hashes.
 export KIT_BROWSER_EXECUTABLE=/path/to/chrome-headless-shell
 node tools/bench-shader-backdrop.mjs --out /tmp/backdrop-bench --gl angle --keep plaster-2160 --tag angle
 node tools/bench-shader-backdrop.mjs --out /tmp/backdrop-bench --gl vulkan --tag vulkan
+node tools/bench-backdrop-compile.mjs --out /tmp/backdrop-bench/compile-angle.json --gl angle
+node tools/bench-backdrop-compile.mjs --out /tmp/backdrop-bench/compile-vulkan.json --gl vulkan
 KIT_BACKDROP_GL=angle KIT_BACKDROP_TIMEOUT_MS=240000 node --import tsx --test test/backdrop.browser.test.ts
 ```
