@@ -1,7 +1,7 @@
 # remotion-kit
 
 Neutral Remotion component kit for code-generated video: motion instances and camera paths, a strict theme
-schema with a neutral default, the notebook surface, type tools, layout guards that run on every frame,
+schema with a neutral default, the screen grain, type tools, layout guards that run on every frame,
 2.5D depth, ink and a cursor. The kit holds components and mechanisms only; identity (themes, measured
 motion tokens, words) lives in the consuming project and is passed in as props.
 
