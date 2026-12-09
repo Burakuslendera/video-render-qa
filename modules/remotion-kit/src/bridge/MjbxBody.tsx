@@ -13,6 +13,9 @@ import { DEFAULT_LIMBS, defaultMeshFor, leafWorld, loadMjbxGlb, poseAt, type Mjb
  * - it is released in a layout effect of the commit that renders the rig, not when the file has loaded. Layout effects
  *   of children run first, so a `Stage` rendered with the rig has already taken its own canvas hold by then. Releasing
  *   on load left a gap until React committed the rig, and a frame captured in that gap showed no 3D content.
+ *
+ * Render the `Stage` only once this hook returns a rig (as the `Bridge2D3D` fall part does): a `Stage` that is already
+ * mounted takes no new hold and is not redrawn when the rig arrives, so that frame can still show no 3D content.
  */
 export function useMjbxRig(url: string, fps: number): MjbxRig | null {
   const { delayRender, continueRender } = useDelayRender();

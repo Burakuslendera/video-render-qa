@@ -121,7 +121,8 @@ area, so its hash does not depend on the platform.
 ## The glTF body: the fall clip in a Stage
 
 `MjbxBody` puts the glb of a recorded clip (from `mjbx-blender export-gltf`) into a kit `Stage`; `useMjbxRig` loads it
-inside a `delayRender`. The pose at a frame is the track value at sample `frame - from` (a pure function of the frame
+inside a `delayRender`. Render the `Stage` only once `useMjbxRig` returns a rig: a `Stage` that is already mounted
+is not redrawn when the rig arrives. The pose at a frame is the track value at sample `frame - from` (a pure function of the frame
 number; no `AnimationMixer`, no clock), so a render that starts at any frame shows the same pixels as the full render.
 The clip rate (`fps` of `fk.npz` / `fk.json`) is required and is checked against the glb time step; a one-sample glb is
 refused.
