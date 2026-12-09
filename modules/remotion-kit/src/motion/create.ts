@@ -1,7 +1,7 @@
 import type { EaseFn, EaseToken, LayerName } from '../contracts.js';
 import { defaultMotionTokens, type Bezier, type DeepPartial, type MotionTokens } from './tokens.js';
 
-/** cubic-bezier(x1,y1,x2,y2) solver (Newton with a bisection fallback). Input and output are clamped to [0,1] at the ends. */
+/** cubic-bezier(x1,y1,x2,y2) solver (Newton with a bisection fallback). The input is clamped to [0,1]; y1 and y2 may lie outside 0..1 (overshoot), so the output may too, except that it is exactly 0 at 0 and 1 at 1. */
 export function bezier(x1: number, y1: number, x2: number, y2: number): EaseFn {
   const cx = 3 * x1;
   const bx = 3 * (x2 - x1) - cx;
@@ -64,7 +64,6 @@ function deepFreeze<T>(v: T): T {
 function checkBezier(name: string, b: Bezier): void {
   if (!Array.isArray(b) || b.length !== 4 || b.some((n) => !Number.isFinite(n))) throw new Error(`motion: easing.${name} must be four finite numbers`);
   if (b[0] < 0 || b[0] > 1 || b[2] < 0 || b[2] > 1) throw new Error(`motion: easing.${name} x control points must lie in 0..1`);
-  if (b[1] < 0 || b[1] > 1 || b[3] < 0 || b[3] > 1) throw new Error(`motion: easing.${name} y control points must lie in 0..1 (no overshoot)`);
 }
 
 export interface Motion {
@@ -74,6 +73,8 @@ export interface Motion {
   /** the merged, frozen token tree */
   readonly tokens: Readonly<MotionTokens>;
   ease(token: EaseToken): EaseFn;
+  /** A scene's own named curve from `tokens.curves` (may overshoot). Throws for an unknown name. */
+  curve(name: string): EaseFn;
   prog: typeof prog;
   msToFrames(ms: number): number;
   readonly camera: Readonly<MotionTokens['camera']>;
@@ -84,14 +85,20 @@ export interface Motion {
 
 /**
  * Builds a frozen motion instance. Tokens are merged over the neutral defaults; there is no module level
- * table, so instances with different tokens coexist. Control points are validated: x in 0..1 and y in 0..1
- * (no overshoot), so every easing output stays in 0..1.
+ * table, so instances with different tokens coexist. Control points are validated: x in 0..1 (time must stay monotone)
+ * and y finite. A y outside 0..1 is allowed: it is an overshoot / bounce / anticipation curve, so an easing output can leave
+ * 0..1 (clamp it yourself where the property needs it, e.g. opacity). Scenes may add named curves in `tokens.curves`.
  */
 export function createMotion(tokens: DeepPartial<MotionTokens> = {}): Motion {
   const merged = deepFreeze(merge(structuredClone(defaultMotionTokens), structuredClone(tokens)));
   checkBezier('cam', merged.easing.cam);
   checkBezier('sym', merged.easing.sym);
   checkBezier('out', merged.easing.out);
+  const curveTable: Record<string, EaseFn> = {};
+  for (const [name, b] of Object.entries(merged.curves)) {
+    checkBezier(`curves.${name}`, b);
+    curveTable[name] = bezier(...b);
+  }
   const table: Record<EaseToken, EaseFn> = {
     cam: bezier(...merged.easing.cam),
     sym: bezier(...merged.easing.sym),
@@ -105,6 +112,11 @@ export function createMotion(tokens: DeepPartial<MotionTokens> = {}): Motion {
     height: merged.height,
     tokens: merged,
     ease: (token: EaseToken) => table[token],
+    curve: (name: string) => {
+      const fn = curveTable[name];
+      if (!fn) throw new Error(`motion: unknown curve "${name}" (define it in tokens.curves)`);
+      return fn;
+    },
     prog,
     msToFrames: (ms: number) => Math.round((ms / 1000) * fps),
     camera: merged.camera,

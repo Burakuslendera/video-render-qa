@@ -52,24 +52,6 @@ function boxShadowGlow(line) {
   return blurred.length >= 2;
 }
 
-function nonZeroOvershoot(line) {
-  const re = /["']?overshoot["']?\s*:\s*(-?[\d.]+)/gi;
-  let m;
-  while ((m = re.exec(line))) if (parseFloat(m[1]) !== 0) return true;
-  return false;
-}
-
-function bezierOvershoot(line) {
-  const re = /(?:cubic-bezier|Easing\s*\.\s*bezier)\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,?\s*\)/gi;
-  let m;
-  while ((m = re.exec(line))) {
-    const y1 = parseFloat(m[2]);
-    const y2 = parseFloat(m[4]);
-    if (y1 < 0 || y1 > 1 || y2 < 0 || y2 > 1) return true;
-  }
-  return false;
-}
-
 /**
  * @typedef {'technical' | 'style'} LintCategory
  * @typedef {'technical-only' | 'strict' | 'off'} LintPreset
@@ -84,16 +66,12 @@ const VALID_PROFILES = new Set(['default', 'channel-strict']);
 const MAX_CONTINUATION_LINES = 12;
 
 /**
+ * Spring, bounce, overshoot easing and motion blur are allowed (owner decision 2026-12-09); the rules that banned them were removed.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.
  * `anchor` marks rules whose value may continue on the next lines (`boxShadow:` + newline + value); when the anchor
  * line leaves the value open, the following lines are joined and tested again.
  */
 export const RULES = [
-  { id: 'spring', category: 'style', why: 'spring motion overshoots; use a bounded ease', hint: 'drive the value with interpolate() and a bounded easing, e.g. Easing.out(Easing.cubic) with extrapolateRight: "clamp"', re: /\bspring\s*\(/ },
-  { id: 'easing-elastic-back-bounce', category: 'style', why: 'elastic/back/bounce easing overshoots', hint: 'use a bounded easing such as Easing.out(Easing.cubic) or Easing.inOut(Easing.quad)', re: /Easing\s*\.\s*(?:elastic|back|bounce)\b/ },
-  { id: 'overshoot', category: 'style', why: 'non-zero overshoot value', hint: 'set overshoot to 0', test: nonZeroOvershoot, anchor: /overshoot["']?\s*:/i },
-  { id: 'bezier-overshoot', category: 'style', why: 'cubic-bezier with a control ordinate outside 0..1 overshoots', hint: 'keep both y control points inside 0..1, e.g. cubic-bezier(0.42, 0, 0.58, 1)', test: bezierOvershoot, anchor: /(?:cubic-bezier|Easing\s*\.\s*bezier)\s*\(/i },
-  { id: 'motion-blur', category: 'style', why: 'motion blur', hint: 'remove the motion blur component or option; convey speed with the easing curve instead', re: /motionBlur|CameraMotionBlur/i },
   { id: 'trail', category: 'style', why: 'trail effects', hint: 'remove the Trail element; draw the final path as a static line if the path is needed', re: /\bTrail\b/ },
   { id: 'filter-blur', category: 'style', why: 'CSS blur filter', hint: 'remove the blur; use a crisp edge, opacity or a stepped hard shadow instead', re: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:\s*[`'"][^`'"]*blur\(/i, anchor: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:/i },
   { id: 'filter-blur-fn', category: 'style', why: 'blur() with a non-zero radius', hint: 'remove the blur() call or use blur(0)', re: /\bblur\(\s*[1-9.]/, anchor: /\bblur\s*\(/ },

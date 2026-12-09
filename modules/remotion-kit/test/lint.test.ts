@@ -10,14 +10,6 @@ const STRICT = { preset: 'strict' as const };
 
 // Each rule has one failing and one passing sample. Samples that contain locale-sensitive text use escapes.
 const SAMPLES: Record<string, { bad: string; good: string }> = {
-  spring: { bad: 'const v = spring({frame, fps});', good: 'const v = ease(frame);' },
-  'easing-elastic-back-bounce': { bad: 'const e = Easing.bounce;', good: 'const e = Easing.out(Easing.cubic);' },
-  overshoot: { bad: 'const t = { overshoot: 0.3 };', good: 'const t = { overshoot: 0 };' },
-  'bezier-overshoot': {
-    bad: "const c = 'cubic-bezier(0.34, 1.56, 0.64, 1)';",
-    good: "const c = 'cubic-bezier(0.42, 0, 0.58, 1)';",
-  },
-  'motion-blur': { bad: 'import {CameraMotionBlur} from "x";', good: 'const camera = 1;' },
   trail: { bad: '<Trail width={2} />', good: '<Line width={2} />' },
   'filter-blur': { bad: "style={{filter: 'blur(4px)'}}", good: "style={{filter: 'none'}}" },
   'filter-blur-fn': { bad: 'const f = `blur(${3}px)`; const g = blur(4);', good: 'const f = blur(0);' },
@@ -42,7 +34,7 @@ test('every rule has a sample, valid category, and no rule is untested', () => {
   const technical = RULES.filter((r) => r.category === 'technical').map((r) => r.id).sort();
   const style = RULES.filter((r) => r.category === 'style').map((r) => r.id);
   assert.deepEqual(technical, ['animated-grain', 'math-random', 'text-transform-case', 'transform-3d', 'will-change-transform']);
-  assert.equal(style.length, 14);
+  assert.equal(style.length, 9);
   assert.equal(technical.length + style.length, RULES.length);
 });
 
@@ -70,11 +62,11 @@ test('turkish dotted capital: the helper-free CSS route is flagged, written with
 });
 
 test('comments are skipped and lint-allow suppresses exactly the named rule', () => {
-  assert.equal(lintSource('// spring({frame})', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('/* spring({frame}) */', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('/*\n spring({frame})\n*/\nconst x = 1;', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('spring({}) // lint-allow: spring', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('spring({}) // lint-allow: trail', '<memory>', STRICT).length, 1);
+  assert.equal(lintSource('// <Trail />', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('/* <Trail /> */', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('/*\n <Trail />\n*/\nconst x = 1;', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('<Trail /> // lint-allow: trail', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('<Trail /> // lint-allow: mascot', '<memory>', STRICT).length, 1);
 });
 
 test('fixture directory (strict): bad files fail, good files pass', () => {
@@ -131,11 +123,25 @@ test('audit M1: quoted property keys (JSON, string keys) are flagged for shadow,
   for (const [src, rule] of probes) assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule), `${rule}: ${src}`);
 });
 
-test('audit M2: overshoot written as Easing.bezier or with only y2 outside 0..1 is flagged', () => {
-  assert.ok(lintSource('const e = Easing.bezier(0.34, 1.56, 0.64, 1);', '<memory>', STRICT).some((f) => f.rule === 'bezier-overshoot'));
-  assert.ok(lintSource("const c = 'cubic-bezier(0.2, 0, 0.2, 1.3)';", '<memory>', STRICT).some((f) => f.rule === 'bezier-overshoot'));
-  assert.ok(lintSource("const c = 'cubic-bezier(0.2, -0.2, 0.2, 1)';", '<memory>', STRICT).some((f) => f.rule === 'bezier-overshoot'));
-  assert.equal(lintSource('const e = Easing.bezier(0.42, 0, 0.58, 1);', '<memory>', STRICT).length, 0);
+test('spring, bounce, overshoot easing and motion blur are allowed in every preset; glow, shadows and non-determinism are still flagged', () => {
+  const allowed = [
+    'const v = spring({frame, fps});',
+    'const e = Easing.bounce;',
+    'const e = Easing.elastic(2);',
+    'const e = Easing.back(1.7);',
+    'const t = { overshoot: 0.3 };',
+    'const e = Easing.bezier(0.34, 1.56, 0.64, 1);',
+    "const c = 'cubic-bezier(0.2, 0, 0.2, 1.3)';",
+    "const c = 'cubic-bezier(0.2, -0.2, 0.2, 1)';",
+    'import {CameraMotionBlur} from "x";',
+    'const motionBlur = true;',
+  ];
+  for (const src of allowed) assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
+  for (const src of [SAMPLES['drop-shadow'].bad, SAMPLES['text-shadow'].bad, SAMPLES['bloom-glow-ca'].bad, SAMPLES['animated-grain'].bad, SAMPLES['math-random'].bad, SAMPLES['text-transform-case'].bad]) {
+    assert.ok(lintSource(src, '<memory>', STRICT).length > 0, src);
+  }
+  const ids = new Set(RULES.map((r: { id: string }) => r.id));
+  for (const gone of ['spring', 'easing-elastic-back-bounce', 'overshoot', 'bezier-overshoot', 'motion-blur']) assert.equal(ids.has(gone), false, gone);
 });
 
 test('a CSS universal selector line is linted; comment continuation lines are still skipped', () => {
@@ -159,7 +165,7 @@ test('a raster image without a sidecar json is flagged; svg and images with a si
 
 test('default preset (technical-only) allows style rules and catches technical rules', () => {
   const styleSamples = [
-    SAMPLES.spring.bad,
+    SAMPLES.trail.bad,
     SAMPLES['filter-blur'].bad,
     SAMPLES['filter-blur-fn'].bad,
     SAMPLES['drop-shadow'].bad,
@@ -179,7 +185,7 @@ test('default preset (technical-only) allows style rules and catches technical r
     fs.writeFileSync(path.join(dir, 'mascot_wave.png'), '');
     fs.writeFileSync(path.join(dir, 'mascot_wave.json'), '{}');
     fs.writeFileSync(path.join(dir, 'paper.png'), '');
-    fs.writeFileSync(path.join(dir, 'scene.tsx'), 'const v = spring({frame}); const r = Math.random();');
+    fs.writeFileSync(path.join(dir, 'scene.tsx'), 'const v = <Trail />; const r = Math.random();');
     const findings = lintPaths([dir], { root: dir });
     assert.deepEqual(
       findings.map((f) => `${f.file}:${f.rule}`).sort(),
@@ -212,7 +218,7 @@ test('disableRules suppresses both source and path rules', () => {
     ['text-transform-case'],
   );
   assert.deepEqual(
-    lintSource(SAMPLES.spring.bad, '<memory>', { preset: 'strict', disableRules: ['spring'] }),
+    lintSource(SAMPLES.trail.bad, '<memory>', { preset: 'strict', disableRules: ['trail'] }),
     [],
   );
 

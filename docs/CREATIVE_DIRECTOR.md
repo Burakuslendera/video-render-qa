@@ -7,7 +7,7 @@ The agent-facing, action-oriented version lives in [skills/creative-director/SKI
 ## 1. Why this exists: the slop vs. freedom paradox
 
 - **Hard aesthetic bans** remove obvious cliches but freeze every video inside one look. Any deliberate flash, dramatic hold or layered overlap trips a style rule and gets flattened.
-- **Zero creative guidance** defaults an AI to statistical slop: glow and drop-shadow soup, neon gradients, spring bounce on every card, text walls with no focal point, flat pacing.
+- **Zero creative guidance** defaults an AI to statistical slop: glow and drop-shadow soup, neon gradients, the same pan-parallax-stagger recipe in every scene, text walls with no focal point, flat pacing.
 
 The fix is not a longer ban list. It is separating **technical integrity** (non-negotiable, invisible to the user) from **creative direction** (autonomous, legible, reversible), and giving the agent craft primitives that make disciplined visuals easier to build than slop.
 
@@ -85,7 +85,7 @@ Use it while critiquing a scene. A slop signal without a defensible narrative re
 | Slop signal | Why it fails | Craft alternative |
 | --- | --- | --- |
 | Purposeless glow or blur (neon halos, heavy shadows, frosted glass) | Muddy edges, low contrast, default-template look | Tonal contrast, clean type, `parallaxOffset` depth, `contrastSpotlight` dimming |
-| Bounce on everything | Fatigue; nothing feels important | Overshoot only for one focal arrival per beat; damped easing elsewhere |
+| The same camera and motion recipe every scene (pan, parallax, staggered entrance; bounce on everything) | Fatigue; nothing feels designed for its beat | Design the camera from the subject (push, pull, reveal by move, cut); spring, overshoot and motion blur are allowed, spend them where the beat needs them |
 | Crowded layout with no focal hierarchy | The viewer cannot tell where to look within 2-3 seconds | One anchor per beat, scannable copy, negative space |
 | Robotic uniform staggers | Mechanical, ignores reading weight | `staggerDelay` with eased or beat cadence |
 | Undeclared flashes or holds | Indistinguishable from render glitches | Declare them with `toIntendedEvents` |
@@ -98,7 +98,11 @@ The loop (Understand, Diverge, Build, Compare, Critique, Refine) is in the skill
 
 Since 2026-12-09 the kit has no ready-made object components. Design agents kept rebuilding the same on-screen objects because the kit offered them; the result was scenes that looked alike. The kit is plumbing only (camera, world layers, motion, theme, guards, type measuring, backdrop, the macOS cursor). Each object is designed for the beat from the video's own subject and lives in the scene's own folder. A scene never imports from another scene's folder, and a removed kit object is never rebuilt by copying old code. In the loop, a Compare step puts stills of the new scene next to earlier scenes before handoff; an object that repeats an earlier scene's object type is replaced unless the beat needs it.
 
-## 7. Reversible surprise contract
+## 7. Camera and motion are designed too
+
+Since 2026-12-09 the kit no longer limits camera and motion language: any zoom (push-in, pull-out, punch zoom) and any easing, including spring, bounce, overshoot and motion blur, are allowed, and a scene may define its own named curves (`tokens.curves`) and durations. The motion tokens are defaults, not a cage. What stays: text above the size floor after the zoom, the camera speed warning, determinism (no `Math.random`, no animated grain) and the glow, bloom and shadow bans. The Compare step also compares camera and motion language with earlier scenes.
+
+## 8. Reversible surprise contract
 
 Every unrequested flourish must be reported in 1-2 lines (what, why, how to revert), carry a non-empty narrative reason ("looks nicer" is not one), and be isolated in a parameter, token or event entry so it reverts in one small edit.
 

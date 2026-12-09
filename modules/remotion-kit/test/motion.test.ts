@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMotion, defaultMotion, defaultMotionTokens, prog } from '../src/index.js';
+import { compilePath, createMotion, defaultMotion, defaultMotionTokens, prog } from '../src/index.js';
 
 // Independent reference: solve x(t) = x by plain bisection to machine precision, then evaluate y(t).
 function referenceBezier(x1: number, y1: number, x2: number, y2: number) {
@@ -79,10 +79,45 @@ test('instances are frozen deeply', () => {
   });
 });
 
-test('overshoot control points are rejected', () => {
-  assert.throws(() => createMotion({ easing: { out: [0.34, 1.56, 0.64, 1] } }), /no overshoot/);
-  assert.throws(() => createMotion({ easing: { cam: [0.2, -0.2, 0.5, 1] } }), /no overshoot/);
+test('overshoot control points are accepted; time (x) stays in 0..1 and every control point must be finite', () => {
+  const m = createMotion({ easing: { out: [0.34, 1.56, 0.64, 1], cam: [0.2, -0.2, 0.5, 1] } });
+  const out = m.ease('out');
+  let peak = 0;
+  for (let i = 0; i <= 100; i++) peak = Math.max(peak, out(i / 100));
+  assert.ok(peak > 1.05, `the out curve overshoots 1 (peak ${peak})`);
+  assert.equal(out(0), 0);
+  assert.equal(out(1), 1);
+  const cam = m.ease('cam');
+  let low = 0;
+  for (let i = 0; i <= 100; i++) low = Math.min(low, cam(i / 100));
+  assert.ok(low < -0.02, `the cam curve anticipates below 0 (low ${low})`);
   assert.throws(() => createMotion({ easing: { sym: [1.2, 0, 0.5, 1] } }), /x control points/);
+  assert.throws(() => createMotion({ easing: { sym: [0.2, Number.NaN, 0.5, 1] } }), /finite/);
+});
+
+test('scenes define their own named curves; an unknown name throws', () => {
+  const m = createMotion({ curves: { snap: [0.2, 1.8, 0.4, 1], soft: [0.3, 0, 0.7, 1] } });
+  assert.equal(m.curve('snap')(0), 0);
+  assert.equal(m.curve('snap')(1), 1);
+  assert.ok(m.curve('snap')(0.3) > 1, 'snap overshoots');
+  assert.ok(Math.abs(m.curve('soft')(0.5) - 0.5) < 1e-3);
+  assert.throws(() => m.curve('nope'), /unknown curve/);
+  assert.throws(() => createMotion({ curves: { bad: [1.5, 0, 0.5, 1] } }), /curves\.bad.*x control points/);
+  assert.deepEqual(defaultMotion.tokens.curves, {});
+  assert.throws(() => { (m.tokens.curves as Record<string, unknown>).x = 1; });
+});
+
+test('camera: zoom other than 1, punch zoom and a drift push compile, and an overshooting camera ease moves the camera past the target', () => {
+  const m = createMotion({ easing: { cam: [0.34, 1.56, 0.64, 1] } });
+  const st = [{ id: 'a', x: 0, y: 0, w: 1920, h: 1080 }, { id: 'b', x: 2000, y: 0, w: 1920, h: 1080 }];
+  const t = compilePath(st, [{ hold: 10, drift: 'none' }, { to: 'b', at: 10, move: 'pan', ms: 1000, zoom: 1.6 }, { hold: 60, drift: 'none' }], 120, m, { onWarn: () => {} });
+  assert.equal(t.at(0).zoom, 1);
+  assert.ok(Math.abs(t.at(119).zoom - 1.6) < 1e-9, 'ends at the requested zoom');
+  let maxX = -Infinity;
+  for (let f = 0; f < 120; f++) maxX = Math.max(maxX, t.at(f).x);
+  assert.ok(maxX > t.at(119).x + 1, 'the overshooting ease carries the camera past its target before settling');
+  const p = compilePath(st, [{ hold: 10, drift: 'none' }, { to: 'a', at: 10, move: 'punchZoom', zoom: 0.8 }, { hold: 30, drift: 'none' }], 70, createMotion(), { onWarn: () => {} });
+  assert.ok(Math.abs(p.at(69).zoom - 0.8) < 1e-9, 'a pull-out (zoom below 1) is allowed');
 });
 
 test('injected parallax and items reach the instance; msToFrames follows fps', () => {

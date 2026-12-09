@@ -72,7 +72,7 @@ test('default lintPreset (technical-only) allows aesthetic motion and blur, catc
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
-      "export const A = () => <div style={{ filter: 'blur(4px)' }}>{spring({ frame: 0, fps: 30 })}</div>;\n",
+      "export const A = () => <div style={{ filter: 'blur(4px)' }}><Trail width={2} /></div>;\n",
     );
     fs.writeFileSync(
       path.join(dir, 'nondet.tsx'),
@@ -89,12 +89,12 @@ test('lintPreset strict catches aesthetic motion and blur rules', () => {
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
-      "export const A = () => <div style={{ filter: 'blur(4px)' }}>{spring({ frame: 0, fps: 30 })}</div>;\n",
+      "export const A = () => <div style={{ filter: 'blur(4px)' }}><Trail width={2} /></div>;\n",
     );
     const strict = collectBundleProblems({ lintDirs: ['aesthetic.tsx'], root: dir, argv: [], lintPreset: 'strict' });
     assert.equal(strict.length, 1);
     assert.match(strict[0], /filter-blur/);
-    assert.match(strict[0], /spring/);
+    assert.match(strict[0], /trail/);
   });
 });
 
@@ -140,7 +140,7 @@ test('profile channel-strict lints with the strict preset by default and rejects
   assert.equal(strictProblems.length, 1);
   assert.match(strictProblems[0], /filter-blur/);
   assert.match(strictProblems[0], /fix: /);
-  for (const options of [{ lintPreset: 'off' }, { lintPreset: 'technical-only' }, { disableLintRules: ['spring'] }] as StyleKitConfigOptions[]) {
+  for (const options of [{ lintPreset: 'off' }, { lintPreset: 'technical-only' }, { disableLintRules: ['trail'] }] as StyleKitConfigOptions[]) {
     const problems = collectBundleProblems({ lintDirs: ['lint/good.tsx'], root: fixtures, argv: [], profile: 'channel-strict', ...options });
     assert.equal(problems.length, 1, JSON.stringify(options));
     assert.match(problems[0], /lint configuration error: .*channel-strict/);

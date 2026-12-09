@@ -25,14 +25,20 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 
 - **Motion instances.** `createMotion(tokens?)` returns a frozen instance (`ease`, `prog`, `msToFrames`, `camera`,
   `parallax`, `items`). Tokens are merged over neutral defaults (CSS ease-in-out curves, round durations, drift off);
-  there is no module level table. `createMotion` rejects bezier control ordinates outside 0..1 at run time (so a JSON easing
-  array cannot overshoot); the lint flags `cubic-bezier(...)` / `Easing.bezier(...)` overshoot written in source. Measured values belong to the
+  there is no module level table. `createMotion` accepts bezier control ordinates (y) outside 0..1, so spring-like overshoot, bounce and
+  anticipation curves are allowed (x must stay in 0..1 and every number finite); an easing output can leave 0..1, so clamp it
+  where the property needs it (opacity). `tokens.curves` holds a scene's own named curves, read with `motion.curve(name)`; the
+  `cam` / `sym` / `out` tokens and the move durations are defaults, not a cage. Measured values belong to the
   consuming project. Components read the instance from `MotionProvider`/`useMotion()`.
 - **Camera path.** `compilePath(stations, steps, durationInFrames, motion)` builds a track; every segment faster than
   `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
+  Zoom is free: a move takes `zoom` (push-in above 1, pull-out below 1), `punchZoom` zooms in place, a hold can drift, and the
+  camera ease may overshoot (see Motion instances). The camera is designed per beat; nothing forces zoom 1 or pan-only moves.
+  `rot` stays reserved (roll is not implemented in the layer maths). Readability stays checked: `TextFloorGuard` measures the
+  font size after the zoom scale (layout box), so a zoom that shrinks text under the floor fails, and the `maxSpeed` warning stays.
 - **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
-  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. `punchZoom` (zoom != 1) is not
-  compatible with the snap rule, which assumes zoom 1.
+  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. while the zoom changes the
+  translation stays fractional (no sawtooth), so push-ins and pull-outs are compatible with the snap rule.
 - **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
   unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
   a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
@@ -181,7 +187,7 @@ export const Scene = () => (
   faces of each family and weight; a gap fails the render (a subset without the locale's glyphs would fall back silently, and
   `document.fonts.check` cannot tell).
 - `upper(text, locale)` maps case in code; CSS case transforms ignore the Turkish dotted capital I and are banned by the lint.
-- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease, no overshoot); durations come from
+- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease); durations come from
   the motion instance. Measuring helpers (`textWidth`, `layoutLines`, `wordRects`) use `@remotion/layout-utils`; call them only after
   fonts are ready.
 
@@ -286,7 +292,7 @@ import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
 applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
 // Opt into aesthetic rules, disable specific rules, or turn lint off:
-// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['spring'] });
+// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['trail'] });
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
 // A channel with a fixed look: strict preset, no escapes for style rules:
 // applyStyleKitConfig(Config, { profile: 'channel-strict' });
@@ -298,7 +304,7 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 
 - `'technical-only'` (default): runs technical and determinism rules only (`animated-grain`, `math-random`,
   `text-transform-case`, `asset-without-meta`, `will-change-transform`, `transform-3d`). Aesthetic rules are opt-in.
-- `'strict'`: enables all aesthetic rules (spring, overshoot, blur, shadows, glow, mascot) in addition to
+- `'strict'`: enables all aesthetic rules (trail, blur, shadows, glow, mascot) in addition to
   technical rules.
 - `'off'`: skips the lint entirely.
 
@@ -334,8 +340,11 @@ profile it is justified in review; under `channel-strict` the rules above apply 
   source and license), `will-change: transform` (`will-change-transform`) and 3D transform functions
   (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
   raster is reused across frames so a frame depends on the render start frame (#137).
-- **Aesthetic (opt-in `strict` preset):** spring, elastic/back/bounce easing, overshoot (key, or a
-  `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail, CSS blur filters,
+- **Allowed since 2026-12-09:** spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` /
+  `Easing.bezier(...)` ordinate outside 0..1) and motion blur components. The lint rules `spring`,
+  `easing-elastic-back-bounce`, `overshoot`, `bezier-overshoot` and `motion-blur` were removed. Still banned: glow and bloom,
+  chromatic aberration, drop and text shadows, animated grain, `Math.random`, case transforms (below).
+- **Aesthetic (opt-in `strict` preset):** trail, CSS blur filters,
   drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow), bloom/chromatic
   aberration, mascot or character imagery (also as asset file names).
 
@@ -349,8 +358,7 @@ profile it is justified in review; under `channel-strict` the rules above apply 
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |
 | A lint-allow comment in the default profile | by design; unknown ids are errors, but a valid id silences that line | review; `channel-strict` forbids it for style rules and requires a reason for technical rules |
 | Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
-| `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
-| Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
+| `Math['random']()`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
 | A `@font-face` without `unicode-range` | `useFonts` counts it as covering every code point, so a hand-written subset file without a range passes the glyph coverage check and still falls back | declare `unicode-range` on subset faces; review of the font files |
 | Colour format in a theme (`paper: "banana"`), a typo key in motion tokens (`camera.maxspeed`), an unknown ease token | the schema checks structure, not colour syntax or key spelling; `createMotion` checks only easing control points | the first render that uses the value fails or ignores it; review |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |

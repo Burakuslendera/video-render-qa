@@ -72,6 +72,14 @@ the video's own subject and drawn in the scene's own folder.
   copying old code. If the beat seems to need one of those, ask what the subject itself would look like instead.
 - An object that repeats an earlier scene's object type needs a reason tied to this beat.
 
+## Camera and motion
+
+The camera is designed per beat from the subject: what it does is part of the idea (framing, push-in or pull-out,
+reveal by a move, rhythm, depth, cuts versus moves). The motion tokens are defaults, not a cage: a scene may use any
+zoom, any easing (overshoot, spring, bounce, motion blur are allowed) and its own named curves and durations. Do not
+fall back on the same recipe every scene (pan, parallax and a staggered entrance). Readability and determinism still
+hold: text must stay above the size floor after the zoom, the camera speed warning stays, and no `Math.random`.
+
 ## Creative loop (every scene)
 
 1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
@@ -79,14 +87,15 @@ the video's own subject and drawn in the scene's own folder.
    Pick one, discard the rest.
 3. **Build** with the kit helpers before ad-hoc math: `parallaxOffset` (use `depthOf` for named layers; depth 0 is
    screen space), `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`.
-4. **Compare**: before handoff, put stills of the new scene next to stills of earlier scenes. Replace any object that
-   repeats an earlier scene's object type without a reason tied to this beat.
+4. **Compare**: before handoff, put stills of the new scene next to stills of earlier scenes and compare the camera and motion
+   language too. Replace any object, and change any camera or motion pattern, that repeats an earlier scene without a
+   reason tied to this beat.
 5. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
    and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
 6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
 
-Checklist: one focal subject per beat; staggered, not simultaneous, entrances; palette from the theme; no blur,
-shadow, glow or spring unless the beat needs it and the active preset allows it; no `Math.random`, no animated grain.
+Checklist: one focal subject per beat; palette from the theme; no glow, bloom or drop shadow unless the beat needs it
+and the active preset allows it; no `Math.random`, no animated grain.
 
 ## Handoff: reversible surprise
 
