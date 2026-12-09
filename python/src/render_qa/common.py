@@ -36,7 +36,7 @@ def now_iso() -> str:
 _PATH_OPTIONS = frozenset({
     "-o", "--output", "--out", "-d", "--output-dir", "-i", "--input", "--artifact", "--lock", "--blender", "--blend",
     "--ffmpeg", "--python", "--repo", "--studio-repo", "--cwd", "--config", "--mix", "--events", "--dump",
-    "--trajectory", "--manifest", "--heatmap", "--diff-png", "--framemd5", "--intended", "--frame-dir", "--log",
+    "--trajectory", "--manifest", "--heatmap", "--diff-png", "--framemd5", "--frame-dir", "--log",
     "--video",
 })
 _PATH_OPTION_SUFFIXES = ("-dir", "-file", "-path", "-png", "-out")
