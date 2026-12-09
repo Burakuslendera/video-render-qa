@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { RULES, errorsOf, lintSource, lintPaths, severityOf, warningsOf } from '../tools/lint-banned-motion.mjs';
+import { PATH_RULES, REMOVED_RULE_IDS, RULES, RULE_IDS, errorsOf, lintSource, lintPaths, severityOf, warningsOf } from '../tools/lint-banned-motion.mjs';
 import type { LintPreset } from '../tools/lint-banned-motion.mjs';
 
 const STRICT = { preset: 'strict' as const };
@@ -49,9 +50,11 @@ test('box shadows (soft, blurred, multi-layer, variable blur) are not findings; 
   assert.deepEqual(t.map((f) => [f.rule, f.severity]), [['text-shadow', 'warn']]);
 });
 
-test('severity: taste checks warn (style rules and the case transform), technical safeguards are errors', () => {
-  for (const rule of ['text-shadow', 'mascot']) {
-    assert.equal(severityOf(rule), 'warn', rule);
+test('severity: taste checks warn, technical safeguards and the mascot / character checks are errors', () => {
+  assert.equal(severityOf('text-shadow'), 'warn');
+  // fixed owner decision: no mascot, character or AI imagery. A style rule (strict preset, no escape in channel-strict), but never a warning.
+  for (const rule of ['mascot', 'banned-asset-name']) {
+    assert.equal(severityOf(rule), 'error', rule);
   }
   for (const rule of ['math-random', 'will-change-transform', 'transform-3d', 'asset-without-meta']) {
     assert.equal(severityOf(rule), 'error', rule);
@@ -60,6 +63,65 @@ test('severity: taste checks warn (style rules and the case transform), technica
 ${SAMPLES['text-shadow'].bad}`, '<memory>', STRICT);
   assert.deepEqual(errorsOf(found).map((f) => f.rule), ['math-random']);
   assert.deepEqual(warningsOf(found).map((f) => f.rule).sort(), ['text-shadow']);
+});
+
+test('mascot: a finding in source and a mascot asset name are errors (they fail errorsOf), never warnings', () => {
+  const src = lintSource(SAMPLES.mascot.bad, '<memory>', STRICT);
+  assert.deepEqual(src.map((f) => [f.rule, f.severity]), [['mascot', 'error']]);
+  assert.deepEqual(errorsOf(src).map((f) => f.rule), ['mascot']);
+  assert.deepEqual(warningsOf(src), []);
+  const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'mascot_wave.svg'), '<svg/>');
+    const paths = lintPaths([dir], { root: dir, preset: 'strict' });
+    assert.deepEqual(paths.map((f) => [f.rule, f.severity]), [['banned-asset-name', 'error']]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const tool = path.join(import.meta.dirname, '..', 'tools', 'kit-lint.mjs');
+  const file = path.join(os.tmpdir(), `kit-mascot-${process.pid}.tsx`);
+  fs.writeFileSync(file, 'export const A = () => <Mascot />;\n');
+  try {
+    const cli = spawnSync(process.execPath, [tool, '--preset=strict', file], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, 'the CLI fails on a mascot finding');
+    assert.match(cli.stderr, /mascot/);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+test('removed rule ids are no-op aliases: lint-allow, disableRules and --disable accept them and report nothing', () => {
+  assert.equal(REMOVED_RULE_IDS.length, 14);
+  for (const id of REMOVED_RULE_IDS) {
+    assert.ok(!RULE_IDS.includes(id), `${id} is not a live rule`);
+    assert.deepEqual(lintSource(`const x = 1; // lint-allow: ${id}`, '<memory>', STRICT), [], id);
+    assert.deepEqual(lintSource(`const x = 1; // lint-allow: ${id}`, '<memory>', { profile: 'channel-strict' }), [], `${id} (channel-strict)`);
+    assert.doesNotThrow(() => lintSource('const x = 1;', '<memory>', { ...STRICT, disableRules: [id] }), id);
+    assert.doesNotThrow(() => lintSource('const x = 1;', '<memory>', { profile: 'channel-strict', disableRules: [id] }), `${id} (channel-strict)`);
+    assert.doesNotThrow(() => lintPaths([], { disableRules: [id] }), id);
+  }
+  // an alias grants nothing: a live rule on the same line still reports
+  assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: spring', '<memory>', {}).map((f) => f.rule), ['math-random']);
+  // an id that never existed is still an error
+  assert.deepEqual(lintSource('const x = 1; // lint-allow: sprnig', '<memory>', STRICT).map((f) => f.rule), ['lint-allow-unknown-id']);
+  assert.throws(() => lintSource('const x = 1;', '<memory>', { disableRules: ['sprnig'] }), /Unknown lint rule id "sprnig"/);
+  const tool = path.join(import.meta.dirname, '..', 'tools', 'kit-lint.mjs');
+  const good = path.join(import.meta.dirname, 'fixtures', 'lint', 'good.tsx');
+  const cli = spawnSync(process.execPath, [tool, '--disable=spring,trail,motion-blur', good], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  void PATH_RULES;
+});
+
+test('motion blur, Trail, CameraMotionBlur, CSS blur and SVG blur pass every preset and the strict channel profile', () => {
+  const src = [
+    "import { Trail, CameraMotionBlur } from './scene-parts';",
+    'export const A = () => (',
+    "  <CameraMotionBlur samples={8}><Trail length={12} /><div style={{ filter: 'blur(6px) drop-shadow(0 4px 8px red)', backdropFilter: 'blur(12px)' }} /></CameraMotionBlur>",
+    ');',
+    'const css = "filter: blur(3px)";',
+    '<svg><filter id="b"><feGaussianBlur stdDeviation="4" /><feDropShadow dx="1" dy="1" stdDeviation="2" /></filter></svg>;',
+  ].join('\n');
+  for (const options of [{}, STRICT, { profile: 'channel-strict' as const }]) assert.deepEqual(lintSource(src, '<memory>', options), [], JSON.stringify(options));
 });
 
 test('deleted checks: blur filters, trails, glow / bloom, CSS case mapping and animated-grain names are not findings', () => {

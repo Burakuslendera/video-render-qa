@@ -105,7 +105,7 @@ test('default lintPreset (technical-only) allows aesthetic motion and blur, catc
   });
 });
 
-test('lintPreset strict reports aesthetic motion and blur rules as warnings, not failures', () => {
+test('lintPreset strict reports taste checks (text-shadow) as warnings and the mascot check as an error', () => {
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
@@ -115,10 +115,11 @@ test('lintPreset strict reports aesthetic motion and blur rules as warnings, not
     const warned = captureWarnings(() => {
       strict = collectBundleProblems({ lintDirs: ['aesthetic.tsx'], root: dir, argv: [], lintPreset: 'strict' });
     }).join(' ');
-    assert.deepEqual(strict, [], 'taste checks never fail the bundle');
+    assert.equal(strict.length, 1, 'the mascot check fails the bundle (fixed owner decision); text-shadow does not');
+    assert.match(strict[0], /mascot/);
+    assert.doesNotMatch(strict[0], /text-shadow/);
     assert.match(warned, /warnings/);
     assert.match(warned, /text-shadow/);
-    assert.match(warned, /mascot/);
   });
 });
 

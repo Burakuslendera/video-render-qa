@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { compilePath, createMotion, type Station } from '../src/index.js';
+import { MIN_CAMERA_ZOOM } from '../src/motion/path.js';
 
 const stations: Station[] = [
   { id: 'a', x: 0, y: 0, w: 1000, h: 1000 },
@@ -145,4 +146,39 @@ test('audit P15a: the step that ends a move is billed to the move, not to the ho
   const t = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 500 }, { hold: 30, drift: 'none' }], 60, strict, { onWarn: () => {} });
   assert.equal(t.speedViolations.length, 1);
   assert.equal(t.speedViolations[0].event.kind, 'move', 'the violation belongs to the move that makes the step');
+});
+
+test('camera speed counts zoom: a fast punch zoom reports (as a warning), a slow one does not; position speed is unchanged', () => {
+  // 1 -> 2 in 8 frames with the default ease: about 0.2 zoom per frame at the peak = 200+ px per frame equivalent
+  const warnings: string[] = [];
+  const fast = compilePath(stations, [{ hold: 5, drift: 'none' }, { to: 'a', at: 5, move: 'punchZoom', ms: 270, zoom: 2 }], 40, m, { onWarn: (w) => warnings.push(w) });
+  assert.equal(fast.speedViolations.length, 1);
+  assert.equal(fast.speedViolations[0].event.kind, 'move');
+  assert.ok(fast.speedViolations[0].peakPxPerFrame > 75, String(fast.speedViolations[0].peakPxPerFrame));
+  assert.ok(fast.peakPxPerFrame > 75);
+  assert.equal(warnings.length, 1, 'a report is a warning message, not a throw');
+  assert.match(warnings[0], /punchZoom/);
+  const slow = compilePath(stations, [{ to: 'a', at: 5, move: 'punchZoom', ms: 1500, zoom: 1.1 }], 90, m, { onWarn: () => assert.fail('no warning') });
+  assert.deepEqual(slow.speedViolations, []);
+  // a pure pan has no zoom term: same number as before
+  const pan = compilePath(stations, [{ to: 'b', at: 0, move: 'pan', ms: 1000 }], 60, m, { onWarn: () => {} });
+  let peak = 0;
+  for (let f = 1; f <= 60; f++) peak = Math.max(peak, Math.hypot(pan.at(f).x - pan.at(f - 1).x, pan.at(f).y - pan.at(f - 1).y));
+  assert.ok(Math.abs(pan.peakPxPerFrame - peak) < 1e-9);
+});
+
+test('zoom never reaches 0: an overshooting ease towards a tiny zoom is clamped to a small positive minimum and warns once', () => {
+  // overshoot below zero: ease peak ~1.5 towards a zoom of 0.2 undershoots 1 + (0.2 - 1) * 1.5 = -0.2
+  const wild = createMotion({ camera: { punchZoom: { ease: 'out' } }, easing: { out: [0.2, 1.9, 0.4, 1] } } as never);
+  const warnings: string[] = [];
+  const t = compilePath(stations, [{ to: 'a', at: 0, move: 'punchZoom', ms: 1000, zoom: 0.2 }], 60, wild, { onWarn: (w) => warnings.push(w) });
+  let lowest = Infinity;
+  for (let f = 0; f <= 60; f++) lowest = Math.min(lowest, t.at(f).zoom);
+  assert.ok(lowest >= MIN_CAMERA_ZOOM, `lowest zoom ${lowest}`);
+  assert.equal(lowest, MIN_CAMERA_ZOOM, 'the clamp was reached');
+  assert.equal(warnings.filter((w) => /clamped/.test(w)).length, 1);
+  // a calm path never warns about the clamp
+  const calm: string[] = [];
+  compilePath(stations, [{ to: 'a', at: 0, move: 'punchZoom', ms: 1000, zoom: 1.2 }], 60, m, { onWarn: (w) => calm.push(w) });
+  assert.deepEqual(calm.filter((w) => /clamped/.test(w)), []);
 });

@@ -4,7 +4,7 @@ import { WorldProbe } from './WorldProbe.js';
 import { GrainOnly, ScaleProbe } from './SurfaceProbes.js';
 import { GuardFixture, GUARD_FIXTURE_DURATION } from './GuardFixture.js';
 import { StyleStrictFixture, STYLE_FIXTURE_DURATION } from './StyleStrictFixture.js';
-import { CursorSheet, StageBare, StageProbe } from './DepthProbes.js';
+import { A1Probe, CursorSheet, DepthScene, StageBare, StageProbe } from './DepthProbes.js';
 import { CursorWarnProbe, HandSizes } from './CursorProbes.js';
 import { HAND_SIZES } from './constants.js';
 import { CoverageProbe, FitProbe } from './TypeProbes.js';
@@ -14,6 +14,8 @@ import { BRIDGE, bridgeDuration, type BridgeVariant } from './bridgeSpec.js';
 import { BACKDROP_BENCH_FRAMES, BACKDROP_PROBE, BackdropPixels, BackdropProbe, BackdropReadback, BackdropReshown, BackdropScenes, BackdropTiming, probeRecipe, type BackdropControl, type PixelCase } from './BackdropProbes.js';
 import { BackdropClocks, type ClockCase } from './BackdropClocks.js';
 import { START_FRAME_PROBE, StartFrameProbe, type StartFrameComposited, type StartFrameParts } from './StartFrameProbe.js';
+
+const a1Props = { zoomTo: 1, showLabel: false, snap: true, probe: false };
 
 export const Root: React.FC = () => (
   <>
@@ -25,6 +27,10 @@ export const Root: React.FC = () => (
     <Composition id="GuardFixture" component={GuardFixture} durationInFrames={GUARD_FIXTURE_DURATION} fps={30} width={640} height={720} defaultProps={{ cases: ['clean'] as string[] }} />
     <Composition id="StyleStrictFixture" component={StyleStrictFixture} durationInFrames={STYLE_FIXTURE_DURATION} fps={30} width={640} height={300} defaultProps={{ cases: ['base'] as string[] }} />
     <Composition id="StageProbe" component={StageProbe} durationInFrames={1} fps={30} width={640} height={360} defaultProps={{ variant: 'flat' as 'flat' | 'frac' | 'tone' | 'basic' | 'ink' }} />
+    <Composition id="DepthScene" component={DepthScene} durationInFrames={10} fps={30} width={1280} height={720} />
+    <Composition id="A1x1920" component={A1Probe} durationInFrames={11} fps={30} width={1920} height={1080} defaultProps={a1Props} />
+    <Composition id="A1x1280" component={A1Probe} durationInFrames={11} fps={30} width={1280} height={720} defaultProps={a1Props} />
+    <Composition id="A1x1080" component={A1Probe} durationInFrames={11} fps={30} width={1080} height={1920} defaultProps={a1Props} />
     <Composition id="StageBare" component={StageBare} durationInFrames={3} fps={30} width={640} height={360} />
     <Composition id="CursorWarnProbe" component={CursorWarnProbe} durationInFrames={5} fps={30} width={800} height={200} defaultProps={{ jump: true, limit: undefined as number | undefined }} />
     <Composition id="HandSizes" component={HandSizes} durationInFrames={1} fps={30} width={HAND_SIZES.cell * 3} height={500} defaultProps={{ handScale: { open: 1, grab: 1, point: 1 } as Record<string, number> }} />

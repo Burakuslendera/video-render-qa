@@ -31,6 +31,8 @@ export interface LintRule {
   why: string;
   /** How to fix a finding of this rule. */
   hint: string;
+  /** Overrides the category default (`style` warns): `error` for a fixed owner decision such as the mascot check. */
+  severity?: 'error' | 'warn';
   re?: RegExp;
   test?: (line: string) => boolean;
   /** Marks a property or call whose value may continue on the next lines. */
@@ -40,6 +42,7 @@ export interface LintRule {
 export interface PathLintRule {
   id: string;
   category: LintCategory;
+  severity?: 'error' | 'warn';
   why: string;
   hint: string;
 }
@@ -57,6 +60,8 @@ export const PATH_RULES: PathLintRule[];
 export const META_RULES: MetaLintRule[];
 /** Every id that `--disable`, `disableRules` and `lint-allow:` accept. */
 export const RULE_IDS: string[];
+/** Ids of deleted rules, still accepted by `--disable`, `disableRules` and `lint-allow:` as no-op aliases. */
+export const REMOVED_RULE_IDS: string[];
 export const ASSET_NAME_BANNED: RegExp;
 /** Validates lint settings and returns the effective ones; throws on an unknown id, profile or preset. */
 export function resolveLintSettings(options?: LintOptions): { profile: LintProfile; preset: LintPreset; disabled: Set<string> };
@@ -64,7 +69,7 @@ export function lintSource(text: string, file?: string, options?: LintOptions): 
 export function lintPaths(paths: string[], options?: LintOptions): LintFinding[];
 export function formatFindings(findings: LintFinding[]): string;
 
-/** Severity of a rule id: taste checks and `text-transform-case` warn, everything else is an error. */
+/** Severity of a rule id: `style` rules warn (except `mascot` and `banned-asset-name`, which are errors), everything else is an error. */
 export function severityOf(id: string): 'error' | 'warn';
 /** The findings that fail a run. */
 export function errorsOf<T extends { severity?: 'error' | 'warn' }>(findings: readonly T[]): T[];

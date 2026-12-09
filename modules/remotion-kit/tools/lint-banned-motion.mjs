@@ -34,7 +34,9 @@ const MAX_CONTINUATION_LINES = 12;
  * Box shadows (soft, blurred, multi-layer), drop shadows on objects, SVG blur / drop-shadow primitives, blur filters,
  * trails, glow / bloom / chromatic aberration, CSS case mapping and animated grain are not checked at all (owner
  * decisions 2026-12-09; the rules were deleted). Determinism (no Math.random; every animation a pure function of the
- * frame) is the technical gate. Text shadow and the mascot name check are taste checks and only warn.
+ * frame) is the technical gate. Text shadow is a taste check and only warns. The mascot / character / AI-imagery
+ * checks (`mascot`, `banned-asset-name`) are a fixed owner decision: they stay `style` rules (strict preset, no escape in
+ * `channel-strict`) but their findings are errors, never warnings.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.
  * `anchor` marks rules whose value may continue on the next lines (`boxShadow:` + newline + value); when the anchor
  * line leaves the value open, the following lines are joined and tested again.
@@ -42,7 +44,7 @@ const MAX_CONTINUATION_LINES = 12;
 export const RULES = [
   { id: 'text-shadow', category: 'style', why: 'text-shadow (glow)', hint: 'remove text-shadow; raise contrast with colour or a solid offset duplicate of the text', re: /text-?shadow["']?\s*:/i },
   { id: 'math-random', category: 'technical', why: 'Math.random breaks frame determinism; use the seeded generator', hint: 'use a seeded generator such as mulberry32(seed) or remotion random(seed)', re: /\bMath\s*\.\s*random\s*\(/ },
-  { id: 'mascot', category: 'style', why: 'no mascot / character imagery', hint: 'remove the mascot / character; rename identifiers and assets that mention it', re: /mascot|maskot/i },
+  { id: 'mascot', category: 'style', severity: 'error', why: 'no mascot / character imagery (fixed owner decision, not a taste check)', hint: 'remove the mascot / character; rename identifiers and assets that mention it', re: /mascot|maskot/i },
   // #137: a composited layer keeps raster from earlier frames of the same tab, so a frame depends on the render start
   {
     id: 'will-change-transform',
@@ -63,7 +65,7 @@ export const RULES = [
 
 /** Rules that act on file paths and names instead of source lines. They take part in `--disable` and category checks. */
 export const PATH_RULES = [
-  { id: 'banned-asset-name', category: 'style', why: 'asset file names must not mention a mascot or character, or an AI-generation tag', hint: 'rename the file and use neutral, non-character imagery' },
+  { id: 'banned-asset-name', category: 'style', severity: 'error', why: 'asset file names must not mention a mascot or character, or an AI-generation tag', hint: 'rename the file and use neutral, non-character imagery' },
   { id: 'asset-without-meta', category: 'technical', why: 'a raster image needs a sidecar json that records its source and license', hint: 'add a .json file with the same base name that records source and license' },
 ];
 
@@ -81,17 +83,42 @@ export const META_RULES = [
 export const RULE_IDS = [...RULES.map((r) => r.id), ...PATH_RULES.map((r) => r.id)];
 
 /**
+ * Ids of rules that were deleted on 2026-12-09 (spring, bounce, overshoot, blur, trail, glow, shadows, case mapping,
+ * animated grain). They stay accepted as no-op aliases so a `lint-allow: spring` comment or a `disableLintRules`
+ * entry in an existing project does not start to fail: nothing is checked under these ids, and nothing is reported.
+ */
+export const REMOVED_RULE_IDS = [
+  'spring',
+  'easing-elastic-back-bounce',
+  'overshoot',
+  'bezier-overshoot',
+  'motion-blur',
+  'trail',
+  'filter-blur',
+  'filter-blur-fn',
+  'drop-shadow',
+  'svg-blur',
+  'box-shadow-glow',
+  'animated-grain',
+  'bloom-glow-ca',
+  'text-transform-case',
+];
+const REMOVED_IDS = new Set(REMOVED_RULE_IDS);
+
+/**
  * Severity of a finding. Two classes (owner decision, 2026-12-09):
  *  - technical safeguards are errors (determinism, composited layers, asset provenance, a bad lint configuration);
- *  - taste checks are warnings: every `style` rule. Warnings are reported and never fail the CLI, the bundle or a test.
+ *  - taste checks are warnings: every `style` rule unless the rule sets `severity: 'error'` (mascot / character imagery,
+ *    a fixed owner decision). Warnings are reported and never fail the CLI, the bundle or a test.
  */
-export const severityOf = (id) => (META_IDS.has(id) ? 'error' : CATEGORY_BY_ID.get(id) === 'style' ? 'warn' : 'error');
+export const severityOf = (id) => (META_IDS.has(id) ? 'error' : SEVERITY_OVERRIDE.get(id) ?? (CATEGORY_BY_ID.get(id) === 'style' ? 'warn' : 'error'));
 /** The findings that fail a run (errors only). */
 export const errorsOf = (findings) => findings.filter((f) => f.severity !== 'warn');
 /** The findings that are reported without failing a run. */
 export const warningsOf = (findings) => findings.filter((f) => f.severity === 'warn');
 
 const CATEGORY_BY_ID = new Map([...RULES, ...PATH_RULES].map((r) => [r.id, r.category]));
+const SEVERITY_OVERRIDE = new Map([...RULES, ...PATH_RULES].filter((r) => r.severity).map((r) => [r.id, r.severity]));
 const META_IDS = new Set(META_RULES.map((m) => m.id));
 const INFO_BY_ID = new Map([...RULES, ...PATH_RULES, ...META_RULES].map((r) => [r.id, r]));
 
@@ -124,6 +151,7 @@ export function resolveLintSettings(options = {}) {
   }
   const disabled = new Set();
   for (const id of options?.disableRules ?? []) {
+    if (REMOVED_IDS.has(id)) continue; // a deleted rule: nothing to disable (accepted as a no-op alias)
     if (!CATEGORY_BY_ID.has(id)) throw new Error(`Unknown lint rule id "${String(id)}" in disableRules/--disable. ${validIdsMessage()}`);
     if (profile === 'channel-strict' && CATEGORY_BY_ID.get(id) === 'style') {
       throw new Error(`The channel-strict profile does not allow disabling the style rule "${id}".`);
@@ -248,7 +276,9 @@ export function lintSource(text, file = '<memory>', options = {}) {
     for (const { id, reason } of parseAllows(raw)) {
       const finding = (rule, hint) => out.push({ file, line: i + 1, rule, text: raw.trim().slice(0, 160), ...(hint ? { hint } : {}) });
       const category = CATEGORY_BY_ID.get(id);
-      if (!category) {
+      if (REMOVED_IDS.has(id)) {
+        // a deleted rule: the escape is a harmless leftover; it grants nothing and is not reported
+      } else if (!category) {
         finding('lint-allow-unknown-id', `"${id}" is not a rule id. ${validIdsMessage()}`);
       } else if (channelStrict && category === 'style') {
         finding('lint-allow-forbidden');

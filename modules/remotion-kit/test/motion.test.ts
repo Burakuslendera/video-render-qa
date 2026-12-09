@@ -102,7 +102,14 @@ test('scenes define their own named curves; an unknown name throws', () => {
   assert.ok(m.curve('snap')(0.3) > 1, 'snap overshoots');
   assert.ok(Math.abs(m.curve('soft')(0.5) - 0.5) < 1e-3);
   assert.throws(() => m.curve('nope'), /unknown curve/);
+  // inherited Object.prototype names are not curves
+  for (const name of ['toString', 'constructor', 'hasOwnProperty', '__proto__', 'valueOf']) assert.throws(() => m.curve(name), /unknown curve/, name);
+  assert.throws(() => defaultMotion.curve('toString'), /unknown curve/);
   assert.throws(() => createMotion({ curves: { bad: [1.5, 0, 0.5, 1] } }), /curves\.bad.*x control points/);
+  // the error names the real token path: no easing. prefix on a curve, easing. on an easing token
+  assert.throws(() => createMotion({ curves: { bad: [1.5, 0, 0.5, 1] } }), (e: Error) => !/easing\.curves/.test(e.message) && /^motion: curves\.bad /.test(e.message));
+  assert.throws(() => createMotion({ curves: { bad: [0.5, 0, Number.NaN, 1] } }), /^Error: motion: curves\.bad must be four finite numbers/);
+  assert.throws(() => createMotion({ easing: { cam: [2, 0, 0.5, 1] } } as never), /^Error: motion: easing\.cam x control points/);
   assert.deepEqual(defaultMotion.tokens.curves, {});
   assert.throws(() => { (m.tokens.curves as Record<string, unknown>).x = 1; });
 });

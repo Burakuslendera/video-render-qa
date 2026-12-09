@@ -107,8 +107,10 @@ hold: text must stay above the size floor after the zoom, the camera speed warni
 1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
 2. **Diverge**: offer the user several alternatives (look, mode mix, camera, objects), as many as the beat needs and
    more when asked. Continue from the one they pick.
-3. **Build** the chosen idea. The kit helpers (`parallaxOffset`, `staggerDelay`, `contrastSpotlight`,
-   `toIntendedEvents`) are available, not required; use `depthOf` for named layers (depth 0 is screen space).
+3. **Build** the chosen idea with the camera, motion and objects the beat asks for (see "Camera and motion" and
+   "Direction"). The kit helpers (`parallaxOffset`, `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`) are
+   optional tools, not steps of a recipe: reach for one only when the idea needs it. `depthOf` names layers (depth 0 is
+   screen space).
 4. **Compare**: before handoff, put stills of the new scene next to stills of earlier scenes and compare the camera and motion
    language too. Replace any object, and change any camera or motion pattern, that repeats an earlier scene without a
    reason tied to this beat.

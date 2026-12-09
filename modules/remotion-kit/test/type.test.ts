@@ -42,7 +42,7 @@ test('mergeWordBoxes: one rect per line, from/to select words', () => {
   ]);
 });
 
-test('riseStyle: reads the injected motion, opacity 0..1 without overshoot, ends at rest', () => {
+test('riseStyle: reads the injected motion, opacity stays 0..1, ends at rest', () => {
   const m = createMotion({ items: { rise: { ms: 1000, dy: 40, ease: 'out' } }, fps: 30 });
   const start = riseStyle(10, 10, m);
   assert.equal(start.opacity, 0);

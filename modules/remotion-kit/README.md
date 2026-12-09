@@ -35,10 +35,16 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   Zoom is free: a move takes `zoom` (push-in above 1, pull-out below 1), `punchZoom` zooms in place, a hold can drift, and the
   camera ease may overshoot (see Motion instances). The camera is designed per beat; nothing forces zoom 1 or pan-only moves.
   `rot` stays reserved (roll is not implemented in the layer maths). Readability stays checked: `TextFloorGuard` measures the
-  font size after the zoom scale (layout box), so a zoom that shrinks text under the floor fails, and the `maxSpeed` warning stays.
+  font size after the zoom scale (layout box), so a zoom that shrinks text under the floor is reported (`TextFloorGuard` is
+  report-only by default; it fails the render only with `mode="throw"` / `guardMode="throw"`), and the `maxSpeed` warning stays.
+  The speed measure counts zoom too (1000 px per unit of zoom per frame, like `EdgeGuard`), so a fast punch zoom reports; the
+  report is a warning, not an error. The camera zoom is clamped to a small positive minimum (`MIN_CAMERA_ZOOM`, 0.05) and
+  `compilePath` warns once when an overshooting ease or a tiny zoom target needed the clamp.
 - **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
-  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. while the zoom changes the
-  translation stays fractional (no sawtooth), so push-ins and pull-outs are compatible with the snap rule.
+  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. While the zoom changes the
+  translation stays fractional (no sawtooth). The rule does not blend between the two regimes: on the frame where the scale
+  leaves or returns to exactly 1 the translation switches between fractional and whole-pixel, so a push-in or pull-out can
+  show a jump of up to 0.5 px at its first or its settle frame. That jump is the cost of crisp text at rest.
 - **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
   unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
   a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
@@ -113,7 +119,7 @@ export const Scene = () => (
   contract's `STATIC_DITHER` define, section 13): a fixed pattern, so the backdrop has no temporal noise of its own and
   `ScreenGrain` is the only one. `'generator'`: the shader draws its own grain, seeded by `hashU32(seed, frame)` (the
   dither follows the frame too); do not add `ScreenGrain` on top. Generator grain changes every frame, which the
-  screen-grain rule (render rules 5.2, lint `animated-grain`) avoids for the engine's own grain: use it only when that look
+  screen-grain rule (render rules 5.2) avoids for the engine's own grain: use it only when that look
   is wanted. This is a dated, additive contract change (the generator's CONTRACT.md section 13), opt-in per program;
   the generator's own standalone page, which embeds the earlier GLSL, is unaffected.
 - **Determinism.** The image is a pure function of (recipe, frame, fps, width, height): texture time
@@ -292,7 +298,7 @@ import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
 applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
 // Opt into aesthetic rules, disable specific rules, or turn lint off:
-// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['trail'] });
+// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['text-shadow'] });
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
 // A channel with a fixed look: strict preset, no escapes for style rules:
 // applyStyleKitConfig(Config, { profile: 'channel-strict' });
@@ -302,10 +308,10 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 `npx remotion render` and `npx remotion still` fail before the first frame when a matching pattern is present.
 `lintPreset` controls which rules are active:
 
-- `'technical-only'` (default): runs technical and determinism rules only (`animated-grain`, `math-random`,
-  `text-transform-case`, `asset-without-meta`, `will-change-transform`, `transform-3d`). Aesthetic rules are opt-in.
-- `'strict'`: enables all aesthetic rules (trail, blur, shadows, glow, mascot) in addition to
-  technical rules.
+- `'technical-only'` (default): runs technical and determinism rules only (`math-random`,
+  `asset-without-meta`, `will-change-transform`, `transform-3d`). Aesthetic rules are opt-in.
+- `'strict'`: enables the remaining aesthetic rules (`text-shadow`, and the mascot / character checks `mascot`
+  and `banned-asset-name`) in addition to technical rules.
 - `'off'`: skips the lint entirely.
 
 `disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
@@ -342,11 +348,20 @@ checks are warnings that are printed and never fail anything (`severityOf`, `err
   functions (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
   raster is reused across frames so a frame depends on the render start frame (#137), and a bad lint configuration.
   Grain and every other animation are allowed as long as they are a pure function of the frame.
-- **Warnings (taste, `strict` preset):** `text-shadow` (readability), and the mascot or character name check
-  (`mascot`, `banned-asset-name`).
+- **Warnings (taste, `strict` preset):** `text-shadow` (readability).
+- **Errors that are not technical (`strict` preset, fixed owner decision):** the mascot / character / AI-imagery checks
+  (`mascot` in source, `banned-asset-name` for asset file names). No mascot, character or AI imagery is a fixed decision, not a
+  taste check, so these findings fail the CLI, the bundle and tests like the technical ones; `channel-strict` allows no
+  escape for them.
 - **Not checked at all (rules deleted 2026-12-09):** spring, elastic/back/bounce easing, overshoot and motion blur;
   trails, CSS blur filters and blur functions, SVG blur primitives, drop shadows and soft or multi-layer box shadows,
   bloom, glow and chromatic aberration, CSS upper/lower case transforms, and animated-grain names.
+  The removed ids (`spring`, `easing-elastic-back-bounce`, `overshoot`, `bezier-overshoot`, `motion-blur`, `trail`,
+  `filter-blur`, `filter-blur-fn`, `drop-shadow`, `svg-blur`, `box-shadow-glow`, `animated-grain`, `bloom-glow-ca`,
+  `text-transform-case`; exported as `REMOVED_RULE_IDS`) are still accepted as no-op aliases: a `// lint-allow: spring`
+  comment, `disableLintRules: ['spring']` or `--disable=spring` from an older project does not fail and does not report.
+  Only an id that never existed is `lint-allow-unknown-id` / an "Unknown lint rule id" error. In the runtime `StyleGuard`,
+  the removed kinds (`filter`, `box-shadow-glow`, `svg-blur`) still parse in a bare `data-style-exempt` kind list.
 
 ## Blind spots
 

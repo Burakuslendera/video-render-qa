@@ -61,9 +61,10 @@ function deepFreeze<T>(v: T): T {
   return v;
 }
 
-function checkBezier(name: string, b: Bezier): void {
-  if (!Array.isArray(b) || b.length !== 4 || b.some((n) => !Number.isFinite(n))) throw new Error(`motion: easing.${name} must be four finite numbers`);
-  if (b[0] < 0 || b[0] > 1 || b[2] < 0 || b[2] > 1) throw new Error(`motion: easing.${name} x control points must lie in 0..1`);
+/** `path` is the token path without the `motion:` prefix, e.g. `easing.cam` or `curves.snap`. */
+function checkBezier(path: string, b: Bezier): void {
+  if (!Array.isArray(b) || b.length !== 4 || b.some((n) => !Number.isFinite(n))) throw new Error(`motion: ${path} must be four finite numbers`);
+  if (b[0] < 0 || b[0] > 1 || b[2] < 0 || b[2] > 1) throw new Error(`motion: ${path} x control points must lie in 0..1`);
 }
 
 export interface Motion {
@@ -91,10 +92,11 @@ export interface Motion {
  */
 export function createMotion(tokens: DeepPartial<MotionTokens> = {}): Motion {
   const merged = deepFreeze(merge(structuredClone(defaultMotionTokens), structuredClone(tokens)));
-  checkBezier('cam', merged.easing.cam);
-  checkBezier('sym', merged.easing.sym);
-  checkBezier('out', merged.easing.out);
-  const curveTable: Record<string, EaseFn> = {};
+  checkBezier('easing.cam', merged.easing.cam);
+  checkBezier('easing.sym', merged.easing.sym);
+  checkBezier('easing.out', merged.easing.out);
+  // no prototype: `curve('toString')` / `curve('constructor')` must throw like any unknown name
+  const curveTable: Record<string, EaseFn> = Object.create(null);
   for (const [name, b] of Object.entries(merged.curves)) {
     checkBezier(`curves.${name}`, b);
     curveTable[name] = bezier(...b);
@@ -113,7 +115,7 @@ export function createMotion(tokens: DeepPartial<MotionTokens> = {}): Motion {
     tokens: merged,
     ease: (token: EaseToken) => table[token],
     curve: (name: string) => {
-      const fn = curveTable[name];
+      const fn = Object.hasOwn(curveTable, name) ? curveTable[name] : undefined;
       if (!fn) throw new Error(`motion: unknown curve "${name}" (define it in tokens.curves)`);
       return fn;
     },

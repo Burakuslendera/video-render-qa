@@ -142,6 +142,21 @@ test('checkStyles: data-style-exempt bare kind list (whitespace and comma separa
   assert.ok(notesOf(res).every((w) => /without a reason/.test(w.msg)));
 });
 
+test('checkStyles: a legacy bare kind list that names a removed kind stays a kind list (only its live kinds are exempt)', () => {
+  const root = makeRoot([
+    // "filter" and "svg-blur" no longer exist; the list is still a kind list, not a reason text that exempts everything
+    new MockElement('div', { id: 'removed-only', attrs: { 'data-style-exempt': 'filter' }, style: ALL_CSS_VIOLATIONS }),
+    new MockElement('div', { id: 'removed-many', attrs: { 'data-style-exempt': 'filter, svg-blur box-shadow-glow' }, style: ALL_CSS_VIOLATIONS }),
+    new MockElement('div', { id: 'mixed', attrs: { 'data-style-exempt': 'filter, text-shadow' }, style: ALL_CSS_VIOLATIONS }),
+  ]);
+  const res = withMockComputedStyle(() => checkStylesDetailed(root));
+  // only the "mixed" element is exempt from text-shadow; the two removed-only lists exempt nothing live
+  assert.equal(tasteOf(res).filter((w) => w.kind === 'text-shadow').length, 2);
+  assert.ok(tasteOf(res).every((w) => !/mixed/.test(w.msg)), 'the element that lists text-shadow is exempt');
+  assert.equal(notesOf(res).length, 3, 'each bare kind list still warns about the missing reason');
+  assert.ok(notesOf(res).every((w) => /without a reason/.test(w.msg)));
+});
+
 test('checkStyles: data-style-exempt inherits from ancestor (full and partial)', () => {
   const fullGroup = new MockElement('section', {
     attrs: { 'data-style-exempt': 'intentional blur scene, approved' },

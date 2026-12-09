@@ -15,6 +15,14 @@ type HoldSeg = { kind: 'hold'; f0: number; f1: number; from: CameraState; mode: 
 type MoveSeg = { kind: 'move'; f0: number; f1: number; from: CameraState; to: CameraState; move: CameraMove; e: (t: number) => number };
 type Seg = HoldSeg | MoveSeg;
 
+/**
+ * Smallest zoom the camera ever reports. An overshooting ease can push the interpolated zoom through 0 (or below),
+ * where the eye geometry divides by zero or mirrors the page; `compilePath` clamps to this value and warns.
+ */
+export const MIN_CAMERA_ZOOM = 0.05;
+// threshold-source: S (provisional, agent-set 2026-12-10; same weight as EdgeGuard's ZOOM_SPEED_WEIGHT_PX: one unit of zoom per frame counts as 1000 px per frame)
+const ZOOM_SPEED_WEIGHT_PX = 1000;
+
 export interface CompilePathOptions {
   /** Receives one message per segment faster than `camera.maxSpeed`. Default: `console.warn`. */
   onWarn?: (message: string) => void;
@@ -26,6 +34,8 @@ export interface CompilePathOptions {
  * The camera starts at the centre of the first station. Holds are filler up to the next move's `at`.
  * Drift (push/slide) is zero with the neutral tokens; when set, it accumulates during a hold and the next move starts from the drifted state.
  * The track reports every segment whose peak speed exceeds `m.camera.maxSpeed` (T22): in `speedViolations` and as a warning.
+ * Speed counts the zoom change too (1000 px per unit of zoom per frame, like EdgeGuard), so a fast punch zoom reports.
+ * A speed report is a warning, never an error. Zoom is clamped to `MIN_CAMERA_ZOOM`; a path that needed the clamp warns once.
  */
 export function compilePath(stations: Station[], steps: PathStep[], durationInFrames: number, m: Motion, options: CompilePathOptions = {}): CameraTrack {
   if (!stations.length) throw new Error('path: at least one station is required');
@@ -81,7 +91,8 @@ export function compilePath(stations: Station[], steps: PathStep[], durationInFr
   if (!segs.length) throw new Error('path: the path produced no segments');
   const last = segs[segs.length - 1];
 
-  const at = (frame: number): CameraState => {
+  let clamped = false;
+  const rawAt = (frame: number): CameraState => {
     const fr = Math.min(Math.max(frame, 0), last.f1);
     for (const s of segs) {
       if (fr <= s.f1 || s === last) {
@@ -98,14 +109,21 @@ export function compilePath(stations: Station[], steps: PathStep[], durationInFr
     return cur;
   };
 
-  // peak speed (foreground px per frame), overall and per event
+  const at = (frame: number): CameraState => {
+    const c = rawAt(frame);
+    if (c.zoom >= MIN_CAMERA_ZOOM) return c;
+    clamped = true;
+    return { ...c, zoom: MIN_CAMERA_ZOOM };
+  };
+
+  // peak speed (foreground px per frame; zoom change weighted), overall and per event
   const peakByEvent = new Array<number>(events.length).fill(0);
   let peak = 0;
   let prev = at(0);
   let ev = 0;
   for (let i = 1; i <= durationInFrames; i++) {
     const c = at(i);
-    const speed = Math.hypot(c.x - prev.x, c.y - prev.y);
+    const speed = Math.hypot(c.x - prev.x, c.y - prev.y) + Math.abs(c.zoom - prev.zoom) * ZOOM_SPEED_WEIGHT_PX;
     peak = Math.max(peak, speed);
     while (ev < events.length - 1 && i > events[ev].f1) ev++;
     peakByEvent[ev] = Math.max(peakByEvent[ev], speed);
@@ -120,5 +138,6 @@ export function compilePath(stations: Station[], steps: PathStep[], durationInFr
     const what = v.event.kind === 'move' ? `${v.event.move} to ${v.event.to}` : 'hold';
     warn(`[path] camera speed ${v.peakPxPerFrame.toFixed(1)} px/frame exceeds ${v.limitPxPerFrame} in event ${v.eventIndex} (${what}, frames ${v.event.f0}-${v.event.f1})`);
   }
+  if (clamped) warn(`[path] camera zoom reached 0 or below (an overshooting ease or a tiny zoom target) and is clamped to ${MIN_CAMERA_ZOOM}; raise the zoom target or soften the curve`);
   return { at, events, peakPxPerFrame: peak, speedViolations, durationInFrames };
 }

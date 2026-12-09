@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { browserSkip, closeSharedBrowser, probeJson, renderFrame, renderFrameShared, renderSequence } from './harness/browser.js';
 import { edgeEnd, edgePos, hexRgb, inkBox } from './harness/pixels.js';
-import { BARE_RECT, BARE_SPLIT, HAND_SIZES } from './compositions/constants.js';
+import { A1_BOARD, A1_COLORS, A1_TILE, BARE_RECT, BARE_SPLIT, HAND_SIZES, a1Camera } from './compositions/constants.js';
+import { eyeFrom, proj, toScreen } from '../src/index.js';
 import { decodePng } from './harness/png.js';
 
 const near = (got: number[], want: number[], tol: number, what: string) => {
@@ -55,6 +56,98 @@ test('T20 / A1: a fractional rect gets an integer canvas; the GL hook runs once 
   const probe = probeJson(r.logs).slice(-1)[0];
   assert.deepEqual(probe.canvas, { w: 506, h: 121 });
   assert.equal(probe.gl.calls, 1);
+});
+
+test('depth scene: two flat boards and a screen-space tile render; the DOM label sits on the projected top face; the canvas view offset pins the board edges', { skip: browserSkip }, async () => {
+  const r = await renderFrame('DepthScene', 3);
+  const probe = probeJson(r.logs).slice(-1)[0];
+  assert.ok(probe.stages.length >= 3, JSON.stringify(probe.stages));
+  for (const s of probe.stages) {
+    if (s.canvas) for (const v of s.canvas) assert.equal(Number.isInteger(v), true);
+    assert.equal(Number.isInteger(parseFloat(s.w)), true);
+  }
+  assert.equal(probe.tile.text, 'tile');
+  assert.equal(probe.tile.color, 'rgb(250, 250, 250)');
+  // static camera at the station centre: screen = page, so the label's left edge is the projected x of the board corner
+  assert.ok(Math.abs(probe.label.left - probe.projected.x) < 0.51, `${probe.label.left} vs ${probe.projected.x}`);
+  assert.ok(Math.abs(probe.label.top - probe.projected.y) < 0.51);
+  assert.equal(r.console.filter((c) => c.type === 'error').length, 0, JSON.stringify(r.console.filter((c) => c.type === 'error')));
+  const img = decodePng(r.png);
+  // the board top face is the exact paper token, the page is the world background
+  near(img.at(300, 250), [255, 255, 255], 2, 'board top');
+  near(img.at(20, 20), [244, 244, 242], 1, 'page');
+  // geometry: the 420 px wide board spans its projected left edge (156) to about 580; a canvas whose aspect was
+  // re-derived by R3F squashes it to ~70 % of the width, so these edges pin the view offset
+  near(img.at(150, 250), [244, 244, 242], 1, 'left of the board');
+  near(img.at(162, 250), [255, 255, 255], 2, 'board near its left edge');
+  near(img.at(570, 250), [255, 255, 255], 2, 'board near its right edge');
+  near(img.at(600, 250), [244, 244, 242], 1, 'right of the board');
+});
+
+test('A1: the 3D top face, the DOM rect raised to it and the screen-space tile (<Stage screen>) land on the analytic anchors within 0.5 px at three sizes and during a 1 -> 1.05 zoom', { skip: browserSkip }, async () => {
+  const cases: [string, number, number, number][] = [
+    ['A1x1920', 1920, 1080, 1],
+    ['A1x1280', 1280, 720, 1],
+    ['A1x1080', 1080, 1920, 1],
+    ['A1x1280', 1280, 720, 1.05],
+  ];
+  const bg = hexRgb(A1_COLORS.page);
+  const B = A1_BOARD;
+  const T = A1_TILE;
+  const worst = { board3d: 0, boardDom: 0, tile: 0, dom3d: 0, word: 0 };
+  for (const [id, W, H, zoomTo] of cases) {
+    for (const f of [0, 5, 10]) {
+      const what = `${id} zoom->${zoomTo} frame ${f}`;
+      const e = eyeFrom(a1Camera(zoomTo, f), W, H, true);
+      const screen = (x: number, y: number, z: number) => toScreen(e, proj(e, x, y, z));
+      const bA = screen(B.x, B.y, 18);
+      const bB = screen(B.x + B.w, B.y + B.h, 18);
+      const tA = screen(T.x, T.y, 30);
+      const tB = screen(T.x + T.w, T.y + T.h, 30);
+      const r3 = decodePng((await renderFrameShared(id, f, { zoomTo, showLabel: false, snap: true })).png);
+      const rd = decodePng((await renderFrameShared(id, f, { zoomTo, showLabel: true, snap: true })).png);
+      const mid = (a: number, b: number) => Math.round((a + b) / 2);
+      const faces = (img: ReturnType<typeof decodePng>, fill: string, a: { x: number; y: number }, b: { x: number; y: number }) => {
+        const c = hexRgb(fill);
+        const ry = mid(a.y, b.y);
+        const cx = mid(a.x, b.x);
+        return {
+          left: edgePos(img, 'x', ry, Math.floor(a.x) - 12, Math.floor(a.x) + 12, bg, c),
+          top: edgePos(img, 'y', cx, Math.floor(a.y) - 12, Math.floor(a.y) + 12, bg, c),
+        };
+      };
+      const d3 = faces(r3, A1_COLORS.board, bA, bB);
+      const dom = faces(rd, A1_COLORS.dom, bA, bB);
+      const tile = faces(r3, A1_COLORS.tile, tA, tB);
+      // left and top edges: the south and east sides of a raised board show its wall and shadow next to the top face
+      const dev = (g: { left: number; top: number }, a: { x: number; y: number }) => Math.max(Math.abs(g.left - a.x), Math.abs(g.top - a.y));
+      const e3 = dev(d3, bA);
+      const eD = dev(dom, bA);
+      const eT = dev(tile, tA);
+      const e3d = Math.max(Math.abs(d3.left - dom.left), Math.abs(d3.top - dom.top));
+      worst.board3d = Math.max(worst.board3d, e3);
+      worst.boardDom = Math.max(worst.boardDom, eD);
+      worst.tile = Math.max(worst.tile, eT);
+      worst.dom3d = Math.max(worst.dom3d, e3d);
+      assert.ok(e3 <= 0.5, `${what}: 3D board edges off the analytic anchor by ${e3.toFixed(2)} px`);
+      assert.ok(eD <= 0.5, `${what}: DOM rect on the board off the analytic anchor by ${eD.toFixed(2)} px`);
+      assert.ok(e3d <= 0.5, `${what}: 3D vs DOM edges differ by ${e3d.toFixed(2)} px`);
+      assert.ok(eT <= 0.5, `${what}: screen-space tile off the analytic anchor by ${eT.toFixed(2)} px`);
+      // the exact token colours of both top faces (a board that ignores its tone, or a shaded face, fails here)
+      near(r3.at(mid(bA.x, bB.x), mid(bA.y, bB.y)), hexRgb(A1_COLORS.board), 1, `${what} board top`);
+      near(r3.at(mid(tA.x, tB.x), mid(tA.y, tB.y)), hexRgb(A1_COLORS.tile), 1, `${what} tile top`);
+    }
+    // the tile's DOM word is positioned in screen coordinates (the page-coordinate mistake only shows under a moving camera)
+    const f = 10;
+    const e = eyeFrom(a1Camera(zoomTo, f), W, H, true);
+    const a = proj(e, T.x, T.y, 30);
+    const s = toScreen(e, a);
+    const probe = probeJson((await renderFrameShared(id, f, { zoomTo, showLabel: true, snap: true, probe: true })).logs).slice(-1)[0];
+    const wd = Math.max(Math.abs(probe.tile.left - s.x), Math.abs(probe.tile.top - s.y), Math.abs(probe.tile.width - T.w * a.k), Math.abs(probe.tile.height - T.h * a.k));
+    worst.word = Math.max(worst.word, wd);
+    assert.ok(wd <= 0.5, `${id} zoom->${zoomTo}: tile word box off by ${wd.toFixed(2)} px (${JSON.stringify(probe.tile)} vs ${s.x.toFixed(2)},${s.y.toFixed(2)})`);
+  }
+  console.log('A1 worst deviations (px):', JSON.stringify(worst));
 });
 
 test('cursor sheet: hands are scaled by their artwork height, the arrow follows the pointer size, output is stable', { skip: browserSkip }, async () => {

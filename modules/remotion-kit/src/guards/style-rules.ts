@@ -9,6 +9,12 @@ export type StyleProfile = 'default' | 'channel-strict';
 
 /** Rule kinds that exist in every profile. */
 export const BASE_STYLE_KINDS = ['text-shadow'] as const;
+/**
+ * Kinds that existed before 2026-12-09 and are no longer produced (blur filters, glow shadows, SVG blur). They still
+ * parse as kind names in `data-style-exempt`, so an old bare kind list stays a kind list (it exempts only its live kinds)
+ * instead of being read as a reason text that exempts everything.
+ */
+export const REMOVED_STYLE_KINDS = ['filter', 'box-shadow-glow', 'svg-blur'] as const;
 /** Rule kinds that only the `channel-strict` profile produces. */
 export const STRICT_STYLE_KINDS = ['palette'] as const;
 /** Findings about escape routes and missing tokens; never exceptable. */
@@ -225,7 +231,8 @@ export function parseDomExempt(raw: string): ParsedDomExempt {
   if (lower === 'true') return { problem: 'true' };
   if (lower === '*') return { problem: '*' };
   const tokens = lower.split(/[\s,]+/).filter(Boolean);
-  if (tokens.every((t) => (BASE_STYLE_KINDS as readonly string[]).includes(t))) return { legacyKinds: tokens as StyleRuleKind[] };
+  const known = (t: string) => (BASE_STYLE_KINDS as readonly string[]).includes(t) || (REMOVED_STYLE_KINDS as readonly string[]).includes(t);
+  if (tokens.every(known)) return { legacyKinds: tokens as StyleRuleKind[] };
   return { reason: text };
 }
 
