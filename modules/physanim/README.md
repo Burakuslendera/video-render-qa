@@ -45,7 +45,7 @@ joints are not supported yet.
 
 ```sh
 cd modules/physanim
-uv sync                 # or: pip install -e .   (pytest: uv sync --group dev)
+uv sync --locked        # or: pip install -e .   (pytest: uv sync --locked --group dev)
 ```
 
 ## Quick start
@@ -114,9 +114,9 @@ modules/physanim/
 ## Tests
 
 ```sh
-uv sync --group dev                                                                      # includes psutil, which the Blender launcher needs
-uv run pytest                                                                            # or: python -m pytest
-RENDER_QA_BLENDER=/path/to/blender MJBX_BLENDER_BIN=/path/to/mjbx-blender uv run pytest  # also runs the Blender round trip
+uv sync --locked --group dev                                                                   # includes psutil, which the Blender launcher needs
+uv run --locked pytest                                                                         # or: python -m pytest
+RENDER_QA_BLENDER=/path/to/blender MJBX_BLENDER_BIN=/path/to/mjbx-blender uv run --locked pytest  # also runs the Blender round trip
 ```
 
 Tests that need MuJoCo are skipped when it is not installed. The Blender round trip starts Blender through

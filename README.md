@@ -98,9 +98,9 @@ format, and the Remotion component kit (with `ShaderBackdrop` and the 3D inserts
 
 ```sh
 git config core.hooksPath .githooks   # enables leak-guard
-(cd python && uv sync)                # measurement tools and gpu-run (Python 3.13)
-(cd modules/physanim && uv sync)      # physics-animation module (needs MuJoCo; Blender for blender/)
-(cd modules/motion_archive && uv sync) # motion archive (Python 3.13; git and git-lfs for sync tests)
+(cd python && uv sync --locked)                # measurement tools and gpu-run (Python 3.13)
+(cd modules/physanim && uv sync --locked)      # physics-animation module (needs MuJoCo; Blender for blender/)
+(cd modules/motion_archive && uv sync --locked) # motion archive (Python 3.13; git and git-lfs for sync tests)
 (cd modules/mjbx && cargo build -p mjbx-cli -p mjbx-blender)  # mjbx and mjbx-blender (Rust >= 1.88; see modules/mjbx/README.md)
 npm test                              # leak-guard tests (Node >= 20)
 npm run test:kit                      # remotion-kit: npm ci, then kit lint, typecheck and tests
@@ -109,7 +109,7 @@ npm --prefix modules/remotion-kit run build   # kit dist/ (ESM + d.ts)
 
 The kit tests that drive a real browser (`*.browser.test.ts`, the end-to-end render test) are skipped, with a stated reason,
 unless `KIT_BROWSER_EXECUTABLE` points to a Chrome headless shell (`npx remotion browser ensure` downloads one). The tests that
-call the `render_qa` tools need `python/.venv` (`uv sync`) and ffmpeg.
+call the `render_qa` tools need `python/.venv` (`uv sync --locked`) and ffmpeg.
 
 The pre-commit hook also runs the external-code guard with any Python >= 3.9 (set `EXTERNAL_CODE_GUARD_PYTHON` to
 pick one); a commit is blocked when no interpreter is found.

@@ -46,6 +46,7 @@ jobs:
           cache-dependency-path: modules/remotion-kit/package-lock.json
       - uses: astral-sh/setup-uv@v6
         with:
+          version: "0.13.10"
           enable-cache: true
           cache-dependency-glob: python/uv.lock
       - name: Install ffmpeg
@@ -83,6 +84,7 @@ jobs:
           cache-dependency-path: modules/remotion-kit/package-lock.json
       - uses: astral-sh/setup-uv@v6
         with:
+          version: "0.13.10"
           enable-cache: true
           cache-dependency-glob: python/uv.lock
       - name: System packages (ffmpeg, unzip for the Chrome download, Chrome shared libraries)
