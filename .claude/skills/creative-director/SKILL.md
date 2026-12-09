@@ -52,6 +52,15 @@ These hide a style problem instead of solving it. Do not add them, suggest them,
 If a deliberate overlap or exemption seems necessary, change the design. If it still seems necessary, stop and
 ask the user; it is their decision, not yours. Technical convenience (Step 0) is yours; style exemptions are not.
 
+## Background
+
+Scenes get their background from the kit's `ShaderBackdrop`, through the studio's SceneBackdrop panel and its presets.
+The six modes are plaster (the default look, marmorino), grid, topo, linen, glass and risograph.
+
+- Behind text, pick a preset from the studio's Plain tab, or keep the text zone calm (texture almost still).
+- A plain flat colour is a deliberate, stated choice, reported in the handoff. It is never the default.
+- Reference: `modules/remotion-kit/docs/SHADER_BACKDROP.md`.
+
 ## Creative loop (every scene)
 
 1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
