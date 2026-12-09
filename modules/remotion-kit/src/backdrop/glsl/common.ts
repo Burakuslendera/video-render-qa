@@ -22,6 +22,7 @@ uniform vec4 u_fxP;
 uniform vec4 u_crtA;
 uniform vec4 u_crtB;
 uniform vec4 u_fluidP;
+uniform float u_lightTime;
 
 #define TAU 6.28318531
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -213,15 +214,56 @@ float goboMask(vec2 rawC, float t) {
     return mix(1.0, goboShape(rawC, t), clamp(u_goboP.y, 0.0, 1.0));
 }
 
+#ifdef WARM_GUARD
+const float WARM_PULL = 0.75;
+const float WARM_REF_CHROMA = 0.153;
+vec3 oklabOf(vec3 c) {
+    vec3 l = pow(max(c, 0.0), vec3(2.2));
+    vec3 q = vec3(0.4122214708 * l.r + 0.5363325363 * l.g + 0.0514459929 * l.b,
+                  0.2119034982 * l.r + 0.6806995451 * l.g + 0.1073969566 * l.b,
+                  0.0883024619 * l.r + 0.2817188376 * l.g + 0.6299787005 * l.b);
+    q = pow(max(q, 0.0), vec3(1.0 / 3.0));
+    return vec3(0.2104542553 * q.x + 0.7936177850 * q.y - 0.0040720468 * q.z,
+                1.9779984951 * q.x - 2.4285922050 * q.y + 0.4505937099 * q.z,
+                0.0259040371 * q.x + 0.7827717662 * q.y - 0.8086757660 * q.z);
+}
+vec3 rgbOfOklab(vec3 o) {
+    vec3 q = vec3(o.x + 0.3963377774 * o.y + 0.2158037573 * o.z,
+                  o.x - 0.1055613458 * o.y - 0.0638541728 * o.z,
+                  o.x - 0.0894841775 * o.y - 1.2914855480 * o.z);
+    q = q * q * q;
+    vec3 l = vec3(4.0767416621 * q.x - 3.3077115913 * q.y + 0.2309699292 * q.z,
+                  -1.2684380046 * q.x + 2.6097574011 * q.y - 0.3413193965 * q.z,
+                  -0.0041960863 * q.x - 0.7034186147 * q.y + 1.7076147010 * q.z);
+    return pow(max(l, 0.0), vec3(1.0 / 2.2));
+}
+vec3 warmGuard(vec3 colN, vec3 colT) {
+    if (u_lightTint.r <= u_lightTint.b) return colT;
+    vec3 n = oklabOf(colN);
+    vec3 t = oklabOf(colT);
+    vec3 w = oklabOf(u_lightTint);
+    float s = WARM_PULL * clamp(length(w.yz) / WARM_REF_CHROMA, 0.0, 1.0);
+    float sat = smoothstep(0.012, 0.06, length(n.yz));
+    vec2 ab = mix(t.yz, n.yz * (1.0 - s) + w.yz * t.x * (1.0 - 0.8 * s * sat), sat);
+    return rgbOfOklab(vec3(t.x, ab));
+}
+#define WARM(colN, colT) warmGuard(colN, colT)
+#else
+#define WARM(colN, colT) (colT)
+#endif
+
 struct Lit {
     vec3 diffuse;
+#ifdef WARM_GUARD
+    vec3 diffuseN;
+#endif
     vec3 spec;
     float level;
 };
 Lit studioLight(Frame F, vec3 N, float shin) {
     float rig = u_light.x;
-    vec2 A = lightAnchor(rig, F.t, F.hw);
-    float gob = goboMask(F.rawC, F.t);
+    vec2 A = lightAnchor(rig, u_lightTime, F.hw);
+    float gob = goboMask(F.rawC, u_lightTime);
     float sum = 0.0;
     float sumRel = 0.0;
     vec3 tintAcc = vec3(0.0);
@@ -258,6 +300,9 @@ Lit studioLight(Frame F, vec3 N, float shin) {
     Lit o;
     o.level = lvl;
     o.diffuse = (amb * mix(vec3(1.0), u_lightTint, 0.5) + (1.0 - amb) * lvl * relW * tintW);
+#ifdef WARM_GUARD
+    o.diffuseN = amb + (1.0 - amb) * lvl * relW * (tintW / u_lightTint);
+#endif
     o.spec = specAcc / ref;
     return o;
 }
@@ -364,7 +409,7 @@ vec3 applyPost(vec3 col, Frame F, float lightLevel) {
     col = col / max(vec3(1.0) + max(col - vec3(0.90), vec3(0.0)) * 1.3, vec3(1e-4));
     float lum = dot(col, LUMA);
     col += vec3(0.12, 0.045, 0.02) * smoothstep(0.55, 0.95, lum) * clamp(lightLevel, 0.0, 1.5) * u_filmP.z;
-    col += (u_col3 * 0.5 + vec3(0.5)) * bokehDust(F.rawC, F.t) * u_lightTint;
+    col += (u_col3 * 0.5 + vec3(0.5)) * bokehDust(F.rawC, u_lightTime) * u_lightTint;
     vec4 g; vec2 cs; vec3 shT; vec3 hiT; float vigX;
     filmStock(u_filmP.x, g, cs, shT, hiT, vigX);
     lum = dot(col, LUMA);

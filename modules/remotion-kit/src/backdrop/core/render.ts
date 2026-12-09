@@ -294,7 +294,7 @@ export function defaultRecipe(mode = 'plaster') {
       base: { palette: ['#1a3650', '#3b6688', '#719cbb'], second: '#4a6f8a' },
       pigment: { hue: 0, sat: 1, val: 0, undertone: 'none', undertoneAmount: 0, mixSeed: null }
     },
-    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: mode === 'plaster' ? 0 : 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: 0, frameStyle: 0, ...(mode === 'risograph' ? { fluid: defaultFluid() } : {}) },
+    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: mode === 'plaster' ? 0 : 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: mode === 'plaster' ? 1 : 0, frameStyle: 0, ...(mode === 'risograph' ? { fluid: defaultFluid() } : {}) },
     light: { rig: 'softbox', exposure: 1, contrast: 0.45, temperatureK: 5400, haze: 0.08, anchor: null,
       gobo: { type: 'none', strength: 0.5, size: 1, softness: 0.4 }, dust: false },
     film: { stock: '35mm', grain: { amount: 0.22, source: 'generator' }, halation: 0.16, vignette: 0.22 },
@@ -334,7 +334,7 @@ export function normalizeRecipe(input) {
       scale: num(tx.scale, 1, 0.1, 3), detail: num(tx.detail, 0.5, 0, 1),
       p1: num(tx.p1, d.texture.p1, 0, 1), p2: num(tx.p2, d.texture.p2, 0, mode === 'risograph' ? 2 : 1), p3: num(tx.p3, d.texture.p3, 0, 1),
       p4: num(tx.p4, d.texture.p4, 0, 1), p5: num(tx.p5, d.texture.p5, 0, mode === 'risograph' ? 90 : 180),
-      subStyle: Number.isInteger(tx.subStyle) ? clamp(tx.subStyle, 0, 9) : 0,
+      subStyle: Number.isInteger(tx.subStyle) ? clamp(tx.subStyle, 0, 9) : d.texture.subStyle,
       frameStyle: Number.isInteger(tx.frameStyle) ? clamp(tx.frameStyle, 0, 9) : 0,
       ...(mode === 'risograph' ? { fluid: normalizeFluid(tx.fluid) } : {})
     },
@@ -351,7 +351,11 @@ export function normalizeRecipe(input) {
     },
     motion: {
       speed: num(mo.speed, 0.15, 0, 1.5),
-      breath: { enabled: br.enabled !== false, amount: num(br.amount, 0.04, 0, 0.15), periodSec: num(br.periodSec, 9, 2, 30) }
+      breath: { enabled: br.enabled !== false, amount: num(br.amount, 0.04, 0, 0.15), periodSec: num(br.periodSec, 9, 2, 30) },
+      // Split clocks (CONTRACT.md section 14, added 2026-12-09): optional multipliers over `speed`, kept only when given,
+      // so a recipe without them normalises to the same object as before.
+      ...(typeof mo.textureSpeed === 'number' ? { textureSpeed: num(mo.textureSpeed, 1, 0, 4) } : {}),
+      ...(typeof mo.lightSpeed === 'number' ? { lightSpeed: num(mo.lightSpeed, 1, 0, 4) } : {})
     },
     output: r.output && typeof r.output === 'object' ? { ...r.output } : d.output,
     crt: normalizeCrt(r.crt)
@@ -388,7 +392,8 @@ function normalizeCrt(c) {
 // ---------------------------------------------------------------- uniforms
 /**
  * Contract mapping (CONTRACT.md section 5). `opts` is for the interactive preview only:
- *   opts.t       override texture time (UI accumulates time so speed changes do not jump)
+ *   opts.t       override the base clock (UI accumulates time so speed changes do not jump); the texture and light
+ *                multipliers of section 14 still apply on top of it
  *   opts.anchor  {x, y, mix} live mouse light
  *   opts.lodBias LOD bias (default 1)
  * The recipe must already be normalised (normalizeRecipe).
@@ -397,7 +402,11 @@ export function packUniforms(r, frame, fps, width, height, opts = {}) {
   const f = Math.max(0, Math.floor(frame));
   const sec = f / fps;
   const col = opts.colors || resolveColors(r);   // opts.colors: interactive colour smoothing only
-  const t = typeof opts.t === 'number' ? opts.t : sec * r.motion.speed;
+  // Base clock frame / fps * speed (opts.t: the UI's accumulated base clock). Texture time and light time are the base
+  // clock times their multipliers (section 14); a recipe without them gets 1, and x * 1 === x keeps every earlier frame.
+  const base = typeof opts.t === 'number' ? opts.t : sec * r.motion.speed;
+  const t = base * (r.motion.textureSpeed ?? 1);
+  const lightT = base * (r.motion.lightSpeed ?? 1);
   const br = r.motion.breath;
   const breath = br.enabled ? br.amount * Math.sin(2 * Math.PI * sec / br.periodSec) : 0;
   let anchor = r.light.anchor ? [r.light.anchor.x, r.light.anchor.y, 1] : [0.5, 0.5, 0];
@@ -421,10 +430,11 @@ export function packUniforms(r, frame, fps, width, height, opts = {}) {
     u_fxP: [r.light.dust ? 1 : 0, breath, typeof opts.lodBias === 'number' ? opts.lodBias : 1, crt ? Math.round(crt.roll * 100) + Math.min(rollPos, 0.999) : 0],
     u_crtA: crt ? [crt.scanlines, crt.lines, CRT_MASKS.indexOf(crt.mask), crt.maskStrength] : [0, 0, 0, 0],
     u_crtB: crt ? [crt.curvature, crt.edge, crt.bloom, crt.convergence] : [0, 0, 0, 0],
-    u_fluidP: fl ? [0.02 + 0.10 * fl.speed, 1.2 + 3.8 * fl.curlScale, fl.viscosity, fl.mergeSplit] : [0, 0, 0, 0]
+    u_fluidP: fl ? [0.02 + 0.10 * fl.speed, 1.2 + 3.8 * fl.curlScale, fl.viscosity, fl.mergeSplit] : [0, 0, 0, 0],
+    u_lightTime: [lightT]
   };
 }
-export const UNIFORM_NAMES = ['u_resTime', 'u_col1', 'u_col2', 'u_col3', 'u_col4', 'u_modP', 'u_modP2', 'u_light', 'u_lightP', 'u_lightTint', 'u_goboP', 'u_filmP', 'u_fxP', 'u_crtA', 'u_crtB', 'u_fluidP'];
+export const UNIFORM_NAMES = ['u_resTime', 'u_col1', 'u_col2', 'u_col3', 'u_col4', 'u_modP', 'u_modP2', 'u_light', 'u_lightP', 'u_lightTint', 'u_goboP', 'u_filmP', 'u_fxP', 'u_crtA', 'u_crtB', 'u_fluidP', 'u_lightTime'];
 
 // ---------------------------------------------------------------- WebGL1 renderer
 /**
@@ -445,23 +455,33 @@ export function createRenderer(gl, shaders) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
   const programs = {};
-  for (const m of MODES) {
-    if (!shaders.frag || !shaders.frag[m]) continue;   // a player may ship only the modes it needs
-    const fs = compile(gl.FRAGMENT_SHADER, shaders.common + '\n' + shaders.frag[m], m);
-    if (!vs || !fs) continue;
+  const warmPrograms = {};   // WARM_GUARD variants (contract section 13b), compiled the first time a frame needs one
+  const build = (m, defines, label) => {
+    const fs = compile(gl.FRAGMENT_SHADER, defines + shaders.common + '\n' + shaders.frag[m], label);
+    if (!vs || !fs) return null;
     const prog = gl.createProgram();
     gl.attachShader(prog, vs); gl.attachShader(prog, fs);
     gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { errors[m] = gl.getProgramInfoLog(prog); continue; }
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { errors[label] = gl.getProgramInfoLog(prog); return null; }
     const u = {};
     for (const n of UNIFORM_NAMES) u[n] = gl.getUniformLocation(prog, n);
-    programs[m] = { prog, u, pos: gl.getAttribLocation(prog, 'a_position') };
+    return { prog, u, pos: gl.getAttribLocation(prog, 'a_position') };
+  };
+  for (const m of MODES) {
+    if (!shaders.frag || !shaders.frag[m]) continue;   // a player may ship only the modes it needs
+    const P = build(m, '', m);
+    if (P) programs[m] = P;
   }
   function render(recipe, frame, fps, width, height, opts = {}) {
     const r = opts.normalized ? recipe : normalizeRecipe(recipe);
-    const P = programs[r.mode];
+    let P = programs[r.mode];
     if (!P) return false;
     const U = packUniforms(r, frame, fps, width, height, opts);
+    // light below 5400 K (red above blue in the tint): the program with the chroma guard (contract section 13b)
+    if (U.u_lightTint[0] > U.u_lightTint[2]) {
+      if (!(r.mode in warmPrograms)) warmPrograms[r.mode] = build(r.mode, '#define WARM_GUARD\n', r.mode + '+warm');
+      if (warmPrograms[r.mode]) P = warmPrograms[r.mode];
+    }
     gl.viewport(0, 0, width, height);
     gl.useProgram(P.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -471,7 +491,8 @@ export function createRenderer(gl, shaders) {
       const loc = P.u[n];
       if (!loc) continue;
       const v = U[n];
-      if (v.length === 3) gl.uniform3f(loc, v[0], v[1], v[2]); else gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
+      if (v.length === 1) gl.uniform1f(loc, v[0]);
+      else if (v.length === 3) gl.uniform3f(loc, v[0], v[1], v[2]); else gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
     }
     // Large targets are drawn in horizontal bands, each finished before the next: one full-frame draw of a heavy mode
     // (risograph sand flow) at 4K exceeds the OS GPU watchdog (~2 s on Windows) on integrated GPUs, the context is lost
@@ -499,6 +520,7 @@ export function createRenderer(gl, shaders) {
   }
   function dispose() {
     for (const m in programs) gl.deleteProgram(programs[m].prog);
+    for (const m in warmPrograms) if (warmPrograms[m]) gl.deleteProgram(warmPrograms[m].prog);
     gl.deleteBuffer(buf);
   }
   return { render, readPixels, dispose, programs, errors, isContextLost: () => gl.isContextLost() };

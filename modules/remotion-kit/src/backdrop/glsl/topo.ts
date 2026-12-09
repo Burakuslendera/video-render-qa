@@ -38,7 +38,7 @@ void main() {
     col = mix(col, u_col4, clamp(max(minL * 0.45, majL * 0.92) * 0.72, 0.0, 0.92));
     vec3 N = normalize(vec3(-grad.x * 0.06, -grad.y * 0.06, 1.0));
     Lit L = studioLight(F, N, 8.0);
-    col = col * L.diffuse + L.spec * 0.02;
+    col = WARM(col * L.diffuseN, col * L.diffuse) + L.spec * 0.02;
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }
 `;

@@ -22,6 +22,22 @@ spot bench and the determinism hashes are S3 (the shipped sources, see `BACKDROP
   halation and a moving rig light on).
 - GPU idle before the runs (nvidia-smi): 7 % utilisation, 470 MiB, 5.7 W, P8.
 
+## Plaster default look and warm-light chroma guard (2026-12-09)
+
+- **Plaster look.** `texture.subStyle` of a plaster recipe defaults to 1 (marmorino); 0 is the original look and is kept by any
+  recipe that sets it. The default comes from the render core (`defaultRecipe` / `normalizeRecipe`) and the schema says the same
+  (the `allOf` branch for `mode: plaster` defaults `subStyle` to 1; the property default stays 0 for the other modes). Recipe
+  compatibility: a plaster recipe that did not set `subStyle` rendered the original look before this change and renders marmorino
+  now (new frame hashes for the unpinned plaster rows); a recipe with `subStyle: 0` is unchanged.
+- **Warm light.** Below 5400 K the light tint multiplied the wall colour channel by channel, so Mineral Light Blue turned teal and
+  then olive at 2700 K. `warmGuard` (contract section 13b) works in OKLab: lightness stays that of the tinted colour, a saturated wall's own chroma is pulled
+  toward a warm neutral and the illuminant's shift is added back, while a near-neutral wall keeps the plain golden shift. The guard is a compile-time define (`WARM_GUARD`, added by `backdropShaderDefines` when the tint has red above blue, also with
+  `specialize: false`); a program without it is the earlier program, so frames at 5400 K and in cool light are bit-identical to
+  before (a first version that compiled the guard into every program changed the 5400 K hashes of five modes by compiler rounding). Measured on
+  Mineral Light Blue, 2700 / 5600 / 8500 K (CIEDE2000 range over the frame; mean colour in CIELAB at 2700 K): 32.10 to 26.02 on the
+  original look (a* -10.7 to -0.2, b* +10.4 to +5.5) and 19.80 to 25.59 on marmorino (a* -10.0 to -0.2, b* -2.1 to +6.1); 5600 K and
+  8500 K are unchanged; Warm Plaster is essentially unchanged (16.87 to 17.06 and 11.81 to 12.08).
+
 ## Split clocks: texture time and light time (2026-12-09)
 
 One clock used to drive both the texture motion (pattern flow, risograph fluid) and the light motion (rig drift, gobo
@@ -54,7 +70,7 @@ frame; slowing `motion.speed` slowed both, and the light of that layer then drif
 
 ## Shader compile and draw time per backend
 
-Source versions. Four sets of sources appear in this note; each table says which one it was measured on:
+Source versions. Three sets of sources (S1 to S3) and one renderer option (`specialize: false`, the plain program) appear in this note; each table says which one it was measured on:
 - **S1, earlier sources** (plaster v1, no CRT or fluid path, whole frame in one draw): the backend comparison and the
   120-frame runs.
 - **S2, sources of the first ShaderBackdrop commit set** (plaster v2, CRT path, risograph fluid motion; every program is the
@@ -227,6 +243,14 @@ level on at most 0.01 % of the values on all three, the banded draw is exact. Al
 | topo/crt | `479886cd6ef37977` | `e26f8907b79b9ae2` | `de2e36d0d2928741` | 0 / 0 / 0 | unchanged |
 | risograph/fluid | `4d72c8d7740c226a` | `0caa76faa4c681b3` | `024fd96a101eb56e` | 0 / 0 / 0 | changed on all (specialisation) |
 | plaster/clock | `bb7f4c2bc117b09e` | `c0260d6dbade9127` | `8b9093a48738d732` | 24 / 16 / 8 | changed on all (control, differs every run) |
+
+Round 2 (2026-12-09) changes to these rows: `plaster/generator` and `plaster/clock` have new frames because an unpinned plaster
+recipe now renders marmorino (the old look is the new row `plaster/original`, `subStyle: 0`); the other rows draw from programs
+without a define changed (the `PLASTER_MARM` guard was rewritten as `#ifdef`, which leaves the pixels as they were on the
+Direct3D 11 workbench check) and the warm-light guard is define-gated (`WARM_GUARD`, light below 5400 K only, no row here uses it).
+The hash columns above were not regenerated in round 2: the angle, vulkan and SwiftShader values for the plaster rows are stale, and the
+first full per-backend regeneration is a follow-up (the full angle run under load passed 16 of its 17 tests; its specialised-program test hit the
+240 s delayRender timeout while another GPU job was running).
 | glass/accumulated | `f521f809cf032bd2` | `d857e1970cc1f789` | `66a21dbee4ef57e0` | 0 / 16 / 8 | changed on all (static dither) |
 
 - The hashes differ between backends (different shader compilers), so golden hashes are per backend. Set

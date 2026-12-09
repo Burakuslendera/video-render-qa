@@ -200,7 +200,7 @@ export const BACKDROP_RECIPE_SCHEMA = {
           "minimum": 0,
           "maximum": 9,
           "default": 0,
-          "description": "Mode variant (contract section 4): grid 0..5, glass 0..2, risograph 0..3, plaster 0..1 (0 the original look)."
+          "description": "Mode variant (contract section 4): grid 0..5, glass 0..2, risograph 0..3, plaster 0..1 (0 the original look, 1 marmorino). The default is 0, except for plaster: a plaster recipe without `texture.subStyle` renders marmorino (1); set 0 for the original look."
         },
         "frameStyle": {
           "type": "integer",
@@ -510,5 +510,30 @@ export const BACKDROP_RECIPE_SCHEMA = {
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "plaster"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "texture": {
+            "properties": {
+              "subStyle": {
+                "default": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 } as const;
