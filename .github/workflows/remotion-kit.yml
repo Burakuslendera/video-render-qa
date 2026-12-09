@@ -66,9 +66,10 @@ jobs:
     name: kit browser tests (optional)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Optional on purpose: a failure here is reported but does not turn the workflow red.
-    # Known failure at the time of writing: e2e-render.test.ts 'a fixture with a banned blur exits non-zero' expects the
-    # `filter-blur` style rule, which the default `technical-only` preset stopped enforcing in 0c90c1d.
+    # Optional on purpose: a failure here is reported but does not turn the workflow red, so read this job's own result.
+    # The earlier known failure (e2e-render.test.ts 'a fixture with a banned blur exits non-zero') passes again. The
+    # intermittent K3 (6)/(7) fall failures ('slot frame 30 equals the 2D layer') came from a gap in the glb hold of
+    # useMjbxRig, fixed together with this note; no known failure remains at the time of writing.
     continue-on-error: true
     defaults:
       run:
