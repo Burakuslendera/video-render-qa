@@ -1,14 +1,14 @@
 import React from 'react';
 import { useVideoConfig } from 'remotion';
-import { Layer, Lift, World, layerTransform, useCamera, type CameraState, type CameraTrack } from '../../src/index.js';
+import { Layer, World, kOf, layerTransform, useCamera, useEye, type CameraState, type CameraTrack } from '../../src/index.js';
 
 /**
  * #137 start-frame probe. Every value is a function of the frame only, yet before the fix the pixels of a frame
  * depended on the frame the render started at: the foreground Layer was a composited layer and Chrome kept raster
  * from earlier frames of the same tab. The camera moves every frame. Two scenes, one per measured trigger:
- *  - 'text': 100 px text printed on a raised surface (`Lift`), whose scale about the moving eye point re-maps it
+ *  - 'text': 100 px text printed on a raised surface (a test-local `Raised` wrapper: scale about the moving eye point), which re-maps it
  *    every frame (trigger: `will-change: transform`);
- *  - 'ink': a static stroke (caret) overlapped by a stroke that grows every frame (trigger: a 3D layer transform).
+ *  - 'ink': a static stroke overlapped by a stroke that grows every frame (trigger: a 3D layer transform).
  * The two are separate scenes because the growing stroke re-rasters its surroundings and would hide the text case.
  * `composited` re-creates the old layer as a negative control; 'none' is the kit Layer as shipped.
  */
@@ -31,6 +31,17 @@ const negativeControlStyle = (mode: StartFrameComposited, cam: CameraState, w: n
   return { transform: `translate3d(${t.tx}px, ${t.ty}px, 0) scale(${t.scale})` }; // lint-allow: transform-3d (negative control)
 };
 
+/** Test-only: DOM content at height z, scaled about the eye's page point like a raised surface. */
+const Raised: React.FC<{ z: number; children?: React.ReactNode }> = ({ z, children }) => {
+  const e = useEye();
+  const k = kOf(z, e.D);
+  return (
+    <div style={{ position: 'absolute', left: 0, top: 0, width: 0, height: 0, transformOrigin: '0 0', transform: `translate(${e.ex}px, ${e.ey}px) scale(${k}) translate(${-e.ex}px, ${-e.ey}px)` }}>
+      {children}
+    </div>
+  );
+};
+
 const stroke = { fill: 'none', stroke: '#1b1d1f', strokeWidth: 5, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 const svgBox: React.CSSProperties = { position: 'absolute', left: 0, top: 0, width: 1, height: 1, overflow: 'visible' };
 
@@ -41,9 +52,9 @@ const Foreground: React.FC<{ composited: StartFrameComposited; parts: StartFrame
   return (
     <Layer depth="fg" style={negativeControlStyle(composited, cam, width, height)}>
       {parts === 'text' ? (
-        <Lift z={30}>
+        <Raised z={30}>
           <div style={{ position: 'absolute', left: 60, top: 300, font: '800 100px sans-serif', whiteSpace: 'pre', color: '#1b1d1f' }}>Probe 01</div>
-        </Lift>
+        </Raised>
       ) : (
         <>
           <svg style={svgBox}>

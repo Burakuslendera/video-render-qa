@@ -2,7 +2,8 @@
 
 Neutral Remotion component kit for code-generated video: motion instances and camera paths, a strict theme
 schema with a neutral default, the screen grain, type tools, layout guards that run on every frame,
-2.5D depth, ink and a cursor. The kit holds components and mechanisms only; identity (themes, measured
+2.5D depth plumbing (eye, stage canvas), a macOS cursor and a shader backdrop. The kit is plumbing only: it ships no ready-made
+on-screen objects (see the removal note below). The kit holds components and mechanisms only; identity (themes, measured
 motion tokens, words) lives in the consuming project and is passed in as props.
 
 The Blender/mjbx 3D path of this repository is unaffected; this module is an addition.
@@ -45,7 +46,7 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   `gridAlpha` / `gridMajorAlpha` tokens stay in the theme schema for now (`grid.fadeFloor` is still required) but no kit component
   reads them; dropping them is a breaking theme change that needs the studio theme changed in the same step.
 - `ScreenGrain` is one static screen-space tile (no temporal change); never bake grain into moving layers.
-- `chamferPolygon`, seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
+- Seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
 
 ## Shader backdrop
 
@@ -175,10 +176,6 @@ export const Scene = () => (
 
 ## Type
 
-- `Highlighter` draws one rough marker band per text line (colour, opacity and blend from the theme mode; the blend matters on dark
-  paper, where multiply cannot lighten). `revealEdgeX` drives the band from a pointer instead of a timer, so a cursor drag paints it
-  under its tip. `HighlightedText` takes the word boxes from the real layout after `document.fonts.ready` (a measurement with the
-  fallback font reads 3-6 % narrow) and holds the render until then.
 - `FitText` shrinks a single line to a box width after fonts are ready and keeps the caller's font size whenever the text fits.
 - `useFonts(families, { requiredChars })` loads the faces and then compares `requiredChars` with the `unicode-range` of the loaded
   faces of each family and weight; a gap fails the render (a subset without the locale's glyphs would fall back silently, and
@@ -218,35 +215,19 @@ the guard's `mode` prop, the input prop `guardMode` (for a whole render), then t
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
 
-## Depth, ink and cursor
+## Depth plumbing and cursor
 
-**Depth (paper depth).** The page is the ground plane z = 0; raised sheets and recesses are real slabs drawn by small
-three.js canvases. `eyeFrom` / `useEye` build the eye from the world camera with the same `layerTransform` and
-`snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no 1920x1080 constant), so 3D
-anchors and DOM anchors of one world point agree at any size and during a zoom. `<Lift z>` prints DOM content on a
-surface at height z with the same projection.
+**Depth plumbing.** The page is the ground plane z = 0. `eyeFrom` / `useEye` build the eye from the world camera with the
+same `layerTransform` and `snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no
+1920x1080 constant), so 3D anchors and DOM anchors of one world point agree at any size and during a zoom. The kit draws
+no 3D objects of its own; a scene that needs one builds it in its own folder on top of `Stage`.
 
 - `Stage` is one canvas for a page rect (or in screen space with `screen`). It is created with `flat` (no tone
   mapping), `outputColorSpace = SRGBColorSpace` and `toneMapping = NoToneMapping` (`STAGE_COLOR`), so a theme colour on
   an unlit or shader surface equals the theme colour in the frame (X6). Canvas sizes are rounded out to integers
-  (T20). `onGlContext(gl, renderer)` runs once per canvas. The kit materials (`paperMat`, `shadowMat`,
-  `occluderMat`, `flatMaterial`, `inkLineMaterial`, `toonMaterial`) set `toneMapped = false`.
+  (T20). `onGlContext(gl, renderer)` runs once per canvas. `flatMaterial`, `inkLineMaterial` (both `toneMapped = false`) and `QuadP` (a flat page-rect quad) are the only helpers kept; a scene's own materials should set `toneMapped = false` too.
   A browser test reads the rendered pixels back and checks exact token colours.
-- `Board3D`, `SentenceBoard3D`, `FrameBoard3D` (a board with an opening) and `CarriedTile3D` take their colours from the
-  theme mode. `CarriedTile3D` requires `text` (the text colour): it never guesses one from the word.
 - The 3D type exports `PageRect` for the page rectangle (`Rect` is the guards' rectangle).
-
-**Ink.** `buildRoute(points, cornerRadius)` gives an orthogonal route with rounded corners. `InkRoute` draws it by
-trim path with the theme stroke and ink colour. With `head="arrow"` (or `InkArrow`, which is that with no origin dot)
-the stem and the head are ONE element with ONE opacity (`opacity` prop): `arrowParts` computes both from one
-arc length, the stem ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
-routes (K-E3). `targetVisibleFrom` is the frame at which the thing the arrow points at appears: up to that frame there
-is no head (the stem runs to the tip on its own), then the head opens over `theme.arrow.openFrames` with the same
-eased progress as the caret; the stem end follows the opening head, so the two never disagree about the tip. Build the
-route from the target's current position and pass `s` and `targetVisibleFrom`; do not draw a separate line and a
-separate head (the `ArrowSlide` fixture shows that pattern failing). `Caret` and `Underbrace` are trim-path marks; a
-caret opens, eased, over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the
-flat DOM paper and recess (`Slot`'s lower edge line is the mode's `edgeLight`).
 
 **Cursor.** Frame-pure pointer with a shape registry (`shapes`, `theme.cursor.shapes`; built-in neutral `arrow`),
 optional hand artwork (`hands`, states open / grab / point), colours from the theme (`fill`, `stroke`, `handFill`,
@@ -266,10 +247,9 @@ with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it
 review it before any public release, or delete the folder (the built-in arrow remains).
 
 **Defect classes and where they are checked.** Edge clip, occluder and hidden word are guard cases
-(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts` (geometry) and `test/ink.browser.test.ts` (the `ArrowSlide`
-fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist ratio: `test/depth.browser.test.ts`
+(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Fist ratio: `test/depth.browser.test.ts`
 (drawn bounding boxes of `HandSizes`) and `test/cursor.test.ts`. Cursor jump: `test/cursor.test.ts` and the browser
-warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
+warning test.
 `CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
 
 ## Creative Director & Anti-Slop helpers
@@ -374,8 +354,7 @@ profile it is justified in review; under `channel-strict` the rules above apply 
 | A `@font-face` without `unicode-range` | `useFonts` counts it as covering every code point, so a hand-written subset file without a range passes the glyph coverage check and still falls back | declare `unicode-range` on subset faces; review of the font files |
 | Colour format in a theme (`paper: "banana"`), a typo key in motion tokens (`camera.maxspeed`), an unknown ease token | the schema checks structure, not colour syntax or key spelling; `createMotion` checks only easing control points | the first render that uses the value fails or ignores it; review |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
-| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
-| `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
 | A composited layer made another way: a `will-change` or 3D transform built at runtime, a stylesheet class, an element the browser composites by itself (3D canvas, video) next to per-frame changing content | the lint reads source lines; the runtime style guard does not check `will-change` or 3D transforms | `test/startframe.browser.test.ts` covers the kit Layer only; hash a range of the scene from two start frames against the serial render before a range-split render (render rules 4.1) |
 | Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
 
@@ -405,3 +384,13 @@ profile it is justified in review; under `channel-strict` the rules above apply 
 ## 3D inserts
 
 `Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. `MjbxBody` puts a recorded physics clip, exported as glTF, into a `Stage` and poses it by frame number (a body or insert made from a recording shows the range-clamped pose of the mjbx import, not the recording: see the caveat in the 3D inserts doc). `test/compositions/Bridge2D3D.tsx` shows both between 2D scenes, and `mask-diff` checks a placed insert against the 2D layer. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).
+
+## Removed 2026-12-09
+
+The ready-made object components were removed so scenes design their own objects from the video's subject: the `ink/`
+folder (`Sheet`, `Slot`, `InkRoute`, `InkArrow`, `buildRoute`, `Caret`, `Underbrace` and the arrow/open-progress helpers),
+`Board3D`, `SentenceBoard3D`, `FrameBoard3D`, `CarriedTile3D`, `Lift` and their geometry and material helpers (`chamferShape`,
+`slabGeo`, `BoxP`, `holedPlane`, `RecessWalls`, `paperMat`, `shadowMat`, `setCasters`, `occluderMat`, `toonMaterial`), `Highlighter`, `MarkerUnderline`, `HighlightedText`, `roughPolygon`, `revealWidth` and
+`chamferPolygon`. Kept on purpose: the macOS cursor, `Stage` / `STAGE_COLOR` / `eyeCamera` / the eye and the three Stage helpers `flatMaterial`, `inkLineMaterial`, `QuadP` (scene canvases; the 3D bridge is independent),
+`ScreenGrain` (the shader backdrop's default `grain.source: 'engine'` is documented as relying on it), and the theme schema
+(token names are unchanged).

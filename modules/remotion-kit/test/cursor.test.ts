@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { CURSOR_PRESS, createMotion, cursorAt, cursorSpeedViolations, defaultNotebookTheme, handArtScale, handSize, pointerSize, pressAt, stateAt, type CursorKey } from '../src/index.js';
 import { MAC27 } from '../assets/third_party/os-pointer/index.js';
 
@@ -90,4 +92,18 @@ test('T06: carrySize applies only while carrying; the base size otherwise', () =
   assert.equal(pointerSize(c, { carrying: true, size: 30 }), 48);
   assert.equal(pointerSize(c, { carrying: true, carrySize: 60 }), 60);
   assert.equal(pointerSize(c, { carrying: false, carrySize: 60 }), 24, 'carrySize has no effect when nothing is carried');
+});
+
+test('T21: no literal colours in the cursor component (every colour comes from the theme)', () => {
+  const colour = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(|(['"`])(white|black|red|green|blue|gray|grey|transparent|currentColor)\1/;
+  const root = path.resolve(import.meta.dirname, '..', 'src');
+  let scanned = 0;
+  for (const dir of ['cursor']) {
+    for (const f of fs.readdirSync(path.join(root, dir)).filter((n) => n.endsWith('.tsx') || n.endsWith('.ts'))) {
+      const src = fs.readFileSync(path.join(root, dir, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      src.split('\n').forEach((line, i) => assert.ok(!colour.test(line), `${dir}/${f}:${i + 1} has a literal colour: ${line.trim()}`));
+      scanned++;
+    }
+  }
+  assert.ok(scanned >= 1, `scanned ${scanned} files`);
 });

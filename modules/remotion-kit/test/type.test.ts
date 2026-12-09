@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codePointsOf, createMotion, mergeWordBoxes, missingCodePoints, parseUnicodeRange, revealWidth, riseStyle, roughPolygon, runAfterFontsReady, upper, type FaceInfo } from '../src/index.js';
+import { codePointsOf, createMotion, mergeWordBoxes, missingCodePoints, parseUnicodeRange, riseStyle, runAfterFontsReady, upper, type FaceInfo } from '../src/index.js';
 
 // Non-ASCII letters are built from code points so the source stays ASCII.
 const DOTLESS_I = String.fromCodePoint(0x131);
@@ -40,19 +40,6 @@ test('mergeWordBoxes: one rect per line, from/to select words', () => {
     { x: 60, y: 1, w: 40, h: 30 },
     { x: 0, y: 40, w: 70, h: 30 },
   ]);
-});
-
-test('G13: revealWidth puts the band edge exactly at the pointer x', () => {
-  const r = { x: 100, y: 0, w: 200, h: 40 };
-  assert.equal(revealWidth(r, 4, null), 0);
-  assert.equal(revealWidth(r, 4, 90), 0);
-  assert.equal(revealWidth(r, 4, 196 + 50), 150); // band left = 96
-  assert.equal(revealWidth(r, 4, 9999), 208); // clamped to the band width
-});
-
-test('roughPolygon is a pure function of its seed', () => {
-  assert.equal(roughPolygon(200, 30, 5), roughPolygon(200, 30, 5));
-  assert.notEqual(roughPolygon(200, 30, 5), roughPolygon(200, 30, 6));
 });
 
 test('riseStyle: reads the injected motion, opacity 0..1 without overshoot, ends at rest', () => {

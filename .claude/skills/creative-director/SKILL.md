@@ -61,6 +61,17 @@ The six modes are plaster (the default look, marmorino), grid, topo, linen, glas
 - A plain flat colour is a deliberate, stated choice, reported in the handoff. It is never the default.
 - Reference: `modules/remotion-kit/docs/SHADER_BACKDROP.md`.
 
+## Objects: the kit is plumbing only
+
+The kit ships no ready-made on-screen objects. It gives you plumbing: camera and world layers, motion tokens, theme,
+guards, type measuring, the backdrop and the macOS cursor. Every other object on screen is invented for this beat from
+the video's own subject and drawn in the scene's own folder.
+
+- Never import components from another scene's folder.
+- Never rebuild a removed kit object (sheet, card, ink arrow, pen line, page pile, board, carried tile, highlighter) by
+  copying old code. If the beat seems to need one of those, ask what the subject itself would look like instead.
+- An object that repeats an earlier scene's object type needs a reason tied to this beat.
+
 ## Creative loop (every scene)
 
 1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
@@ -68,15 +79,17 @@ The six modes are plaster (the default look, marmorino), grid, topo, linen, glas
    Pick one, discard the rest.
 3. **Build** with the kit helpers before ad-hoc math: `parallaxOffset` (use `depthOf` for named layers; depth 0 is
    screen space), `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`.
-4. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
+4. **Compare**: before handoff, put stills of the new scene next to stills of earlier scenes. Replace any object that
+   repeats an earlier scene's object type without a reason tied to this beat.
+5. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
    and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
-5. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
+6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
 
-Checklist: one focal subject per beat; staggered, not simultaneous, entrances; palette from `NotebookTheme`; no blur,
+Checklist: one focal subject per beat; staggered, not simultaneous, entrances; palette from the theme; no blur,
 shadow, glow or spring unless the beat needs it and the active preset allows it; no `Math.random`, no animated grain.
 
 ## Handoff: reversible surprise
 
 Report each unrequested flourish in 1-2 lines: what, why, how to revert. Revert values: `parallaxOffset` factor `0`;
 `contrastSpotlight` with `dimOpacity` `1` and `dimScale` `1`; `staggerDelay` with `totalFrames` `0`; delete the
-event from the decision list. Keep brand identity in the consuming repo; keep kit components neutral.
+event from the decision list. Keep brand identity in the consuming repo; keep kit components neutral and object-free.

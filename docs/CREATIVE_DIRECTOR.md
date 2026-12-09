@@ -92,9 +92,13 @@ Use it while critiquing a scene. A slop signal without a defensible narrative re
 
 Fast critique questions: Can you point to the single anchor in each beat? If you delete a glow or secondary animation, is the story clearer? Is there rhythm between arrival, hold and transition? Does every unusual flash or hold have both a narrative reason and a machine-readable declaration?
 
-The loop (Understand, Diverge, Build, Critique, Refine) is in the skill. The exit check of each step: you can name the one thing the viewer must take away; one concept chosen and the rest discarded; every curve, layer and hold maps to a narrative job; every decorative element audited for clarity; a clean technical floor plus a reversible-surprise summary.
+The loop (Understand, Diverge, Build, Compare, Critique, Refine) is in the skill. The exit check of each step: you can name the one thing the viewer must take away; one concept chosen and the rest discarded; every curve, layer and hold maps to a narrative job; every decorative element audited for clarity; stills compared with earlier scenes; a clean technical floor plus a reversible-surprise summary.
 
-## 6. Reversible surprise contract
+## 6. Objects are invented, not imported
+
+Since 2026-12-09 the kit has no ready-made object components. Design agents kept rebuilding the same on-screen objects because the kit offered them; the result was scenes that looked alike. The kit is plumbing only (camera, world layers, motion, theme, guards, type measuring, backdrop, the macOS cursor). Each object is designed for the beat from the video's own subject and lives in the scene's own folder. A scene never imports from another scene's folder, and a removed kit object is never rebuilt by copying old code. In the loop, a Compare step puts stills of the new scene next to earlier scenes before handoff; an object that repeats an earlier scene's object type is replaced unless the beat needs it.
+
+## 7. Reversible surprise contract
 
 Every unrequested flourish must be reported in 1-2 lines (what, why, how to revert), carry a non-empty narrative reason ("looks nicer" is not one), and be isolated in a parameter, token or event entry so it reverts in one small edit.
 

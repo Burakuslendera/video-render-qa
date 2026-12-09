@@ -26,8 +26,6 @@ export * from './guards/index.js';
 
 export * from './depth/index.js';
 
-export * from './ink/index.js';
-
 export * from './cursor/index.js';
 
 export * from './bridge/index.js';
