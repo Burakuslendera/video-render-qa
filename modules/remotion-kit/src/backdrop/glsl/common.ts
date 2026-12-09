@@ -19,6 +19,9 @@ uniform vec3 u_lightTint;
 uniform vec4 u_goboP;
 uniform vec4 u_filmP;
 uniform vec4 u_fxP;
+uniform vec4 u_crtA;
+uniform vec4 u_crtB;
+uniform vec4 u_fluidP;
 
 #define TAU 6.28318531
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -69,6 +72,12 @@ float fbmL(vec2 p, float pxU) {
     return val / 0.96875;
 }
 
+vec2 crtWarp(vec2 uv, float aspect) {
+    vec2 c = (uv - 0.5) * vec2(aspect, 1.0);
+    float k = u_crtB.x * 0.22;
+    c *= 1.0 + k * dot(c, c);
+    return c / vec2(aspect, 1.0) + 0.5;
+}
 struct Frame {
     vec2 uv;
     vec2 rawC;
@@ -87,6 +96,7 @@ Frame setupFrame() {
     F.uv = F.fc / res;
     F.aspect = res.x / res.y;
     F.hw = 0.5 * F.aspect;
+    if (u_crtA.y > 0.5 && u_crtB.x > 0.0) F.uv = crtWarp(F.uv, F.aspect);
     F.rawC = (F.uv - 0.5) * vec2(F.aspect, 1.0);
     F.t = u_resTime.z;
     F.scale = max(u_resTime.w, 0.05);
@@ -280,9 +290,68 @@ void filmStock(float s, out vec4 g, out vec2 cs, out vec3 shTint, out vec3 hiTin
     if (s < 0.5) { }
     else if (s < 1.5) { g = vec4(2.8, 1.55, 0.075, 0.90); cs = vec2(1.20, 0.74); shTint = vec3(1.05, 0.98, 0.80); hiTint = vec3(1.07, 1.00, 0.84); vigX = 0.38; }
     else if (s < 2.5) { g = vec4(1.7, 1.15, 0.045, 0.95); cs = vec2(1.10, 0.86); shTint = vec3(0.93, 1.03, 0.98); hiTint = vec3(1.03, 1.01, 0.94); vigX = 0.16; }
-    else if (s < 3.5) { g = vec4(1.0, 0.85, 0.018, 0.985); cs = vec2(1.16, 0.97); shTint = vec3(0.92, 1.00, 1.07); hiTint = vec3(1.05, 1.00, 0.93); vigX = 0.05; }
+    else if (s < 3.5) { g = vec4(1.0, 0.85, 0.018, 0.985); cs = vec2(1.10, 0.97); shTint = vec3(0.96, 1.00, 1.035); hiTint = vec3(1.025, 1.00, 0.965); vigX = 0.05; }
     else if (s < 4.5) { g = vec4(0.7, 0.45, 0.0, 1.0); cs = vec2(1.07, 1.08); shTint = vec3(0.99, 1.0, 1.01); hiTint = vec3(1.01, 1.0, 0.99); vigX = 0.0; }
     else { g = vec4(1.3, 0.70, 0.14, 0.86); cs = vec2(0.80, 0.70); shTint = vec3(1.03, 1.00, 0.95); hiTint = vec3(1.00, 0.985, 0.95); vigX = 0.10; }
+}
+float crtMaskCh(vec2 px, float tw, float type, float ch) {
+    float ph = ch / 3.0;
+    if (type < 0.5) {
+        return 0.5 + 0.5 * cos(6.2831853 * (px.x / tw - ph));
+    } else if (type < 1.5) {
+        float col = floor(px.x / tw);
+        float slot = 0.5 + 0.5 * cos(6.2831853 * (px.y / (tw * 1.5) + 0.5 * mod(col, 2.0)));
+        return (0.5 + 0.5 * cos(6.2831853 * (px.x / tw - ph))) * mix(1.0, slot, 0.6);
+    }
+    vec2 q = vec2(px.x / tw - ph, px.y / (tw * 0.866) + ph * 0.5);
+    return (0.5 + 0.5 * cos(6.2831853 * q.x)) * (0.5 + 0.5 * cos(6.2831853 * q.y));
+}
+vec3 crtDisplay(vec3 col, Frame F) {
+    vec2 res = max(u_resTime.xy, vec2(1.0));
+    float lines = u_crtA.y;
+    float scanS = clamp(u_crtA.x, 0.0, 1.0);
+    float maskS = clamp(u_crtA.w, 0.0, 1.0);
+    float bloom = clamp(u_crtB.z, 0.0, 1.0);
+    vec2 uvW = F.uv;
+    float lum = dot(col, LUMA);
+    vec2 cc = (uvW - 0.5) * vec2(F.aspect, 1.0);
+    float conv = u_crtB.w * F.resK * (0.35 + 0.65 * min(length(cc) * 1.6, 1.0));
+    float linePx = res.y / lines;
+    float tw = 3.0 * F.resK;
+    float fadeS = smoothstep(2.0, 3.2, linePx);
+    float fadeM = smoothstep(2.0, 3.2, tw);
+    float depth = scanS * fadeS * (1.0 - 0.6 * bloom * smoothstep(0.25, 0.9, lum));
+    vec3 pat = vec3(0.0);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 o = (vec2(float(i), float(j)) + 0.5) / 4.0 - 0.5;
+            vec2 pxp = uvW * res + o;
+            for (int c = 0; c < 3; c++) {
+                float fc = float(c);
+                float sh = (fc - 1.0) * conv;
+                float v = (pxp.y + sh * 0.35) / linePx;
+                float s = 1.0 - depth * (0.5 - 0.5 * cos(6.2831853 * v));
+                float m = 1.0 - maskS * fadeM * (1.0 - crtMaskCh(pxp + vec2(sh, 0.0), tw, u_crtA.z, fc)) * 0.9;
+                if (c == 0) pat.r += s * m; else if (c == 1) pat.g += s * m; else pat.b += s * m;
+            }
+        }
+    }
+    pat /= 16.0;
+    float comp = 1.0 / max((1.0 - depth * 0.5) * (1.0 - maskS * fadeM * 0.45), 0.35);
+    col *= pat * mix(1.0, comp, 0.85);
+    col += bloom * 0.18 * max(col - 0.55, 0.0);
+    float rollAmt = floor(u_fxP.w) / 100.0;
+    if (rollAmt > 0.0) {
+        float dy = abs(fract(uvW.y - fract(u_fxP.w) + 0.5) - 0.5);
+        col *= 1.0 + rollAmt * 0.07 * exp(-dy * dy / 0.006);
+    }
+    vec2 e = min(uvW, 1.0 - uvW) * vec2(F.aspect, 1.0);
+    float ew = mix(0.004, 0.06, clamp(u_crtB.y, 0.0, 1.0));
+    float inside = smoothstep(0.0, ew, min(e.x, e.y));
+    float corner = length(max(vec2(0.07) - e, 0.0));
+    inside *= 1.0 - smoothstep(0.07 - ew, 0.07, corner);
+    col *= inside * (1.0 - u_crtB.y * 0.35 * dot(cc, cc));
+    return col;
 }
 vec3 applyPost(vec3 col, Frame F, float lightLevel) {
     col *= u_lightP.x * (1.0 + u_fxP.y);
@@ -294,7 +363,7 @@ vec3 applyPost(vec3 col, Frame F, float lightLevel) {
     }
     col = col / max(vec3(1.0) + max(col - vec3(0.90), vec3(0.0)) * 1.3, vec3(1e-4));
     float lum = dot(col, LUMA);
-    col += vec3(0.12, 0.045, 0.02) * smoothstep(0.30, 0.80, lum) * clamp(lightLevel, 0.0, 1.5) * u_filmP.z;
+    col += vec3(0.12, 0.045, 0.02) * smoothstep(0.55, 0.95, lum) * clamp(lightLevel, 0.0, 1.5) * u_filmP.z;
     col += (u_col3 * 0.5 + vec3(0.5)) * bokehDust(F.rawC, F.t) * u_lightTint;
     vec4 g; vec2 cs; vec3 shT; vec3 hiT; float vigX;
     filmStock(u_filmP.x, g, cs, shT, hiT, vigX);
@@ -314,6 +383,7 @@ vec3 applyPost(vec3 col, Frame F, float lightLevel) {
         float gw = mix(1.15, 0.55, smoothstep(0.05, 0.75, lum));
         col += vec3(gr * u_filmP.y * g.y * 0.075 * gw);
     }
+    if (u_crtA.y > 0.5) col = crtDisplay(col, F);
     float dither = (hash(F.fc + fract(u_filmP.w * 7.0) * 61.0) + hash(F.fc + fract(u_filmP.w * 3.0) * 37.0 + vec2(3.7, 1.9)) - 1.0) / 255.0;
     col += vec3(dither);
     return clamp(col, 0.0, 1.0);

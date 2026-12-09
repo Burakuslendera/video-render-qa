@@ -32,6 +32,38 @@ float sandGrainThr(vec2 fc, float gs) {
     float n = n1 * 0.5 + n2 * 0.3 + n3 * 0.2;
     return clamp((n - 0.5) * 1.92 + 0.5, 0.0, 1.0);
 }
+float psiF(vec2 x, float tf, float visc) {
+    float a = noise(x + vec2(0.0, tf * 0.05));
+    vec2 x2 = x * 2.13 + vec2(5.2, 1.3) + vec2(a - 0.5, 0.5 - a) * 0.6;
+    float b = noise(x2 + vec2(tf * 0.09, -tf * 0.07));
+    return a + b * 0.45 * (1.0 - 0.8 * visc);
+}
+vec2 curlV(vec2 x, float tf, float visc) {
+    float e = 0.02;
+    float c = psiF(x, tf, visc);
+    return vec2(psiF(x + vec2(0.0, e), tf, visc) - c, -(psiF(x + vec2(e, 0.0), tf, visc) - c)) / e;
+}
+vec2 traceBack(vec2 p, float dist, float cs, float tf, float visc) {
+    vec2 x = p;
+    for (int i = 0; i < 3; i++) x -= curlV(x * cs, tf, visc) * (dist / 3.0);
+    return x;
+}
+struct Sand { float f; float f2; float bend; float f3; float sharpN; float inner; float coreL; };
+Sand sandAt(vec2 p, float wk, vec2 drift, vec2 offV) {
+    Sand s;
+    vec2 wq = sandWarp(p, wk, drift);
+    vec2 isoP = mix(wq, p * wk * 1.35 + drift, 0.6);
+    s.bend = sandFbm(isoP * 3.4 + vec2(6.1, 2.9) + drift * 0.7) - 0.5;
+    s.f = sandFbm(wq);
+    s.f2 = sandFbm(isoP * 2.1 + vec2(4.0, 1.0) - drift * 0.4);
+    s.sharpN = sandFbm(p * 2.2 + vec2(3.3, 5.5) + drift * 0.3);
+    s.f3 = sandFbm(wq * 1.05 + vec2(9.3, 3.7) + drift * 0.5);
+    s.inner = (sandFbm(p * 3.6 + vec2(2.2, 8.1) - drift * 0.25) - 0.5) * 0.20;
+    s.coreL = sandLarge(p + offV * 2.0, wk, drift);
+    return s;
+}
+float vpBlend(float a, float b, float w, float mu) { return mu + ((a - mu) * (1.0 - w) + (b - mu) * w) / sqrt((1.0 - w) * (1.0 - w) + w * w); }
+
 float risoRingField(vec2 c, vec2 ctr, float t, float detail) {
     float rr = length(c - ctr);
     float w = fbm(c * (1.0 + detail * 1.4) + vec2(t * 0.06, -t * 0.045));
@@ -80,11 +112,29 @@ void main() {
     if (style < 0.5) {
         float wk = 0.65 + detail * 0.60;
         vec2 drift = vec2(t * 0.045, t * 0.012);
-        vec2 wq = sandWarp(p, wk, drift);
-        vec2 isoP = mix(wq, p * wk * 1.35 + drift, 0.6);
-        float bend = sandFbm(isoP * 3.4 + vec2(6.1, 2.9) + drift * 0.7) - 0.5;
-        float f = sandFbm(wq);
-        float f2 = sandFbm(isoP * 2.1 + vec2(4.0, 1.0) - drift * 0.4);
+        Sand S0;
+        float fluidOn = step(1e-5, u_fluidP.x);
+        float mergeAmt = clamp(u_fluidP.w, 0.0, 1.0);
+        float visc = clamp(u_fluidP.z, 0.0, 1.0);
+        float tf = t;
+        if (fluidOn > 0.5) {
+            float U = u_fluidP.x;
+            float cs = u_fluidP.y;
+            float T = mix(1.6, 5.0, mergeAmt);
+            float ph1 = fract(tf / T);
+            float ph2 = fract(tf / T + 0.5);
+            Sand A = sandAt(traceBack(p, U * ph1 * T, cs, tf, visc), wk, drift, offV);
+            Sand B = sandAt(traceBack(p, U * ph2 * T, cs, tf, visc), wk, drift, offV);
+            float w = 1.0 - abs(2.0 * ph2 - 1.0);
+            S0.f = vpBlend(A.f, B.f, w, 0.5); S0.f2 = vpBlend(A.f2, B.f2, w, 0.5); S0.bend = vpBlend(A.bend, B.bend, w, 0.0);
+            S0.f3 = vpBlend(A.f3, B.f3, w, 0.5); S0.sharpN = vpBlend(A.sharpN, B.sharpN, w, 0.5);
+            S0.inner = vpBlend(A.inner, B.inner, w, 0.0); S0.coreL = vpBlend(A.coreL, B.coreL, w, 0.5);
+        } else {
+            S0 = sandAt(p, wk, drift, offV);
+        }
+        float bend = S0.bend;
+        float f = S0.f;
+        float f2 = S0.f2;
         float sv[12];
         float mSum = 0.0;
         for (int si = 0; si < 12; si++) {
@@ -106,26 +156,27 @@ void main() {
         vec2 eu = abs(uv - 0.5) * 2.0;
         float edgeW = smoothstep(0.55, 1.08, pow(pow(eu.x, 4.0) + pow(eu.y, 4.0), 0.25));
         float mid = 0.515 - (inkAmt - 0.5) * 0.16 - inkOver * 0.17;
+        mid += fluidOn * (noise(p * 0.9 + vec2(tf * 0.06, 3.1)) - 0.5) * 0.10 * mergeAmt;
         float baseC = (f - fMean) * 0.90 + 0.5 + comp * 0.09;
         float det = ((f2 - 0.5) * 0.12 + bend * 0.14) * (1.0 - edgeW * 0.7);
         det = max(det, -max(baseC - mid, 0.0) * 0.55 - 0.012);
         float base = baseC + det;
         base = mix(base, 0.5 + comp * 0.16, edgeW * 0.34);
-        float sharpN = sandFbm(p * 2.2 + vec2(3.3, 5.5) + drift * 0.3);
-        float softW = mix(0.045, 0.11, smoothstep(0.34, 0.62, sharpN));
+        float sharpN = S0.sharpN;
+        float softW = mix(0.045, 0.11, smoothstep(0.34, 0.62, sharpN)) * (1.0 + fluidOn * visc * 0.8);
         base = mid + (base - mid) * 1.45;
         float tone0 = smoothstep(mid - softW, mid + softW, base);
-        float f3 = sandFbm(wq * 1.05 + vec2(9.3, 3.7) + drift * 0.5);
+        float f3 = S0.f3;
         float islands = smoothstep(0.64, 0.84, f3 + (f2 - 0.5) * 0.25) * (1.0 - tone0) * 0.45 * (1.0 - edgeW) * smoothstep(mid - 0.34, mid - 0.10, base);
         float pockets = smoothstep(0.62, 0.86, 1.0 - f3 + (f2 - 0.5) * 0.45 + bend * 0.5) * tone0 * (1.0 - edgeW);
         float tone = max(tone0, islands) * (1.0 - pockets * 0.12);
-        float inner = (sandFbm(p * 3.6 + vec2(2.2, 8.1) - drift * 0.25) - 0.5) * 0.20;
+        float inner = S0.inner;
         float covA = clamp(tone * (1.0 + inkOver * 0.18 + inner * (1.0 - inkOver * 0.6) * smoothstep(0.55, 0.95, tone) + inkVar * 0.05), 0.0, mix(0.975, 0.995, inkOver));
         float gs = max(mix(4.4, 1.6, density) * resK, 1.4);
         float soft = 0.05;
         float thA = max(sandGrainThr(fc, gs), soft + 0.012);
         mA = smoothstep(thA - soft, thA + soft, covA);
-        float core = smoothstep(0.62, 0.95, sandLarge(p + offV * 2.0, wk, drift) - fMean + 0.5) * tone;
+        float core = smoothstep(0.62, 0.95, S0.coreL - fMean + 0.5) * tone;
         inkAc = mix(inkA, inkB, core * (mix(0.0, 0.55, inkAmt) + inkOver * 0.15));
         mB = 0.0;
     } else if (style < 1.5) {

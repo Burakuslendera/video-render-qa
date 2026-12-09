@@ -55,7 +55,8 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 `ShaderBackdrop` draws a full-frame procedural background with a WebGL 1 fragment shader: six modes (`plaster`, `grid`,
 `topo`, `linen`, `glass`, `risograph`). It is a separate, optional background; the notebook surface (`NotebookGrid`,
 `PaperGround`) does not use it and is unchanged, and the shader's `grid` mode is not the notebook grid. Shaders, recipe and
-uniform mapping follow the background generator render contract v1 (2026-12-09).
+uniform mapping follow the background generator render contract v1 (2026-12-09, with its same-day additions: English
+keys, the CRT block, plaster `subStyle`, risograph fluid motion).
 
 ```tsx
 import { AbsoluteFill } from 'remotion';
@@ -85,9 +86,14 @@ export const Scene = () => (
   `./shader-backdrop-recipe.schema.json`). Required: `schemaVersion`, `mode`, `seed` (0..2^32-1), `color.base.palette` (three
   `#rrggbb`) and `color.base.second`, and the blocks `color.pigment`, `texture`, `light`, `film`, `motion` (may be empty: every
   key in them has a default). Blocks: `color.pigment` (`hue`, `sat`, `val`, `undertone`, `undertoneAmount`, `mixSeed`),
-  `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`; their meaning per mode is in the contract),
+  `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`, their meaning per mode is in the contract; and the
+  optional risograph `fluid` block, contract section 12, off unless enabled),
   `light` (`rig`, `exposure`, `contrast`, `temperatureK`, `haze`, `anchor`, `gobo.{type,strength,size,softness}`, `dust`),
-  `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, `breath.{enabled,amount,periodSec}`).
+  `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, `breath.{enabled,amount,periodSec}`),
+  and the optional `crt` block (`enabled`, `enabledBy`, `scanlines`, `lines`, `mask`, `maskStrength`, `curvature`, `edge`,
+  `bloom`, `convergence`, `flicker`, `roll`; contract section 11): without the block, or with `enabled: false`, the CRT
+  uniforms are zero and the frame is the same as without it. CRT flicker is seeded by the seed and the frame and the hum
+  bar moves with time, so it stays frame-deterministic.
   Every key and enum value is a stable English id (`plaster`, `softbox`, `35mm`, `clay`), never a display string. Unknown
   keys are allowed (the contract only grows). Validate a file in Node with `validateShaderBackdropRecipe` /
   `assertShaderBackdropRecipe` from `./validate`; the component runs the same check (`checkBackdropRecipe`, plus the
@@ -116,8 +122,8 @@ export const Scene = () => (
   plus a diff review.
 - **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in milliseconds and
   the frame time is capture (about 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the first frame of a tab
-  compiles the mode's shader: 3 to 28 s for most modes and 55 to 78 s for `risograph`, above Remotion's default 30 s
-  timeout. Raise the render timeout to 120 s (`--timeout` / `timeoutInMilliseconds`) for scenes that use it, or render
+  compiles the mode's shader: 2 to 28 s for most modes and 55 to 78 s for `risograph` and `plaster`, above Remotion's
+  default 30 s timeout. Raise the render timeout to 120 s (`--timeout` / `timeoutInMilliseconds`) for scenes that use it, or render
   them with `--gl=vulkan` (every mode compiles in under 2 s; 41 % less total time in the bench); frames differ between
   backends, so keep one backend per video. The repository-wide GL setting is unchanged. Measurements per mode, backend
   and size, GPU use and the 4K encode check: [docs/SHADER_BACKDROP.md](docs/SHADER_BACKDROP.md);

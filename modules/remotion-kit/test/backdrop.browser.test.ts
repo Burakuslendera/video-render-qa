@@ -87,6 +87,20 @@ for (const mode of engineModes) {
   });
 }
 
+// The optional CRT block (contract section 11): flicker is seeded per frame and the hum bar moves with time; both must stay
+// frame-deterministic.
+test(`ShaderBackdrop topo with CRT on (flicker, roll): every frame byte-identical across reruns and starts ${STARTS.join(', ')}`, { skip: browserSkip }, async () => {
+  const recipe = { ...probeRecipe('topo', 'generator'), crt: { enabled: true, enabledBy: 'user', flicker: 1, roll: 1 } } satisfies BackdropRecipeInput;
+  assertDeterministic(await measure(recipe, 'none', 'topo/crt'), 'topo crt');
+});
+
+// Risograph fluid motion (contract section 12) is stateless: any frame renders on its own.
+test(`ShaderBackdrop risograph sand flow with fluid motion: every frame byte-identical across reruns and starts ${STARTS.join(', ')}`, { skip: browserSkip }, async () => {
+  const p = probeRecipe('risograph', 'generator');
+  const recipe = { ...p, texture: { ...p.texture, subStyle: 0, fluid: { enabled: true, speed: 1 } } } satisfies BackdropRecipeInput;
+  assertDeterministic(await measure(recipe, 'none', 'risograph/fluid'), 'risograph fluid');
+});
+
 // Negative controls: the source tool's clock-seeded noise and accumulated time must fail the same check.
 test('ShaderBackdrop negative control: grain seeded from the page clock differs between reruns and starts', { skip: browserSkip }, async () => {
   const o = await measure(probeRecipe('plaster', 'generator'), 'clock', 'plaster/clock');

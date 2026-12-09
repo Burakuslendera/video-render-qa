@@ -4,7 +4,7 @@ export const BACKDROP_RECIPE_SCHEMA = {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "shader-backdrop-recipe.schema.json",
   "title": "ShaderBackdrop recipe, schemaVersion 1",
-  "description": "Recipe of the kit ShaderBackdrop: the recipe of the background generator render contract v1 (2026-12-09), written in the JSON Schema subset of schema/validate.mjs. The image depends only on (recipe, frame, fps, width, height). Kit difference: a missing film.grain.source means engine (the kit ScreenGrain is the single grain source); the generator's own default is generator. Unknown keys are allowed, as in the contract (it only grows).",
+  "description": "Recipe of the kit ShaderBackdrop: the recipe of the background generator render contract v1 (2026-12-09, with its same-day additions: English keys, CRT block, plaster subStyle, risograph fluid), written in the JSON Schema subset of schema/validate.mjs. The image depends only on (recipe, frame, fps, width, height). Kit difference: a missing film.grain.source means engine (the kit ScreenGrain is the single grain source); the generator's own default is generator. Unknown keys are allowed, as in the contract (it only grows).",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -199,13 +199,41 @@ export const BACKDROP_RECIPE_SCHEMA = {
           "type": "integer",
           "minimum": 0,
           "maximum": 9,
-          "default": 0
+          "default": 0,
+          "description": "Mode variant (contract section 4): grid 0..5, glass 0..2, risograph 0..3, plaster 0..1 (0 the original look)."
         },
         "frameStyle": {
           "type": "integer",
           "minimum": 0,
           "maximum": 9,
           "default": 0
+        },
+        "fluid": {
+          "type": "object",
+          "description": "Risograph fluid motion (contract section 12, additive): risograph sand-flow style (subStyle 0) only; missing or enabled false = off. Stateless: a function of the recipe and the texture time.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "speed": {
+              "$ref": "#/definitions/unit",
+              "default": 0.5
+            },
+            "curlScale": {
+              "$ref": "#/definitions/unit",
+              "default": 0.5,
+              "description": "Eddy density (higher = smaller swirls)."
+            },
+            "viscosity": {
+              "$ref": "#/definitions/unit",
+              "default": 0.4
+            },
+            "mergeSplit": {
+              "$ref": "#/definitions/unit",
+              "default": 0.5
+            }
+          }
         }
       }
     },
@@ -390,6 +418,81 @@ export const BACKDROP_RECIPE_SCHEMA = {
         "fps": {
           "type": "number",
           "exclusiveMinimum": 0
+        }
+      }
+    },
+    "crt": {
+      "type": "object",
+      "description": "CRT display treatment (contract section 11, additive). Optional: a missing block or enabled false renders with CRT off (the CRT uniforms are zero). Frame-deterministic: flicker is seeded by hashU32(seed ^ 0xC27, frame), the hum bar position is a function of time.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "enabledBy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "user",
+            "preset",
+            "suggestion",
+            null
+          ],
+          "default": null,
+          "description": "Who switched it on; null while off."
+        },
+        "scanlines": {
+          "$ref": "#/definitions/unit",
+          "default": 0.55
+        },
+        "lines": {
+          "type": "number",
+          "minimum": 120,
+          "maximum": 1080,
+          "default": 240,
+          "description": "Scanlines per frame height."
+        },
+        "mask": {
+          "type": "string",
+          "enum": [
+            "aperture",
+            "slot",
+            "shadow"
+          ],
+          "default": "aperture"
+        },
+        "maskStrength": {
+          "$ref": "#/definitions/unit",
+          "default": 0.35
+        },
+        "curvature": {
+          "$ref": "#/definitions/unit",
+          "default": 0.12
+        },
+        "edge": {
+          "$ref": "#/definitions/unit",
+          "default": 0.35
+        },
+        "bloom": {
+          "$ref": "#/definitions/unit",
+          "default": 0.4
+        },
+        "convergence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0.35,
+          "description": "R/B beam offset in px at 1080p."
+        },
+        "flicker": {
+          "$ref": "#/definitions/unit",
+          "default": 0
+        },
+        "roll": {
+          "$ref": "#/definitions/unit",
+          "default": 0
         }
       }
     }

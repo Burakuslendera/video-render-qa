@@ -80,6 +80,10 @@ const validCases: [string, unknown][] = [
   ['null presetId, anchor and mixSeed', withPath(withPath(withPath(base, 'presetId', null), 'light.anchor', null), 'color.pigment.mixSeed', null)],
   ['unknown keys are kept (the contract only grows)', withPath(withPath(base, 'futureKey', { a: 1 }), 'light.futureLight', 2)],
   ['grain source engine', withPath(base, 'film.grain.source', 'engine')],
+  ['CRT block, every key', withPath(base, 'crt', { enabled: true, enabledBy: 'preset', scanlines: 1, lines: 1080, mask: 'shadow', maskStrength: 0, curvature: 1, edge: 0, bloom: 1, convergence: 2, flicker: 1, roll: 1 })],
+  ['CRT block off with null enabledBy', withPath(base, 'crt', { enabled: false, enabledBy: null })],
+  ['plaster subStyle 1', withPath(base, 'texture.subStyle', 1)],
+  ['risograph fluid block', withPath(withPath(base, 'mode', 'risograph'), 'texture.fluid', { enabled: true, speed: 1, curlScale: 0, viscosity: 1, mergeSplit: 0 })],
   // a recipe from a newer contract with additive blocks (for example a display treatment) still validates; v1 ignores them
   ['additive block of a newer contract', withPath(withPath(base, 'display', { crt: { enabled: true, scanlines: 0.4 } }), 'film.futureKnob', 0.2)],
   ...BACKDROP_MODES.flatMap((m): [string, unknown][] => [
@@ -116,6 +120,10 @@ const invalidCases: [string, unknown, RegExp][] = [
   ['speed above 1.5', withPath(base, 'motion.speed', 2), /\/motion\/speed/],
   ['breath amount above 0.15', withPath(base, 'motion.breath.amount', 0.2), /\/motion\/breath\/amount/],
   ['breath period below 2 s', withPath(base, 'motion.breath.periodSec', 1), /\/motion\/breath\/periodSec/],
+  ['fluid speed above 1', withPath(base, 'texture.fluid', { speed: 2 }), /\/texture\/fluid\/speed/],
+  ['CRT lines below 120', withPath(base, 'crt.lines', 60), /\/crt\/lines/],
+  ['CRT mask unknown', withPath(base, 'crt.mask', 'trinitron'), /\/crt\/mask/],
+  ['CRT enabledBy unknown', withPath(base, 'crt.enabledBy', 'ai'), /\/crt\/enabledBy/],
   ['not an object', [base], /expected object/],
 ];
 
@@ -259,6 +267,30 @@ test('backdrop uniforms: neutral pigment keeps the colours, 5400 K is a neutral 
   near(u.u_col3, [0, 0, 1]);
   near(u.u_col4, [128 / 255, 128 / 255, 128 / 255]);
   for (const c of u.u_lightTint) assert.ok(Math.abs(c - 1) < 0.02, `5400 K tint ${u.u_lightTint} is not neutral`);
+});
+
+test('backdrop uniforms: CRT is off without the block and when disabled (zero CRT uniforms), on only when enabled', () => {
+  const crtNames = BACKDROP_UNIFORM_NAMES.filter((n) => n.startsWith('u_crt'));
+  assert.deepEqual(crtNames, ['u_crtA', 'u_crtB']);
+  const zero = (r: BackdropRecipeInput) => {
+    const u = backdropUniforms(resolveBackdropRecipe(r), { ...at, frame: 40 });
+    return crtNames.every((n) => u[n].every((v) => v === 0)) && u.u_fxP[3] === 0;
+  };
+  assert.ok(zero(base), 'no crt block');
+  assert.ok(zero(withPath(base, 'crt', { enabled: false, scanlines: 1 })), 'crt disabled');
+  assert.ok(!zero(withPath(base, 'crt', { enabled: true })), 'crt enabled must set the CRT uniforms');
+  const off = backdropUniforms(resolveBackdropRecipe(base), { ...at, frame: 40 });
+  const offExplicit = backdropUniforms(resolveBackdropRecipe(withPath(base, 'crt', { enabled: false })), { ...at, frame: 40 });
+  assert.deepEqual(offExplicit, off, 'a disabled CRT block changes nothing');
+});
+
+test('backdrop uniforms: risograph fluid motion is off unless enabled, and only for risograph', () => {
+  const fluid = (r: BackdropRecipeInput) => backdropUniforms(resolveBackdropRecipe(r), { ...at, frame: 40 }).u_fluidP;
+  const riso = withPath(base, 'mode', 'risograph');
+  assert.deepEqual(fluid(riso), [0, 0, 0, 0]);
+  assert.deepEqual(fluid(withPath(riso, 'texture.fluid', { enabled: false, speed: 1 })), [0, 0, 0, 0]);
+  assert.ok(fluid(withPath(riso, 'texture.fluid', { enabled: true })).some((v) => v !== 0));
+  assert.deepEqual(fluid(withPath(base, 'texture.fluid', { enabled: true })), [0, 0, 0, 0], 'plaster ignores the fluid block');
 });
 
 test('backdrop uniforms: rejects a negative or fractional frame, a zero fps and a zero size', () => {

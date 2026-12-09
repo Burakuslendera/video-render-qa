@@ -11,12 +11,12 @@ import type { BackdropMode } from './recipe.js';
  *
  * The texture parameters p1..p5, subStyle and frameStyle mean something different per mode (contract section 3):
  * `backdropParamI18nKey(key, mode)` gives 'backdrop.param.<mode>.texture.p1' for them.
- * Colours (`color.base.*`), the nullable `light.anchor`, the output-only blocks and the identity fields are not panel
- * parameters and are left out.
+ * Colours (`color.base.*`), the nullable `light.anchor`, the output-only blocks, the identity fields and `crt.enabledBy`
+ * (who switched CRT on, set by the panel itself) are not panel parameters and are left out.
  */
 export interface BackdropParamMeta {
   key: string;
-  group: 'mode' | 'seed' | 'pigment' | 'texture' | 'light' | 'film' | 'motion';
+  group: 'mode' | 'seed' | 'pigment' | 'texture' | 'light' | 'film' | 'motion' | 'crt';
   type: 'number' | 'integer' | 'boolean' | 'enum';
   min?: number;
   max?: number;
@@ -30,7 +30,7 @@ export interface BackdropParamMeta {
 }
 
 type Node = { readonly [k: string]: unknown };
-const SKIP = new Set(['schemaVersion', 'generator', 'name', 'presetId', 'color.base', 'color.resolved', 'light.anchor', 'output']);
+const SKIP = new Set(['schemaVersion', 'generator', 'name', 'presetId', 'color.base', 'color.resolved', 'light.anchor', 'output', 'crt.enabledBy']);
 const PER_MODE = new Set(['texture.p1', 'texture.p2', 'texture.p3', 'texture.p4', 'texture.p5', 'texture.subStyle', 'texture.frameStyle']);
 const MODE_MAX: Record<string, BackdropParamMeta['modeMax']> = {
   'texture.p2': { plaster: 1, grid: 1, topo: 1, linen: 1, glass: 1, risograph: 2 },

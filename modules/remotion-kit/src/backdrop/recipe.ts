@@ -48,7 +48,19 @@ export interface BackdropRecipeInput {
     /** Output only; ignored (the colours are recomputed from base + pigment). */
     resolved?: { palette?: Hex[]; second?: Hex };
   };
-  texture: { scale?: number; detail?: number; p1?: number; p2?: number; p3?: number; p4?: number; p5?: number; subStyle?: number; frameStyle?: number };
+  texture: {
+    scale?: number;
+    detail?: number;
+    p1?: number;
+    p2?: number;
+    p3?: number;
+    p4?: number;
+    p5?: number;
+    subStyle?: number;
+    frameStyle?: number;
+    /** Risograph fluid motion (contract section 12): sand-flow style only; missing or `enabled: false` = off. */
+    fluid?: { enabled?: boolean; speed?: number; curlScale?: number; viscosity?: number; mergeSplit?: number };
+  };
   light: {
     rig?: (typeof BACKDROP_RIGS)[number];
     exposure?: number;
@@ -68,6 +80,21 @@ export interface BackdropRecipeInput {
   };
   /** Texture time t = frame / fps * speed; breath = amount * sin(2 pi * seconds / periodSec). */
   motion: { speed?: number; breath?: { enabled?: boolean; amount?: number; periodSec?: number } };
+  /** Optional CRT display treatment (contract section 11); missing or `enabled: false` = off. */
+  crt?: {
+    enabled?: boolean;
+    enabledBy?: 'user' | 'preset' | 'suggestion' | null;
+    scanlines?: number;
+    lines?: number;
+    mask?: 'aperture' | 'slot' | 'shadow';
+    maskStrength?: number;
+    curvature?: number;
+    edge?: number;
+    bloom?: number;
+    convergence?: number;
+    flicker?: number;
+    roll?: number;
+  };
   /** Preview hints only; the component renders at the composition size. */
   output?: { width?: number; height?: number; fps?: number };
   [extra: string]: unknown;

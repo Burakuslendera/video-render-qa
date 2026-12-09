@@ -12,6 +12,21 @@ export const SCHEMA_VERSION = 1;
 export const MODES = ['plaster', 'grid', 'topo', 'linen', 'glass', 'risograph'];
 export const RIGS = ['softbox', 'dual', 'topwash', 'graze'];
 export const GOBOS = ['none', 'window', 'blinds', 'leaf', 'arch', 'prism'];
+// CRT display treatment (CONTRACT.md section 11, added 2026-12-09). Off by default; a recipe without `crt` is off.
+export const CRT_MASKS = ['aperture', 'slot', 'shadow'];
+export const CRT_ENABLED_BY = ['user', 'preset', 'suggestion'];
+// Risograph fluid motion (CONTRACT.md section 12, added 2026-12-09). Off by default; only the sand-flow style uses it.
+export function defaultFluid() { return { enabled: false, speed: 0.5, curlScale: 0.5, viscosity: 0.4, mergeSplit: 0.5 }; }
+function normalizeFluid(f) {
+  const d = defaultFluid();
+  if (!f || typeof f !== 'object') return d;
+  return { enabled: f.enabled === true, speed: num(f.speed, d.speed, 0, 1), curlScale: num(f.curlScale, d.curlScale, 0, 1),
+    viscosity: num(f.viscosity, d.viscosity, 0, 1), mergeSplit: num(f.mergeSplit, d.mergeSplit, 0, 1) };
+}
+export function defaultCrt() {
+  return { enabled: false, enabledBy: null, scanlines: 0.55, lines: 240, mask: 'aperture', maskStrength: 0.35, curvature: 0.12,
+    edge: 0.35, bloom: 0.4, convergence: 0.35, flicker: 0, roll: 0 };
+}
 export const STOCKS = ['digital', '8mm', '16mm', '35mm', '65mm', 'matte'];
 export const UNDERTONE_KEYS = ['none', 'lime', 'clay', 'slate', 'oxide', 'copper'];
 export const UNDERTONES = {
@@ -279,12 +294,13 @@ export function defaultRecipe(mode = 'plaster') {
       base: { palette: ['#1a3650', '#3b6688', '#719cbb'], second: '#4a6f8a' },
       pigment: { hue: 0, sat: 1, val: 0, undertone: 'none', undertoneAmount: 0, mixSeed: null }
     },
-    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: 0, frameStyle: 0 },
+    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: mode === 'plaster' ? 0 : 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: 0, frameStyle: 0, ...(mode === 'risograph' ? { fluid: defaultFluid() } : {}) },
     light: { rig: 'softbox', exposure: 1, contrast: 0.45, temperatureK: 5400, haze: 0.08, anchor: null,
       gobo: { type: 'none', strength: 0.5, size: 1, softness: 0.4 }, dust: false },
     film: { stock: '35mm', grain: { amount: 0.22, source: 'generator' }, halation: 0.16, vignette: 0.22 },
     motion: { speed: 0.15, breath: { enabled: true, amount: 0.04, periodSec: 9 } },
-    output: { width: 3840, height: 2160, fps: 30 }
+    output: { width: 3840, height: 2160, fps: 30 },
+    crt: defaultCrt()
   };
 }
 const num = (v, d, lo, hi) => (typeof v === 'number' && Number.isFinite(v) ? clamp(v, lo, hi) : d);
@@ -319,7 +335,8 @@ export function normalizeRecipe(input) {
       p1: num(tx.p1, d.texture.p1, 0, 1), p2: num(tx.p2, d.texture.p2, 0, mode === 'risograph' ? 2 : 1), p3: num(tx.p3, d.texture.p3, 0, 1),
       p4: num(tx.p4, d.texture.p4, 0, 1), p5: num(tx.p5, d.texture.p5, 0, mode === 'risograph' ? 90 : 180),
       subStyle: Number.isInteger(tx.subStyle) ? clamp(tx.subStyle, 0, 9) : 0,
-      frameStyle: Number.isInteger(tx.frameStyle) ? clamp(tx.frameStyle, 0, 9) : 0
+      frameStyle: Number.isInteger(tx.frameStyle) ? clamp(tx.frameStyle, 0, 9) : 0,
+      ...(mode === 'risograph' ? { fluid: normalizeFluid(tx.fluid) } : {})
     },
     light: {
       rig: oneOf(li.rig, RIGS, 'softbox'), exposure: num(li.exposure, 1, 0.5, 1.6), contrast: num(li.contrast, 0.45, 0, 1),
@@ -336,7 +353,8 @@ export function normalizeRecipe(input) {
       speed: num(mo.speed, 0.15, 0, 1.5),
       breath: { enabled: br.enabled !== false, amount: num(br.amount, 0.04, 0, 0.15), periodSec: num(br.periodSec, 9, 2, 30) }
     },
-    output: r.output && typeof r.output === 'object' ? { ...r.output } : d.output
+    output: r.output && typeof r.output === 'object' ? { ...r.output } : d.output,
+    crt: normalizeCrt(r.crt)
   };
 }
 /** recipe with the output-only `color.resolved` block filled in (for saving) */
@@ -349,8 +367,22 @@ export function withResolved(recipe) {
 export function modeCode(r) {
   const t = r.texture;
   if (r.mode === 'grid') return t.subStyle * 10 + t.frameStyle;
-  if (r.mode === 'glass' || r.mode === 'risograph') return t.subStyle;
+  if (r.mode === 'glass' || r.mode === 'risograph' || r.mode === 'plaster') return t.subStyle;
   return 0;
+}
+
+function normalizeCrt(c) {
+  const d = defaultCrt();
+  if (!c || typeof c !== 'object') return d;                       // no block = off
+  const enabled = c.enabled === true;
+  return {
+    enabled,
+    enabledBy: enabled ? oneOf(c.enabledBy, CRT_ENABLED_BY, 'user') : (CRT_ENABLED_BY.includes(c.enabledBy) ? c.enabledBy : null),
+    scanlines: num(c.scanlines, d.scanlines, 0, 1), lines: num(c.lines, d.lines, 120, 1080),
+    mask: oneOf(c.mask, CRT_MASKS, d.mask), maskStrength: num(c.maskStrength, d.maskStrength, 0, 1),
+    curvature: num(c.curvature, d.curvature, 0, 1), edge: num(c.edge, d.edge, 0, 1), bloom: num(c.bloom, d.bloom, 0, 1),
+    convergence: num(c.convergence, d.convergence, 0, 2), flicker: num(c.flicker, d.flicker, 0, 1), roll: num(c.roll, d.roll, 0, 1)
+  };
 }
 
 // ---------------------------------------------------------------- uniforms
@@ -370,20 +402,29 @@ export function packUniforms(r, frame, fps, width, height, opts = {}) {
   const breath = br.enabled ? br.amount * Math.sin(2 * Math.PI * sec / br.periodSec) : 0;
   let anchor = r.light.anchor ? [r.light.anchor.x, r.light.anchor.y, 1] : [0.5, 0.5, 0];
   if (opts.anchor) anchor = [opts.anchor.x, opts.anchor.y, clamp(opts.anchor.mix, 0, 1)];
+  // CRT: all-zero uniforms when off (the shader branch is skipped entirely, output identical to a build without CRT).
+  // Flicker is a per-frame exposure gain (hashed from seed + frame), roll = a hum bar whose position is a function of time.
+  const crt = r.crt && r.crt.enabled ? r.crt : null;
+  const fl = r.mode === 'risograph' && r.texture.fluid && r.texture.fluid.enabled ? r.texture.fluid : null;
+  const flickerGain = crt ? 1 - crt.flicker * 0.06 * ((hashU32(r.seed ^ 0xC27, f) & 65535) / 65536) : 1;
+  const rollPos = crt ? (sec * 0.11 + ((hashU32(r.seed, 0xC28) & 1023) / 1024)) % 1 : 0;
   return {
     u_resTime: [width, height, t, r.texture.scale],
     u_col1: col.palette[0], u_col2: col.palette[1], u_col3: col.palette[2], u_col4: col.second,
     u_modP: [r.texture.p1, r.texture.p2, r.texture.p3, modeCode(r)],
     u_modP2: [r.texture.p4, r.texture.p5, r.texture.detail, (hashU32(r.seed, 0x7E5EED) & 1023) / 1024],
     u_light: [RIGS.indexOf(r.light.rig), anchor[0], anchor[1], anchor[2]],
-    u_lightP: [r.light.exposure, r.light.contrast, r.light.haze, r.film.vignette],
+    u_lightP: [r.light.exposure * flickerGain, r.light.contrast, r.light.haze, r.film.vignette],
     u_lightTint: kelvinTint(r.light.temperatureK),
     u_goboP: [GOBOS.indexOf(r.light.gobo.type), r.light.gobo.strength, r.light.gobo.size, r.light.gobo.softness],
     u_filmP: [STOCKS.indexOf(r.film.stock), r.film.grain.source === 'engine' ? 0 : r.film.grain.amount, r.film.halation, (hashU32(r.seed, f) & 65535) / 65536],
-    u_fxP: [r.light.dust ? 1 : 0, breath, typeof opts.lodBias === 'number' ? opts.lodBias : 1, 0]
+    u_fxP: [r.light.dust ? 1 : 0, breath, typeof opts.lodBias === 'number' ? opts.lodBias : 1, crt ? Math.round(crt.roll * 100) + Math.min(rollPos, 0.999) : 0],
+    u_crtA: crt ? [crt.scanlines, crt.lines, CRT_MASKS.indexOf(crt.mask), crt.maskStrength] : [0, 0, 0, 0],
+    u_crtB: crt ? [crt.curvature, crt.edge, crt.bloom, crt.convergence] : [0, 0, 0, 0],
+    u_fluidP: fl ? [0.02 + 0.10 * fl.speed, 1.2 + 3.8 * fl.curlScale, fl.viscosity, fl.mergeSplit] : [0, 0, 0, 0]
   };
 }
-export const UNIFORM_NAMES = ['u_resTime', 'u_col1', 'u_col2', 'u_col3', 'u_col4', 'u_modP', 'u_modP2', 'u_light', 'u_lightP', 'u_lightTint', 'u_goboP', 'u_filmP', 'u_fxP'];
+export const UNIFORM_NAMES = ['u_resTime', 'u_col1', 'u_col2', 'u_col3', 'u_col4', 'u_modP', 'u_modP2', 'u_light', 'u_lightP', 'u_lightTint', 'u_goboP', 'u_filmP', 'u_fxP', 'u_crtA', 'u_crtB', 'u_fluidP'];
 
 // ---------------------------------------------------------------- WebGL1 renderer
 /**
@@ -432,7 +473,23 @@ export function createRenderer(gl, shaders) {
       const v = U[n];
       if (v.length === 3) gl.uniform3f(loc, v[0], v[1], v[2]); else gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
     }
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    // Large targets are drawn in horizontal bands, each finished before the next: one full-frame draw of a heavy mode
+    // (risograph sand flow) at 4K exceeds the OS GPU watchdog (~2 s on Windows) on integrated GPUs, the context is lost
+    // and the frame comes back black (measured 2026-12-09, Intel UHD, 3840x2160). Output is identical either way:
+    // every pixel depends only on gl_FragCoord and the uniforms.
+    const bandPx = opts.bandPixels || 1048576;
+    if (width * height <= bandPx * 1.5) {
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else {
+      const rows = Math.max(16, Math.floor(bandPx / width));
+      gl.enable(gl.SCISSOR_TEST);
+      for (let y = 0; y < height; y += rows) {
+        gl.scissor(0, y, width, Math.min(rows, height - y));
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.finish();
+      }
+      gl.disable(gl.SCISSOR_TEST);
+    }
     return true;
   }
   function readPixels(width, height) {
@@ -444,12 +501,13 @@ export function createRenderer(gl, shaders) {
     for (const m in programs) gl.deleteProgram(programs[m].prog);
     gl.deleteBuffer(buf);
   }
-  return { render, readPixels, dispose, programs, errors };
+  return { render, readPixels, dispose, programs, errors, isContextLost: () => gl.isContextLost() };
 }
 
 /** Render one frame into the bound framebuffer of `renderer` and return its RGBA pixels (rows bottom-up) + FNV hash. */
 export function renderFrame(renderer, recipe, frame, fps, width, height) {
   renderer.render(recipe, frame, fps, width, height);
   const px = renderer.readPixels(width, height);
+  if (renderer.isContextLost && renderer.isContextLost()) throw new Error('WebGL context lost while rendering (GPU watchdog?)');
   return { pixels: px, hash: fnv1a32(px) };
 }

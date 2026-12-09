@@ -64,8 +64,135 @@ void coats(vec2 p, float pxU, float angle, float detail, out float h, out float 
     }
 }
 
+#define MARM_LOW 0.40
+#define MARM_MOTTLE 0.06
+#define MARM_STROKE 0.065
+#define MARM_RIDGE 0.025
+#define MARM_DRAG 0.045
+#define MARM_SHEEN 0.05
+#define MARM_LIGHTK 0.58
+#define MARM_SCRATCH 0.05
+#define MARM_PITS 0.10
+#define MARM_LIGHTK_LIGHT 0.22
+#define MARM_LREF 29.0
+#ifndef MARM_DBG
+#define MARM_DBG 0
+#endif
+
+float lstar(vec3 c) {
+    float Y = dot(pow(max(c, 0.0), vec3(2.2)), LUMA);
+    return Y > 0.008856 ? 116.0 * pow(Y, 1.0 / 3.0) - 16.0 : 903.3 * Y;
+}
+struct Strokes { float w; float t; float cover; vec2 dir; float ridge; float h; };
+
+float fanAngle(vec2 c, float base) { return base + (noise(c * 1.6 + 7.7) - 0.5) * 3.4; }
+
+void strokeLayer(vec2 q, float cs, vec2 Lr, vec2 Wr, float curv, float base, float salt, float pxQ, inout Strokes S) {
+    vec2 c0 = floor(q / cs);
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            vec2 c = c0 + vec2(float(i), float(j));
+            for (int s = 0; s < 3; s++) {
+                vec2 h1 = hash2(c + vec2(salt + float(s) * 17.31, salt * 0.37));
+                vec2 h2 = hash2(c * 1.37 + vec2(3.3 + float(s) * 5.71, salt));
+                vec2 h3 = hash2(c * 0.73 + vec2(11.9, salt + float(s) * 2.9));
+                vec2 ctr = (c + 0.1 + 0.8 * h1) * cs;
+                float ang = fanAngle(ctr, base) + (h2.x - 0.5) * 2.2;
+                vec2 d = rot2(ang) * (q - ctr);
+                float L = mix(Lr.x, Lr.y, h2.y);
+                float W = mix(Wr.x, Wr.y, h3.x);
+                float sgn = h1.y > 0.5 ? 1.0 : -1.0;
+                d.y = d.y * sgn - curv / L * d.x * d.x;
+                float un = d.x / L;
+                float taper = sqrt(max(1.0 - un * un, 0.0));
+                float w = W * (0.25 + 0.75 * taper);
+                float yn = d.y / max(w, 1e-4);
+                float eL = max(0.25, 1.5 * pxQ / max(w, 1e-4));
+                float a = (1.0 - smoothstep(1.0 - eL, 1.0 + eL, yn)) * smoothstep(-1.6, -0.2, yn)
+                        * (1.0 - smoothstep(0.5, 1.0, abs(un)));
+                if (a <= 0.0) continue;
+                float z = h3.y;
+                float wt = a * a * exp(4.0 * z);
+                float tone = (h2.x - 0.5) * 1.2 + 0.35 * un * (h3.x > 0.5 ? 1.0 : -1.0) + 0.45 * clamp(yn, -1.0, 1.0);
+                S.w += wt; S.t += wt * tone;
+                S.cover = 1.0 - (1.0 - S.cover) * (1.0 - a * 0.85);
+                S.dir += wt * vec2(cos(2.0 * ang), sin(2.0 * ang));
+                S.ridge = max(S.ridge, (1.0 - smoothstep(0.0, eL * 2.0, abs(yn - 1.0))) * taper * (1.0 - smoothstep(0.5, 1.0, abs(un))));
+                S.h = max(S.h, a * (0.4 + 0.6 * z));
+            }
+        }
+    }
+}
+
+Strokes strokesAt(vec2 q, float angle, float pxQ, float detail) {
+    Strokes S; S.w = 1e-4; S.t = 0.0; S.cover = 0.0; S.dir = vec2(0.0); S.ridge = 0.0; S.h = 0.0;
+    float k = 1.0 / (0.8 + detail * 0.4);
+    strokeLayer(q, 0.50 * k, vec2(0.26, 0.42) * k, vec2(0.035, 0.065) * k, 0.35, angle, 1.0, pxQ, S);
+    strokeLayer(q, 0.18 * k, vec2(0.09, 0.15) * k, vec2(0.012, 0.026) * k, 0.35, angle + 0.6, 9.0, pxQ, S);
+    return S;
+}
+
+vec3 marmorino(Frame F, float relief, float trowel, float satin, float layers, float angle, float detail) {
+    float detailMul = 1.05 + detail * 1.25;
+    vec2 p = (F.rawC / F.scale) * detailMul + seedOffset();
+    float pxU = F.pxU * detailMul;
+    float baseLuma = dot(u_col2, vec3(0.299, 0.587, 0.114));
+    float lightFactor = smoothstep(0.32, 0.68, baseLuma);
+    float h = venetianField(p, relief, trowel, pxU);
+    float T = 0.5 + (smoothstep(0.18, 0.84, h) - 0.5) * MARM_LOW;
+    vec2 q = F.rawC / F.scale + seedOffset() * 0.37;
+    float pxQ = F.pxU;
+    vec2 mq = q * 5.5;
+    vec2 wv = vec2(fbm3L(mq * 0.6, pxQ * 3.3), fbm3L(mq * 0.6 + vec2(5.2, 1.3), pxQ * 3.3));
+    float mot = fbm3L(mq + 1.7 * wv, pxQ * 5.5) - 0.5;
+    if (MARM_DBG != 1) T += mot * MARM_MOTTLE * 2.0;
+    Strokes S = strokesAt(q, angle, pxQ, detail);
+    float st = S.t / S.w;
+    float lodS = lodW(pxQ / 0.02);
+    if (MARM_DBG == 0 || MARM_DBG == 3) {
+    T += st * S.cover * MARM_STROKE * (0.5 + trowel) * lodS;
+    T -= S.ridge * MARM_RIDGE * (0.5 + trowel) * lodS;
+    }
+    float th = 0.5 * atan(S.dir.y, S.dir.x + 1e-6);
+    vec2 sq = rot2(th) * q;
+    float wD = lodW(140.0 * pxQ);
+    float drag = (noise(vec2(sq.x * 6.0, sq.y * 140.0)) * 0.65 + noise(vec2(sq.x * 11.0 + 3.1, sq.y * 260.0)) * 0.35 * lodW(260.0 * pxQ)) - 0.5;
+    if (MARM_DBG == 0) {
+        T += drag * MARM_DRAG * 2.0 * S.cover * (0.3 + trowel) * wD;
+        float sn = noise(vec2(sq.x * 3.0 + 9.1, sq.y * 70.0));
+        float scr = smoothstep(0.86, 0.98, 1.0 - abs(2.0 * sn - 1.0)) * smoothstep(0.45, 0.75, noise(sq * vec2(2.0, 9.0) + 4.4));
+        T -= scr * MARM_SCRATCH * (0.4 + trowel) * S.cover * lodW(70.0 * pxQ * 4.0);
+        vec2 pg = q / 0.012; vec2 pc = floor(pg); vec2 ph = hash2(pc + 31.7);
+        float pr = mix(0.08, 0.2, ph.y);
+        float pit = step(ph.x, 0.06) * (1.0 - smoothstep(pr * 0.6, pr, length(fract(pg) - 0.25 - 0.5 * hash2(pc + 5.3))));
+        T -= pit * MARM_PITS * lodW(pxQ / 0.003);
+    }
+    float Lr = max(lstar(u_col3) - lstar(u_col1), 4.0);
+    T = 0.5 + (T - 0.5) * clamp(MARM_LREF / Lr, 0.5, 1.8);
+    T = clamp(T, 0.0, 1.0);
+    vec3 alb = mix(u_col1, u_col2, smoothstep(0.0, 0.58, T));
+    alb = mix(alb, u_col3, smoothstep(0.42, 1.0, T) * mix(0.72, 0.84, lightFactor));
+    alb = mix(alb, u_col4 * (0.85 + 0.5 * (T - 0.5)), (1.0 - S.cover) * 0.5 * layers);
+    vec3 N = vec3(0.0, 0.0, 1.0);
+    float shin = mix(14.0, 26.0, satin);
+    Lit L = studioLight(F, N, shin);
+    vec3 Ld = 1.0 + (L.diffuse - 1.0) * mix(MARM_LIGHTK, MARM_LIGHTK_LIGHT, lightFactor);
+    float specI = (0.04 + satin * 0.14) * 0.35;
+    vec3 col = alb * Ld + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
+    vec3 P; float lw; float lr; vec3 ltint; float isKey;
+    rigLight(0, u_light.x, lightAnchor(u_light.x, F.t, F.hw), F.hw, P, lw, lr, ltint, isKey);
+    vec3 Ldir = normalize(P - vec3(F.rawC, 0.0));
+    vec3 H = normalize(Ldir + vec3(0.0, 0.0, 1.0));
+    vec3 Tg = vec3(cos(th), sin(th), 0.0);
+    float th2 = dot(Tg, H);
+    float kk = pow(sqrt(max(1.0 - th2 * th2, 0.0)), mix(40.0, 120.0, satin));
+    if (MARM_DBG == 0) col += kk * S.cover * MARM_SHEEN * (0.3 + satin) * L.level * mix(u_col3, vec3(1.0), 0.6);
+    return applyPost(col, F, L.level);
+}
+
 void main() {
     Frame F = setupFrame();
+    if (u_modP.w > 0.5) { gl_FragColor = vec4(marmorino(F, u_modP.x, u_modP.y, u_modP.z, u_modP2.x, radians(u_modP2.y), u_modP2.z), 1.0); return; }
     float relief = u_modP.x;
     float trowel = u_modP.y;
     float satin = u_modP.z;
@@ -103,19 +230,21 @@ void main() {
         coats(pc + vec2(0.0, e2), pxC, angle, detail, chy, d1, d2, d3, d4);
         float cb = 0.0016 * (0.4 + relief) * layers;
         N.xy += vec2(-(chx - ch) / e2, -(chy - ch) / e2) * cb;
-        float T = clamp(tone + (ct + cs * 0.35) * layers, 0.0, 1.0);
+        float T = clamp(tone + (ct + cs * 0.15) * layers, 0.0, 1.0);
         vec3 alb2 = mix(u_col1, u_col2, smoothstep(0.0, 0.58, T));
         alb2 = mix(alb2, u_col3, smoothstep(0.42, 1.0, T) * mix(0.72, 0.84, lightFactor));
         alb = mix(alb, alb2, layers);
         alb = mix(alb, u_col4 * (0.85 + 0.5 * (T - 0.5)), clamp(c4w, 0.0, 1.0) * 0.45 * layers);
         gloss = mix(gloss, cg, layers);
     }
+    N.xy *= mix(0.10, 0.45, relief);
     N = normalize(N);
 
     float shin = mix(14.0, 26.0, satin) * mix(1.0, mix(0.6, 3.0, gloss), step(0.001, layers));
     Lit L = studioLight(F, N, shin);
+    vec3 Ld = 1.0 + (L.diffuse - 1.0) * mix(1.0, 0.42, lightFactor);
     float specI = (0.04 + satin * 0.14) * mix(1.0, mix(0.4, 1.8, gloss), layers) * 0.35;
-    vec3 col = alb * L.diffuse + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
+    vec3 col = alb * Ld + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }
 `;

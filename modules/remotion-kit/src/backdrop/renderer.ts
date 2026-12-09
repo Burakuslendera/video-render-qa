@@ -26,6 +26,9 @@ export const BACKDROP_CONTEXT_ATTRIBUTES: WebGLContextAttributes = {
   failIfMajorPerformanceCaveat: false,
 };
 
+/** Pixels per draw call above which a frame is drawn in horizontal bands (the contract renderer's value). */
+const BAND_PIXELS = 1048576;
+
 interface Program {
   program: WebGLProgram;
   position: number;
@@ -100,7 +103,24 @@ export function createBackdropRenderer(canvas: HTMLCanvasElement): BackdropRende
         else if (v.length === 3) gl.uniform3f(loc, v[0], v[1], v[2]);
         else gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
       }
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      // Large targets are drawn in horizontal bands of about 1 Mpx, each finished before the next, as the contract's own
+      // renderer does: one full-frame draw of a heavy mode at 4K can exceed the OS GPU watchdog (about 2 s on Windows) on
+      // integrated GPUs and lose the context. Every pixel depends only on gl_FragCoord and the uniforms, so the image is
+      // the same either way.
+      const w = gl.drawingBufferWidth;
+      const h = gl.drawingBufferHeight;
+      if (w * h <= BAND_PIXELS * 1.5) {
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      } else {
+        const rows = Math.max(16, Math.floor(BAND_PIXELS / w));
+        gl.enable(gl.SCISSOR_TEST);
+        for (let y = 0; y < h; y += rows) {
+          gl.scissor(0, y, w, Math.min(rows, h - y));
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          gl.finish();
+        }
+        gl.disable(gl.SCISSOR_TEST);
+      }
     },
     dispose() {
       for (const p of programs.values()) gl.deleteProgram(p.program);
