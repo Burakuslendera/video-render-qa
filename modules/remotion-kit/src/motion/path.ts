@@ -19,6 +19,7 @@ type Seg = HoldSeg | MoveSeg;
  * Smallest zoom the camera ever reports. An overshooting ease can push the interpolated zoom through 0 (or below),
  * where the eye geometry divides by zero or mirrors the page; `compilePath` clamps to this value and warns.
  */
+// threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; smallest zoom at which the eye geometry stays well defined)
 export const MIN_CAMERA_ZOOM = 0.05;
 // threshold-source: S (provisional, agent-set 2026-12-10; same weight as EdgeGuard's ZOOM_SPEED_WEIGHT_PX: one unit of zoom per frame counts as 1000 px per frame)
 const ZOOM_SPEED_WEIGHT_PX = 1000;
