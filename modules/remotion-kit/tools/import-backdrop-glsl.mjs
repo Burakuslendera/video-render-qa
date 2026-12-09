@@ -17,6 +17,8 @@
 //     replaces the body of `export const NAME = { ... }` with `{}`. It is meant for the core's legacy alias tables (old
 //     non-English ids mapped to the English keys on input): the kit schema accepts only the English ids, so the tables
 //     are dead code here and their keys are not English repository text. Lookups `TABLE[x] || x` keep working.
+//   - tools/backdrop-threshold-tags.mjs lists constants of the core that need a threshold-source tag (docs/THRESHOLDS.md);
+//     the tool appends the tag as a comment on the constant's line and fails when a mapped constant is missing.
 // Every output is refused if it still holds a non-ASCII character. provenance.ts records the label, the contract name,
 // the renames, the emptied tables and the sha256 of every input file and of every written source, so a later sync is a
 // re-run plus a diff review. Labels must not contain paths.
@@ -24,6 +26,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { THRESHOLD_TAGS, applyThresholdTags } from './backdrop-threshold-tags.mjs';
 
 const MODES = ['plaster', 'grid', 'topo', 'linen', 'glass', 'risograph'];
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -124,9 +127,11 @@ if (fs.existsSync(path.join(from, 'core', 'render.js'))) {
   inputs['core/render.js'] = sha(raw);
   let src = raw;
   for (const name of coreEmpty) src = emptyObject(src, name);
+  src = applyThresholdTags(src);
   ascii(src, 'core/render.js');
   outputs['core/render'] = sha(src);
-  const how = coreEmpty.length ? `byte for byte except the emptied tables ${coreEmpty.join(', ')}` : 'byte for byte';
+  const tagged = Object.keys(THRESHOLD_TAGS).join(', ');
+  const how = `${coreEmpty.length ? `byte for byte except the emptied tables ${coreEmpty.join(', ')}` : 'byte for byte except'}${coreEmpty.length ? ' and' : ''} the threshold-source tags on ${tagged}`;
   fs.mkdirSync(coreOut, { recursive: true });
   fs.writeFileSync(
     path.join(coreOut, 'render.ts'),
@@ -137,7 +142,7 @@ if (fs.existsSync(path.join(from, 'core', 'render.js'))) {
   throw new Error('--core-empty given but the folder has no core/render.js');
 }
 
-const provenance = { label, contract, renames: Object.fromEntries(renames), comments: 'removed', coreEmptied: coreEmpty, inputs, outputs, core };
+const provenance = { label, contract, renames: Object.fromEntries(renames), comments: 'removed', coreEmptied: coreEmpty, thresholdTags: THRESHOLD_TAGS, inputs, outputs, core };
 fs.writeFileSync(
   path.join(glslOut, 'provenance.ts'),
   `${header}/** Where the shader sources came from: label, uniform contract, renames, and the sha256 of each input and output. */\nexport const BACKDROP_GLSL_PROVENANCE = ${JSON.stringify(provenance, null, 2)} as const;\n`,

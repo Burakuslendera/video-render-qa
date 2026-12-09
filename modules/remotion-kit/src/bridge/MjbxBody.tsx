@@ -1,25 +1,49 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cancelRender, useCurrentFrame, useDelayRender } from 'remotion';
 import * as THREE from 'three';
 import { DEFAULT_LIMBS, defaultMeshFor, leafWorld, loadMjbxGlb, poseAt, type MjbxRig, type RootMotion } from './mjbx.js';
 
-/** Loads a glb inside a render: the frame waits for the file (delayRender), a failure stops the render. */
+/**
+ * Loads a glb inside a render: the frame waits for the file (delayRender), a failure stops the render.
+ *
+ * The hold covers the whole span from the commit that mounts the hook to the commit that puts the rig into the tree, so
+ * a frame is never marked ready while the 3D content is missing:
+ * - it is taken in a layout effect (inside the commit, before Remotion's own frame hold is released on the next
+ *   animation frame); a passive effect can run after that release, when the frame is already marked ready;
+ * - it is released in a layout effect of the commit that renders the rig, not when the file has loaded. Layout effects
+ *   of children run first, so a `Stage` rendered with the rig has already taken its own canvas hold by then. Releasing
+ *   on load left a gap until React committed the rig, and a frame captured in that gap showed no 3D content.
+ *
+ * Render the `Stage` only once this hook returns a rig (as the `Bridge2D3D` fall part does): a `Stage` that is already
+ * mounted takes no new hold and is not redrawn when the rig arrives, so that frame can still show no 3D content.
+ */
 export function useMjbxRig(url: string, fps: number): MjbxRig | null {
   const { delayRender, continueRender } = useDelayRender();
-  const [rig, setRig] = useState<MjbxRig | null>(null);
-  useEffect(() => {
-    const h = delayRender(`mjbx glb ${url}`);
+  const [loaded, setLoaded] = useState<{ url: string; fps: number; rig: MjbxRig } | null>(null);
+  const hold = useRef<number | null>(null);
+  const release = useCallback(() => {
+    if (hold.current !== null) {
+      continueRender(hold.current);
+      hold.current = null;
+    }
+  }, [continueRender]);
+  useLayoutEffect(() => {
+    hold.current = delayRender(`mjbx glb ${url}`);
     let live = true;
     loadMjbxGlb(url, { fps })
       .then((r) => {
-        if (live) setRig(r);
-        continueRender(h);
+        if (live) setLoaded({ url, fps, rig: r });
       })
       .catch((e) => cancelRender(e));
     return () => {
       live = false;
+      release();
     };
-  }, [url, fps, delayRender, continueRender]);
+  }, [url, fps, delayRender, release]);
+  const rig = loaded !== null && loaded.url === url && loaded.fps === fps ? loaded.rig : null;
+  useLayoutEffect(() => {
+    if (rig) release();
+  }, [rig, release]);
   return rig;
 }
 

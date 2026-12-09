@@ -14,7 +14,7 @@ spot bench and the determinism hashes are S3 (the shipped sources, see `BACKDROP
 
 - Machine: Windows 11, Intel i7-12650H (16 threads), NVIDIA GeForce RTX 4060 Laptop GPU. On AC power (BatteryStatus 2),
   power plan Balanced (the high-performance plan was not active and was not changed), render process at Normal priority.
-- Remotion 4.0.547 (kit lockfile), chrome-headless-shell 158.0.8127.2 (the renderer's tested version), PNG frames,
+- Remotion 4.0.547 when measured (the kit lockfile is now 4.0.549, with the same headless shell), chrome-headless-shell 158.0.8127.2 (the renderer's tested version), PNG frames,
   concurrency 1.
 - Pinned profile: `--gl=angle` with `{"force_high_performance_gpu":true}` (docs/CONFIG.md). Alternatives measured with
   the same flags: `vulkan`, no `--gl` (`default`), `swangle`, `egl`.
