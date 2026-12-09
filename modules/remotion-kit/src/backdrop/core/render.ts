@@ -205,8 +205,8 @@ const MINERAL_FAMILIES = [
   [72, 95, 0.075, 3], [30, 55, 0.080, 3], [55, 72, 0.060, 2], [115, 150, 0.050, 2],
   [215, 255, 0.050, 3], [290, 340, 0.045, 2], [0, 360, 0.018, 2]
 ];
-export const MINERAL_CHROMA_MAX = 0.08;   // OKLCH C bound for mixer output, all modes except risograph inks
-export const RISO_INK_CHROMA_MAX = 0.11;  // riso inks may be a little stronger, still far from neon (>0.2)
+export const MINERAL_CHROMA_MAX = 0.08;   // threshold-source: S (provisional, agent-set 2026-12-09, pending owner label; design choice, not a measurement: OKLCH C bound for mixer output, all modes except risograph inks)
+export const RISO_INK_CHROMA_MAX = 0.11;  // threshold-source: S (provisional, agent-set 2026-12-09, pending owner label; design choice, not a measurement: riso inks may be a little stronger, still far from neon at C above 0.2)
 function pickFamily(rnd) {
   const tot = MINERAL_FAMILIES.reduce((s, f) => s + f[3], 0);
   let x = rnd() * tot;
