@@ -54,11 +54,11 @@ Run these from the repository root. They work unchanged in PowerShell 7 and in G
 (`uv --directory` and `cargo --manifest-path` do not change the session's folder):
 
 ```sh
-uv --directory python sync                                       # measurement tools and gpu-run
-uv --directory modules/physanim sync                             # needs MuJoCo; Blender only for blender/
-uv --directory modules/motion_archive sync                       # needs git and git-lfs for the sync tests
+uv --directory python sync --locked                                    # measurement tools and gpu-run
+uv --directory modules/physanim sync --locked                          # needs MuJoCo; Blender only for blender/
+uv --directory modules/motion_archive sync --locked                    # needs git and git-lfs for the sync tests
 cargo build --manifest-path modules/mjbx/Cargo.toml -p mjbx-cli -p mjbx-blender   # see modules/mjbx/README.md
-npm test                                                         # leak-guard tests
+npm test                                                               # leak-guard tests
 ```
 
 The Remotion kit (`modules/remotion-kit`) has its own lock file and test command; its steps are in the kit's README
@@ -85,8 +85,8 @@ provisioned is recorded in the studio guide; the rendering rules that depend on 
 
 1. `npm test` passes (leak-guard).
 2. The three Python suites pass in one interpreter and one lock-file environment (the command is in [TESTING.md](TESTING.md)); quote the final line with the skip count (`-rs`). The render-qa suite waits on real child processes: several minutes on an idle machine, over two hours measured on a heavily loaded one.
-3. `uv --directory python run gpu-run --help` prints the usage line (the tools are installed in the `python/` project, so a bare `uv run gpu-run` from the repository root cannot find them).
-4. `uv --directory python run gpu-run -- uv run python -c "import os; print(os.environ['RENDER_QA_JOB'])"` prints a 12-digit hexadecimal id (the job marker) and a run without a lock says so on one calm line.
+3. `uv --directory python run --locked gpu-run --help` prints the usage line (the tools are installed in the `python/` project, so a bare `uv run gpu-run` from the repository root cannot find them).
+4. `uv --directory python run --locked gpu-run -- uv run python -c "import os; print(os.environ['RENDER_QA_JOB'])"` prints a 12-digit hexadecimal id (the job marker) and a run without a lock says so on one calm line.
 5. The external-code guard passes: `python -I modules/mjbx/tools/external_code_guard.py`.
 
 ## 3D and Blender
@@ -102,7 +102,7 @@ with a reason and the committed fixtures keep the rest of the 3D tests runnable.
   (the 5.2.4 LTS was the tested candidate) is not decided in the repository yet. Point `RENDER_QA_BLENDER` (or
   `blender-run --blender`) at it. Do not download a build as part of the tests.
 - **Chain tools.** `cargo build -p mjbx-cli -p mjbx-blender` (see `modules/mjbx/README.md`), `MJBX_BLENDER_BIN`, and the
-  physanim environment (`uv sync` in `modules/physanim`).
+  physanim environment (`uv sync --locked` in `modules/physanim`).
 - **Regenerate a segment.** `modules/remotion-kit/tools/regenerate_segment.py` runs the whole chain (cut, `import-rec`,
   `dump-rig`, `apply_clip.py`, scene probe, `mjbx check`, `export-gltf`, forward-kinematics JSON, optionally the insert
   render); each segment's `PROVENANCE.md` has the exact commands. The recordings come from a studio run that is not in

@@ -115,9 +115,14 @@ path handles imports. Do not add packages by hand with `uv pip install
 
 - `python/uv.lock` pins render-qa and its dev group.
 - `modules/physanim/uv.lock` pins physanim and its dev group.
-- After changing dependencies or a dev group in either `pyproject.toml`, run
-  `uv lock` in that directory and commit the lock file with the change.
-- To reproduce a locked environment for one project: `uv sync` in its
+- `modules/motion_archive/uv.lock` pins the motion archive; it depends on `python/` (`render-qa`), so a
+  version bump there changes this lock too.
+- After changing dependencies, a dev group or the version in a `pyproject.toml` (or the version of a
+  path dependency such as `render-qa`), run
+  `uv lock` in each affected directory and commit the lock files with the change.
+  Use `uv sync --locked` (never a bare `uv sync`) to reproduce an environment, so a lock that has drifted
+  fails loudly instead of being rewritten and leaving the tree dirty.
+- To reproduce a locked environment for one project: `uv sync --locked` in its
   directory (this creates `.venv` there, which is git-ignored).
 
 ## Optional tools and skipped tests

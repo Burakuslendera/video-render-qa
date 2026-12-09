@@ -98,9 +98,9 @@ format, and the Remotion component kit (with `ShaderBackdrop` and the 3D inserts
 
 ```sh
 git config core.hooksPath .githooks   # enables leak-guard
-(cd python && uv sync)                # measurement tools and gpu-run (Python 3.13)
-(cd modules/physanim && uv sync)      # physics-animation module (needs MuJoCo; Blender for blender/)
-(cd modules/motion_archive && uv sync) # motion archive (Python 3.13; git and git-lfs for sync tests)
+(cd python && uv sync --locked)                # measurement tools and gpu-run (Python 3.13)
+(cd modules/physanim && uv sync --locked)      # physics-animation module (needs MuJoCo; Blender for blender/)
+(cd modules/motion_archive && uv sync --locked) # motion archive (Python 3.13; git and git-lfs for sync tests)
 (cd modules/mjbx && cargo build -p mjbx-cli -p mjbx-blender)  # mjbx and mjbx-blender (Rust >= 1.88; see modules/mjbx/README.md)
 npm test                              # leak-guard tests (Node >= 20)
 npm run test:kit                      # remotion-kit: npm ci, then kit lint, typecheck and tests

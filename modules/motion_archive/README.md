@@ -392,7 +392,7 @@ AR41; A5 adds AR30 (`drill`), AR40 and the stage gates `AS00-AS05`; A3 adds AR16
 ## Development
 
 ```sh
-cd modules/motion_archive && uv sync && uv run python -I -m pytest -q
+cd modules/motion_archive && uv sync --locked && uv run --locked python -I -m pytest -q
 ```
 
 Tests use synthetic data only. Some tests start git and git-lfs and are skipped without them.
