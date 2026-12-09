@@ -22,11 +22,13 @@ import {
 } from '../src/guards/style-rules.js';
 import { MockElement, makeRoot, withMockComputedStyle, type MockStyle } from './harness/style-mock.js';
 
-// Since 2026-12-09 the strict profile has two classes. Technical safeguards (a bad configuration, an escape hatch,
-// a failed tally) are hard violations. Taste checks (blur filter, text-shadow, palette) are WARNINGS: reported,
-// never a violation, never a failed render. Spacing grid, radius and box-shadow offsets are not checked at all.
+// Since 2026-12-09 the strict profile has two classes. Technical safeguards (a bad configuration, an invalid typed
+// exception, a failed tally) are hard violations. Taste checks (text-shadow, palette) are WARNINGS: reported, never a
+// violation, never a failed render, and so are the ignored escapes (allow, data-style-exempt) that would hide them.
+// Blur, glow, box shadows, spacing grid, radius and shadow offsets are not checked at all.
 
 // Channel tokens as the channel theme would pass them.
+const BAD_EXCEPTION = { kind: 'nope' as never, frameRange: [0, 1] as [number, number], reason: 'r' };
 const PALETTE = ['#111111', '#f5f0e6', '#ff3b30'];
 const STRICT: StyleCheckOptions = { profile: 'channel-strict', palette: PALETTE, frame: 10 };
 const INK = 'rgb(17, 17, 17)';
@@ -60,13 +62,14 @@ test('channel-strict: an element inside every token is clean (no violations, no 
 
 test('channel-strict: allow is ignored for style kinds AND reported, even when no element violates', () => {
   const allow = [{ id: 'hero', reason: 'soft reveal' }, { id: '*', frameRange: [0, 99] as [number, number], reason: 'scene' }];
-  const withBlur = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })], { allow });
-  assert.deepEqual(kinds(withBlur.violations), ['style-escape', 'style-escape'], 'both allow entries are escapes (technical, hard)');
-  assert.deepEqual(kinds(withBlur.warnings), ['text-shadow'], 'the blur is a taste check: a warning, and allow does not silence it in strict');
-  assert.match(withBlur.violations[0].msg, /allow not permitted in channel-strict/);
+  const withShadow = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })], { allow });
+  assert.deepEqual(withShadow.violations, [], 'the escapes only hide warnings, so they are reported as warnings, never as failures');
+  assert.deepEqual(kinds(withShadow.warnings), ['style-escape', 'style-escape', 'text-shadow'], 'allow does not silence the text-shadow warning in strict');
+  assert.match(withShadow.warnings[0].msg, /allow not permitted in channel-strict/);
 
   const clean = strictRun([div({ color: INK }, { id: 'hero', text: 'x' })], { allow });
-  assert.deepEqual(kinds(clean.violations), ['style-escape', 'style-escape'], 'merely carrying allow is a violation');
+  assert.deepEqual(clean.violations, []);
+  assert.deepEqual(kinds(clean.warnings), ['style-escape', 'style-escape'], 'merely carrying allow is reported (as a warning)');
 });
 
 test('default profile: the same allow entries suppress (the strict reading does not leak into default)', () => {
@@ -82,9 +85,9 @@ test('default profile: the same allow entries suppress (the strict reading does 
 test('channel-strict: data-style-exempt is ignored and reported for empty, "true", "*", reason text and kind lists', () => {
   for (const val of ['', 'true', '*', 'a documented reason', 'text-shadow', 'filter, text-shadow']) {
     const r = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'x', attrs: { 'data-style-exempt': val } })]);
-    assert.deepEqual(kinds(r.violations), ['style-escape'], `value "${val}"`);
-    assert.deepEqual(kinds(r.warnings), ['text-shadow'], `value "${val}"`);
-    assert.match(r.violations[0].msg, /data-style-exempt, which is not permitted in channel-strict/);
+    assert.deepEqual(r.violations, [], `value "${val}"`);
+    assert.deepEqual(kinds(r.warnings), ['style-escape', 'text-shadow'], `value "${val}"`);
+    assert.match(r.warnings[0].msg, /data-style-exempt, which is not permitted in channel-strict/);
   }
 });
 
@@ -92,8 +95,8 @@ test('channel-strict: a descendant of an exempt carrier is checked normally and 
   const child = div({ textShadow: '1px 1px 0 #000' }, { id: 'child' });
   const carrier = new MockElement('section', { attrs: { 'data-style-exempt': 'whole scene' }, children: [child] });
   const r = strictRun([carrier]);
-  assert.deepEqual(kinds(r.violations), ['style-escape']);
-  assert.deepEqual(kinds(r.warnings), ['text-shadow']);
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(kinds(r.warnings), ['style-escape', 'text-shadow']);
 });
 
 // --------------------------------------------------------------------------------------------------------------
@@ -256,15 +259,15 @@ test('channel-strict: elements under display:none are not checked by the channel
   });
   const r = strictRun([hidden]);
   assert.deepEqual(r.violations, []);
-  assert.deepEqual(kinds(r.warnings), ['text-shadow'], 'the palette and radius-like content is skipped, the blur still warns');
+  assert.deepEqual(kinds(r.warnings), ['text-shadow'], 'the palette and radius-like content is skipped, the text shadow still warns');
 });
 
 test('channel-strict: violations carry severity "error", warnings "warn"; default violations keep their original shape', () => {
-  const s = strictRun([div({ textShadow: '1px 1px 0 #000' }, { attrs: { 'data-style-exempt': 'x' } })]);
+  const s = strictRun([div({ textShadow: '1px 1px 0 #000' }, { attrs: { 'data-style-exempt': 'x' } })], { exceptions: [BAD_EXCEPTION] });
   assert.equal(s.violations[0].severity, 'error');
   assert.equal(s.warnings[0].severity, 'warn');
   const d = defaultRun([div({ textShadow: '1px 1px 0 #000' })]);
-  assert.deepEqual(d.violations, [], 'default profile: the blur is a warning too');
+  assert.deepEqual(d.violations, [], 'default profile: the text shadow is a warning too');
   assert.equal(d.warnings[0].severity, 'warn');
 });
 
@@ -272,8 +275,8 @@ test('channel-strict: violations carry severity "error", warnings "warn"; defaul
 // mode handling: throw / report, end-of-render failure
 // --------------------------------------------------------------------------------------------------------------
 
-// A technical violation (an escape hatch in strict); taste checks never produce one.
-const oneViolation = (): StyleCheckResult => strictRun([div({}, { id: 'hero', attrs: { 'data-style-exempt': 'x' } })]);
+// A technical violation (an invalid typed exception in strict); taste checks and ignored escapes never produce one.
+const oneViolation = (): StyleCheckResult => strictRun([div({}, { id: 'hero' })], { exceptions: [BAD_EXCEPTION] });
 const tasteOnly = (): StyleCheckResult => strictRun([div({ textShadow: '1px 1px 0 #000', backgroundColor: 'rgb(1, 2, 3)' }, { id: 'hero' })]);
 
 test('channel-strict + throw: violations go to the runtime (it cancels the render); default + report behaves as before', () => {
@@ -298,15 +301,14 @@ test('channel-strict + report: every violation is logged, nothing is handed to t
   assert.deepEqual(JSON.parse(early.lines[0].slice('[GUARD] '.length)), {
     guard: 'style',
     frame: 3,
-    msg: 'div#hero carries data-style-exempt, which is not permitted in channel-strict (any value, including empty, "true" and "*"; use a typed exception)',
+    msg: 'invalid style exception #0: kind "nope" cannot be excepted',
     kind: 'style-escape',
-    el: 'div#hero',
     severity: 'error',
   });
   const clean = strictRun([div({ color: INK }, { text: 'ok' })]);
   const last = styleFrameOutcome(clean, { frame: 79, lastFrame: 79, mode: 'report', strict: true });
   assert.ok(last.fail, 'violations from earlier frames fail the render at the last frame even though the last frame is clean');
-  assert.match(last.fail!, /^STYLE @frame 79: channel-strict style recorded 1 violation\(s\) over 1 frame\(s\) in report mode; first: div#hero carries data-style-exempt/);
+  assert.match(last.fail!, /^STYLE @frame 79: channel-strict style recorded 1 violation\(s\) over 1 frame\(s\) in report mode; first: invalid style exception #0/);
 });
 
 test('channel-strict + report: a violation on the last frame itself fails; a fully clean render does not fail', () => {
@@ -335,11 +337,15 @@ test('channel-strict + report: warnings alone never fail the render; a warning i
   assert.equal(b.fail, null);
 });
 
-test('channel-strict + report: escapes (allow, data-style-exempt) fail the render at the end too', () => {
+test('channel-strict + report: ignored escapes (allow, data-style-exempt) are warnings and never fail the render; an invalid exception does', () => {
   const r = strictRun([div({}, { attrs: { 'data-style-exempt': '' } })], { allow: [{ id: 'a', reason: 'r' }] });
-  assert.deepEqual(kinds(r.violations), ['style-escape', 'style-escape']);
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(kinds(r.warnings), ['style-escape', 'style-escape']);
   const out = styleFrameOutcome(r, { frame: 5, lastFrame: 5, mode: 'report', strict: true });
-  assert.match(out.fail ?? '', /recorded 2 violation/);
+  assert.equal(out.fail, null);
+  const bad = strictRun([div({}, {})], { exceptions: [BAD_EXCEPTION, BAD_EXCEPTION] });
+  resetStyleGuardState();
+  assert.match(styleFrameOutcome(bad, { frame: 5, lastFrame: 5, mode: 'report', strict: true }).fail ?? '', /recorded 2 violation/);
 });
 
 // --------------------------------------------------------------------------------------------------------------
@@ -378,4 +384,14 @@ test('strict tally: counts violations over frames and keeps the first message', 
   addToTally(t, ['a', 'b']);
   addToTally(t, ['c']);
   assert.equal(tallyFailure(t), 'channel-strict style recorded 3 violation(s) over 2 frame(s) in report mode; first: a');
+});
+
+test('typed exceptions with a removed kind are valid no-ops (an old exception list does not start to fail)', () => {
+  for (const kind of ['border-radius', 'spacing-grid', 'shadow-offset', 'box-shadow-blur', 'filter', 'box-shadow-glow', 'svg-blur']) {
+    assert.equal(styleExceptionProblem({ kind, frameRange: [0, 10], reason: 'old exception' }), null, kind);
+  }
+  assert.match(styleExceptionProblem({ kind: 'nope', frameRange: [0, 10], reason: 'r' }) ?? '', /cannot be excepted/);
+  const r = strictRun([div({ textShadow: '1px 1px 0 #000' })], { exceptions: [{ kind: 'border-radius' as never, frameRange: [0, 10], reason: 'old exception' }] });
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(kinds(r.warnings), ['text-shadow'], 'a removed-kind exception matches nothing');
 });

@@ -14,7 +14,7 @@ export const BASE_STYLE_KINDS = ['text-shadow'] as const;
  * parse as kind names in `data-style-exempt`, so an old bare kind list stays a kind list (it exempts only its live kinds)
  * instead of being read as a reason text that exempts everything.
  */
-export const REMOVED_STYLE_KINDS = ['filter', 'box-shadow-glow', 'svg-blur'] as const;
+export const REMOVED_STYLE_KINDS = ['filter', 'box-shadow-glow', 'svg-blur', 'box-shadow-blur', 'shadow-offset', 'border-radius', 'spacing-grid'] as const;
 /** Rule kinds that only the `channel-strict` profile produces. */
 export const STRICT_STYLE_KINDS = ['palette'] as const;
 /** Findings about escape routes and missing tokens; never exceptable. */
@@ -280,7 +280,8 @@ export function styleExceptionProblem(entry: unknown): string | null {
   if (!entry || typeof entry !== 'object') return 'entry is not an object';
   const e = entry as Record<string, unknown>;
   if (typeof e.kind !== 'string' || e.kind === '' || e.kind === '*') return 'kind must be one concrete rule kind ("*" is not allowed)';
-  const exceptable = [...BASE_STYLE_KINDS, ...STRICT_STYLE_KINDS] as readonly string[];
+  // removed kinds stay valid (no-op: nothing produces them any more), so an old typed exception list does not start to fail
+  const exceptable = [...BASE_STYLE_KINDS, ...STRICT_STYLE_KINDS, ...REMOVED_STYLE_KINDS] as readonly string[];
   if (!exceptable.includes(e.kind)) return `kind "${e.kind}" cannot be excepted`;
   if (!Array.isArray(e.frameRange) || !validRange(e.frameRange) || !e.frameRange.every(Number.isInteger)) {
     return 'frameRange [from, to] with integer frames and from <= to is required';

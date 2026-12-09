@@ -112,7 +112,7 @@ test('profile default: lint-allow keeps working without a reason (only unknown i
   assert.deepEqual(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', STRICT), []);
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random', '<memory>', {}), []);
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random (negative control)', '<memory>', { profile: 'default' }), []);
-  assert.deepEqual(lintSource('<Mascot />', '<memory>', { profile: 'default' }), []);
+  assert.deepEqual(rulesOf('<Mascot />', { profile: 'default' }), ['mascot'], 'the mascot check runs in every preset');
 });
 
 test('svg and html files are linted (style and technical rules)', () => {

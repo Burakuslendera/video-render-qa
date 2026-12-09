@@ -19,8 +19,8 @@ Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.
   Never copy another channel's identity.
 - **Alternatives first.** Before building, offer the user several alternatives (look, mode mix, camera, objects),
   continue from the one they pick, and make more when asked.
-- **3D:** you decide when and how much 3D a scene uses. Talk it through with the user and offer more than ten
-  alternatives; they choose.
+- **3D is decided with the user, not by you.** Propose more than ten alternatives (when 3D appears, how much, how it
+  looks); the user chooses. Do not settle it alone.
 - **Cursor:** you decide how the macOS cursor is used (actions, pointing, marking). There is no fixed choreography.
 - **Critique your own output ruthlessly.** Report what is weak; never give an optimistic summary.
 - **Gates and taste.** Technical safeguards are gates (text floor, overflow, edge and collision, the single font and
@@ -47,8 +47,11 @@ The user should not have to know about presets, guards or QA flags. You handle t
    `rejected` must be empty. Fix the cause: shorten the span, write a real reason, drop an event. Never raise a cap.
 3. **Run QA with the matching flags.** Only these two gates read the file:
    - `uv run flicker-scan <video> --intended intended-events.json` (kinds `flash`, `pop`, `glitch`, `cut`)
-   - `uv run screen-gates --video <video> --intended intended-events.json` (`hold` for S01; `offscreen`, `cutaway`
-     for S02)
+   - `uv run screen-gates --video <video> --intended intended-events.json` (`offscreen`, `cutaway` for S02; `hold`
+     only matters for S01's blank-frame check, see below)
+
+   S01's blank-frame part is a technical check. Its static-window part is informational only: it is not a rule for
+   scenes, so do not shape a scene around it (the dead-hold rule was deleted by the owner).
 
    Cut-jump (S07) does not read the file; it takes `--cuts` or `--auto-cuts`.
 
@@ -62,17 +65,19 @@ The user should not have to know about presets, guards or QA flags. You handle t
 Unique covered frames may not exceed 25% of the clip, checked per group (flicker+cut, hold, offscreen+cutaway) and
 overall. `toIntendedEvents` applies the same caps as `python/src/render_qa/intended.py`.
 
-## Never use style escapes
+## Escapes are for technical gates only
 
-These hide a style problem instead of solving it. Do not add them, suggest them, or reach for them when a check fails:
+Taste is not a gate, so a taste check (text shadow, palette) never needs an escape: leave the warning, or change the
+look if you disagree with it. Escapes exist only for technical gates, and these hide a real problem instead of solving it.
+Do not add them, suggest them, or reach for them when a technical check fails:
 
 - guard `allow` entries (especially `id: '*'`) and the `data-edge-exempt`, `data-collision-exempt`,
-  `data-floor-exempt` attributes (style findings only warn, so `data-style-exempt` is never needed)
+  `data-floor-exempt` attributes (`data-style-exempt` is never needed: style findings only warn)
 - `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict`
 - `intended-events` for something that is a bug, only to silence it (a flicker, clip or collision is fixed, not declared)
 
 If a deliberate overlap or exemption seems necessary, change the design. If it still seems necessary, stop and
-ask the user; it is their decision, not yours. Technical convenience (Step 0) is yours; style exemptions are not.
+ask the user; it is their decision, not yours. Technical convenience (Step 0) is yours; exemptions are not.
 
 ## Background
 
@@ -118,8 +123,9 @@ hold: text must stay above the size floor after the zoom, the camera speed warni
    and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
 6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA. Report what is still weak.
 
-Determinism is a gate: no `Math.random`; grain and every other animation are a pure function of the frame. Everything
-else in the look (palette, shadows, blur, glow, radius, spacing) is your taste and only warns.
+Determinism is a gate: no `Math.random`; grain and every other animation are a pure function of the frame. The rest of
+the look is your taste. Only two things are even warned about: text shadow and (in a channel build) off-palette colours.
+Blur, glow, bloom, box and drop shadows, corner radius, shadow offsets and spacing are not checked at all.
 
 ## Handoff: reversible surprise
 

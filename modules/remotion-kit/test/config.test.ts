@@ -92,13 +92,17 @@ test('default lintPreset (technical-only) allows aesthetic motion and blur, catc
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
-      "export const A = () => <div style={{ textShadow: '0 0 4px red' }}><Mascot width={2} /></div>;\n",
+      "export const A = () => <div style={{ textShadow: '0 0 4px red', filter: 'blur(4px)' }} />;\n",
     );
+    fs.writeFileSync(path.join(dir, 'mascot.tsx'), 'export const M = () => <Mascot width={2} />;\n');
     fs.writeFileSync(
       path.join(dir, 'nondet.tsx'),
       'export const N = () => <div>{Math.random()}</div>;\n',
     );
     assert.deepEqual(collectBundleProblems({ lintDirs: ['aesthetic.tsx'], root: dir, argv: [] }), []);
+    const mascot = collectBundleProblems({ lintDirs: ['mascot.tsx'], root: dir, argv: [] });
+    assert.equal(mascot.length, 1, 'fixed owner decision: the mascot check fails the bundle in the default preset too');
+    assert.match(mascot[0], /mascot/);
     const tech = collectBundleProblems({ lintDirs: ['nondet.tsx'], root: dir, argv: [] });
     assert.equal(tech.length, 1);
     assert.match(tech[0], /math-random/);

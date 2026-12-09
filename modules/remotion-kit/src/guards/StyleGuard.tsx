@@ -47,13 +47,16 @@ export type { StyleAllow, StyleException, StyleProfile, StyleRuleKind };
  *      - `allow` entries `{ id, kinds?, frameRange?, reason }` suppress matching violations when `reason` is
  *        non-empty; element identity resolves from `data-style-id`, then `data-label`, then `id`. `id: '*'` (any
  *        element) is only valid together with a `frameRange`.
- *  - `channel-strict`: no escapes. `allow` and `data-style-exempt` are ignored AND reported (`style-escape`), a
- *    the channel palette is enforced (`palette`: color,
- *    background, border, SVG fill/stroke). In `report` mode every violation is still recorded and the
- *    render fails on its last frame. The one legitimate exception is the typed `exceptions` list.
+ *  - `channel-strict`: the channel palette is enforced (`palette`: color, background, border, SVG fill/stroke), as a warning.
+ *    `allow` and `data-style-exempt` are ignored (they exempt nothing) and reported as `style-escape` WARNINGS, because the
+ *    findings they would hide only warn. A bad configuration (missing or unreadable palette, an invalid typed exception) is a
+ *    hard violation; in `report` mode those are recorded and the render fails on its last frame. The typed `exceptions`
+ *    list is the legitimate exception route; its removed kinds (border-radius, spacing-grid, shadow-offset, box-shadow-blur,
+ *    filter, box-shadow-glow, svg-blur) are valid no-ops.
  *
- * The `palette` token comes in as a prop; the caller passes it from its theme. `shadowOffsets`, `allowRadius`, `chamfer` and
- * `spacingGrid` are still accepted so existing callers compile, but they are ignored.
+ * The `palette` token comes in as a prop; the caller passes it from its theme. The deprecated props `shadowOffsets`,
+ * `allowRadius`, `chamfer` and `spacingGrid` are accepted so existing callers compile and are IGNORED: corner radius,
+ * shadow offsets and spacing are not checked (owner decision 2026-12-09; the rules were deleted, not softened).
  */
 export interface StyleCheckOptions {
   frame?: number;
@@ -138,7 +141,8 @@ export function checkStylesDetailed(root: ParentNode = document, opts: StyleChec
     }
     if (palette.invalid.length > 0) hard({ msg: `channel-strict palette has unparseable entries: ${palette.invalid.join(', ')}`, kind: 'style-config' });
     allow.forEach((a, i) => {
-      hard({ msg: `allow not permitted in channel-strict (allow[${i}] id "${a.id}" ignored; use a typed exception)`, kind: 'style-escape' });
+      // the underlying findings are warnings, so the ignored escape is reported as a warning too (never a failed render)
+      warn({ msg: `allow not permitted in channel-strict (allow[${i}] id "${a.id}" ignored; use a typed exception)`, kind: 'style-escape' });
     });
     exceptions.forEach((e, i) => {
       const problem = styleExceptionProblem(e);
@@ -166,7 +170,7 @@ export function checkStylesDetailed(root: ParentNode = document, opts: StyleChec
     // --- escapes ---------------------------------------------------------------------------------------------
     if (el.hasAttribute('data-style-exempt')) {
       if (strict) {
-        hard({
+        warn({
           msg: `${name} carries data-style-exempt, which is not permitted in channel-strict (any value, including empty, "true" and "*"; use a typed exception)`,
           kind: 'style-escape',
           el: name,

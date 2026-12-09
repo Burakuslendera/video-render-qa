@@ -12,7 +12,7 @@ function kindsOf(findings: { kind: string }[]): StyleRuleKind[] {
   return findings.map((v) => v.kind as StyleRuleKind);
 }
 
-// Taste checks (blur filter, text-shadow, palette) are warnings since 2026-12-09: they never become violations. These
+// Taste checks (text-shadow, palette) are warnings since 2026-12-09: they never become violations. These
 // helpers read them from `warnings`, leaving out the escape-hatch notes (`style-escape`).
 type Taste = { kind: string; msg: string; severity?: string };
 const notesOf = (r: { warnings: Taste[] }): Taste[] => r.warnings.filter((w) => w.kind === 'style-escape');

@@ -61,9 +61,9 @@ Unique covered frames may not exceed 25% of the clip, checked per group (flicker
 
 Keep ranges tight and reasons concrete so frames outside the declared window are still caught.
 
-## 4. No style escapes
+## 4. Escapes are for technical gates only
 
-Technical convenience is the agent's. Style exemptions are not. The skill lists these as things never to add, suggest, or use to make a failing check pass:
+Taste is not a gate: a taste check (text shadow, palette) only warns and never needs an escape. Technical convenience is the agent's; exemptions are not. The skill lists these as things never to add, suggest, or use to make a failing technical check pass:
 
 - guard `allow` entries (above all `id: '*'`) and the `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`, `data-floor-exempt` attributes
 - `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, or any loosening of the active preset
@@ -100,7 +100,7 @@ Since 2026-12-09 the kit has no ready-made object components. Design agents kept
 
 ## 7. Camera and motion are designed too
 
-Since 2026-12-09 the kit no longer limits camera and motion language: any zoom (push-in, pull-out, punch zoom) and any easing, including spring, bounce, overshoot and motion blur, are allowed, and a scene may define its own named curves (`tokens.curves`) and durations. The motion tokens are defaults, not a cage. What stays: text above the size floor after the zoom, the camera speed warning, determinism (no `Math.random`, no animated grain) and the glow, bloom and shadow bans. The Compare step also compares camera and motion language with earlier scenes.
+Since 2026-12-09 the kit no longer limits camera and motion language: any zoom (push-in, pull-out, punch zoom) and any easing, including spring, bounce, overshoot and motion blur, are allowed, and a scene may define its own named curves (`tokens.curves`) and durations. The motion tokens are defaults, not a cage. What stays: text above the size floor after the zoom (reported by `TextFloorGuard`), the camera speed warning (zoom counts toward the speed) and determinism (no `Math.random`; grain and every other animation must be a pure function of the frame, so animated grain is allowed when it is frame-deterministic). Glow, bloom, blur, soft and drop shadows, corner radius and spacing are not banned and not checked; only text shadow and, in a channel build, off-palette colours warn. The Compare step also compares camera and motion language with earlier scenes.
 
 ## 8. Reversible surprise contract
 

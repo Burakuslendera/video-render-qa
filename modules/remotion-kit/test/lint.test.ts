@@ -52,7 +52,7 @@ test('box shadows (soft, blurred, multi-layer, variable blur) are not findings; 
 
 test('severity: taste checks warn, technical safeguards and the mascot / character checks are errors', () => {
   assert.equal(severityOf('text-shadow'), 'warn');
-  // fixed owner decision: no mascot, character or AI imagery. A style rule (strict preset, no escape in channel-strict), but never a warning.
+  // fixed owner decision: no mascot, character or AI imagery. A style rule (no escape in channel-strict) that runs in every preset but off, never a warning.
   for (const rule of ['mascot', 'banned-asset-name']) {
     assert.equal(severityOf(rule), 'error', rule);
   }
@@ -171,7 +171,8 @@ test('banned asset names are rejected in strict preset', () => {
     fs.writeFileSync(path.join(dir, 'paper.png'), '');
     fs.writeFileSync(path.join(dir, 'paper.json'), '{}');
     const findings = lintPaths([dir], { root: dir, preset: 'strict' });
-    assert.deepEqual(findings.map((f) => f.rule), ['banned-asset-name']);
+    // the banned name no longer short-circuits the other checks of that file: the missing sidecar is reported too
+    assert.deepEqual(findings.map((f) => f.rule), ['banned-asset-name', 'asset-without-meta']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -187,7 +188,7 @@ test('cli: exits 1 on findings, 0 when clean', () => {
   // a file with taste findings only: reported as warnings, exit 0
   const dirTmp = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
   try {
-    fs.writeFileSync(path.join(dirTmp, 'taste.tsx'), "export const t = { textShadow: '0 0 4px #fff', textShadow: '0 0 4px red' };" + String.fromCharCode(10));
+    fs.writeFileSync(path.join(dirTmp, 'taste.tsx'), "export const t = { textShadow: '0 0 4px #fff', textShadow: '0 0 4px red' };" + '\n');
     const warn = spawnSync(process.execPath, [tool, '--preset=strict', path.join(dirTmp, 'taste.tsx')], { encoding: 'utf8' });
     assert.equal(warn.status, 0, warn.stderr);
     assert.match(warn.stderr, /warnings \(\d+/);
@@ -208,7 +209,7 @@ test('audit M1: quoted property keys (JSON, string keys) are flagged for the tex
   for (const [src, rule] of probes) assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule), `${rule}: ${src}`);
 });
 
-test('spring, bounce, overshoot easing and motion blur are allowed in every preset; glow, shadows and non-determinism are still flagged', () => {
+test('spring, bounce, overshoot easing and motion blur are allowed in every preset; only text shadow (a warning), non-determinism and the composited-layer rules are flagged', () => {
   const allowed = [
     'const v = spring({frame, fps});',
     'const e = Easing.bounce;',
@@ -253,7 +254,7 @@ test('a raster image without a sidecar json is flagged; svg and images with a si
 
 test('default preset (technical-only) allows style rules and catches technical rules', () => {
   const styleSamples = [
-    SAMPLES.mascot.bad,
+    SAMPLES['text-shadow'].bad,
   ];
   for (const src of styleSamples) {
     assert.deepEqual(lintSource(src), [], `default preset must allow style sample: ${src}`);
@@ -273,7 +274,7 @@ test('default preset (technical-only) allows style rules and catches technical r
     const findings = lintPaths([dir], { root: dir });
     assert.deepEqual(
       findings.map((f) => `${f.file}:${f.rule}`).sort(),
-      ['paper.png:asset-without-meta', 'scene.tsx:math-random'],
+      ['mascot_wave.png:banned-asset-name', 'paper.png:asset-without-meta', 'scene.tsx:mascot', 'scene.tsx:math-random'],
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -359,4 +360,41 @@ test('cli supports --preset and --disable flags', () => {
   const unknown = spawnSync(process.execPath, [tool, '--presets=strict', badFile], { encoding: 'utf8' });
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /unknown option "--presets=strict"/);
+});
+
+test('mascot checks run in every preset but off (also the default technical-only) and are errors', () => {
+  for (const options of [{}, { preset: 'technical-only' as const }, STRICT, { profile: 'channel-strict' as const }]) {
+    assert.deepEqual(lintSource(SAMPLES.mascot.bad, '<memory>', options).map((f) => [f.rule, f.severity]), [['mascot', 'error']], JSON.stringify(options));
+  }
+  assert.deepEqual(lintSource(SAMPLES.mascot.bad, '<memory>', { preset: 'off' }), []);
+  // the other style rule stays opt-in
+  assert.deepEqual(lintSource(SAMPLES['text-shadow'].bad, '<memory>', {}), []);
+  const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'character_idle.svg'), '<svg/>');
+    assert.deepEqual(lintPaths([dir], { root: dir }).map((f) => f.rule), ['banned-asset-name']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('lintPaths: a banned asset name does not skip the other checks of that file (content lint, sidecar)', () => {
+  const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'mascot_wave.svg'), '<svg><!-- Math.random() --><script>const r = Math.random();</script></svg>');
+    fs.writeFileSync(path.join(dir, 'mascot_idle.png'), '');
+    const rules = lintPaths([dir], { root: dir }).map((f) => `${f.file}:${f.rule}`).sort();
+    assert.deepEqual(rules, ['mascot_idle.png:asset-without-meta', 'mascot_idle.png:banned-asset-name', 'mascot_wave.svg:banned-asset-name', 'mascot_wave.svg:math-random']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('channel-strict: an ignored lint-allow for a warning-level rule is a warning, for an error-level rule an error', () => {
+  const CHANNEL = { profile: 'channel-strict' as const };
+  const soft = lintSource("textShadow: '0 0 4px #fff' // lint-allow: text-shadow", '<memory>', CHANNEL);
+  assert.deepEqual(soft.map((f) => [f.rule, f.severity]).sort(), [['lint-allow-forbidden', 'warn'], ['text-shadow', 'warn']]);
+  assert.deepEqual(errorsOf(soft), []);
+  const hard = lintSource('<Mascot /> // lint-allow: mascot', '<memory>', CHANNEL);
+  assert.deepEqual(hard.map((f) => [f.rule, f.severity]).sort(), [['lint-allow-forbidden', 'error'], ['mascot', 'error']]);
 });

@@ -35,8 +35,8 @@ const MAX_CONTINUATION_LINES = 12;
  * trails, glow / bloom / chromatic aberration, CSS case mapping and animated grain are not checked at all (owner
  * decisions 2026-12-09; the rules were deleted). Determinism (no Math.random; every animation a pure function of the
  * frame) is the technical gate. Text shadow is a taste check and only warns. The mascot / character / AI-imagery
- * checks (`mascot`, `banned-asset-name`) are a fixed owner decision: they stay `style` rules (strict preset, no escape in
- * `channel-strict`) but their findings are errors, never warnings.
+ * checks (`mascot`, `banned-asset-name`) are a fixed owner decision: they stay `style` rules (no escape in
+ * `channel-strict`) but they run in every preset except `off` (also the default `technical-only`) and are errors.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.
  * `anchor` marks rules whose value may continue on the next lines (`boxShadow:` + newline + value); when the anchor
  * line leaves the value open, the following lines are joined and tested again.
@@ -170,7 +170,7 @@ export function resolveLintSettings(options = {}) {
  */
 function isRuleEnabled(id, category, preset, disabled) {
   if (preset === 'off' || disabled.has(id)) return false;
-  if (preset === 'technical-only') return category === 'technical';
+  if (preset === 'technical-only') return category === 'technical' || SEVERITY_OVERRIDE.get(id) === 'error'; // the mascot checks run in every preset but `off`
   return true;
 }
 
@@ -274,14 +274,15 @@ export function lintSource(text, file = '<memory>', options = {}) {
   lines.forEach((raw, i) => {
     if (cleaned[i] === null) return;
     for (const { id, reason } of parseAllows(raw)) {
-      const finding = (rule, hint) => out.push({ file, line: i + 1, rule, text: raw.trim().slice(0, 160), ...(hint ? { hint } : {}) });
+      const finding = (rule, hint, severity) => out.push({ file, line: i + 1, rule, text: raw.trim().slice(0, 160), ...(hint ? { hint } : {}), ...(severity ? { severity } : {}) });
       const category = CATEGORY_BY_ID.get(id);
       if (REMOVED_IDS.has(id)) {
         // a deleted rule: the escape is a harmless leftover; it grants nothing and is not reported
       } else if (!category) {
         finding('lint-allow-unknown-id', `"${id}" is not a rule id. ${validIdsMessage()}`);
       } else if (channelStrict && category === 'style') {
-        finding('lint-allow-forbidden');
+        // an ignored escape for a taste check (warning) is itself a warning; for an error-level rule it is an error
+        finding('lint-allow-forbidden', undefined, severityOf(id));
       } else if (channelStrict && !reason) {
         finding('lint-allow-needs-reason');
       } else {
@@ -300,7 +301,7 @@ export function lintSource(text, file = '<memory>', options = {}) {
       if (!allowed) out.push({ file, line: i + 1, rule: r.id, text: raw.trim().slice(0, 160) });
     }
   });
-  return out.map((f) => ({ ...f, severity: severityOf(f.rule) })).sort((a, b) => a.line - b.line);
+  return out.map((f) => ({ ...f, severity: f.severity ?? severityOf(f.rule) })).sort((a, b) => a.line - b.line);
 }
 
 /**
@@ -333,7 +334,6 @@ export function lintPaths(paths, options = {}) {
     const base = path.basename(p);
     if (checkBannedAssetName && IMAGE_EXT.test(base) && ASSET_NAME_BANNED.test(base)) {
       findings.push({ file: path.relative(root, p), line: 0, rule: 'banned-asset-name', text: base });
-      return;
     }
     if (checkAssetWithoutMeta && /\.(?:png|jpe?g|webp)$/i.test(base) && !fs.existsSync(p.replace(/\.[^.]+$/, '.json'))) {
       findings.push({ file: path.relative(root, p), line: 0, rule: 'asset-without-meta', text: `${base}: raster image needs a sidecar .json (source, license)` });
