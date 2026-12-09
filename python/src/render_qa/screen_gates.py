@@ -31,7 +31,7 @@ from . import gates as G
 from .common import (ciede2000, decode_filter, ffmpeg_path, read_video_frames, srgb_to_lab, video_frame_count,
                      video_info)
 from .config import guard as _config_guard
-from .word_timings import WordTiming, load_word_timings, overlap_mask, speech_intervals
+from .word_timings import WordTiming, load_word_timings, overlap_mask, speech_intervals, speech_mask
 from .intended import (HOLD_KINDS, OFFSCREEN_KINDS, IntendedError, IntendedEvent, covered_mask, load_intended,
                        validate_coverage)
 
@@ -129,30 +129,49 @@ def _merge_spans(spans: Sequence[tuple[float, float]]) -> list[tuple[float, floa
 _UNDER_SPEECH_CAP = 50
 
 
-def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], words_name: str | None,
-                   static_spans: Sequence[tuple[float, float]], flat_spans: Sequence[tuple[float, float]]) -> bool:
-    """Split the static and flat window spans into silent (violations) and under speech (informational), record
-    both in ``detail`` and return True when at least one window is silent."""
-    ivs = speech_intervals(words, th.speech_pad_s)
-    spans = list(static_spans) + list(flat_spans)
-    silent_n = 0
-    under: list[tuple[float, float]] = []
-    if spans:
-        sp = np.asarray(spans, float)
-        hit = overlap_mask(sp[:, 0], sp[:, 1], ivs)
-        silent_n = int((~hit).sum())
-        under = [(float(a), float(b)) for (a, b), h in zip(spans, hit) if h]
-    merged = _merge_spans(under)
+def _span_list(spans: Sequence[tuple[float, float]]) -> list[dict]:
+    return [{"start_s": round(float(a), 3), "end_s": round(float(b), 3)} for a, b in spans[:_UNDER_SPEECH_CAP]]
+
+
+def _words_info(words: Sequence[WordTiming] | None, words_name: str | None) -> dict:
+    return {} if words is None else {"words_input": words_name, "words_count": len(words)}
+
+
+def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], words_name: str | None, fps: float,
+                   ivs: Sequence[tuple[float, float]],
+                   static_wins: Sequence[tuple[float, float, bool, float, float | None]],
+                   flat_wins: Sequence[tuple[float, float, bool]],
+                   min_mean: float, win_start_s: float | None) -> tuple[bool, float, float | None]:
+    """Split the violating static windows ``(start_s, end_s, under_speech, mean, report_start_s)`` and flat windows
+    ``(start_s, end_s, under_speech)`` into silent (violations) and under speech (informational), record both in
+    ``detail`` and return ``(violation, min_mean, win_start_s)``. With at least one silent window the reported
+    minimum, window start and longest flat run describe the silent windows, so a violation points at the silence."""
+    s_silent = [x for x in static_wins if not x[2]]
+    f_silent = [x for x in flat_wins if not x[2]]
+    f_runs = _merge_spans([(x[0], x[1]) for x in f_silent])
+    under = _merge_spans([(x[0], x[1]) for x in static_wins if x[2]] + [(x[0], x[1]) for x in flat_wins if x[2]])
+    silent = _merge_spans([(x[0], x[1]) for x in s_silent] + [(x[0], x[1]) for x in f_silent])
     detail["words_input"] = words_name
     detail["words_count"] = len(words)
     detail["speech_intervals"] = len(ivs)
     detail["speech_pad_s"] = th.speech_pad_s
-    detail["static_windows_silent"] = silent_n
-    detail["static_windows_under_speech"] = len(under)
-    detail["static_under_speech_count"] = len(merged)
-    detail["static_under_speech"] = [{"start_s": round(a, 3), "end_s": round(b, 3)}
-                                     for a, b in merged[:_UNDER_SPEECH_CAP]]
-    return silent_n > 0
+    detail["static_windows_silent"] = len(s_silent)
+    detail["flat_runs_silent"] = len(f_runs)
+    detail["static_windows_under_speech"] = sum(1 for x in static_wins if x[2])
+    detail["static_under_speech_count"] = len(under)
+    detail["static_under_speech"] = _span_list(under)
+    detail["static_silent_count"] = len(silent)
+    detail["static_silent"] = _span_list(silent)
+    if s_silent:
+        low = min(s_silent, key=lambda x: x[3])
+        min_mean, win_start_s = low[3], (round(low[4], 3) if low[4] is not None else None)
+        detail["min_window_mean"] = round(min_mean, 4)
+        detail["window_start_s"] = win_start_s
+    if f_runs:
+        a, b = max(f_runs, key=lambda r: r[1] - r[0])
+        detail["longest_flat_run_frames"] = int(round((b - a) * fps))
+        detail["longest_flat_run_start_s"] = round(float(a), 3)
+    return bool(s_silent or f_silent), min_mean, win_start_s
 
 
 def _flat_window_spans(flat: Sequence[bool], w: int, fps: float) -> list[tuple[float, float]]:
@@ -164,18 +183,32 @@ def _flat_window_spans(flat: Sequence[bool], w: int, fps: float) -> list[tuple[f
     return [(i / fps, (i + w) / fps) for i in full]
 
 
+def _flat_windows(flat: Sequence[bool], w: int, fps: float, ivs) -> list[tuple[float, float, bool]]:
+    spans = _flat_window_spans(flat, w, fps)
+    if not spans:
+        return []
+    sp = np.asarray(spans, float)
+    hit = overlap_mask(sp[:, 0], sp[:, 1], ivs)
+    return [(a, b, bool(h)) for (a, b), h in zip(spans, hit)]
+
+
 def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thresholds | None = None,
              intended: Sequence[IntendedEvent] | None = None, words: Sequence[WordTiming] | None = None,
              words_name: str | None = None) -> dict:
     th = th or Thresholds()
     name = "blank or static frames"
     viol = G.FAIL if th.strict_style else G.WARN
+    thr_text = f"window mean >= {th.motion_min} and flat run < {{w}} frames"
+    if words is not None:
+        thr_text += "; static windows under speech are info"
+    ivs = speech_intervals(words, th.speech_pad_s) if words is not None else []  # validates the padding
+    winfo = _words_info(words, words_name)
     w = max(2, int(round(th.window_s * fps)))
     means = _window_means(diff, w)
     if len(means) == 0:
         return G.make_gate("S01", name, G.NOTM, None, f"window mean >= {th.motion_min}", LESSON,
                            {"reason": f"clip shorter than the {th.window_s} s window", "steps": len(diff),
-                            "threshold_source": "S"})
+                            "threshold_source": "S", **winfo})
     flat = [s <= th.flat_range for s in spread]
     if intended is None:
         lo = int(np.argmin(means))
@@ -193,13 +226,17 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
             "threshold_source": "S",
         }
         if words is not None:
-            sspans = [(i / fps, (i + w) / fps) for i in np.flatnonzero(means < th.motion_min)]
-            if _words_verdict(detail, th, words, words_name, sspans, _flat_window_spans(flat, w, fps)):
-                static_fail = blank_fail = True
-            else:
-                static_fail = blank_fail = False
+            sidx = np.flatnonzero(means < th.motion_min)
+            sspans = np.asarray([(i / fps, (i + w) / fps) for i in sidx], float).reshape(-1, 2)
+            hit = overlap_mask(sspans[:, 0], sspans[:, 1], ivs)
+            swins = [(float(a), float(b), bool(h), float(means[i]), float(a))
+                     for (a, b), h, i in zip(sspans, hit, sidx)]
+            static_fail, min_mean, win_start_s = _words_verdict(
+                detail, th, words, words_name, fps, ivs, swins, _flat_windows(flat, w, fps, ivs), min_mean,
+                win_start_s)
+            blank_fail = static_fail
         return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
-                           f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
+                           thr_text.format(w=w), LESSON, detail)
 
     n_frames = max(len(spread), len(diff) + 1)
     hold_mask = covered_mask(n_frames, intended, kinds=HOLD_KINDS)
@@ -217,24 +254,35 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
         min_mean = float(means[lo])
         win_start_s = round(lo / fps, 3)
         static_fail = min_mean < th.motion_min
-        static_spans = [(int(i) / fps, (int(i) + w) / fps) for i in active if means[i] < th.motion_min]
+        swins = None
+        if words is not None:
+            sidx = [int(i) for i in active if means[i] < th.motion_min]
+            sspans = np.asarray([(i / fps, (i + w) / fps) for i in sidx], float).reshape(-1, 2)
+            hit = overlap_mask(sspans[:, 0], sspans[:, 1], ivs)
+            swins = [(float(a), float(b), bool(h), float(means[i]), float(a))
+                     for (a, b), h, i in zip(sspans, hit, sidx)]
     else:
         unheld_diff = [d for d, h in zip(diff, step_held) if not h]
         if not unheld_diff:
             return G.make_gate("S01", name, G.NOTM, None, f"window mean >= {th.motion_min}", LESSON,
                                {"reason": "all frames covered by intended holds", "steps": len(diff),
-                                "intended_holds": hold_events, "threshold_source": "S"})
+                                "intended_holds": hold_events, "threshold_source": "S", **winfo})
         unheld_means = _window_means(unheld_diff, w)
         min_mean = float(np.min(unheld_means)) if len(unheld_means) > 0 else float(np.mean(unheld_diff))
         win_start_s = None
         static_fail = min_mean < th.motion_min
-        # windows of consecutive un-held steps: the span runs from the first to the last step of the window
-        uidx = [j for j, h in enumerate(step_held) if not h]
-        if len(unheld_means) > 0:
-            static_spans = [(uidx[k] / fps, (uidx[k + w - 1] + 1) / fps)
-                            for k in range(len(unheld_means)) if unheld_means[k] < th.motion_min]
-        else:
-            static_spans = [(uidx[0] / fps, (uidx[-1] + 1) / fps)] if static_fail else []
+        # windows of w consecutive un-held steps; a window is under speech when any of its own (un-held) steps
+        # overlaps speech, so a word lying entirely inside a hold covers nothing
+        swins = None
+        if words is not None:
+            uidx = [j for j, h in enumerate(step_held) if not h]
+            us = np.concatenate([[0], np.cumsum(speech_mask(len(diff), fps, ivs)[uidx].astype(np.int64))])
+            if len(unheld_means) > 0:
+                swins = [(uidx[k] / fps, (uidx[k + w - 1] + 1) / fps, bool(us[k + w] - us[k] > 0),
+                          float(unheld_means[k]), None)
+                         for k in range(len(unheld_means)) if unheld_means[k] < th.motion_min]
+            else:
+                swins = [(uidx[0] / fps, (uidx[-1] + 1) / fps, bool(us[-1] > 0), min_mean, None)] if static_fail else []
 
     detail = {
         "min_window_mean": round(min_mean, 4), "window_start_s": win_start_s,
@@ -246,13 +294,12 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
         "threshold_source": "S",
     }
     if words is not None:
-        if _words_verdict(detail, th, words, words_name, static_spans,
-                          _flat_window_spans(unintended_flat, w, fps)):
-            static_fail = blank_fail = True
-        else:
-            static_fail = blank_fail = False
+        static_fail, min_mean, win_start_s = _words_verdict(
+            detail, th, words, words_name, fps, ivs, swins, _flat_windows(unintended_flat, w, fps, ivs), min_mean,
+            win_start_s)
+        blank_fail = static_fail
     return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
-                       f"window mean >= {th.motion_min} and flat run < {w} frames", LESSON, detail)
+                       thr_text.format(w=w), LESSON, detail)
 
 
 # ------------------------------------------------------------------ camera dump (S02, S03, S05)
@@ -714,6 +761,7 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
     """Run the selected gates. Raises OSError for a missing input file and ValueError for unknown gate ids,
     invalid intended events or malformed word timings; everything that cannot be measured is a NOTM gate with a reason."""
     th = th or Thresholds()
+    speech_intervals([], th.speech_pad_s)  # raises WordTimingsError (a ValueError) before anything runs
     only = set(only)
     unknown = only - set(ALL_GATES)
     if unknown:
@@ -735,7 +783,11 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
     if words_path is not None:
         word_list = load_word_timings(words_path)
     elif words is not None:
-        word_list = list(words)
+        if isinstance(words, (list, tuple)) and all(isinstance(x, WordTiming) for x in words):
+            word_list = list(words)
+        else:
+            word_list = load_word_timings(list(words) if isinstance(words, tuple) else words)
+    winfo = _words_info(word_list, safe_name(words_path) if words_path is not None else None)
 
     def notm(gid: str, reason: str, **extra):
         gates.append(G.make_gate(gid, NAMES[gid], G.NOTM, None, None, LESSON, {"reason": reason, **extra}))
@@ -762,9 +814,9 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
             validate_coverage(intended_events, total_frames)
     if "S01" in only:
         if not video:
-            notm("S01", "no video given")
+            notm("S01", "no video given", **winfo)
         elif video_err:
-            notm("S01", video_err)
+            notm("S01", video_err, **winfo)
         else:
             try:
                 diff, spread = motion_series(video)
@@ -772,7 +824,7 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
                 diff, spread = [], []
                 video_err = scrub_text(f"video unreadable: {e}")
             if video_err:
-                notm("S01", video_err)
+                notm("S01", video_err, **winfo)
             else:
                 gates.append(gate_s01(diff, spread, facts["fps"], th, intended=intended_events, words=word_list,
                                       words_name=safe_name(words_path) if words_path is not None else None))
@@ -871,13 +923,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         doc = run(x.video, x.dump, x.log, cuts, x.auto_cuts, x.only.split(",") if x.only else ALL_GATES, th, tone,
                   intended=x.intended, words=x.words)
     except (ValueError, IntendedError) as e:
-        print(f"usage error: {e}", file=sys.stderr)
+        print(scrub_text(f"usage error: {e}"), file=sys.stderr)
         return G.EXIT_USAGE
     except (OSError, subprocess.CalledProcessError) as e:
-        print(f"io error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(scrub_text(f"io error: {type(e).__name__}: {e}"), file=sys.stderr)
         return G.EXIT_IO
     except Exception as e:  # noqa: BLE001 - the exit-code contract: internal errors are 4, never a FAIL
-        print(f"internal error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(scrub_text(f"internal error: {type(e).__name__}: {e}"), file=sys.stderr)
         return G.EXIT_INTERNAL
     if x.output:
         G.write(x.output, doc)

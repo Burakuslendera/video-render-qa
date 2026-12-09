@@ -37,6 +37,8 @@ def test_load_sorts_by_start_and_accepts_dict_list_and_file(tmp_path):
     [{"start_s": 0, "end_s": float("inf"), "word": "a"}],
     [{"start_s": -0.1, "end_s": 1, "word": "a"}],
     [{"start_s": 2, "end_s": 1, "word": "a"}],
+    [{"start_s": 0, "end_s": 10 ** 400, "word": "a"}],
+    [{"start_s": -(10 ** 400), "end_s": 1, "word": "a"}],
 ])
 def test_malformed_input_raises_a_clear_error(bad):
     with pytest.raises(wt.WordTimingsError):
@@ -80,3 +82,9 @@ def test_overlap_is_strict_and_speech_mask_covers_frame_spans():
     with pytest.raises(wt.WordTimingsError):
         wt.speech_mask(3, 0.0, iv)
     assert isinstance(wt.overlap_mask([], [], iv), np.ndarray)
+
+
+def test_unsupported_schema_value_is_truncated_in_the_error():
+    with pytest.raises(wt.WordTimingsError) as ei:
+        wt.load_word_timings({"schema": "x" * 500, "words": []})
+    assert len(str(ei.value)) < 150 and "x" * 41 not in str(ei.value)

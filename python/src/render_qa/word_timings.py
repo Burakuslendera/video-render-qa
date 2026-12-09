@@ -28,6 +28,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from .pathscrub import scrub_text
+
 SCHEMA_NAME = "word-timings/1"
 
 
@@ -43,7 +45,12 @@ class WordTiming:
 
 
 def _is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _parse_word(idx: int, item: Any) -> WordTiming:
@@ -74,7 +81,8 @@ def load_word_timings(src: Path | str | dict | list) -> list[WordTiming]:
         payload = src
     if isinstance(payload, dict):
         if "schema" in payload and payload["schema"] != SCHEMA_NAME:
-            raise WordTimingsError(f"unsupported schema {payload['schema']!r}; expected {SCHEMA_NAME!r}")
+            shown = scrub_text(repr(str(payload["schema"])[:40]))
+            raise WordTimingsError(f"unsupported schema {shown}; expected {SCHEMA_NAME!r}")
         if "words" not in payload:
             raise WordTimingsError("word-timings object must contain a 'words' list")
         raw = payload["words"]

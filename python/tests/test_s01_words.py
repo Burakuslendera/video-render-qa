@@ -162,3 +162,77 @@ def test_video_end_to_end_and_cli(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "usage error" in err and str(tmp_path) not in err
     assert sg.main(["--video", str(v), "--words", str(tmp_path / "missing.json"), "--only", "S01"]) == 3
+
+
+def test_a_word_inside_a_hold_does_not_cover_the_frames_around_it():
+    # 200 static frames, a 10-frame hold every 30 frames, one 33 ms word in each hold, no padding
+    diff = [0.0] * 199
+    holds = [I.IntendedEvent(frame_range=(a, a + 9), kind="hold", reason="r") for a in range(20, 200, 30)]
+    th = sg.Thresholds(speech_pad_s=0.0)
+    assert sg.gate_s01(diff, [50.0] * 200, FPS, th, intended=holds)["status"] == "WARN"
+    in_holds = words(*[((a + 2) / FPS, (a + 3) / FPS) for a in range(20, 200, 30)])
+    g = sg.gate_s01(diff, [50.0] * 200, FPS, th, intended=holds, words=in_holds)
+    assert g["status"] == "WARN" and g["detail"]["static_windows_silent"] > 0
+    assert g["detail"]["static_windows_under_speech"] == 0
+    # speech over the un-held steps does cover them
+    assert sg.gate_s01(diff, [50.0] * 200, FPS, th, intended=holds, words=words((0.0, 7.0)))["status"] == "PASS"
+
+
+def test_a_violation_under_words_points_at_the_silent_window():
+    # frozen 0.67 .. 2.0 s under speech, near-static stretch from about 4 s that nobody speaks over
+    diff = [1.0] * 20 + [0.0] * 40 + [1.0] * 60 + [0.0] * 40 + [1.0] * 40
+    spread = [50.0] * 201
+    plain = sg.gate_s01(diff, spread, FPS)
+    g = sg.gate_s01(diff, spread, FPS, words=words((0.5, 2.5)))
+    assert g["status"] == "WARN" and plain["status"] == "WARN"
+    d = g["detail"]
+    assert 3.9 <= d["window_start_s"] <= 4.4 and plain["detail"]["window_start_s"] < 1.0
+    assert d["static_silent"] and d["static_silent"][0]["start_s"] >= 3.9
+    assert d["static_silent_count"] == len(d["static_silent"]) and d["static_under_speech"]
+    # all windows under speech: the measurement stays the plain minimum
+    ok = sg.gate_s01(diff, spread, FPS, words=words((0.0, 6.0)))
+    assert ok["status"] == "PASS" and ok["detail"]["window_start_s"] == plain["detail"]["window_start_s"]
+    assert ok["detail"]["static_silent"] == [] and ok["detail"]["static_silent_count"] == 0
+
+
+def test_silent_flat_run_is_reported_and_counts_are_split():
+    diff, spread = [1.0] * 119, [50.0] * 20 + [0.0] * 40 + [50.0] * 20 + [0.0] * 40
+    g = sg.gate_s01(diff, spread, FPS, words=words((0.0, 2.2)))
+    d = g["detail"]
+    assert g["status"] == "WARN"
+    assert d["static_windows_silent"] == 0 and d["flat_runs_silent"] == 1
+    assert d["longest_flat_run_frames"] == 40 and d["longest_flat_run_start_s"] == 2.667  # the silent run, not the spoken one
+    assert type(d["longest_flat_run_start_s"]) is float
+    assert d["static_silent_count"] == 1 and d["static_under_speech_count"] == 1
+
+
+def test_threshold_text_and_notm_details_with_words():
+    w = words((1.0, 2.0))
+    assert "static windows under speech are info" in sg.gate_s01(DIFF, SPREAD, FPS, words=w)["threshold"]
+    assert "under speech" not in sg.gate_s01(DIFF, SPREAD, FPS)["threshold"]
+    short = sg.gate_s01([1.0] * 10, [50.0] * 11, FPS, words=w, words_name="n.json")
+    assert short["status"] == "NOTM" and short["detail"]["words_input"] == "n.json" and short["detail"]["words_count"] == 1
+    allhold = sg.gate_s01([0.0] * 60, [50.0] * 61, FPS, intended=[I.IntendedEvent(frame_range=(0, 60), kind="hold",
+                                                                                 reason="r")], words=w)
+    assert allhold["status"] == "NOTM" and allhold["detail"]["words_count"] == 1
+    assert "words_input" not in sg.gate_s01([1.0] * 10, [50.0] * 11, FPS)["detail"]
+
+
+def test_run_validates_words_objects_and_the_pad_before_anything_runs():
+    with pytest.raises(wt.WordTimingsError):
+        sg.run(None, only=["S01"], words=[{"start_s": 2, "end_s": 1, "word": "a"}])
+    with pytest.raises(wt.WordTimingsError):
+        sg.run(None, only=["S01"], words=[1])
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(wt.WordTimingsError):
+            sg.run(None, only=["S01"], th=sg.Thresholds(speech_pad_s=bad))
+    r = sg.run(None, only=["S01"], words=[{"start_s": 0.1, "end_s": 0.2, "word": "a"}])
+    assert r["gates"][0]["status"] == "NOTM" and r["gates"][0]["detail"]["words_count"] == 1
+    r = sg.run(None, only=["S01"], words=words((0.1, 0.2)))
+    assert r["gates"][0]["detail"]["words_count"] == 1
+
+
+def test_cli_rejects_a_bad_pad_without_a_video(capsys):
+    for pad in ("-1", "nan"):
+        assert sg.main(["--words", "unused.json", "--speech-pad-s", pad, "--only", "S01"]) == 2
+    assert "usage error" in capsys.readouterr().err

@@ -374,3 +374,14 @@ def test_screen_gates_words_input_is_stored_by_name_only(tmp_path):
     assert s01["detail"]["words_input"] == "words_a.json"
     assert "words_a.json" in z["inputs"] and "clip_a.mp4" in z["inputs"]
     assert_no_leak(z, tmp_path)
+
+
+def test_screen_gates_missing_words_file_does_not_print_the_path(tmp_path, capsys):
+    from render_qa import screen_gates
+    secret = tmp_path / "private_dir_xyz"
+    secret.mkdir()
+    rc = screen_gates.main(["--words", str(secret / "missing.json"), "--only", "S01"])
+    err = capsys.readouterr().err
+    assert rc == 3 and "io error" in err
+    assert str(tmp_path) not in err and "private_dir_xyz" not in err
+    assert_no_leak(err, tmp_path)
