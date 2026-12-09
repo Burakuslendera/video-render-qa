@@ -404,3 +404,35 @@ def test_gl_adapter_rules():
     assert g.check({"sequence": [RTX], "still_1": [RTX]}, software_ok=False)["verdict"] == "ok"
     assert g.check({"sequence": [RTX], "still_1": [INTEL]}, software_ok=False)["verdict"] == "mixed"
     assert g.check({"sequence": [SWIFT, SWIFT]}, software_ok=True)["verdict"] == "ok"
+
+
+def test_stored_result_has_no_absolute_path(tmp_path, fake_npx):
+    """project, sequence_dir and the recorded Remotion commands are stored by file name only."""
+    from leakcheck import assert_no_leak
+    out = tmp_path / "res" / "o.json"
+    seq = tmp_path / "work" / "seq_dir"
+    seq.mkdir(parents=True)
+    Image.fromarray(scene(seed=1)).save(seq / "element-1.png")
+    proj = tmp_path / "proj_dir"
+    proj.mkdir()
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--project", str(proj), "--sequence-dir", str(seq),
+                      "--props", str(tmp_path / "props.json"), "--no-machine", "-o", str(out)],
+                     runner=_fake_runner([]))
+    z = read_envelope(out)
+    assert z["data"]["project"] == "proj_dir" and z["data"]["sequence_dir"] == "seq_dir"
+    assert any("--props=props.json" in c for cmd in z["data"]["commands"] for c in cmd)
+    assert_no_leak(z, tmp_path)
+
+
+def test_stored_gpu_args_keep_the_first_flag_name(tmp_path, fake_npx):
+    from leakcheck import assert_no_leak
+    out = tmp_path / "res" / "o.json"
+    seq = tmp_path / "work" / "seq_dir"
+    seq.mkdir(parents=True)
+    Image.fromarray(scene(seed=1)).save(seq / "element-1.png")
+    seek_parity.main(["-c", "Comp", "--frames", "1", "--sequence-dir", str(seq), "--gl", "angle",
+                      "--props", str(tmp_path / "p.json"), "--no-machine", "-o", str(out)],
+                     runner=_fake_runner([]))
+    z = read_envelope(out)
+    assert z["data"]["gpu_args"][0] == "--gl=angle" and "--props=p.json" in z["data"]["gpu_args"]
+    assert_no_leak(z, tmp_path)

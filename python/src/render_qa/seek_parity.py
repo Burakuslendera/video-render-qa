@@ -40,7 +40,8 @@ from .gpu_lock import RC_LOCK_SETUP, LockSetupError, held_by_ancestor
 from .proctree import run_tracked
 from . import gl_adapter
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, add_common_args, envelope, gpu_lock, image_sequence,
-                     machine_record, npx_path, read_image_rgb, utf8_stdout, write_json)
+                     machine_record, npx_path, read_image_rgb, redact_command, utf8_stdout, write_json)
+from .pathscrub import safe_name
 from .config import guard as _config_guard
 
 
@@ -263,7 +264,7 @@ def main(argv=None, runner=_run):
             results.append({"frame": n, "identical": False, "error": f"frame {n} missing from the sequence"})
             continue
         ms, mq = _pixel_md5(st), _pixel_md5(seq_frames[n])
-        rec = {"frame": n, "t_s": round(n / a.fps, 4), "still": str(st), "sequence": str(seq_frames[n]),
+        rec = {"frame": n, "t_s": round(n / a.fps, 4), "still": safe_name(st), "sequence": safe_name(seq_frames[n]),
                "md5_still": ms, "md5_sequence": mq, "identical": ms == mq}
         if ms != mq:
             rec["diff"] = _diff(st, seq_frames[n])
@@ -285,12 +286,13 @@ def main(argv=None, runner=_run):
     z = envelope("seek-parity", groups=a.group, result=result, summary=summary,
                  criterion="pixel md5 of `still --frame=N` equals pixel md5 of frame N in the sequential render",
                  machine=machine,
-                 data={"composition": a.composition, "project": str(project), "sequence_dir": str(seq),
+                 data={"composition": a.composition, "project": safe_name(project),
+                       "sequence_dir": safe_name(seq),
                        "sequence_source": "provided (flags unknown)" if a.sequence_dir else "rendered",
                        "warnings": warnings,
                        "gl_check": gl_check, "adapters": gl_check["per_call"],
-                       "gpu_args": shared, "commands": commands, "lock_wait_s": waited, "gpu_lock_mode": lock_mode, "timings": timings,
-                       "frames": results, "log": str(log)})
+                       "gpu_args": redact_command(["_", *shared])[1:], "commands": [redact_command(c) for c in commands], "lock_wait_s": waited, "gpu_lock_mode": lock_mode, "timings": timings,
+                       "frames": results, "log": safe_name(log)})
     write_json(z, a.output)
     return 0 if result == RESULT_PASS else 1
 

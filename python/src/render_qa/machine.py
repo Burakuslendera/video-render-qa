@@ -12,7 +12,8 @@ from pathlib import Path
 import psutil
 
 from .common import (RESULT_FAIL, RESULT_NOTM, RESULT_PASS, envelope, gpu_lock_dir, lock_is_stale, read_lock_owner,
-                     utf8_stdout, write_json)
+                     redact_command, utf8_stdout, write_json)
+from .pathscrub import safe_name, scrub_text, scrub_value
 from .gpu_lock import RC_LOCK_SETUP, UNREADABLE, LockSetupError
 from .config import ConfigError
 from .config import guard as _config_guard
@@ -481,7 +482,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
             continue
         if pid in exclude:
             continue
-        rec = {"pid": pid, "name": p.info.get("name"), "cpu_pct": round(cpu, 1)}
+        rec = {"pid": pid, "name": scrub_text(p.info.get("name")), "cpu_pct": round(cpu, 1)}
         needs_cmd = name in CMDLINE_NAMES or name in PYTHON_NAMES or name in RENDER_NAMES
         cmd = _cmdline(p) if needs_cmd else []
         kind = classify(name, cmd)
@@ -489,7 +490,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
             blender_gui.append(rec | {"note": "GUI process; never touched"})
             continue
         if kind:
-            render.append(rec | {"kind": kind, "command": _shorten(" ".join(cmd))})
+            render.append(rec | {"kind": kind, "command": _shorten(" ".join(redact_command(cmd)))})
             continue
         if any(d in exe for d in GAME_ROOT_PATTERNS) and name not in GAME_EXCLUDE and "launcher" not in name:
             games.append(rec | {"note": "application/game from a Steam/Epic library; never touched"})
@@ -520,7 +521,7 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
                 gpu_readable, gpu_util = None, None
             else:
                 why = next((g["error"] for g in gpu_reads if "error" in g), "no reading")
-                unknown.append(f"GPU telemetry unreadable ({why})")
+                unknown.append(scrub_text(f"GPU telemetry unreadable ({why})"))
     lock_config_error = lock_error_obj = None
     try:
         lock = gpu_lock_dir()
@@ -530,16 +531,17 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
     lock_state = None
     blockers = []
     if lock_config_error is not None:
-        blockers.append(f"GPU lock setting is invalid: {lock_config_error}" if not isinstance(lock_error_obj, ConfigError)
-                        else f"config file is invalid: {lock_config_error}")
+        blockers.append(scrub_text(f"GPU lock setting is invalid: {lock_config_error}"
+                                   if not isinstance(lock_error_obj, ConfigError)
+                                   else f"config file is invalid: {lock_config_error}"))
     if owner is not None:
         stale, why = lock_is_stale(lock)
         shown = {"unreadable": True} if owner is UNREADABLE else owner
-        lock_state = {"owner": shown, "stale": stale, "reason": why}
+        lock_state = {"owner": scrub_value(shown), "stale": stale, "reason": scrub_text(why)}
         mine = isinstance(owner, dict) and owner.get("pid") == os.getpid()
         if not stale and not mine:
-            who = owner.get("owner", "?") if isinstance(owner, dict) and owner else "?"
-            blockers.append(f"GPU lock is held: {who} ({why})")
+            who = scrub_text(str(owner.get("owner", "?"))) if isinstance(owner, dict) and owner else "?"
+            blockers.append(f"GPU lock is held: {who} ({scrub_text(why)})")
     if system_cpu > LOAD_CPU_PCT:
         blockers.append(f"CPU {system_cpu:.0f}% (>{LOAD_CPU_PCT:.0f})")
     if gpu_util is not None and gpu_util > LOAD_GPU_PCT:
@@ -569,15 +571,15 @@ def machine_state(interval: float = 1.0, exclude_pids: set[int] | None = None, *
         "cpu_cores": ncpu,
         "ram_used_pct": mem.percent,
         "ram_free_mb": ram_free_mb,
-        "gpu": gpu_last,
+        "gpu": scrub_value(gpu_last),
         "gpu_readable": gpu_readable,
         "gpu_presence": presence,
         "gpu_utilization_peak_pct": gpu_util,
         "gpu_util_samples": [round(u, 1) for u in gpu_util_samples],
         "gpu_processes": _gpu_processes() if read_gpu else [],
         "gpu_lock": lock_state,
-        "gpu_lock_folder": str(lock) if lock is not None else None,   # None: no lock opted in (the default)
-        "gpu_lock_config_error": lock_config_error,
+        "gpu_lock_folder": safe_name(lock) if lock is not None else None,   # the folder name only; None: no lock opted in
+        "gpu_lock_config_error": scrub_text(lock_config_error) if lock_config_error is not None else None,
         "render_processes": render,
         "blender_gui": blender_gui,
         "game_processes": games,
