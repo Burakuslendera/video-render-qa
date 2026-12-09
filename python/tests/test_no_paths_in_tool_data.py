@@ -354,6 +354,29 @@ def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, 
     assert_no_leak(d, tmp_path, extra=(account,))
 
 
+# ---------------------------------------------------------------- glyph-check
+
+def test_glyph_check_stores_font_names_only(tmp_path):
+    import struct
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_glyph_check import font, BASIC
+    d = tmp_path / "fonts" / "private_dir"
+    d.mkdir(parents=True)
+    f = d / "face.ttf"
+    f.write_bytes(font(BASIC))
+    out = tmp_path / "res" / "gl.json"
+    out.parent.mkdir()
+    run_cli("render_qa.glyph_check", "--font", f, "-o", out)
+    z = load(out)
+    assert z["inputs"] and list(z["inputs"]) == ["face.ttf"]
+    assert z["gates"][0]["detail"]["fonts"] == ["face.ttf"]
+    assert_no_leak(z, tmp_path)
+    bad = d / "w.woff"
+    bad.write_bytes(b"wOFF" + bytes(80))
+    p = run_cli("render_qa.glyph_check", "--font", bad, ok=(2,))
+    assert_no_leak({"stderr": p.stderr}, tmp_path)
+
+
 # ---------------------------------------------------------------- screen-gates --words
 
 def test_screen_gates_words_input_is_stored_by_name_only(tmp_path):

@@ -185,7 +185,7 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 4. Compare frames by the **worst frame**: PSNR plus where it differs (`frame-diff` bounding box and heatmap), not an average. Look at the heatmap before searching for a cause.
 5. Look at **full-size frames**, not contact sheets, and overlay the measurement region and mask on a frame before measuring: a "correct" alpha was once measured on the ground instead of the page.
 6. Check that an output exists before trusting a log; check a quality estimate taken from a log against a measurement; an estimate from the first frames of a render was wrong by a factor of 3 to 4.
-7. After a render-setting change run `flicker-scan`. A drawtext filter needs an explicit `fontfile` (fonts differ between machines).
+7. After a render-setting change run `flicker-scan`. A drawtext filter needs an explicit `fontfile` (fonts differ between machines); `python/tests/test_drawtext_fontfile.py` lints every Python source for it, and `glyph-check` verifies that a font maps the Turkish letters and the text you draw. drawtext takes ONE font file and has no fallback, so check that file alone (one `--font`); a union of several fonts can PASS text that drawtext still draws as missing-glyph boxes.
 8. A scoring tool is not a gate until it has run on positive, negative and external clips, its bands are frozen and hashed, and its version is in every result; do not tune a metric on the clip it will judge.
 9. OCR drops diacritics: tolerate known drops in verifiers and test them with locale sample text.
 
