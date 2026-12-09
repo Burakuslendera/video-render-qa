@@ -19,6 +19,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `insert-check` | checks a Blender insert (PNG RGBA frames plus `insert.json`) against the pinned colour and determinism contract of the 3D bridge: manifest values, frame rate and count, 8-bit RGBA files of the manifest size, no text chunks; reports the covered area per frame as information; exit 0 PASS or WARN, 1 FAIL, 2 when the manifest is missing, unreadable or not valid JSON |
 | `mask-diff` | checks a placed Blender insert against the 2D layer rendered without it: exactly equal on the transparent mask, outside the insert rectangle and outside its frames; opaque and edge pixels within a level of the straight-alpha composite |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway`; style-threshold violations (S01, S02, S03, S07) are `WARN` (exit 0) unless `--strict-style` makes them `FAIL`, see "Style thresholds and WARN" below |
+| `glyph-check` | font coverage gates GL01-GL02 from a built-in `cmap` reader (TTF, OTF, TTC via `--face`; WOFF/WOFF2 refused): `--font F` (repeatable, a fallback chain whose coverage is the union) must map the Turkish letters (GL01, `--no-default-set` drops it) and every non-space character of `--chars` / `--text-file` (GL02). A missing glyph is `FAIL` (exact lookup); an unreadable font is exit 2. A mapped code point does not prove a non-empty outline. See "glyph-check" below |
 | `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), integrated loudness (`--target-lufs`, default -14 LUFS, a common streaming-platform convention and not the EBU R128 broadcast target of -23 LUFS) and true peak (`--max-true-peak`, default -1 dBTP as in EBU R128; `--lufs-tol`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`). Without `--expected-frames` or `--segments`, FM01 is `NOTM` and the run exits 1; a loudness measurement that cannot be made (no audio stream, ffmpeg failure) is FM03 `NOTM` with the reason in `detail.error`. See "final-mux" below |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
@@ -61,6 +62,25 @@ uv run --locked screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --s
   delivery. The -1 dBTP ceiling is the EBU R128 / ITU-R BS.1770 value.
 - FM03 is `NOTM` when the clip has no audio stream or ffmpeg cannot measure it; `detail.error` holds the reason
   (`no audio stream` or the tail of the ffmpeg error text).
+
+## glyph-check
+
+`glyph-check --font F.ttf [--font G.ttf] [--chars TEXT] [--text-file T.txt] [--face N] [--no-default-set]` reads the
+`cmap` table with a small built-in parser (no fontTools) and checks that the fonts map the characters a render needs.
+GL01 requires the Turkish set (c-cedilla, g-breve, dotless i, dotted I, o-umlaut, s-cedilla, u-umlaut, both cases);
+GL02 requires every non-whitespace, non-control, non-format character of `--chars` and `--text-file` (UTF-8). A missing
+character is a measured fact (exact lookup) and `FAIL`s; the missing characters are listed as code points (first 50,
+the count is exact).
+
+- Several `--font` options are a fallback chain. Coverage is the union, so the order does not change the verdict (it
+  only matters for rendering).
+- TrueType, OpenType-CFF and `.ttc` collections are read (Unicode subtables, formats 0, 4, 6, 12). WOFF and WOFF2 are
+  refused as an unsupported container. A truncated or damaged font is exit 2 with one line on stderr; an unreadable
+  file is exit 3.
+- A mapped code point does not prove a non-empty outline (a `.notdef`-like blank glyph still counts as covered). That is
+  not measured here.
+- The repo-wide companion is `tests/test_drawtext_fontfile.py`: every `drawtext` filter in the tracked Python sources
+  must name `fontfile=`.
 
 ## Flicker, shimmer and frame difference
 
