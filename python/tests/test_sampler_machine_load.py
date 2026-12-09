@@ -969,3 +969,19 @@ def test_job_cpu_seconds_counts_finished_processes():
         assert job.cpu_seconds() > 0.2          # the process is gone, its CPU time is still in the job
     finally:
         job.close()
+
+
+def test_stored_command_has_no_path_clean_and_not_measured(tmp_path, quiet_machine):
+    """The measured command is stored through redact_command (file names only), in both result shapes."""
+    from leakcheck import assert_no_leak
+    rc, z, doc, marker, out = _run(tmp_path, "--no-gpu")
+    assert rc == 0 and marker.exists()
+    assert z["data"]["command"].split()[0] == Path(sys.executable).name and "marker.txt" in z["data"]["command"]
+    assert_no_leak(z, tmp_path)
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    quiet_machine.state = dict(CLEAN_STATE, idle=False, load_label="noisy", blockers=["CPU 99% (>20)"])
+    rc, z, doc, marker, out = _run(busy, "--no-gpu")
+    assert rc == 1 and z["result"] == "NOTM" and not marker.exists()
+    assert z["data"]["command"].split()[0] == Path(sys.executable).name
+    assert_no_leak(z, busy)

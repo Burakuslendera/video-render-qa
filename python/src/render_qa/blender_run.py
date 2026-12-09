@@ -39,7 +39,8 @@ from pathlib import Path
 import psutil
 
 from . import config
-from .common import RESULT_FAIL, RESULT_PASS, envelope, utf8_stdout, write_json
+from .common import RESULT_FAIL, RESULT_PASS, envelope, redact_command, utf8_stdout, write_json
+from .pathscrub import safe_name, scrub_text, scrub_value
 from .proctree import tree_records
 from .winjob import popen_in_job
 from .config import guard as _config_guard
@@ -251,13 +252,27 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def result_data(res: BlenderResult, *, timeout_s, exit_code: int, gpu_lock, gpu_lock_mode) -> dict:
+    """The `data` block of a blender-run result. The executable is stored by its file name and the command line
+    through `redact_command` (file names only), so a stored result never carries the user's folders; the real
+    paths stay in memory (`res`)."""
+    blender = scrub_value(dict(res.blender))      # a probe error text can name the folder too
+    if res.blender.get("path"):
+        blender["path"] = safe_name(res.blender["path"])
+    return {"blender": blender, "cmd": redact_command(res.cmd), "flags": FIXED_FLAGS,
+            "returncode": res.returncode, "timed_out": res.timed_out,
+            "timeout_s": timeout_s, "duration_s": round(res.duration_s, 3),
+            "exit_code": exit_code, "gpu_lock": gpu_lock, "gpu_lock_mode": gpu_lock_mode,
+            "stdout_tail": scrub_text(res.stdout[-TAIL_CHARS:]), "stderr_tail": scrub_text(res.stderr[-TAIL_CHARS:])}
+
+
 def _failure(a, rc: int, summary: str) -> int:
     """Without a Blender run there is no result to report, but with -o a FAIL envelope is still written, so
     the summary tool sees the attempt."""
     print(f"blender-run: {summary}", file=sys.stderr, flush=True)
     if a.output:
         try:
-            write_json(envelope("blender-run", groups=a.group, result=RESULT_FAIL, summary=summary,
+            write_json(envelope("blender-run", groups=a.group, result=RESULT_FAIL, summary=scrub_text(summary),
                                 criterion="Blender exits 0 within the timeout",
                                 data={"flags": FIXED_FLAGS, "exit_code": rc, "gpu_lock": a.gpu_lock}), a.output)
         except OSError as e:
@@ -329,11 +344,8 @@ def main(argv=None) -> int:
                else f"Blender exited {res.returncode} after {res.duration_s:.1f} s")
     env_ = envelope("blender-run", groups=a.group, result=RESULT_PASS if rc == RC_OK else RESULT_FAIL,
                     summary=summary, criterion="Blender exits 0 within the timeout",
-                    data={"blender": res.blender, "cmd": res.cmd, "flags": FIXED_FLAGS,
-                          "returncode": res.returncode, "timed_out": res.timed_out,
-                          "timeout_s": a.timeout, "duration_s": round(res.duration_s, 3),
-                          "exit_code": rc, "gpu_lock": a.gpu_lock, "gpu_lock_mode": lock_mode,
-                          "stdout_tail": res.stdout[-TAIL_CHARS:], "stderr_tail": res.stderr[-TAIL_CHARS:]})
+                    data=result_data(res, timeout_s=a.timeout, exit_code=rc, gpu_lock=a.gpu_lock,
+                                     gpu_lock_mode=lock_mode))
     write_json(env_, a.output)
     return rc
 

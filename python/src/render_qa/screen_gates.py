@@ -26,6 +26,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
+from .pathscrub import scrub_text
 from . import gates as G
 from .common import (ciede2000, decode_filter, ffmpeg_path, read_video_frames, srgb_to_lab, video_frame_count,
                      video_info)
@@ -69,7 +70,7 @@ def _signalstats(video: str | Path, pre: str = "") -> dict[str, list[float]]:
            "-an", "-f", "null", "-"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError("ffmpeg failed: " + r.stderr.strip()[-300:])
+        raise RuntimeError(scrub_text("ffmpeg failed: " + r.stderr.strip()[-300:]))
     out: dict[str, list[float]] = {}
     for line in r.stdout.splitlines():
         m = _KEY.search(line)
@@ -592,7 +593,7 @@ def detect_cuts(video: str | Path, score: float = 0.3) -> list[int]:  # threshol
            f"select='gt(scene\\,{score})',metadata=print:file=-", "-an", "-f", "null", "-"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError("ffmpeg failed: " + r.stderr.strip()[-300:])
+        raise RuntimeError(scrub_text("ffmpeg failed: " + r.stderr.strip()[-300:]))
     # metadata lines carry pts_time; map to frame index through the frame rate (constant rate, PTS from 0)
     fps = video_fps(video)
     out = []
@@ -666,7 +667,7 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
         try:
             doc = load_dump(dump)
         except (DumpError, json.JSONDecodeError, UnicodeDecodeError) as e:
-            dump_err = f"camera dump unusable: {e}"
+            dump_err = scrub_text(f"camera dump unusable: {e}")
     facts = None
     video_err = None
     if video:
@@ -690,7 +691,7 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
                 diff, spread = motion_series(video)
             except RuntimeError as e:
                 diff, spread = [], []
-                video_err = f"video unreadable: {e}"
+                video_err = scrub_text(f"video unreadable: {e}")
             if video_err:
                 notm("S01", video_err)
             else:

@@ -485,7 +485,7 @@ def test_machine_record_names_no_lock_folder_by_default(unlocked, monkeypatch, t
     assert m["gpu_lock_folder"] is None and m["gpu_lock"] is None
     assert not any("GPU lock" in b for b in m["blockers"])
     monkeypatch.setenv("RENDER_QA_GPU_LOCK", str(tmp_path / "m.lock"))
-    assert machine.machine_state(0.1)["gpu_lock_folder"] == str(tmp_path / "m.lock")
+    assert machine.machine_state(0.1)["gpu_lock_folder"] == "m.lock"      # the folder name only, never its location
 
 
 # ---------------------------------------------------------------- pipeline-run

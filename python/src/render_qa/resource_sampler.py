@@ -43,8 +43,9 @@ from pathlib import Path
 import psutil
 
 from . import __version__, gates, machine
-from .common import RESULT_FAIL, RESULT_NOTM, RESULT_PASS, RESULT_WARN, envelope, font, gpu_lock, utf8_stdout, write_json
+from .common import RESULT_FAIL, RESULT_NOTM, RESULT_PASS, RESULT_WARN, envelope, font, gpu_lock, redact_command, utf8_stdout, write_json
 from .gpu_lock import RC_LOCK_SETUP, LockSetupError
+from .pathscrub import scrub_text
 from .proctree import identity
 from .winjob import popen_in_job
 from .config import guard as _config_guard
@@ -379,7 +380,7 @@ def _measure(a, cmd, lock=None):
             machine_before = machine.machine_state(machine.PRE_INTERVAL_S, samples=machine.PRE_SAMPLES,
                                                    read_gpu=True)
         except Exception as e:      # a machine check that cannot run is "unknown", never "clean"
-            before_error = f"{type(e).__name__}: {e}"
+            before_error = scrub_text(f"{type(e).__name__}: {e}")
     pre = machine.machine_load(machine_before, None, allow_busy=a.allow_busy, no_machine=a.no_machine,
                                gpu_watched=watch_gpu, before_error=before_error)
     if pre["label"] != "clean" and not a.allow_busy:
@@ -404,7 +405,7 @@ def _measure(a, cmd, lock=None):
             pdh = PdhGpu()
             adapters = adapter_names()
         except Exception as e:  # no PDH: nvidia-smi only; the load of other processes' GPU use is then not observed
-            pdh_init_error = f"PDH unavailable: {e}"
+            pdh_init_error = scrub_text(f"PDH unavailable: {e}")
             print(f"[sampler] PDH GPU counters unavailable: {e}", file=sys.stderr)
 
     def short(luid: str) -> str:
@@ -445,7 +446,7 @@ def _not_measured(a, cmd, out_dir, machine_before, load) -> int:
     why = "; ".join(load["reasons"] + load["telemetry_gaps"]) or load["label"]
     doc = _gate_doc(load, command_ran=False, cmd_ok=False, inputs={})
     gates.write(out_dir / "gate-result.json", doc)
-    data = {"command": " ".join(cmd), "command_run": False, "not_measured_reason": why, "exit_code": None,
+    data = {"command": " ".join(redact_command(cmd)), "command_run": False, "not_measured_reason": why, "exit_code": None,
             "total_s": None, "startup_s": None, "render_s": None, "shutdown_s": None, "ms_per_frame": None,
             "frame_count": None, "peak_ws_mb": None, "sample_count": 0,
             "machine_load": load, "gate_result": "gate-result.json", "files": {}}
@@ -569,7 +570,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
                 try:
                     data = pdh.collect()
                 except Exception as e:
-                    pdh_error = f"PDH read failed: {e}"
+                    pdh_error = scrub_text(f"PDH read failed: {e}")
                     data = None
                 if data is not None:
                     ext_vram = 0.0
@@ -689,7 +690,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
     ws_vals = [s["ws_mb"] for s in rows]
     group_peak = {g: max((s.get(f"ws_{g}_mb", 0.0) for s in rows), default=0.0) for g in GROUP_NAMES}
     summary = {
-        "command": " ".join(cmd),
+        "command": " ".join(redact_command(cmd)),
         "exit_code": p.returncode,
         "total_s": r(t_exit),
         "startup_s": r(t_first),
@@ -720,7 +721,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
         "tree_gpu_engine_mean_pct": {k: r(sum(s_[f"tree_engine_{k}_pct"] for s_ in rows) / len(rows), 1)
                                      for k in ("nvidia", "igpu")} if pdh is not None and rows else None,
         "gpu_adapters": adapters,
-        "files": {"csv": str(out_dir / "samples.csv"), "log": str(out_dir / "log.txt")},
+        "files": {"csv": "samples.csv", "log": "log.txt"},      # file names in the output folder (next to measurement.json)
         "notes": ["ms_per_frame = render_s / frame_count; ms_per_frame_interval = render_s / (frame_count - 1)",
                   "ws = Windows working set (psutil rss) summed over the process tree; shared pages may be "
                   "counted twice",
@@ -732,7 +733,7 @@ def _sample(a, cmd, lock, p, job, job_mode, t0, out_dir, regex, total_group, mac
     if a.chart:
         g = dict(summary, _t_first=t_first, _t_last=t_last, _t_exit=t_exit)
         draw_chart(rows, g, out_dir / "memory.png", a.label or "resource-sampler")
-        summary["files"]["chart"] = str(out_dir / "memory.png")
+        summary["files"]["chart"] = "memory.png"
     watch_gpu = not a.no_gpu
     ext_seen = any(r_.get("ext_gpu_engine_pct") is not None for r_ in all_rows)
     presence = machine.gpu_presence() if (not watch_gpu or not ext_seen) else None   # only when it matters

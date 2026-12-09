@@ -137,7 +137,7 @@ result NOTM, unless `--allow-busy` is given (the result is then WARN) or no GPU 
 **Measurements on a shared GPU.** Render time, frame-hash comparisons (seek-parity), solver timing and other
 determinism measurements can be noisy when several jobs share the GPU. A result should say whether it ran under
 concurrent load: the JSON of `blender-run` and `seek-parity` records `gpu_lock_mode` (`held`, `inherited` or `off`),
-the machine record has `gpu_lock_folder` (null = no lock opted in) and the GPU utilisation before the run
+the machine record has `gpu_lock_folder` (the lock folder's name, never its location; null = no lock opted in) and the GPU utilisation before the run
 (`resource-sampler` also watches the CPU, GPU and RAM load of other processes during the run and records it as
 `machine_load`, see "Machine load" below), and a `pipeline-run` stage that ran unlocked carries a
 note. Absence of the lock is not evidence of a quiet machine: when timing matters, opt in to the lock or check
