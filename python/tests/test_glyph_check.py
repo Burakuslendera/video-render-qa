@@ -283,7 +283,8 @@ def test_cli_errors_exit_codes(tmp_path):
     bad = tmp_path / "bad.txt"
     bad.write_bytes(b"\xff\xfe\xfa")
     assert cli("--font", ok, "--text-file", bad).returncode == 2
-    assert cli("--font", ok, "--face", "3").returncode == 2
+    assert cli("--font", ok, "--face", "3", "--chars", "A", "--no-default-set").returncode == 0     # --face is ignored for a plain font
+    assert cli("--font", str(ok) + "#3", "--chars", "A").returncode == 2        # an explicit face on a plain font is an error
 
 
 def test_gate_namespace_registered():
@@ -305,3 +306,173 @@ def test_real_system_font_covers_turkish():
     f = _system_font()
     cps = gc.read_font(f)
     assert {ord(c) for c in TR} <= cps and ord("A") in cps
+
+
+# ---------------------------------------------------------------- review round 1
+
+def fmt4_segments(segs):
+    """Format 4 from [(lo, hi, delta, glyphs_or_None)]: glyphs given -> idRangeOffset into glyphIdArray (one entry
+    per code), else delta only. The final 0xFFFF segment is added."""
+    segs = list(segs) + [(0xFFFF, 0xFFFF, 1, None)]
+    n = len(segs)
+    garr, ros = [], []
+    for i, (lo, hi, delta, glyphs) in enumerate(segs):
+        if glyphs is None:
+            ros.append(0)
+        else:
+            assert len(glyphs) == hi - lo + 1
+            ros.append(2 * (n - i) + 2 * len(garr))
+            garr.extend(glyphs)
+    body = struct.pack(">4H", 2 * n, 0, 0, 0)
+    body += b"".join(struct.pack(">H", s[1]) for s in segs) + b"\0\0"
+    body += b"".join(struct.pack(">H", s[0]) for s in segs)
+    body += b"".join(struct.pack(">H", s[2] & 0xFFFF) for s in segs)
+    body += b"".join(struct.pack(">H", v) for v in ros)
+    body += b"".join(struct.pack(">H", v) for v in garr)
+    return struct.pack(">HHH", 4, 6 + len(body), 0) + body
+
+
+def maxp(num_glyphs):
+    return struct.pack(">IH", 0x00005000, num_glyphs)
+
+
+def test_format4_multi_code_segments_with_range_offsets_and_nonzero_delta():
+    # codes 0x41..0x44 read glyphIdArray [5, 0, 7, 9]; delta 3 is added to non-zero entries only
+    sub = fmt4_segments([(0x41, 0x44, 3, [5, 0, 7, 9]), (0x50, 0x52, 0xFFFF, None)])
+    got = gc.cmap_codepoints(sfnt({b"cmap": cmap_table([(3, 1, sub)])}))
+    # 0x42 reads glyph 0 (not mapped, delta not applied); 0x50..0x52 use delta 0xFFFF: gid = code - 1, never 0 here
+    assert got == {0x41, 0x43, 0x44, 0x50, 0x51, 0x52}
+
+
+def test_format4_range_offset_that_wraps_to_glyph_zero_is_not_covered():
+    sub = fmt4_segments([(0x41, 0x42, 0xFFFF, [1, 2])])           # 1 + 0xFFFF -> 0 (notdef); 2 + 0xFFFF -> 1
+    assert gc.cmap_codepoints(sfnt({b"cmap": cmap_table([(3, 1, sub)])})) == {0x42}
+
+
+def test_format0_reads_and_honours_the_table_end():
+    body = bytes(65) + bytes([1]) + bytes(190)                    # code 65 maps to glyph 1
+    sub = struct.pack(">HHH", 0, 262, 0) + body
+    assert gc.cmap_codepoints(sfnt({b"cmap": cmap_table([(0, 3, sub)])})) == {65}
+    cut = cmap_table([(0, 3, sub)])[:-10]                        # the subtable is cut short inside the table
+    with pytest.raises(gc.FontError):
+        gc.cmap_codepoints(sfnt({b"cmap": cut}))
+
+
+def test_num_glyphs_limits_coverage():
+    cm = cmap_table([(3, 1, fmt4({0x41: 2, 0x42: 9}))])
+    assert gc.cmap_codepoints(sfnt({b"cmap": cm, b"maxp": maxp(5)})) == {0x41}      # gid 9 >= numGlyphs
+    cm12 = cmap_table([(3, 10, fmt12([(0x41, 0x44, 3)]))])                          # gids 3, 4, 5, 6
+    assert gc.cmap_codepoints(sfnt({b"cmap": cm12, b"maxp": maxp(5)})) == {0x41, 0x42}
+    assert gc.cmap_codepoints(sfnt({b"cmap": cm12, b"maxp": maxp(3)})) == set()
+
+
+def test_format6_may_not_pass_the_bmp():
+    with pytest.raises(gc.FontError):
+        gc.cmap_codepoints(sfnt({b"cmap": cmap_table([(0, 3, fmt6(0xFFFF, [1, 1]))])}))
+
+
+def _fmt4_expensive_and_damaged():
+    """Two 0..0xFFFE range-offset segments (65535 reads each) and a last segment that ends before it starts."""
+    segs = [(0, 0xFFFE, 0, None), (0, 0xFFFE, 0, None), (5, 4, 0, None)]
+    n = len(segs) + 1
+    garr = [1] * 0xFFFF
+    body = struct.pack(">4H", 2 * n, 0, 0, 0)
+    ends = [e for _, e, _, _ in segs] + [0xFFFF]
+    starts = [s for s, _, _, _ in segs] + [0xFFFF]
+    ros = [2 * (n - 0), 2 * (n - 1), 0, 0]
+    body += b"".join(struct.pack(">H", v) for v in ends) + b"\0\0"
+    body += b"".join(struct.pack(">H", v) for v in starts)
+    body += b"".join(struct.pack(">H", v) for v in [0, 0, 0, 1])
+    body += b"".join(struct.pack(">H", v) for v in ros)
+    body += b"".join(struct.pack(">H", v) for v in garr)
+    return struct.pack(">HHH", 4, 0, 0) + body
+
+
+def _cmap_many_records(sub, nrec):
+    recs = b"".join(struct.pack(">HHI", 3, 1, 4 + 8 * nrec) for _ in range(nrec))
+    return struct.pack(">HH", 0, nrec) + recs + sub
+
+
+def test_many_records_pointing_at_one_damaged_subtable_finish_fast():
+    import time
+    sub = _fmt4_expensive_and_damaged()
+    for nrec in (1, 20, 65535):
+        data = sfnt({b"cmap": _cmap_many_records(sub, nrec)})
+        t = time.perf_counter()
+        with pytest.raises(gc.FontError):
+            gc.cmap_codepoints(data)
+        assert time.perf_counter() - t < 3.0, nrec          # was 0.36 s per record: hours at 65535
+
+
+def test_many_distinct_damaged_subtables_share_one_work_budget():
+    import time
+    sub = _fmt4_expensive_and_damaged()
+    nrec = 40
+    recs = b"".join(struct.pack(">HHI", 3, 1, 4 + 8 * nrec + k * len(sub)) for k in range(nrec))
+    data = sfnt({b"cmap": struct.pack(">HH", 0, nrec) + recs + sub * nrec})
+    t = time.perf_counter()
+    with pytest.raises(gc.FontError):
+        gc.cmap_codepoints(data)
+    assert time.perf_counter() - t < 3.0
+
+
+def test_many_format12_groups_in_many_records_finish_fast():
+    import time
+    groups = [(0, 0x10FFFF, 1)] * 3
+    sub = fmt12(groups)
+    nrec = 2000
+    recs = b"".join(struct.pack(">HHI", 3, 10, 4 + 8 * nrec) for _ in range(nrec))
+    data = sfnt({b"cmap": struct.pack(">HH", 0, nrec) + recs + sub})
+    t = time.perf_counter()
+    with pytest.raises(gc.FontError):
+        gc.cmap_codepoints(data)
+    assert time.perf_counter() - t < 3.0
+
+
+def test_range_offset_is_bounded_by_the_cmap_table_not_the_file():
+    sub = bytearray(fmt4_segments([(0x41, 0x43, 0, [1, 2, 3])]))
+    cm = cmap_table([(3, 1, bytes(sub[:-4]))])                    # the glyph array is cut: its tail is NOT in the table
+    data = sfnt({b"cmap": cm, b"post": bytes(64)})                # but the next table follows in the file
+    with pytest.raises(gc.FontError):
+        gc.cmap_codepoints(data)
+
+
+def test_face_is_chosen_per_font_with_hash_and_ignored_for_plain_fonts(tmp_path):
+    t0 = {b"cmap": cmap_table([(3, 1, fmt4({0x41: 1}))])}
+    t1 = {b"cmap": cmap_table([(3, 1, fmt4({0x42: 1}))])}
+    f0 = sfnt(t0, base=20)
+    f1 = sfnt(t1, base=20 + len(f0))
+    ttc = write(tmp_path, "c.ttc", b"ttcf" + struct.pack(">HHI", 1, 0, 2) + struct.pack(">2I", 20, 20 + len(f0)) + f0 + f1)
+    plain = write(tmp_path, "p.ttf", font(BASIC))
+    doc = gc.run([plain, f"{ttc}#1"], chars="Bb", default_set=False)          # face 1 of the collection has 'B'
+    assert doc["gates"][0]["status"] == "PASS"
+    doc = gc.run([plain, ttc], chars="B", default_set=False, face=1)             # --face 1 reaches the collection only
+    assert doc["gates"][0]["status"] == "PASS"
+    with pytest.raises(gc.FontError, match="only valid for a font collection"):
+        gc.run([f"{plain}#1"], chars="A", default_set=False)                    # explicit face on a plain font
+    p = cli("--font", plain, "--font", f"{ttc}#1", "--face", "1", "--chars", "Bb", "--no-default-set")
+    assert p.returncode == 0, p.stderr
+    assert gc.split_font_arg(str(plain))[1] is None
+
+
+def test_font_without_unicode_cmap_is_skipped_in_a_chain(tmp_path):
+    mac = write(tmp_path, "mac.ttf", sfnt({b"cmap": cmap_table([(1, 0, fmt6(0, [1]))])}))
+    full = write(tmp_path, "full.ttf", font(BASIC + [ord(c) for c in TR]))
+    doc = gc.run([mac, full])
+    assert doc["gates"][0]["status"] == "PASS"
+    assert doc["gates"][0]["detail"]["skipped_fonts"][0]["font"] == "mac.ttf"
+    with pytest.raises(gc.FontError, match="no font has a readable Unicode cmap"):
+        gc.run([mac])
+    assert cli("--font", mac).returncode == 2
+    assert cli("--font", mac, "--font", full).returncode == 0
+
+
+def test_variation_selectors_are_not_required_but_combining_marks_are():
+    assert gc.collect_chars("a️\U000e0100b") == ["a", "b"]
+    assert gc.collect_chars("ȧ̧") == ["a", "̇", "̧"]
+
+
+def test_stray_argument_paths_are_scrubbed_from_stderr(tmp_path):
+    p = cli("--font", tmp_path / "x.ttf", tmp_path / "stray" / "arg")
+    assert p.returncode == 2
+    assert str(tmp_path) not in p.stderr and "unrecognized arguments" in p.stderr
