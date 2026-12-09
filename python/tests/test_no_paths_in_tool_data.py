@@ -352,3 +352,30 @@ def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, 
     d = machine.machine_state(interval=0.1)
     assert d["gpu"].get("error")
     assert_no_leak(d, tmp_path, extra=(account,))
+
+
+# ---------------------------------------------------------------- stitch-audit
+
+def test_stitch_audit_stores_base_names_only(tmp_path):
+    from synth_media import moving_frames, write_video
+    d = tmp_path / "work" / "sections"
+    d.mkdir(parents=True)
+    a = write_video(d / "sec_a.mp4", moving_frames(10, w=96, h=54))
+    b = write_video(d / "sec_b.mp4", moving_frames(10, seed=4, w=96, h=54))
+    out = tmp_path / "res" / "st.json"
+    out.parent.mkdir()
+    run_cli("render_qa.stitch_audit", "--sections", f"{a},{b}", "--expected-frames", "10,10", "--source", a,
+            "--grid", "4x3", "-o", out)
+    z = load(out)
+    assert {g["id"] for g in z["gates"]} >= {"ST01", "ST02", "ST03", "ST04", "ST05", "ST06"}
+    assert any("sec_a.mp4" in k for k in z["inputs"])
+    assert_no_leak(z, tmp_path)
+
+
+def test_stitch_audit_ffmpeg_failure_text_is_scrubbed(tmp_path):
+    from render_qa import stitch_audit
+    bad = tmp_path / "private_dir" / "not_a_video.mp4"
+    bad.parent.mkdir()
+    bad.write_bytes(b"not a video")
+    g = stitch_audit.gate_st05([bad], 30.0, False)
+    assert_no_leak(g, tmp_path)

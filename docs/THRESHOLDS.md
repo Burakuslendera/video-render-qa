@@ -93,3 +93,26 @@ Provisional `[T]` thresholds tagged `S` are promoted to `M` only through a froze
    - Update the constant's inline/header comment from `S (provisional, agent-set ..., pending owner label; ...)` to `M (calibrated on <manifest-id> <sha256-prefix>: good max <X>, bad min <Y>)`.
    - Update the inventory table in `docs/THRESHOLDS.md`.
    - Add or update unit tests to pin the calibrated constant and verify no regression on synthetic boundary cases.
+
+## 5. stitch-audit thresholds (ST01-ST06)
+
+`python/src/render_qa/stitch_audit.py` (issue #189). Only ST01 is an exact contract (`M`: a per-section frame count either equals the expected number or it does not). Every other number below is `S (provisional, agent-set 2026-12-10, pending owner label)`; a violated `S` threshold is `WARN` by default and `FAIL` only with `--strict`. ST03 and ST06 never fail without `--strict`, ST06 never at all.
+
+| Constant | Value | Tag | Meaning |
+| --- | --- | --- | --- |
+| ST01 frame count | exact equality | `M` | each section frame count equals its `--expected-frames` entry |
+| `DUP_EPS_LEVELS` | 0.25 | `S` | frame mean absolute difference (8-bit levels) at or below which a frame is a full duplicate |
+| `CELL_DUP_EPS_LEVELS` | 4.0 | `S` | cell mean absolute difference at or below which a grid cell is a duplicate (encoder noise concentrates in a few cells) |
+| `DUP_RUN_MIN_FRAMES` / `DUP_RUN_MAX_FRAMES` | 2 / 4 | `S` | run lengths reported as a mid-motion stop (needs a moving transition before and after) |
+| `CELL_ACTIVE_MAX_DUP_RATIO` | 0.5 | `S` | cells that are duplicates in fewer transitions than this share count as moving, only those can have cell-only duplicates |
+| `OUTLIER_MAX_RUN_FRAMES` | 5 | `S` | longest outlier run |
+| `OUTLIER_MIN_DIFF_LEVELS` | 2.0 | `S` | minimum difference of every run frame to the frame before and after |
+| `OUTLIER_NEIGHBOUR_RATIO` | 0.5 | `S` | frame before vs after the run must differ by less than this fraction of the smallest run-to-neighbour difference (so cuts and pans are not outliers) |
+| `OUTLIER_SELF_RATIO` | 0.5 | `S` | frames inside the run differ from each other by less than this fraction of the jump in and out |
+| `JOIN_MARGIN_FRAMES` | 2 | `S` | margin around a join for ST02 |
+| freezedetect noise / duration | reused from `final_mux` | `S` | `DEFAULT_FREEZE_NOISE_DB` (-60 dB) and `DEFAULT_FREEZE_MIN_DURATION_S` (0.5 s); a lossy encode may sit above -60 dB, then pass `--freeze-noise-db` |
+| `SOURCE_FPS_REL_TOL` | 1e-3 | `S` | relative frame-rate comparison tolerance (ST05) |
+| `PATTERN_MIN_DUPS` / `PATTERN_GAP_SHARE_MIN` / `PATTERN_MIN_PERIOD` | 4 / 0.8 / 2 | `S` | a duplicate pattern is regular when at least 4 duplicates have 80 percent of their gaps within one frame of the median gap and the median gap is at least 2 |
+| `DEFAULT_GRID` | 12x8 | `S` | columns x rows of the per-cell duplicate grid |
+
+All measurements are made at native size on the encode given; nothing is re-encoded. Measure a low-crf (about 15) native-size encode of the same sections for a borderline result.
