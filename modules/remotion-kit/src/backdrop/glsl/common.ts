@@ -384,7 +384,12 @@ vec3 applyPost(vec3 col, Frame F, float lightLevel) {
         col += vec3(gr * u_filmP.y * g.y * 0.075 * gw);
     }
     if (u_crtA.y > 0.5) col = crtDisplay(col, F);
-    float dither = (hash(F.fc + fract(u_filmP.w * 7.0) * 61.0) + hash(F.fc + fract(u_filmP.w * 3.0) * 37.0 + vec2(3.7, 1.9)) - 1.0) / 255.0;
+#ifdef STATIC_DITHER
+    float ditherSeed = u_modP2.w;
+#else
+    float ditherSeed = u_filmP.w;
+#endif
+    float dither = (hash(F.fc + fract(ditherSeed * 7.0) * 61.0) + hash(F.fc + fract(ditherSeed * 3.0) * 37.0 + vec2(3.7, 1.9)) - 1.0) / 255.0;
     col += vec3(dither);
     return clamp(col, 0.0, 1.0);
 }

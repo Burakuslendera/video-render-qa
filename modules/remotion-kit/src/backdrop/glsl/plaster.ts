@@ -192,7 +192,12 @@ vec3 marmorino(Frame F, float relief, float trowel, float satin, float layers, f
 
 void main() {
     Frame F = setupFrame();
+#if defined(PLASTER_MARM) && PLASTER_MARM
+    gl_FragColor = vec4(marmorino(F, u_modP.x, u_modP.y, u_modP.z, u_modP2.x, radians(u_modP2.y), u_modP2.z), 1.0);
+#else
+#ifndef PLASTER_MARM
     if (u_modP.w > 0.5) { gl_FragColor = vec4(marmorino(F, u_modP.x, u_modP.y, u_modP.z, u_modP2.x, radians(u_modP2.y), u_modP2.z), 1.0); return; }
+#endif
     float relief = u_modP.x;
     float trowel = u_modP.y;
     float satin = u_modP.z;
@@ -246,5 +251,6 @@ void main() {
     float specI = (0.04 + satin * 0.14) * mix(1.0, mix(0.4, 1.8, gloss), layers) * 0.35;
     vec3 col = alb * Ld + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
+#endif
 }
 `;

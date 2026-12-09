@@ -18,6 +18,7 @@ export { BACKDROP_PARAMS, backdropParamI18nKey, backdropOptionI18nKey } from './
 export type { BackdropParamMeta } from './params.js';
 export { BACKDROP_UNIFORM_NAMES, backdropUniforms } from './uniforms.js';
 export type { BackdropUniforms, BackdropFrame } from './uniforms.js';
-export { createBackdropRenderer, BACKDROP_CONTEXT_ATTRIBUTES } from './renderer.js';
-export type { BackdropRenderer } from './renderer.js';
-export { BACKDROP_VERTEX_SHADER, backdropFragmentShader, BACKDROP_GLSL_PROVENANCE } from './shaders.js';
+export { createBackdropRenderer, assertBackdropBufferSize, BACKDROP_CONTEXT_ATTRIBUTES, BACKDROP_BAND_PIXELS } from './renderer.js';
+export type { BackdropRenderer, BackdropRendererOptions } from './renderer.js';
+export { BACKDROP_VERTEX_SHADER, backdropFragmentShader, backdropShaderDefines, BACKDROP_GLSL_PROVENANCE } from './shaders.js';
+export type { BackdropShaderOptions } from './shaders.js';

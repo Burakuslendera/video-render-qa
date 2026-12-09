@@ -57,11 +57,12 @@ export interface ProbeResult {
 }
 
 /** Renders one frame of a test composition. Rejects with the composition's thrown error message. */
-async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false): Promise<ProbeResult> {
+async function renderFrameOnce(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, shared = false, opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {}): Promise<ProbeResult> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
   const puppeteerInstance = shared ? await getSharedBrowser() : undefined;
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port, chromiumOptions, timeoutInMilliseconds });
   const logs: string[] = [];
   const all: { type: string; text: string }[] = [];
   const dir = path.join(kitRoot, '.kit-test-out');
@@ -77,6 +78,8 @@ async function renderFrameOnce(id: string, frame: number, inputProps: Record<str
     puppeteerInstance,
     port,
     scale,
+    chromiumOptions,
+    timeoutInMilliseconds,
     onBrowserLog: (log) => {
       all.push({ type: log.type, text: log.text });
       if (log.text.startsWith('probe:')) logs.push(log.text.slice('probe:'.length));
@@ -127,13 +130,17 @@ export async function renderSequence(
   return fs.readdirSync(dir).filter((f) => f.endsWith('.png')).sort().map((f) => path.join(dir, f));
 }
 
-/** Renders one frame; retries once when the browser page crashes (observed rarely after many renders in one process). */
-export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1): Promise<ProbeResult> {
+/**
+ * Renders one frame; retries once when the browser page crashes (observed rarely after many renders in one process).
+ * `opts.chromiumOptions` (a `gl` value, flags) and `opts.timeoutInMilliseconds` apply to the composition selection and the
+ * render; default: neither, as in every other harness call.
+ */
+export async function renderFrame(id: string, frame: number, inputProps: Record<string, unknown> = {}, scale = 1, opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {}): Promise<ProbeResult> {
   try {
-    return await renderFrameOnce(id, frame, inputProps, scale);
+    return await renderFrameOnce(id, frame, inputProps, scale, false, opts);
   } catch (e) {
     if (!String((e as Error).message).includes('Page crashed')) throw e;
-    return renderFrameOnce(id, frame, inputProps, scale);
+    return renderFrameOnce(id, frame, inputProps, scale, false, opts);
   }
 }
 

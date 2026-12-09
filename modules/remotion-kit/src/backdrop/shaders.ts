@@ -1,4 +1,5 @@
 import type { BackdropMode } from './recipe.js';
+import type { BackdropUniforms } from './uniforms.js';
 import { COMMON_GLSL } from './glsl/common.js';
 import { VERTEX_GLSL } from './glsl/vertex.js';
 import { PLASTER_FRAG } from './glsl/plaster.js';
@@ -22,5 +23,38 @@ const MODE_FRAG: Record<BackdropMode, string> = {
 /** Vertex shader: one full-screen quad. */
 export const BACKDROP_VERTEX_SHADER = VERTEX_GLSL;
 
-/** Complete fragment shader of a mode: the shared part, then the mode's own functions and `main`. */
-export const backdropFragmentShader = (mode: BackdropMode): string => `${COMMON_GLSL}\n${MODE_FRAG[mode]}`;
+/**
+ * Complete fragment shader of a mode: `defines` (see `backdropShaderDefines`), the shared part, then the mode's own
+ * functions and `main`. With no defines this is the plain contract program (the same source for every frame).
+ */
+export const backdropFragmentShader = (mode: BackdropMode, defines = ''): string => `${defines}${COMMON_GLSL}\n${MODE_FRAG[mode]}`;
+
+export interface BackdropShaderOptions {
+  /**
+   * Seed the 1/255 dither from the recipe seed only (`STATIC_DITHER`, contract section 13), so a backdrop whose film grain
+   * is drawn by the engine (`film.grain.source = 'engine'`) has no temporal noise of its own. Default false.
+   */
+  staticDither?: boolean;
+  /** Add the risograph and plaster compile-time constants (default true); false leaves those switches to the uniforms. */
+  specialize?: boolean;
+}
+
+/**
+ * The compile-time specialisation of one program (contract section 13): `#define` lines that make the risograph
+ * sub-style, the risograph fluid switch and the plaster sub-style constants of the program, so the compiler drops the
+ * branches this frame never takes. Each value is read from the uniform it replaces, so the image is the same as with the
+ * uniform path; the renderer keeps one program per distinct string. Empty for the other modes (unless `staticDither`).
+ */
+export function backdropShaderDefines(mode: BackdropMode, u: BackdropUniforms, opts: BackdropShaderOptions = {}): string {
+  let d = '';
+  const sub = u.u_modP?.[3];
+  const specialize = opts.specialize !== false;
+  if (specialize && mode === 'risograph' && sub !== undefined && Number.isInteger(sub)) {
+    d += `#define RISO_STYLE ${sub}.0\n`;
+    // only the sand-flow sub-style (0) reads the fluid switch
+    if (sub === 0 && u.u_fluidP) d += `#define RISO_FLUID ${u.u_fluidP[0] >= 1e-5 ? '1.0' : '0.0'}\n`;
+  }
+  if (specialize && mode === 'plaster' && sub !== undefined) d += `#define PLASTER_MARM ${sub > 0.5 ? 1 : 0}\n`;
+  if (opts.staticDither) d += '#define STATIC_DITHER\n';
+  return d;
+}

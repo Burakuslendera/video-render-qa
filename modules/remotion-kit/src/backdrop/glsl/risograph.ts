@@ -87,7 +87,11 @@ void main() {
     float inkAmt = min(inkRaw, 1.0);
     float inkOver = clamp(inkRaw - 1.0, 0.0, 1.0);
     float offsetAmt = u_modP.z;
+#ifdef RISO_STYLE
+    float style = RISO_STYLE;
+#else
     float style = u_modP.w;
+#endif
     float paperGrain = u_modP2.x;
     float angleRad = u_modP2.y * 0.01745329;
     float detail = u_modP2.z;
@@ -113,7 +117,11 @@ void main() {
         float wk = 0.65 + detail * 0.60;
         vec2 drift = vec2(t * 0.045, t * 0.012);
         Sand S0;
+#ifdef RISO_FLUID
+        float fluidOn = RISO_FLUID;
+#else
         float fluidOn = step(1e-5, u_fluidP.x);
+#endif
         float mergeAmt = clamp(u_fluidP.w, 0.0, 1.0);
         float visc = clamp(u_fluidP.z, 0.0, 1.0);
         float tf = t;

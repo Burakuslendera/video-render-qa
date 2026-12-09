@@ -14,7 +14,9 @@ import {
   BACKDROP_STOCKS,
   BACKDROP_UNDERTONES,
   BACKDROP_UNIFORM_NAMES,
+  assertBackdropBufferSize,
   backdropFragmentShader,
+  backdropShaderDefines,
   backdropOptionI18nKey,
   backdropParamI18nKey,
   backdropUniforms,
@@ -352,13 +354,18 @@ test('backdrop shaders: generated sources match their recorded sha256 (nobody ed
   assert.equal(outputs['core/render'], sha(core), 'core/render.ts');
 });
 
+/** Time APIs, random sources, deferred callbacks and pointer, touch and wheel input: none may reach a backdrop pixel. */
+const BANNED_BACKDROP_API =
+  /\bMath\s*\.\s*random\s*\(|\bDate\s*\.\s*now\s*\(|\bnew\s+Date\b|\bDate\s*\(|\bperformance\s*\.\s*now\s*\(|\brequestAnimationFrame\s*\(|\brequestIdleCallback\s*\(|\bqueueMicrotask\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|\bcrypto\s*\.\s*getRandomValues\b|\brandomUUID\b|['"](mouse|pointer|touch|wheel)(move|down|up|start|end|cancel)?['"]|\bclientX\b|\bonMouse|\bonPointer|\bonTouch|\bonWheel/;
+
 /**
- * The backdrop is a pure function of its inputs. Guard the sources: no clock, random source, animation-frame callback,
- * timer or pointer event anywhere under src/backdrop (the kit lint bans Math.random everywhere; this adds the rest).
+ * The backdrop is a pure function of its inputs. Guard the sources: no clock, random source, animation-frame or idle
+ * callback, microtask, timer, or pointer, touch or wheel event anywhere under src/backdrop (the kit lint bans
+ * Math.random everywhere; this adds the rest).
  */
 test('backdrop sources use no time API, random source or pointer input', () => {
   const dir = path.join(kitRoot, 'src', 'backdrop');
-  const banned = /\bMath\s*\.\s*random\s*\(|\bDate\s*\.\s*now\s*\(|\bnew\s+Date\b|\bperformance\s*\.\s*now\s*\(|\brequestAnimationFrame\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|['"](mouse|pointer)(move|down|up)['"]|\bclientX\b|\bonMouse|\bonPointer/;
+  const banned = BANNED_BACKDROP_API;
   const files: string[] = [];
   const walk = (d: string) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -368,7 +375,24 @@ test('backdrop sources use no time API, random source or pointer input', () => {
   };
   walk(dir);
   assert.ok(files.length >= 15);
-  assert.ok(banned.test('const t = performance.now();') && banned.test('Date.now()') && banned.test("el.addEventListener('pointermove', f)"));
+  for (const bad of [
+    'const t = performance.now();',
+    'Date.now()',
+    'new Date()',
+    'Date()',
+    "el.addEventListener('pointermove', f)",
+    "el.addEventListener('touchstart', f)",
+    "el.addEventListener('wheel', f)",
+    'onWheel={f}',
+    'onTouchMove={f}',
+    'queueMicrotask(() => draw())',
+    'requestIdleCallback(draw)',
+    'crypto.getRandomValues(new Uint8Array(4))',
+    'crypto.randomUUID()',
+    'requestAnimationFrame(draw)',
+    'setTimeout(draw, 0)',
+  ]) assert.ok(banned.test(bad), `the ban list does not catch: ${bad}`);
+  for (const fine of ['const updated = candidate(x);', 'gl.getExtension("WEBGL_lose_context")', 'validate(frame)']) assert.ok(!banned.test(fine), `the ban list is too wide: ${fine}`);
   for (const f of files) {
     fs.readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
       assert.ok(!banned.test(line), `${path.relative(kitRoot, f)}:${i + 1} uses a banned API: ${line.trim()}`);
@@ -380,4 +404,42 @@ test('the notebook surface does not use the shader backdrop', () => {
   for (const f of fs.readdirSync(path.join(kitRoot, 'src', 'surface'))) {
     assert.doesNotMatch(fs.readFileSync(path.join(kitRoot, 'src', 'surface', f), 'utf8'), /backdrop/i, `src/surface/${f} references the backdrop`);
   }
+});
+
+test('backdrop shader defines: the specialisation reads the uniform it replaces, and the plain shader has no define', () => {
+  const frame = { frame: 3, fps: 30, width: 64, height: 36 };
+  const defs = (mode: 'plaster' | 'grid' | 'topo' | 'linen' | 'glass' | 'risograph', texture: Record<string, unknown> = {}, grain: 'engine' | 'generator' = 'generator', opts = {}) => {
+    const p = probeRecipe(mode, grain);
+    const r = resolveBackdropRecipe({ ...p, texture: { ...p.texture, ...texture } } as BackdropRecipeInput);
+    return backdropShaderDefines(r.mode, backdropUniforms(r, frame), opts);
+  };
+  for (const sub of [0, 1, 2, 3]) assert.ok(defs('risograph', { subStyle: sub }).startsWith(`#define RISO_STYLE ${sub}.0\n`), `risograph sub-style ${sub}`);
+  assert.equal(defs('risograph', { subStyle: 0 }), '#define RISO_STYLE 0.0\n#define RISO_FLUID 0.0\n');
+  assert.equal(defs('risograph', { subStyle: 0, fluid: { enabled: true, speed: 1 } }), '#define RISO_STYLE 0.0\n#define RISO_FLUID 1.0\n');
+  assert.equal(defs('risograph', { subStyle: 1, fluid: { enabled: true, speed: 1 } }), '#define RISO_STYLE 1.0\n', 'only sub-style 0 reads the fluid switch');
+  assert.equal(defs('plaster', { subStyle: 0 }), '#define PLASTER_MARM 0\n');
+  assert.equal(defs('plaster', { subStyle: 1 }), '#define PLASTER_MARM 1\n');
+  for (const m of ['grid', 'topo', 'linen', 'glass'] as const) assert.equal(defs(m), '', m);
+  assert.equal(defs('grid', {}, 'engine', { staticDither: true }), '#define STATIC_DITHER\n');
+  assert.equal(defs('risograph', { subStyle: 1 }, 'engine', { specialize: false, staticDither: true }), '#define STATIC_DITHER\n');
+  assert.equal(defs('plaster', {}, 'generator', { specialize: false }), '');
+  // the defines come before common.glsl; without them the source is the plain contract program
+  const withDefs = backdropFragmentShader('risograph', '#define RISO_STYLE 1.0\n');
+  assert.ok(withDefs.startsWith('#define RISO_STYLE 1.0\n') && withDefs.includes(COMMON_GLSL));
+  assert.ok(backdropFragmentShader('risograph').startsWith(COMMON_GLSL));
+  // every specialised switch is guarded by #ifdef in the generated sources, with the uniform path as the fallback
+  assert.match(backdropFragmentShader('risograph'), /#ifdef RISO_STYLE\n\s*float style = RISO_STYLE;\n#else\n\s*float style = u_modP\.w;\n#endif/);
+  assert.match(backdropFragmentShader('risograph'), /#ifdef RISO_FLUID\n\s*float fluidOn = RISO_FLUID;\n#else\n\s*float fluidOn = step\(1e-5, u_fluidP\.x\);\n#endif/);
+  assert.match(backdropFragmentShader('plaster'), /#ifndef PLASTER_MARM\n\s*if \(u_modP\.w > 0\.5\)/);
+  assert.match(COMMON_GLSL, /#ifdef STATIC_DITHER\n\s*float ditherSeed = u_modP2\.w;\n#else\n\s*float ditherSeed = u_filmP\.w;\n#endif/);
+});
+
+test('backdrop drawing buffer: the size must be the composition size (a mocked clamp is refused)', () => {
+  assert.doesNotThrow(() => assertBackdropBufferSize({ drawingBufferWidth: 3840, drawingBufferHeight: 2160 }, 3840, 2160));
+  // a browser that clamps an 8192 x 4608 canvas to its limit
+  assert.throws(
+    () => assertBackdropBufferSize({ drawingBufferWidth: 4096, drawingBufferHeight: 2304 }, 8192, 4608),
+    /4096x2304 drawing buffer for the 8192x4608 composition.*stretched/,
+  );
+  assert.throws(() => assertBackdropBufferSize({ drawingBufferWidth: 1920, drawingBufferHeight: 1079 }, 1920, 1080), /1920x1079/);
 });

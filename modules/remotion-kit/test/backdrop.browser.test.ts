@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ChromiumOptions } from '@remotion/renderer';
-import { browserSkip, renderSequence } from './harness/browser.js';
+import { browserSkip, closeSharedBrowser, probeJson, renderFrame, renderRange, renderSequence } from './harness/browser.js';
 import { decodePng } from './harness/png.js';
-import { BACKDROP_PROBE, probeRecipe, type BackdropControl } from './compositions/BackdropProbes.js';
+import { BACKDROP_PROBE, fnvRgb, probeRecipe, type BackdropControl, type PixelCase, type PixelOutcome } from './compositions/BackdropProbes.js';
 import { BACKDROP_MODES, type BackdropMode, type BackdropRecipeInput } from '../src/backdrop/index.js';
 
 /**
@@ -39,7 +39,28 @@ interface Outcome {
   hashes: string[];
   /** mean of the red channel of frame 0 and how many distinct frames there are */
   meanRed0: number;
+  /** mean absolute RGB difference (0..255) between the first and the last frame of the first sequential render */
+  motion: number;
+  /** the same for a frozen-time control of the same recipe: the film grain and dither noise a still backdrop shows */
+  floor: number;
 }
+
+/** Mean absolute difference over the RGB channels of two PNG frames. */
+function meanAbsDiff(fileA: string, fileB: string): number {
+  const a = decodePng(fs.readFileSync(fileA)).data;
+  const b = decodePng(fs.readFileSync(fileB)).data;
+  assert.equal(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 4) for (let k = 0; k < 3; k++) sum += Math.abs(a[i + k] - b[i + k]);
+  return sum / ((a.length / 4) * 3);
+}
+
+/**
+ * Time advances when the first and last frame differ by more than the noise floor: the mean difference of a frozen-time
+ * control (same recipe, every uniform of frame 0, only the grain seed following the frame) plus a margin of 0.5 levels
+ * or 20 %. Grain and dither alone cannot pass it.
+ */
+const timeAdvances = (motion: number, floor: number) => motion > floor + Math.max(0.5, 0.2 * floor);
 
 async function measure(recipe: BackdropRecipeInput, control: BackdropControl, label: string): Promise<Outcome> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-backdrop-'));
@@ -58,7 +79,15 @@ async function measure(recipe: BackdropRecipeInput, control: BackdropControl, la
       assert.equal(part.length, LAST - start + 1);
       starts.push({ start, frames: part.flatMap((h, i) => (h === seq[start + i] ? [] : [start + i])) });
     }
-    const out = { rerun: again.flatMap((h, i) => (h === seq[i] ? [] : [i])), starts, hashes: seq, meanRed0: red / (img.data.length / 4) };
+    const frozen = await renderSequence('BackdropProbe', path.join(dir, 'frozen'), 0, 1, { recipe, control: 'frozen' }, renderOpts);
+    const out = {
+      rerun: again.flatMap((h, i) => (h === seq[i] ? [] : [i])),
+      starts,
+      hashes: seq,
+      meanRed0: red / (img.data.length / 4),
+      motion: meanAbsDiff(seqFiles[0], seqFiles[LAST]),
+      floor: meanAbsDiff(frozen[0], frozen[1]),
+    };
     if (hashLog) fs.appendFileSync(hashLog, JSON.stringify({ label, gl: gl ?? 'default', control, ...out }) + '\n');
     return out;
   } finally {
@@ -71,7 +100,9 @@ function assertDeterministic(o: Outcome, what: string) {
   for (const s of o.starts) assert.deepEqual(s.frames, [], `${what}: start ${s.start} differs from the sequential render in frames ${s.frames.join(', ')}`);
   // the check must not pass on a blank or frozen canvas
   assert.ok(o.meanRed0 > 2, `${what}: frame 0 is black (mean red ${o.meanRed0})`);
+  // time must advance: more than distinct hashes (grain alone gives those), the frames must differ by more than the noise floor
   assert.ok(new Set(o.hashes).size > o.hashes.length / 2, `${what}: the frames barely change (time does not advance?)`);
+  assert.ok(timeAdvances(o.motion, o.floor), `${what}: frames 0 and ${LAST} differ by ${o.motion.toFixed(2)} levels, the frozen-time noise floor is ${o.floor.toFixed(2)}: time does not advance`);
 }
 
 for (const mode of BACKDROP_MODES) {
@@ -111,4 +142,146 @@ test('ShaderBackdrop negative control: grain seeded from the page clock differs 
 test('ShaderBackdrop negative control: time accumulated per drawn frame differs from the sequential render for every start', { skip: browserSkip }, async () => {
   const o = await measure(probeRecipe('glass', 'engine'), 'accumulated', 'glass/accumulated');
   for (const s of o.starts) assert.ok(s.frames.length > 0, `start ${s.start}: no differing frame (${JSON.stringify(o.starts)})`);
+});
+
+// Negative control of the "time advances" check: a backdrop whose time is frozen (grain still follows the frame) must be
+// rejected by the same rule, with and without shader grain.
+for (const [mode, grain] of [['plaster', 'generator'], ['glass', 'engine']] as const) {
+  test(`ShaderBackdrop negative control: a frozen-time ${mode} (${grain} grain) is not "time advances"`, { skip: browserSkip }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-backdrop-frozen-'));
+    try {
+      const recipe = probeRecipe(mode, grain);
+      const frozen = await renderSequence('BackdropProbe', path.join(dir, 'frozen'), 0, LAST, { recipe, control: 'frozen' }, renderOpts);
+      const real = await renderSequence('BackdropProbe', path.join(dir, 'real'), 0, LAST, { recipe, control: 'none' }, renderOpts);
+      const floor = meanAbsDiff(frozen[0], frozen[1]);
+      const frozenMotion = meanAbsDiff(frozen[0], frozen[LAST]);
+      const realMotion = meanAbsDiff(real[0], real[LAST]);
+      assert.ok(!timeAdvances(frozenMotion, floor), `a frozen backdrop passed: motion ${frozenMotion.toFixed(2)}, floor ${floor.toFixed(2)}`);
+      assert.ok(timeAdvances(realMotion, floor), `the real backdrop failed against the same floor: motion ${realMotion.toFixed(2)}, floor ${floor.toFixed(2)}`);
+      if (grain === 'engine') assert.equal(floor, 0, 'with engine grain the dither is static, so a frozen backdrop is the same image in every frame');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// ---- pixel comparisons in the page (96 x 54, one draw pair per case) -------------------------------------------------
+
+async function pixelCases(cases: PixelCase[]): Promise<PixelOutcome[]> {
+  const r = await renderFrame('BackdropPixels', 0, { cases }, 1, renderOpts);
+  const all = probeJson(r.logs);
+  const lines = (all[all.length - 1] ?? []) as PixelOutcome[];
+  assert.equal(lines.length, cases.length, `the page reported ${lines.length} of ${cases.length} cases: ${JSON.stringify(r.console.filter((c) => c.type === 'error'))}`);
+  return lines;
+}
+
+const withTexture = (recipe: BackdropRecipeInput, texture: Record<string, unknown>): BackdropRecipeInput => ({ ...recipe, texture: { ...recipe.texture, ...texture } });
+
+// The banded draw (large frames, the GPU watchdog guard) was never exercised below 1.5 Mpx: the band size is injectable, so
+// at 96 x 54 (5184 px) bands of 500 px (5 rows, 11 bands) must give the single-pass pixels, for every mode and for both
+// grain sources, and a control that draws another frame must be detected as different.
+test('ShaderBackdrop banded draw (tiny bands) reads back the same pixels as the single pass, in every mode', { skip: browserSkip }, async () => {
+  const cases: PixelCase[] = [];
+  for (const mode of BACKDROP_MODES) {
+    cases.push({ label: `${mode}/generator`, kind: 'bands', recipe: probeRecipe(mode, 'generator'), frame: 5, bandPixels: 500 });
+    cases.push({ label: `${mode}/engine`, kind: 'bands', recipe: probeRecipe(mode, 'engine'), frame: 5, bandPixels: 500 });
+  }
+  cases.push({ label: 'risograph/fluid', kind: 'bands', recipe: withTexture(probeRecipe('risograph'), { subStyle: 0, fluid: { enabled: true, speed: 1 } }), frame: 5, bandPixels: 500 });
+  cases.push({ label: 'plaster/marmorino', kind: 'bands', recipe: withTexture(probeRecipe('plaster'), { subStyle: 1 }), frame: 5, bandPixels: 500 });
+  cases.push({ label: 'one-row bands', kind: 'bands', recipe: probeRecipe('topo'), frame: 5, bandPixels: 1 });
+  for (const o of await pixelCases(cases)) {
+    assert.equal(o.diffValues, 0, `${o.label}: banded draw differs from the single pass in ${o.diffValues} values (max ${o.maxDiff})`);
+    const rows = Math.max(1, Math.floor((o.label === 'one-row bands' ? 1 : 500) / 96));
+    assert.equal(o.drawCalls, Math.ceil(54 / rows), `${o.label}: the draw was not banded as asked (${o.drawCalls} draw calls)`);
+  }
+  // control: the comparator sees a real difference
+  const [ctl] = await pixelCases([{ label: 'control', kind: 'bands', recipe: probeRecipe('grid'), frame: 0, frameB: 9, bandPixels: 500 }]);
+  assert.ok(ctl.diffValues > 100 && ctl.maxDiff > 3, `the comparison cannot tell two frames apart: ${JSON.stringify(ctl)}`);
+});
+
+// Compile-time specialisation (contract section 13) must not change the image: each variant against the plain contract
+// program (uniform switches). The two are not always bit-identical (the compiler folds a constant condition and may round
+// differently: on SwiftShader the risograph sand flow with fluid motion differs by one level in 1 to 2 values of 518 400 in
+// 4 of 24 frames), so the bound is one 8-bit level on at most 0.01 % of the values, and the control must exceed it.
+test('ShaderBackdrop specialised programs draw the same image as the plain contract programs, in every variant', { skip: browserSkip }, async () => {
+  const cases: PixelCase[] = [];
+  for (const sub of [0, 1, 2, 3]) cases.push({ label: `risograph/sub${sub}`, kind: 'specialize', recipe: withTexture(probeRecipe('risograph'), { subStyle: sub }), frame: 7 });
+  cases.push({ label: 'risograph/sub0+fluid', kind: 'specialize', recipe: withTexture(probeRecipe('risograph'), { subStyle: 0, fluid: { enabled: true, speed: 1 } }), frame: 7 });
+  for (const sub of [0, 1]) cases.push({ label: `plaster/sub${sub}`, kind: 'specialize', recipe: withTexture(probeRecipe('plaster'), { subStyle: sub }), frame: 7 });
+  cases.push({ label: 'plaster/layers', kind: 'specialize', recipe: withTexture(probeRecipe('plaster'), { subStyle: 0, p4: 0.6 }), frame: 7 });
+  // the probe size and the frames where the sand flow with fluid motion differs on SwiftShader
+  for (const f of [0, 6, 9, 16, 21]) cases.push({ label: `risograph/sub0+fluid 480x270 frame ${f}`, kind: 'specialize', recipe: withTexture(probeRecipe('risograph'), { subStyle: 0, fluid: { enabled: true, speed: 1 } }), frame: f, size: [480, 270] });
+  for (const o of await pixelCases(cases)) {
+    assert.ok(o.maxDiff <= 1, `${o.label}: the specialised program differs from the plain one by up to ${o.maxDiff} levels`);
+    assert.ok(o.diffValues <= o.pixels * 4 * 1e-4, `${o.label}: ${o.diffValues} values differ between the specialised and the plain program`);
+  }
+});
+
+// ---- capture path -----------------------------------------------------------------------------------------------------
+
+// preserveDrawingBuffer and the layout-effect draw are defensive under Remotion 4.0.547; this checks what they protect:
+// the PNG of Remotion's frame capture holds exactly the bytes readPixels returns in the same commit.
+test('ShaderBackdrop frame capture holds the pixels the draw produced (readPixels of the commit equals the PNG)', { skip: browserSkip }, async () => {
+  for (const [mode, frame] of [['grid', 4], ['risograph', 11]] as const) {
+    const r = await renderFrame('BackdropReadback', frame, { recipe: probeRecipe(mode, 'engine') }, 1, renderOpts);
+    const probes = probeJson(r.logs).filter((p) => p.frame === frame);
+    assert.ok(probes.length >= 1, `${mode}: no readback line`);
+    const img = decodePng(r.png);
+    assert.equal(img.data.length, BACKDROP_PROBE.width * BACKDROP_PROBE.height * 4);
+    assert.equal(probes[probes.length - 1].fnv, fnvRgb(img.data), `${mode} frame ${frame}: the captured PNG differs from the drawing buffer`);
+  }
+});
+
+// ---- WebGL context release ---------------------------------------------------------------------------------------------
+
+const TOO_MANY = /Too many active WebGL contexts/i;
+const SCENES = 24; // more than the 16 active contexts a browser keeps
+
+// Every scene is its own canvas; the probe keeps every canvas alive (no garbage collection), so only an explicit release
+// keeps the active context count under the limit. The pre-fix behaviour (programs freed, context kept) must warn.
+test(`ShaderBackdrop releases its WebGL context on unmount: ${SCENES} sequential scenes raise no "Too many active WebGL contexts"`, { skip: browserSkip }, async () => {
+  try {
+    const leak = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control: 'leak' });
+    assert.equal(leak.error, null, `leak control failed to render: ${leak.error}`);
+    assert.ok(leak.console.some((c) => TOO_MANY.test(c.text)), 'the control that keeps its contexts raised no warning: the test cannot detect a leak');
+    for (const control of ['kit', 'strict'] as const) {
+      const out = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control });
+      assert.equal(out.error, null, `${control}: ${out.error}`);
+      const warn = out.console.filter((c) => TOO_MANY.test(c.text));
+      assert.deepEqual(warn, [], `${control}: the browser warned about too many WebGL contexts`);
+      assert.deepEqual(out.console.filter((c) => c.type === 'error'), [], `${control}: console errors`);
+    }
+  } finally {
+    await closeSharedBrowser();
+  }
+});
+
+// StrictMode's double effect run only happens in a development bundle (the harness bundles for production); the same code
+// path (the effects run again after the cleanup released the context) is reached by hiding and re-showing a subtree.
+test('ShaderBackdrop in a re-shown subtree (effects re-run after the cleanup) releases the context and draws on a fresh canvas', { skip: browserSkip }, async () => {
+  try {
+    const out = await renderRange('BackdropReshown', 0, 3, { recipe: probeRecipe('grid', 'engine') });
+    assert.equal(out.error, null, String(out.error));
+    assert.deepEqual(out.console.filter((c) => c.type === 'error'), []);
+    type Seen = { id: number; absent: boolean; lost: boolean | null; lit: boolean; prevLost: boolean | null };
+    const last = new Map<number, Seen>();
+    for (const p of probeJson(out.console.filter((c) => c.text.startsWith('probe:')).map((c) => c.text.slice('probe:'.length)))) last.set(p.frame, p);
+    assert.deepEqual([last.get(0)!.absent, last.get(0)!.lost, last.get(0)!.lit], [false, false, true], 'frame 0 has no lit canvas');
+    assert.equal(last.get(1)!.absent, true, 'hiding the subtree left its canvas in the page');
+    assert.equal(last.get(1)!.prevLost, true, 'hiding the subtree did not release the WebGL context');
+    assert.deepEqual([last.get(2)!.absent, last.get(2)!.lost, last.get(2)!.lit], [false, false, true], 'the re-shown backdrop has no lit canvas');
+    assert.notEqual(last.get(2)!.id, last.get(0)!.id, 'the released canvas was reused instead of replaced');
+    assert.equal(last.get(2)!.prevLost, true);
+  } finally {
+    await closeSharedBrowser();
+  }
+});
+
+test('ShaderBackdrop inside React.StrictMode still draws', { skip: browserSkip }, async () => {
+  const r = await renderFrame('BackdropScenes', 3, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control: 'strict' }, 1, renderOpts);
+  const img = decodePng(r.png);
+  let red = 0;
+  for (let i = 0; i < img.data.length; i += 4) red += img.data[i];
+  assert.ok(red / (img.data.length / 4) > 2, 'the StrictMode scene is black');
+  assert.deepEqual(r.console.filter((c) => c.type === 'error'), []);
 });
