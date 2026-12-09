@@ -33,6 +33,77 @@ def now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+_PATH_OPTIONS = frozenset({
+    "-o", "--output", "--out", "-d", "--output-dir", "-i", "--input", "--artifact", "--lock", "--blender", "--blend",
+    "--ffmpeg", "--python", "--repo", "--studio-repo", "--cwd", "--config", "--mix", "--events", "--dump",
+    "--trajectory", "--manifest", "--heatmap", "--diff-png", "--framemd5", "--intended", "--frame-dir", "--log",
+    "--video",
+})
+_PATH_OPTION_SUFFIXES = ("-dir", "-file", "-path", "-png", "-out")
+_ABS_TOKEN = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~|file:)", re.I)
+_SEP = re.compile(r"[\\/]")
+_RATIO_TOKEN = re.compile(r"^[+-]?[\d.]+/[\d.]+$")  # 30000/1001: a number, not a path
+_NOT_PATH_OPTIONS = frozenset({"--trajectory-path"})  # a slash-separated key inside a JSON file, not a file
+
+
+def _takes_path(opt: str) -> bool:
+    opt = opt.lower()
+    return opt in _PATH_OPTIONS or (opt.startswith("--") and opt.endswith(_PATH_OPTION_SUFFIXES)
+                                    and opt not in _NOT_PATH_OPTIONS)
+
+
+def _path_basename(v: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", v) if p]
+    return parts[-1] if parts else v
+
+
+def _redact_value(v: str, force: bool) -> str:
+    """One argument value: its file name when it is path-like (absolute, has a path separator, or ``force``:
+    it follows an option that takes a path), unchanged otherwise. ``NAME=PATH`` keeps NAME."""
+    if not v:
+        return v
+    v = v.strip("\"'")  # a quoted path (the shell normally removes the quotes; a wrapper may not)
+    if _ABS_TOKEN.match(v):
+        return _path_basename(v)
+    name, sep, rest = v.partition("=")
+    if sep and name and not re.search(r"[\\/:]", name) and (force or _ABS_TOKEN.match(rest) or _SEP.search(rest)):
+        return f"{name}={_redact_value(rest, force)}"
+    if force or (_SEP.search(v) and not _RATIO_TOKEN.match(v)):
+        return _path_basename(v)
+    return v
+
+
+def redact_command(argv) -> list[str]:
+    """The command line as stored in a result: ``argv[0]`` reduced to its base name and every path-like
+    argument reduced to its base name, so a result never carries the user's folders. A token is path-like when
+    it is absolute (drive, UNC, ``/``, ``~``), contains a path separator, or is the value of an option that takes
+    a path (``-o out.json``, ``--blender=...``). Flags and other values are kept as they are."""
+    args = [str(a) for a in argv]
+    if not args:
+        return []
+    out = [_path_basename(args[0])]
+    expect = None  # None, "path" (next value is a path) or "keep" (next value is an option value that must stay)
+    for a in args[1:]:
+        if expect:
+            out.append(_redact_value(a, True) if expect == "path" else a)
+            expect = None
+        elif a.startswith("-") and len(a) > 1:
+            opt, sep, val = a.partition("=")
+            if opt.lower() in _NOT_PATH_OPTIONS:
+                out.append(a)
+                expect = None if sep else "keep"
+            elif sep:
+                out.append(f"{opt}={_redact_value(val, _takes_path(opt))}")
+            elif not a.startswith("--") and len(a) > 2 and (_takes_path(a[:2]) or _SEP.search(a) or _ABS_TOKEN.match(a[2:])):
+                out.append(a[:2] + _redact_value(a[2:], True))  # glued short option: -oC:\dir\out.json
+            else:
+                out.append(a)
+                expect = "path" if _takes_path(opt) else None
+        else:
+            out.append(_redact_value(a, False))
+    return out
+
+
 def envelope(tool: str, *, groups=None, result=RESULT_INFO, summary="", criterion="", machine=None,
              data=None) -> dict:
     """Common JSON envelope of every tool. The `summary` tool reads these fields."""
@@ -44,7 +115,7 @@ def envelope(tool: str, *, groups=None, result=RESULT_INFO, summary="", criterio
         "tool": tool,
         "version": __version__,
         "measured_at": now_iso(),
-        "command": [str(a) for a in sys.argv],
+        "command": redact_command(sys.argv),
         "groups": list(groups),
         "result": result,
         "summary": summary,
