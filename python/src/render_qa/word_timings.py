@@ -11,7 +11,7 @@ is assumed to start with the picture). Overlapping words are allowed; they are m
 Public API (reused by other tools, keep it stable):
 
   load_word_timings(src)            file path, dict or list -> list[WordTiming] sorted by start
-  speech_intervals(words, pad_s)    merged, padded [start, end] intervals in seconds
+  speech_intervals(words, pad_s)    merged, padded [start, end] intervals in seconds (validates the words)
   overlap_mask(starts, ends, ivs)   per-span bool: does [start, end) overlap any interval (positive overlap)
   speech_mask(n, fps, ivs)          per-frame/step bool (index i covers [i/fps, (i+1)/fps))
 
@@ -69,6 +69,13 @@ def _parse_word(idx: int, item: Any) -> WordTiming:
     return WordTiming(start, end, item["word"])
 
 
+def _check_word(idx: int, w: Any) -> None:
+    """Validate a ready-made WordTiming object the way a parsed JSON word is validated."""
+    if not isinstance(w, WordTiming):
+        raise WordTimingsError(f"word[{idx}] must be a WordTiming")
+    _parse_word(idx, {"start_s": w.start_s, "end_s": w.end_s, "word": w.word})
+
+
 def load_word_timings(src: Path | str | dict | list) -> list[WordTiming]:
     """Load and validate word timings from a JSON file path, a dict or a list; sorted by start time."""
     payload: Any
@@ -101,6 +108,8 @@ def speech_intervals(words: Sequence[WordTiming], pad_s: float = 0.0) -> list[tu
     """Each word widened by ``pad_s`` on both sides (start clipped at 0), then overlapping or touching intervals merged."""
     if not _is_number(pad_s) or pad_s < 0:
         raise WordTimingsError("pad_s must be a finite non-negative number")
+    for i, w in enumerate(words):
+        _check_word(i, w)
     spans = sorted((max(0.0, w.start_s - pad_s), w.end_s + pad_s) for w in words)
     merged: list[list[float]] = []
     for s, e in spans:

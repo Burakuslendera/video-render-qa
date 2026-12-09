@@ -129,6 +129,27 @@ def _merge_spans(spans: Sequence[tuple[float, float]]) -> list[tuple[float, floa
 _UNDER_SPEECH_CAP = 50
 
 
+def _segments(x: tuple) -> list[tuple[float, float]]:
+    """Display spans of one violating window: its optional sixth element splits it at held frames."""
+    return list(x[5]) if len(x) > 5 else [(x[0], x[1])]
+
+
+def _split_at_holds(idx: Sequence[int], fps: float) -> list[tuple[float, float]]:
+    """Spans of the runs of consecutive step indices ``idx`` (held steps are the gaps between runs)."""
+    out: list[tuple[float, float]] = []
+    start = prev = None
+    for j in idx:
+        if prev is not None and j != prev + 1:
+            out.append((start / fps, (prev + 1) / fps))
+            start = j
+        elif start is None:
+            start = j
+        prev = j
+    if start is not None:
+        out.append((start / fps, (prev + 1) / fps))
+    return out
+
+
 def _span_list(spans: Sequence[tuple[float, float]]) -> list[dict]:
     return [{"start_s": round(float(a), 3), "end_s": round(float(b), 3)} for a, b in spans[:_UNDER_SPEECH_CAP]]
 
@@ -141,7 +162,7 @@ def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], wo
                    ivs: Sequence[tuple[float, float]],
                    static_wins: Sequence[tuple[float, float, bool, float, float | None]],
                    flat_wins: Sequence[tuple[float, float, bool]],
-                   min_mean: float, win_start_s: float | None) -> tuple[bool, float, float | None]:
+                   min_mean: float, win_start_s: float | None) -> tuple[bool, float | None, float | None]:
     """Split the violating static windows ``(start_s, end_s, under_speech, mean, report_start_s)`` and flat windows
     ``(start_s, end_s, under_speech)`` into silent (violations) and under speech (informational), record both in
     ``detail`` and return ``(violation, min_mean, win_start_s)``. With at least one silent window the reported
@@ -149,8 +170,9 @@ def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], wo
     s_silent = [x for x in static_wins if not x[2]]
     f_silent = [x for x in flat_wins if not x[2]]
     f_runs = _merge_spans([(x[0], x[1]) for x in f_silent])
-    under = _merge_spans([(x[0], x[1]) for x in static_wins if x[2]] + [(x[0], x[1]) for x in flat_wins if x[2]])
-    silent = _merge_spans([(x[0], x[1]) for x in s_silent] + [(x[0], x[1]) for x in f_silent])
+    under = _merge_spans([sp for x in static_wins if x[2] for sp in _segments(x)]
+                         + [(x[0], x[1]) for x in flat_wins if x[2]])
+    silent = _merge_spans([sp for x in s_silent for sp in _segments(x)] + [(x[0], x[1]) for x in f_silent])
     detail["words_input"] = words_name
     detail["words_count"] = len(words)
     detail["speech_intervals"] = len(ivs)
@@ -167,10 +189,18 @@ def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], wo
         min_mean, win_start_s = low[3], (round(low[4], 3) if low[4] is not None else None)
         detail["min_window_mean"] = round(min_mean, 4)
         detail["window_start_s"] = win_start_s
+    elif f_silent and any(x[2] for x in static_wins):
+        # the violation is a silent flat run: a static window under speech must not stand in for its location
+        min_mean, win_start_s = None, None
+        detail["min_window_mean"] = None
+        detail["window_start_s"] = None
     if f_runs:
         a, b = max(f_runs, key=lambda r: r[1] - r[0])
         detail["longest_flat_run_frames"] = int(round((b - a) * fps))
         detail["longest_flat_run_start_s"] = round(float(a), 3)
+    else:  # with --words only a silent flat run is reported; a flat run under speech is not a blank-frame violation
+        detail["longest_flat_run_frames"] = None
+        detail["longest_flat_run_start_s"] = None
     return bool(s_silent or f_silent), min_mean, win_start_s
 
 
@@ -235,7 +265,8 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
                 detail, th, words, words_name, fps, ivs, swins, _flat_windows(flat, w, fps, ivs), min_mean,
                 win_start_s)
             blank_fail = static_fail
-        return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
+        return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS,
+                           None if min_mean is None else round(min_mean, 4),
                            thr_text.format(w=w), LESSON, detail)
 
     n_frames = max(len(spread), len(diff) + 1)
@@ -279,10 +310,11 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
             us = np.concatenate([[0], np.cumsum(speech_mask(len(diff), fps, ivs)[uidx].astype(np.int64))])
             if len(unheld_means) > 0:
                 swins = [(uidx[k] / fps, (uidx[k + w - 1] + 1) / fps, bool(us[k + w] - us[k] > 0),
-                          float(unheld_means[k]), None)
+                          float(unheld_means[k]), None, _split_at_holds(uidx[k:k + w], fps))
                          for k in range(len(unheld_means)) if unheld_means[k] < th.motion_min]
             else:
-                swins = [(uidx[0] / fps, (uidx[-1] + 1) / fps, bool(us[-1] > 0), min_mean, None)] if static_fail else []
+                swins = ([(uidx[0] / fps, (uidx[-1] + 1) / fps, bool(us[-1] > 0), min_mean, None,
+                          _split_at_holds(uidx, fps))] if static_fail else [])
 
     detail = {
         "min_window_mean": round(min_mean, 4), "window_start_s": win_start_s,
@@ -298,7 +330,8 @@ def gate_s01(diff: Sequence[float], spread: Sequence[float], fps: float, th: Thr
             detail, th, words, words_name, fps, ivs, swins, _flat_windows(unintended_flat, w, fps, ivs), min_mean,
             win_start_s)
         blank_fail = static_fail
-    return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS, round(min_mean, 4),
+    return G.make_gate("S01", name, viol if static_fail or blank_fail else G.PASS,
+                           None if min_mean is None else round(min_mean, 4),
                        thr_text.format(w=w), LESSON, detail)
 
 
@@ -770,6 +803,8 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
     inputs: dict[str, str] = {}
     intended_path = intended if isinstance(intended, (str, Path)) else None
     words_path = words if isinstance(words, (str, Path)) else None
+    if words_path is not None and not str(words_path).strip():
+        raise ValueError("--words needs a file path (got an empty value)")
     for p in (video, dump if not isinstance(dump, dict) else None, log, intended_path, words_path):
         if p:
             inputs[Path(p).name] = G.sha256_file(p)  # raises OSError when missing
@@ -787,6 +822,8 @@ def run(video: str | Path | None = None, dump: str | Path | dict | None = None, 
             word_list = list(words)
         else:
             word_list = load_word_timings(list(words) if isinstance(words, tuple) else words)
+    if word_list is not None:
+        speech_intervals(word_list, 0.0)  # validates ready-made WordTiming objects as well
     winfo = _words_info(word_list, safe_name(words_path) if words_path is not None else None)
 
     def notm(gid: str, reason: str, **extra):

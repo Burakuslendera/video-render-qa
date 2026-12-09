@@ -236,3 +236,78 @@ def test_cli_rejects_a_bad_pad_without_a_video(capsys):
     for pad in ("-1", "nan"):
         assert sg.main(["--words", "unused.json", "--speech-pad-s", pad, "--only", "S01"]) == 2
     assert "usage error" in capsys.readouterr().err
+
+
+# ---- follow-up fixes (#198)
+
+def test_flat_run_only_warn_does_not_point_at_a_spoken_static_window():
+    # a static stretch under speech (0 .. 1.5 s) and a silent frozen picture from 4.03 s to 6 s
+    diff = [0.0] * 40 + [1.0] * 200
+    spread = [50.0] * 121 + [0.0] * 60 + [50.0] * 60
+    g = sg.gate_s01(diff, spread, FPS, words=words((0.0, 1.5)))
+    d = g["detail"]
+    assert g["status"] == "WARN" and d["static_windows_silent"] == 0 and d["static_windows_under_speech"] > 0
+    assert g["value"] is None and d["window_start_s"] is None and d["min_window_mean"] is None
+    assert d["flat_runs_silent"] == 1 and d["longest_flat_run_frames"] >= 30
+    assert 4.0 <= d["longest_flat_run_start_s"] <= 4.1
+    assert d["static_under_speech"] and d["static_silent"]  # the silent flat run is the listed cause
+    # without a static window under speech the measurement is still reported
+    g2 = sg.gate_s01([1.0] * 239, spread, FPS, words=words((0.0, 1.5)))
+    assert g2["status"] == "WARN" and g2["value"] == 1.0 and g2["detail"]["window_start_s"] == 0.0
+
+
+def test_static_window_only_warn_does_not_report_a_flat_run_under_speech():
+    # silent static stretch 0 .. 2 s, and a flat frame run (4 .. 5.5 s) under speech
+    diff = [0.0] * 60 + [1.0] * 180
+    spread = [50.0] * 121 + [0.0] * 45 + [50.0] * 75
+    g = sg.gate_s01(diff, spread, FPS, words=words((3.8, 6.0)))
+    d = g["detail"]
+    assert g["status"] == "WARN" and d["static_windows_silent"] > 0 and d["flat_runs_silent"] == 0
+    assert d["longest_flat_run_frames"] is None and d["longest_flat_run_start_s"] is None
+    assert d["window_start_s"] is not None and g["value"] == 0.0
+    # a silent flat run is still the one reported
+    g3 = sg.gate_s01(diff, spread, FPS, words=words((0.0, 1.0)))
+    assert g3["detail"]["longest_flat_run_frames"] >= 30 and 4.0 <= g3["detail"]["longest_flat_run_start_s"] <= 4.1
+    # all clear: nothing reported as a flat run either
+    ok = sg.gate_s01([1.0] * 119, [50.0] * 120, FPS, words=words((0.0, 1.0)))
+    assert ok["status"] == "PASS" and ok["detail"]["longest_flat_run_frames"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    wt.WordTiming(float("nan"), 1.0, "a"), wt.WordTiming(0.0, float("inf"), "a"), wt.WordTiming(-1.0, 1.0, "a"),
+    wt.WordTiming(2.0, 1.0, "a"), wt.WordTiming(0.0, 1.0, 5), "x",
+])
+def test_ready_made_word_objects_are_validated(bad):
+    with pytest.raises(wt.WordTimingsError):
+        wt.speech_intervals([bad])
+    with pytest.raises(wt.WordTimingsError):
+        sg.gate_s01([0.0] * 119, [50.0] * 120, FPS, words=[bad])
+    with pytest.raises(wt.WordTimingsError):
+        sg.run(None, only=["S05"], words=[bad])  # even when S01 is not selected
+    with pytest.raises(wt.WordTimingsError):
+        sg.run(None, only=["S01"], words=[bad])
+    assert wt.speech_intervals([wt.WordTiming(0.5, 1.0, "ok")]) == [(0.5, 1.0)]
+
+
+def test_empty_words_value_is_a_usage_error(capsys):
+    for bad in ("", "  "):
+        assert sg.main(["--video", "clip.mp4", "--words", bad, "--only", "S01"]) == 2
+        assert "usage error" in capsys.readouterr().err
+    with pytest.raises(ValueError):
+        sg.run(None, only=["S01"], words="")
+
+
+def test_hold_fallback_spans_are_split_at_the_held_frames():
+    diff = [0.0] * 199
+    holds = [I.IntendedEvent(frame_range=(a, a + 9), kind="hold", reason="r") for a in range(20, 200, 30)]
+    th = sg.Thresholds(speech_pad_s=0.0)
+    for w in (words((0.0, 7.0)), words((0.0, 0.2))):
+        d = sg.gate_s01(diff, [50.0] * 200, FPS, th, intended=holds, words=w)["detail"]
+        spans = d["static_under_speech"] + d["static_silent"]
+        assert spans
+        for sp in spans:
+            for a in range(20, 200, 30):  # held steps a .. a + 8
+                assert not (sp["start_s"] < (a + 9) / FPS - 2e-3 and sp["end_s"] > a / FPS + 2e-3), (sp, a)
+    # fully covered by speech: the whole static stretch is listed as under-speech pieces between the holds
+    d = sg.gate_s01(diff, [50.0] * 200, FPS, th, intended=holds, words=words((0.0, 7.0)))["detail"]
+    assert d["static_under_speech_count"] > 1
