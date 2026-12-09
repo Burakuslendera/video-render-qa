@@ -67,6 +67,17 @@ frame; slowing `motion.speed` slowed both, and the light of that layer then drif
   light part changes between frames 0 and 240 exactly as in the default, the frame differs from a frozen-time control, and
   a single clock slowed to 0 (the negative control) equals the frozen control and is told apart from the calm recipe; the
   rerun and start-frame determinism check runs for `textureSpeed: 0.05, lightSpeed: 1.5`.
+- Plaster has no texture motion (`plaster.frag` never reads the texture time): every change between its frames is light, so
+  `textureSpeed` changes nothing on a plaster wall (measured: 0 differing values at frame 240), and `lightSpeed` scales all
+  of its motion. The other five modes move their pattern on the texture time.
+- Measured on SwiftShader (no `--gl`), 2026-12-09. With only this change applied to the earlier sources, the rows
+  plaster, grid, topo, linen and glass (generator grain) and grid (engine grain) kept all 24 frame hashes; on the merged
+  sources every row of the table that round 2 did not change keeps its SwiftShader value (`grid/engine`, `risograph/engine`,
+  `topo/crt`, `risograph/fluid`, `topo`, `linen`, `glass` and `risograph` generator grain), and `plaster/original` is the old
+  `plaster/generator` value `0b0a6495ff5b9c06`. `plaster/split-clocks` (`textureSpeed 0.05, lightSpeed 1.5`, engine grain):
+  `0557333f8979ba97`, 0 differing frames on rerun and from starts 8 and 16, motion 8.87 against a floor of 0. In-page, frame
+  240: the light part changes by 2.62 (plaster) and 8.88 (glass) levels on average, the frozen and the stopped-clock controls
+  differ by the same amount, every equality case is exact (0 differing values).
 
 ## Shader compile and draw time per backend
 

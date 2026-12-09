@@ -201,7 +201,13 @@ for (const mode of ['plaster', 'glass'] as const) {
     // controls: one stopped clock is the frozen image, and it is told apart from the calm recipe
     assert.equal(at('one clock stopped vs frozen').diffValues, 0, `speed 0 is not the frozen image: ${ctx}`);
     assert.ok(at('one clock stopped vs calm').meanAbs > 0.5, `the check cannot tell a stopped light from a live one: ${ctx}`);
-    assert.ok(at('default vs calm').meanAbs > 0.5, `the texture does not move in the default, so holding it proves nothing: ${ctx}`);
+    if (mode === 'plaster') {
+      // the plaster wall has no texture motion (plaster.frag never reads the texture time): all of its motion is light, so
+      // textureSpeed changes nothing there, and the calm recipe is the default recipe
+      assert.equal(at('default vs calm').diffValues, 0, `plaster changed with textureSpeed although its texture is static: ${ctx}`);
+    } else {
+      assert.ok(at('default vs calm').meanAbs > 0.5, `the texture does not move in the default, so holding it proves nothing: ${ctx}`);
+    }
   });
 }
 

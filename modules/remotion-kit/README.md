@@ -125,7 +125,8 @@ export const Scene = () => (
   wheel input in `src/backdrop`.
 - **Split clocks (texture time and light time).** `motion.textureSpeed` and `motion.lightSpeed` (optional, 0 to 4, missing
   = 1) multiply the base clock `frame / fps * speed`: the texture motion (pattern flow, risograph fluid) runs on
-  `base * textureSpeed`, the light motion (rig drift, gobo sway, dust) on `base * lightSpeed`; breathing stays on frame time.
+  `base * textureSpeed`, the light motion (rig drift, gobo sway, dust) on `base * lightSpeed`; breathing stays on frame time. Plaster has no texture motion (all of its motion is light), so
+  `textureSpeed` does not change a plaster wall.
   This is how a calm zone behind text keeps its light in step with the rest of the frame: give the layer behind the text
   `textureSpeed: 0` (or a small value) and leave `lightSpeed` and `speed` as in the other layers, and its light drifts
   with theirs while its pattern holds still. Slowing `speed` instead slows the light too, and the light of that zone then
