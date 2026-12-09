@@ -109,7 +109,7 @@ npm --prefix modules/remotion-kit run build   # kit dist/ (ESM + d.ts)
 
 The kit tests that drive a real browser (`*.browser.test.ts`, the end-to-end render test) are skipped, with a stated reason,
 unless `KIT_BROWSER_EXECUTABLE` points to a Chrome headless shell (`npx remotion browser ensure` downloads one). The tests that
-call the `render_qa` tools need `python/.venv` (`uv sync`) and ffmpeg.
+call the `render_qa` tools need `python/.venv` (`uv sync --locked`) and ffmpeg.
 
 The pre-commit hook also runs the external-code guard with any Python >= 3.9 (set `EXTERNAL_CODE_GUARD_PYTHON` to
 pick one); a commit is blocked when no interpreter is found.

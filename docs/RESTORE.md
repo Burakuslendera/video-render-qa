@@ -25,7 +25,7 @@ Values recorded on 5 December 2026:
 | Node | 26.12.1 (the engine accepts >= 20) | leak-guard, `npm test` | `node --version` |
 | npm | 11.20.0 | studio and kit installs | `npm --version` |
 | Python | 3.13 (uv-managed, 3.13.18) | `python/`, `modules/motion_archive` | `uv --directory python run python --version` |
-| uv | 0.11.32 | environments from the lock files | `uv --version` |
+| uv | 0.13.10 (pinned in the workflows) | environments from the lock files | `uv --version` |
 | ffmpeg | N-125365-g9a01c1cb6a-20260630 (a nightly build) | every tool that decodes or encodes video | `ffmpeg -version` |
 | Rust | 1.97.1 (the workspace needs >= 1.88) | `modules/mjbx` | `rustc --version` |
 | git / git-lfs / gh | 2.55.0 / 3.7.1 / 2.92.0 | clone, hooks, archive sync tests, pull requests | `git --version`, `git lfs version`, `gh --version` |

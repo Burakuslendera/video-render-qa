@@ -11,7 +11,7 @@ Three Python projects live in this repository and each has its own pytest suite:
 Both suites can run in one interpreter: Python 3.13 satisfies both ranges, and
 the union of the dependencies above is small. One environment is the default
 for every reported result: the shared dev venv below, built from the lock
-files. The per-project `uv sync` venvs in the READMEs are a convenience for
+files. The per-project `uv sync --locked` venvs in the READMEs are a convenience for
 working on one project; do not mix their results with the shared venv's.
 
 ## Which environment runs what
@@ -19,8 +19,8 @@ working on one project; do not mix their results with the shared venv's.
 | Environment | render-qa suite | physanim suite | Notes |
 |---|---|---|---|
 | Shared dev venv (Python 3.13, all dependencies above) | yes | yes | Default; see "Shared dev venv" below. |
-| Any Python 3.13 venv with `uv sync` in `python/` | yes | no | No mujoco installed. |
-| Any Python >= 3.11 venv with `uv sync` in `modules/physanim/` | no | yes | render-qa needs >= 3.13 and scipy. |
+| Any Python 3.13 venv with `uv sync --locked` in `python/` | yes | no | No mujoco installed. |
+| Any Python >= 3.11 venv with `uv sync --locked` in `modules/physanim/` | no | yes | render-qa needs >= 3.13 and scipy. |
 | A venv that only has numpy and mujoco (no scipy, no pytest) | no | no | Cannot run any test: `pytest` and `scipy` are missing. Do not use it to report test results. |
 | A venv on Python < 3.13 | no | yes | render-qa refuses to install (`requires-python >= 3.13`). |
 

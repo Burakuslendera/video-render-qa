@@ -25,7 +25,7 @@ Every flag, JSON key and result value was translated. Results are `PASS` / `FAIL
 0 = PASS (or INFO), 1 = FAIL. The envelope keys are `tool`, `version`, `measured_at`, `command`,
 `groups`, `result`, `summary`, `criterion`, `machine`, `data`. `groups` used to be a fixed list of numbered
 contract parts and is now free-form labels. The legacy shell wrappers were not ported (they sourced a
-machine-specific environment); use `uv run <command>` inside `python/`.
+machine-specific environment); use `uv run --locked <command>` inside `python/`.
 
 ## Removed machine-specific values
 
@@ -161,6 +161,6 @@ Engine-to-engine comparisons and real render timings need real renders and stay 
 
 ## Development environment
 
-pytest is declared in the `dev` dependency group. In `python/`: `uv sync --offline`, then
-`uv run --offline pytest` (or `.venv/Scripts/python -m pytest` on Windows, `.venv/bin/python -m pytest`
+pytest is declared in the `dev` dependency group. In `python/`: `uv sync --locked --offline`, then
+`uv run --locked --offline pytest` (or `.venv/Scripts/python -m pytest` on Windows, `.venv/bin/python -m pytest`
 elsewhere).

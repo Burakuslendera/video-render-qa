@@ -27,6 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
       - name: Sync the locked environment (Python 3.11)
         run: uv sync --locked --python 3.11
       - name: Check the interpreter and the locked scipy
