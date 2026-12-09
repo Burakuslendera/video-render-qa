@@ -1,5 +1,5 @@
 import React from 'react';
-import { PaperGround, ScreenGrain, MotionProvider, World, createMotion } from '../../src/index.js';
+import { ScreenGrain, MotionProvider, World, createMotion } from '../../src/index.js';
 
 /** Grain only, under a moving camera: the overlay must be identical on every frame. */
 export const GrainOnly: React.FC<{ mode: 'light' | 'dark' }> = ({ mode }) => {
@@ -19,13 +19,6 @@ export const GrainOnly: React.FC<{ mode: 'light' | 'dark' }> = ({ mode }) => {
     </MotionProvider>
   );
 };
-
-/** One oversized paper layer: logs the warning text it triggered as `probe:{...}` after the effects ran. */
-export const BigSurface: React.FC<{ w: number; h: number }> = ({ w, h }) => (
-  <div style={{ position: 'absolute', inset: 0 }}>
-    <PaperGround mode="light" x={0} y={0} w={w} h={h} name="BigSurface" />
-  </div>
-);
 
 /** Plain composition that reports `devicePixelRatio` so the render scale path can be checked. */
 export const ScaleProbe: React.FC = () => {

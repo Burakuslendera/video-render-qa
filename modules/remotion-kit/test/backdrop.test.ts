@@ -532,7 +532,7 @@ test('backdrop sources use no time API, random source or pointer input', () => {
   }
 });
 
-test('the notebook surface does not use the shader backdrop', () => {
+test('the surface helpers (grain, chamfer, noise) do not use the shader backdrop', () => {
   for (const f of fs.readdirSync(path.join(kitRoot, 'src', 'surface'))) {
     assert.doesNotMatch(fs.readFileSync(path.join(kitRoot, 'src', 'surface', f), 'utf8'), /backdrop/i, `src/surface/${f} references the backdrop`);
   }

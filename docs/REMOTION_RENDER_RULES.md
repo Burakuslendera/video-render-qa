@@ -103,6 +103,7 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 ## 5. Surface, grid and grain
 
 ### 5.1 Grid pulse while the camera moves
+- Note (2026-12-09): this section was measured on the kit's `NotebookGrid`, which has been removed from the kit (the ground of a scene is now `ShaderBackdrop`). The record stays because the snap and pre-filter findings apply to any thin pixel-aligned line layer.
 - Symptom: line contrast oscillates by about 7 percent during a pan; frame-to-frame grid energy jitters.
 - Cause: **M**. World snap combined with a push-in zoom (scale step 0.00025 per frame, direction flips); about 9 percent energy oscillation from box coverage (measured 8.97 percent against a theoretical 8.955); temporal aliasing at fast pans (a 60 px move on a 40 px grid is half a cell).
 - Rule: pixel-align (snap) only at scale 1 and disable it when the zoom is not 1; use pre-filtered (low-pass) lines; fade the grid with motion speed, with a fade **floor above 0** so the grid never vanishes.

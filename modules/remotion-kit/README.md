@@ -1,7 +1,7 @@
 # remotion-kit
 
 Neutral Remotion component kit for code-generated video: motion instances and camera paths, a strict theme
-schema with a neutral default, the notebook surface, type tools, layout guards that run on every frame,
+schema with a neutral default, the screen grain, type tools, layout guards that run on every frame,
 2.5D depth, ink and a cursor. The kit holds components and mechanisms only; identity (themes, measured
 motion tokens, words) lives in the consuming project and is passed in as props.
 
@@ -31,7 +31,7 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
 - **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
   at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. `punchZoom` (zoom != 1) is not
-  compatible with the notebook grid, which assumes zoom 1.
+  compatible with the snap rule, which assumes zoom 1.
 - **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
   unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
   a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
@@ -40,21 +40,18 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 
 ## Surface
 
-- `NotebookGrid` rasterises the ground lines in screen space from the unsnapped camera (prefiltered, area-sampled lines), fades
-  the contrast with the grid's own screen speed down to the theme's `grid.fadeFloor`, and warns when the render scale is not 1.
-  Put it inside `World`, outside any `Layer`. Camera zoom is assumed to be 1 in holds (`punchZoom` is not compatible).
+- There is no scene ground component in this section. `NotebookGrid` and `PaperGround` (the old squared-paper surface and its flat
+  paper page) were removed on 2026-12-09: the ground of a scene is `ShaderBackdrop` (below). The theme's `grid.*` and `gridInk` /
+  `gridAlpha` / `gridMajorAlpha` tokens stay in the theme schema for now (`grid.fadeFloor` is still required) but no kit component
+  reads them; dropping them is a breaking theme change that needs the studio theme changed in the same step.
 - `ScreenGrain` is one static screen-space tile (no temporal change); never bake grain into moving layers.
-- `PaperGround` and the grid warn when a surface side exceeds 4096 px (an 8000x7000 layer took about 4 s per frame and crashed an encoder).
 - `chamferPolygon`, seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
-- `test/compositions/GridPan.tsx` is the synthetic pan fixture. Recorded as information (not a gate): on a 60 frame, 16 px/frame
-  pan of the neutral theme, `flicker-scan` reported 0 flashes, 0 pops and 0 zigzags, and `grid-shimmer` reported 0.0 events per 1000
-  background tile-frames at 540p, 720p and 1080p (the machine was noisy during the run).
 
 ## Shader backdrop
 
 `ShaderBackdrop` draws a full-frame procedural background with a WebGL 1 fragment shader: six modes (`plaster`, `grid`,
-`topo`, `linen`, `glass`, `risograph`). It is a separate, optional background; the notebook surface (`NotebookGrid`,
-`PaperGround`) does not use it and is unchanged, and the shader's `grid` mode is not the notebook grid. Shaders, recipe and
+`topo`, `linen`, `glass`, `risograph`). It is the scene ground (the old notebook surface components were
+removed on 2026-12-09), and the shader's `grid` mode is a backdrop recipe, not a scene layer. Shaders, recipe and
 uniform mapping follow the background generator render contract v1 (2026-12-09, with its same-day additions: English
 keys, the CRT block, plaster `subStyle`, risograph fluid motion, compile-time defines).
 

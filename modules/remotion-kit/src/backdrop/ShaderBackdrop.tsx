@@ -25,7 +25,7 @@ export interface ShaderBackdropProps {
  * grain source, and its 1/255 dither is seeded by the recipe seed only (a fixed pattern, no temporal noise of its own,
  * `STATIC_DITHER` of contract section 13); with `'generator'` the shader draws grain seeded by the recipe seed and the
  * frame (the dither follows the frame too), so do not add a `ScreenGrain` on top. This is a separate, optional
- * background: the notebook surface (`NotebookGrid`, `PaperGround`) does not use it.
+ * background; it is the scene ground of the channel (the old notebook surface components were removed on 2026-12-09).
  *
  * The capture path: the canvas keeps its drawing buffer (`preserveDrawingBuffer`) and the draw happens in a layout
  * effect. Both are defensive: with Remotion 4.0.547 the frame is captured only after the commit, and a test compares the
