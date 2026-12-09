@@ -19,6 +19,7 @@ import numpy as np
 from .common import (IMAGE_EXTENSIONS, RESULT_FAIL, RESULT_INFO, RESULT_PASS, VIDEO_EXTENSIONS,
                      add_common_args, envelope, ffmpeg_path, image_sequence, machine_record, png_bit_depth,
                      read_image_rgb, read_json, utf8_stdout, video_info, write_json)
+from .common import _path_basename
 from .config import guard as _config_guard
 
 PIL_MODES = {"rgb24": "RGB", "rgba": "RGBA", "gray": "L"}
@@ -130,6 +131,14 @@ def hash_input(src: str, pix: str = "auto", pattern: str = "*.png", threads: int
     raise SystemExit(f"unrecognized input: {src}")
 
 
+def stored_input(v: dict) -> dict:
+    """`v` as it is stored in a result: `input` reduced to its name (a stored result never carries the user's
+    folders). The in-memory dict keeps the real path, which `pixel_diff` needs."""
+    if not v.get("input"):
+        return v
+    return {**v, "input": _path_basename(str(v["input"])) or str(v["input"])}
+
+
 def combined_md5(frames: list[dict]) -> str:
     h = hashlib.md5()
     for k in frames:
@@ -170,7 +179,7 @@ def compare(A: dict, B: dict, pixel: bool = False) -> dict:
         warnings.append(f"pixel formats differ: {A.get('pix')} / {B.get('pix')} (hashes may not be comparable)")
     for G in (A, B):
         if "file_bytes" in str(G.get("kind")):
-            warnings.append(f"{G.get('input')}: file-byte md5 list (metadata included); not a pixel hash")
+            warnings.append(f"{_path_basename(str(G.get('input')))}: file-byte md5 list (metadata included); not a pixel hash")
     out = {
         "identical": identical,
         "frames_a": len(ma), "frames_b": len(mb), "common_frames": len(common),
@@ -221,6 +230,7 @@ def main(argv=None):
         v = hash_input(a.input, a.pix, a.pattern, a.threads)
         v["frame_count"] = len(v["frames"])
         v["combined_md5"] = combined_md5(v["frames"])
+        v = stored_input(v)
         if a.framemd5:
             lines = ["#format: frame checksums", "#hash: MD5", f"#input: {v['input']}", f"#pix: {v['pix']}"]
             lines += [f"0, {k['frame']:6d}, {k.get('name', '')}, {k['md5']}" for k in v["frames"]]
@@ -235,7 +245,7 @@ def main(argv=None):
     A = hash_input(a.a, a.pix, a.pattern, a.threads)
     B = hash_input(a.b, a.pix, a.pattern, a.threads)
     s = compare(A, B, a.pixel)
-    s["a"], s["b"] = A.get("input", a.a), B.get("input", a.b)
+    s["a"], s["b"] = (_path_basename(str(A.get("input", a.a))), _path_basename(str(B.get("input", a.b))))
     if s["identical"]:
         summary = f"{s['common_frames']}/{s['common_frames']} frames have identical pixel hashes"
     else:

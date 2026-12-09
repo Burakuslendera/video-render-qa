@@ -13,28 +13,42 @@ from .config import guard as _config_guard
 NOT_MEASURED = "not measured"
 
 
+def _stored_name(f: Path, root: Path | None) -> str:
+    """How a file is stored in a result: its path relative to the summarised folder `root` (forward slashes, so
+    same-named files in different sub-folders stay distinguishable) when it lies under it, else its file name.
+    Never an absolute path."""
+    if root is not None:
+        try:
+            return f.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return f.name or str(f)
+
+
 def collect(paths: list[str], skipped: list[dict] | None = None) -> list[dict]:
     """Measurement records from JSON files/directories. Files that are not measurements are appended to
-    `skipped` as {file, reason} (a missing input path too)."""
+    `skipped` as {file, reason} (a missing input path too). `file` is stored relative to the summarised folder
+    (the file name for a file given directly or a missing path), never absolute."""
     records = []
     skipped = skipped if skipped is not None else []
     for y in paths:
         p = Path(y)
         if not p.exists():
-            skipped.append({"file": str(p), "reason": "not found"})
+            skipped.append({"file": _stored_name(p, None), "reason": "not found"})
             continue
-        files = sorted(p.rglob("*.json")) if p.is_dir() else [p]
+        root = p if p.is_dir() else None
+        files = sorted(p.rglob("*.json")) if root is not None else [p]
         for f in files:
             try:
                 d = json.loads(f.read_text(encoding="utf-8"))
             except Exception as e:
-                skipped.append({"file": str(f), "reason": f"unreadable JSON ({type(e).__name__})"})
+                skipped.append({"file": _stored_name(f, root), "reason": f"unreadable JSON ({type(e).__name__})"})
                 continue
             if not isinstance(d, dict) or "tool" not in d or "result" not in d:
-                skipped.append({"file": str(f), "reason": "not a measurement envelope (no tool/result)"})
+                skipped.append({"file": _stored_name(f, root), "reason": "not a measurement envelope (no tool/result)"})
                 continue
             m = d.get("machine") or {}
-            records.append({"file": str(f), "tool": d["tool"], "groups": [str(g) for g in d.get("groups") or []],
+            records.append({"file": _stored_name(f, root), "tool": d["tool"], "groups": [str(g) for g in d.get("groups") or []],
                             "result": d["result"], "summary": d.get("summary", ""),
                             "criterion": d.get("criterion", ""), "time": d.get("measured_at", ""),
                             "machine_idle": None if (not m or m.get("skipped")) else m.get("idle"),

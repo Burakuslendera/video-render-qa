@@ -268,7 +268,7 @@ def main(argv=None):
     if not regions and not targets:
         ap.error("nothing to check: give --region, --palette, or [color_check.palette] in render-qa.toml")
 
-    meta = {"input": str(p)}
+    meta = {"input": p.name or p.resolve().name}   # the name only: a stored result never carries the folder
     frames: dict[int, np.ndarray] = {}
     yuvs = {}
     default_dec = {}

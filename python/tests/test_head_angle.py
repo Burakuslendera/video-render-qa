@@ -216,3 +216,15 @@ def test_input_key_aliases_from_config(tmp_path):
 def test_shot_and_trajectory_path_together_is_an_error():
     with pytest.raises(SystemExit, match="cannot be combined"):
         head_angle.choose_trajectory(_trajectory_doc(), shot="clip_a", path="shots/clip_b/samples")
+
+
+def test_stored_result_has_no_absolute_path(crowd):
+    from leakcheck import assert_no_leak
+    d, _, _ = crowd
+    out = d / "res" / "leak.json"
+    out.parent.mkdir()
+    head_angle.main(["--dump", str(d / "dump_good.json"), "--trajectory", str(d / "trajectory.json"),
+                     "--shot", "clip_b", "--no-machine", "-o", str(out)])
+    z = read_envelope(out)
+    assert z["data"]["dump"] == "dump_good.json" and z["data"]["trajectory"] == "trajectory.json"
+    assert_no_leak(z, d)

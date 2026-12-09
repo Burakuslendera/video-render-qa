@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import numpy as np
 from scipy import ndimage
@@ -113,7 +114,8 @@ def main(argv=None):
     shift_ok = (shift <= x.shift_threshold) if shift_reliable else True
     result = RESULT_PASS if color_ok and shift_ok else RESULT_FAIL
     data = {
-        "a": ma, "b": mb, "size": [A.shape[1], A.shape[0]],
+        "a": {**ma, "path": Path(ma["path"]).name}, "b": {**mb, "path": Path(mb["path"]).name},
+        "size": [A.shape[1], A.shape[0]],
         "color": {"mean_rgb_a": [round(v, 2) for v in mean_a], "mean_rgb_b": [round(v, 2) for v in mean_b],
                   "mean_hex_a": rgb_hex(mean_a), "mean_hex_b": rgb_hex(mean_b),
                   "mean_color_de2000": round(de_mean_color, 3),

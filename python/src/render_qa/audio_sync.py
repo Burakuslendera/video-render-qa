@@ -133,7 +133,7 @@ def correlation_method(x: np.ndarray, sr: int, source_path: str, t_exp: float, w
             off = 0.5 * (a_ - c_) / den
     place = (i0 + j + off) / sr
     return {"peak_t": place + k_peak / sr, "placement_t": place, "correlation": round(float(nc[j]), 3),
-            "source": str(p), "source_peak_offset_ms": round(k_peak / sr * 1000, 2)}
+            "source": Path(str(p)).name, "source_peak_offset_ms": round(k_peak / sr * 1000, 2)}
 
 
 @_config_guard
@@ -212,7 +212,7 @@ def main(argv=None):
                          f"{worst if worst is None else round(worst, 2)} frames",
                  criterion=f"event peak time deviates at most +-{a.tolerance_frames} frame(s) from the contact frame",
                  machine=machine_record(a, 0.3),
-                 data={"mix": a.mix, "sample_rate_hz": sr, "duration_s": round(len(x0) / sr, 3), "fps": a.fps,
+                 data={"mix": Path(a.mix).name, "sample_rate_hz": sr, "duration_s": round(len(x0) / sr, 3), "fps": a.fps,
                        "highpass_hz": a.highpass, "window_frames": a.window_frames, "events": results})
     write_json(z, a.output)
     return 0 if ok else 1

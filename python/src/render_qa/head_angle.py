@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -267,7 +268,8 @@ def main(argv=None):
                         "delay_s": float(K["delay"][i])})
     G = np.concatenate(err_delayed)
     I = np.concatenate(err_instant)
-    data = {"dump": a.dump, "trajectory": a.trajectory, "frame_count": len(frames),
+    data = {"dump": Path(str(a.dump)).name, "trajectory": Path(a.trajectory).name if a.trajectory else None,
+            "frame_count": len(frames),
             "delayed": stats(G, a.threshold), "instant": stats(I, a.threshold), "frames": frame_summary,
             "worst_first50": sorted(bad, key=lambda r: -r["error_deg"])[:50],
             "spectator_ids_above_threshold": sorted({r["id"] for r in bad},

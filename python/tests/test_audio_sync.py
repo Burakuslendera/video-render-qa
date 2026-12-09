@@ -99,3 +99,14 @@ def test_highpass_keeps_correlation_result(synthetic_mix):
     _, ev = _run(synthetic_mix, "--highpass", "300")
     assert abs(ev["tick1"]["correlation"]["peak_offset_frames"] - 2.0) < 0.05
     assert abs(ev["impact2"]["correlation"]["peak_offset_frames"] + 1.0) < 0.05
+
+
+def test_stored_result_has_no_absolute_path(synthetic_mix):
+    from leakcheck import assert_no_leak
+    d = synthetic_mix
+    out = d / "res" / "leak.json"
+    out.parent.mkdir()
+    audio_sync.main(["--mix", str(d / "mix.wav"), "--events", str(d / "events.json"), "--no-machine", "-o", str(out)])
+    z = read_envelope(out)
+    assert any(e.get("correlation") for e in z["data"]["events"])
+    assert_no_leak(z, d)
