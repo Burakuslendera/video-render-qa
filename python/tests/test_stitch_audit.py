@@ -1,7 +1,9 @@
 """stitch-audit ST01-ST06 on synthetic clips (192x108, a few dozen frames)."""
 from __future__ import annotations
 
+import json
 import subprocess
+import wave
 
 import numpy as np
 import pytest
@@ -14,7 +16,6 @@ from synth_media import moving_frames, write_video
 pytestmark = needs_ffmpeg
 
 W, H = 192, 108
-NOISE = -45.0     # the -60 dB default is below the noise floor of a lossy test encode
 
 
 def _gate(doc, gid):
@@ -68,26 +69,80 @@ def test_st02_freeze_across_a_join_warns_and_strict_fails(tmp_path):
     still = _texture(0)
     a = _clip(tmp_path / "a.mp4", _moving(15) + [still] * 12)
     b = _clip(tmp_path / "b.mp4", [still] * 12 + _moving(15, 40))
-    doc = sa.run(sections=[a, b], only={"ST02"}, freeze_noise_db=NOISE)
+    doc = sa.run(sections=[a, b], only={"ST02"})
     g = _gate(doc, "ST02")
     assert g["status"] == "WARN" and g["value"] == 1
     assert g["detail"]["freezes_at_joins"][0]["joins"] == [0]
-    assert _gate(sa.run(sections=[a, b], only={"ST02"}, strict=True, freeze_noise_db=NOISE), "ST02")["status"] == "FAIL"
+    assert _gate(sa.run(sections=[a, b], only={"ST02"}, strict=True), "ST02")["status"] == "FAIL"
 
 
 def test_st02_moving_join_and_freeze_away_from_join_pass(tmp_path):
     still = _texture(0)
     a = _clip(tmp_path / "a.mp4", _moving(10) + [still] * 18 + _moving(12, 50))   # freeze inside A, far from the join
     b = _clip(tmp_path / "b.mp4", _moving(20, 100))
-    g = _gate(sa.run(sections=[a, b], only={"ST02"}, freeze_noise_db=NOISE), "ST02")
+    g = _gate(sa.run(sections=[a, b], only={"ST02"}), "ST02")
     assert g["status"] == "PASS" and g["detail"]["freezes_elsewhere"] == 1
 
 
 def test_st02_different_sizes_are_notm_not_scaled(tmp_path):
     a = _clip(tmp_path / "a.mp4", _moving(10))
     b = _clip(tmp_path / "b.mp4", [_texture(i, 160, 90) for i in range(10)])
-    g = _gate(sa.run(sections=[a, b], only={"ST02"}, freeze_noise_db=NOISE), "ST02")
+    g = _gate(sa.run(sections=[a, b], only={"ST02"}), "ST02")
     assert g["status"] == "NOTM" and "size" in g["detail"]["reason"]
+
+
+def _recode(src, dst, crf):
+    r = subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-i", str(src), "-c:v", "libx264", "-crf", str(crf),
+                        "-preset", "veryfast", str(dst)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return dst
+
+
+@pytest.mark.parametrize("crf", [None, 18, 23])
+def test_st02_default_noise_floor_catches_a_freeze_across_the_join(tmp_path, crf):
+    """Regression for the -60 dB default of final-mux, which split the freeze at the keyframe step of the join."""
+    still = _texture(0)
+    a = _clip(tmp_path / "a.mp4", _moving(15) + [still] * 24)
+    b = _clip(tmp_path / "b.mp4", [still] * 24 + _moving(15, 40))
+    if crf:
+        a, b = _recode(a, tmp_path / "a2.mp4", crf), _recode(b, tmp_path / "b2.mp4", crf)
+    assert sa.STITCH_FREEZE_NOISE_DB == -45.0
+    g = _gate(sa.run(sections=[a, b], only={"ST02"}), "ST02")          # the default, no noise argument
+    assert g["status"] == "WARN" and g["value"] == 1 and g["detail"]["freezes_at_joins"][0]["joins"] == [0]
+    moving = _gate(sa.run(sections=[_recode(_clip(tmp_path / "m1.mp4", _moving(40)), tmp_path / "m1c.mp4", crf or 8),
+                                    _recode(_clip(tmp_path / "m2.mp4", _moving(40, 40)), tmp_path / "m2c.mp4", crf or 8)],
+                          only={"ST02"}), "ST02")
+    assert moving["status"] == "PASS" and moving["detail"]["freezes_elsewhere"] == 0
+
+
+def test_st02_join_margin_is_the_same_before_and_after_the_join(tmp_path):
+    still = _texture(0)
+    hits = {}
+    for k in (0, 1, 2, 3, 4):
+        # a freeze that ends k frames before the join, and one that starts k frames after it
+        a = _clip(tmp_path / f"a{k}.mp4", _moving(10) + [still] * 20 + _moving(k, 50))
+        b = _clip(tmp_path / f"b{k}.mp4", _moving(20, 80))
+        before = _gate(sa.run(sections=[a, b], only={"ST02"}), "ST02")["value"]
+        a2 = _clip(tmp_path / f"a2{k}.mp4", _moving(20, 80))
+        b2 = _clip(tmp_path / f"b2{k}.mp4", _moving(k, 50) + [still] * 20 + _moving(10, 120))
+        after = _gate(sa.run(sections=[a2, b2], only={"ST02"}), "ST02")["value"]
+        hits[k] = (before, after)
+    assert all(b == a for b, a in hits.values()), hits
+    assert hits[0] == (1, 1) and hits[4] == (0, 0)
+
+
+def test_st02_section_without_a_video_stream_is_notm(tmp_path):
+    a = _clip(tmp_path / "a.mp4", _moving(10))
+    wav = tmp_path / "b.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 8000)
+    doc = sa.run(sections=[a, wav], only={"ST02", "ST03", "ST06"})
+    assert {g["id"]: g["status"] for g in doc["gates"]} == {"ST02": "NOTM", "ST03": "NOTM", "ST06": "NOTM"}
+    assert "no readable video stream" in _gate(doc, "ST02")["detail"]["reason"]
+    assert sa.main(["--sections", f"{a},{wav}", "--only", "ST02"]) == 1      # not 4 (internal error)
 
 
 # ------------------------------------------------------------------ ST03
@@ -100,7 +155,7 @@ def _dup_summary(tmp_path, frames, name="x.mp4", grid=(12, 8)):
 
 def test_st03_clean_motion_has_no_duplicates(tmp_path):
     g = _dup_summary(tmp_path, _moving(30))
-    assert g["status"] == "INFO"
+    assert g["status"] == "PASS"
     d = g["detail"]
     assert d["full_frame_duplicates"] == 0 and d["cell_only_duplicates"] == 0 and d["mid_motion_stop_count"] == 0
 
@@ -111,7 +166,7 @@ def test_st03_single_full_frame_duplicate_is_counted_but_not_a_stop(tmp_path):
     g = _dup_summary(tmp_path, fr)
     d = g["detail"]
     assert d["full_frame_duplicates"] == 1 and d["run_length_histogram"] == {"1": 1}
-    assert d["mid_motion_stop_count"] == 0 and g["status"] == "INFO"
+    assert d["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
     assert d["cell_only_duplicates"] == 0          # a full duplicate is not a cell-only one
 
 
@@ -162,9 +217,56 @@ def test_st03_strict_fails_on_a_stop(tmp_path):
 
 def test_st03_sections_are_concatenated_when_no_input_is_given(tmp_path):
     a = _clip(tmp_path / "a.mp4", _moving(12))
-    b = _clip(tmp_path / "b.mp4", _moving(12) )          # restarts the scroll: a hard cut, not a duplicate
+    b = _clip(tmp_path / "b.mp4", _moving(12))          # restarts the scroll: a hard cut, not a duplicate
     g = _gate(sa.run(sections=[a, b], only={"ST03"}), "ST03")
     assert g["detail"]["frames"] == 24 and g["detail"]["full_frame_duplicates"] == 0
+
+
+@pytest.mark.parametrize("crf", [8, 23])
+def test_st03_boundary_frame_repeated_across_a_join_is_a_duplicate(tmp_path, crf):
+    A = _moving(20)
+    for k in (1, 3):
+        B = [A[-1]] * k + _moving(20, 20)
+        a, b = _recode(_clip(tmp_path / f"a{k}.mp4", A), tmp_path / f"a{k}c.mp4", crf), \
+            _recode(_clip(tmp_path / f"b{k}.mp4", B), tmp_path / f"b{k}c.mp4", crf)
+        g = _gate(sa.run(sections=[a, b], only={"ST03"}), "ST03")
+        d = g["detail"]
+        assert d["full_frame_duplicates"] == k and d["run_length_histogram"] == {str(k): 1}   # the run includes the join
+        assert d["joins"][0]["duplicate"] is True and d["joins"][0]["first_frame"] == 20
+        assert d["joins"][0]["duplicate_cells"] >= 0.5 * d["joins"][0]["cells"]
+        assert (g["status"] == "WARN") is (k == 3)          # a run of 3 inside motion is a stop, a single duplicate is not
+    # the same sections without the repeated frame: the join is reported, not a duplicate
+    c = _clip(tmp_path / "c.mp4", _moving(20, 20))
+    clean = _gate(sa.run(sections=[_clip(tmp_path / "a0.mp4", A), c], only={"ST03"}), "ST03")["detail"]
+    assert clean["full_frame_duplicates"] == 0 and clean["joins"][0]["duplicate"] is False
+    assert clean["joins"][0]["mean_difference"] > 1.0
+
+
+def test_st03_joins_are_taken_from_the_sections_when_an_input_is_given(tmp_path):
+    A = _moving(20)
+    a, b = _clip(tmp_path / "a.mp4", A), _clip(tmp_path / "b.mp4", [A[-1]] + _moving(20, 20))
+    whole = _clip(tmp_path / "w.mp4", A + [A[-1]] + _moving(20, 20))
+    d = _gate(sa.run(sections=[a, b], input_path=whole, only={"ST03"}), "ST03")["detail"]
+    assert d["joins"] and d["full_frame_duplicates"] == 1
+
+
+def test_st03_slow_fade_is_not_a_mid_motion_stop(tmp_path):
+    base = _texture(0).astype(float)
+    fade = [np.clip(base + 30.0 * i / 89, 0, 255).round().astype(np.uint8) for i in range(90)]
+    g = _dup_summary(tmp_path, fade, "fade.mp4")
+    assert g["detail"]["run_length_histogram"].get("2", 0) >= 1      # rounding steps do produce short duplicate runs
+    assert g["detail"]["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
+    # a stop between two real-motion transitions is still flagged
+    moving = _moving(40)
+    moving[15] = moving[16] = moving[14]
+    assert _dup_summary(tmp_path, moving, "stop.mp4")["status"] == "WARN"
+
+
+def test_st03_and_st06_alone_exit_zero_when_measured(tmp_path):
+    clean = _clip(tmp_path / "clean.mp4", _moving(30))
+    assert sa.main(["--input", str(clean), "--only", "ST03"]) == 0
+    a, b = _clip(tmp_path / "a.mp4", _moving(10)), _clip(tmp_path / "b.mp4", _moving(10, 10))
+    assert sa.main(["--sections", f"{a},{b}", "--only", "ST06"]) == 0
 
 
 # ------------------------------------------------------------------ ST04
@@ -211,6 +313,38 @@ def test_st04_a_run_that_is_not_self_similar_is_not_flagged(tmp_path):
     assert _outlier_gate(tmp_path, fr, "ns.mp4")["detail"]["outlier_runs"] == []
 
 
+def _intended(tmp_path, events):
+    p = tmp_path / "intended.json"
+    p.write_text(json.dumps({"schema": "intended-events/1", "events": events}), encoding="utf-8")
+    return p
+
+
+def test_st04_declared_flash_is_excluded_and_a_hold_does_not_excuse_it(tmp_path):
+    fr = _moving(30)
+    fr[15] = np.full_like(fr[15], 255)
+    clip = _clip(tmp_path / "fl.mp4", fr)
+    assert _gate(sa.run(input_path=clip, only={"ST04"}), "ST04")["value"] == 1
+    flash = sa.load_intended(_intended(tmp_path, [{"frame_range": [15, 15], "kind": "flash", "reason": "impact"}]))
+    g = _gate(sa.run(input_path=clip, only={"ST04"}, intended=flash), "ST04")
+    assert g["status"] == "PASS" and g["value"] == 0 and g["detail"]["declared_runs"][0]["event_kind"] == "flash"
+    hold = sa.load_intended(_intended(tmp_path, [{"frame_range": [15, 15], "kind": "hold", "reason": "x"}]))
+    assert _gate(sa.run(input_path=clip, only={"ST04"}, intended=hold), "ST04")["status"] == "WARN"
+    elsewhere = sa.load_intended(_intended(tmp_path, [{"frame_range": [3, 3], "kind": "flash", "reason": "x"}]))
+    assert _gate(sa.run(input_path=clip, only={"ST04"}, intended=elsewhere), "ST04")["status"] == "WARN"
+
+
+def test_cli_intended_file_and_a_bad_one(tmp_path):
+    fr = _moving(30)
+    fr[15] = np.full_like(fr[15], 255)
+    clip = _clip(tmp_path / "fl.mp4", fr)
+    ok = _intended(tmp_path, [{"frame_range": [15, 15], "kind": "pop", "reason": "impact"}])
+    assert sa.main(["--input", str(clip), "--only", "ST04", "--strict", "--intended", str(ok)]) == 0
+    assert sa.main(["--input", str(clip), "--only", "ST04", "--strict"]) == 1
+    bad = tmp_path / "bad.json"
+    bad.write_text("{", encoding="utf-8")
+    assert sa.main(["--input", str(clip), "--only", "ST04", "--intended", str(bad)]) == 2
+
+
 # ------------------------------------------------------------------ ST05
 
 def _convert(src, dst, fps):
@@ -227,6 +361,8 @@ def test_st05_24_to_30_conversion_is_flagged_and_native_30_is_not(tmp_path):
     g = _gate(sa.run(sources=[conv], fps=30.0, only={"ST05"}), "ST05")
     row = g["detail"]["sources"][0]
     assert g["status"] == "WARN" and row["pattern"]["regular"] is True
+    assert row["issues"] == [f"regular duplicate pattern (native rate about {row['estimated_native_fps']:g} fps)"]
+    assert "conversion" not in " ".join(row["issues"])
     assert abs(row["duplicate_ratio"] - 0.2) < 0.05 and abs(row["estimated_native_fps"] - 24) < 2
     ok = _gate(sa.run(sources=[native30], fps=30.0, only={"ST05"}), "ST05")
     assert ok["status"] == "PASS" and ok["detail"]["sources"][0]["duplicate_frames"] == 0
@@ -238,6 +374,23 @@ def test_st05_frame_rate_differing_from_the_composition_is_flagged(tmp_path):
     assert g["status"] == "WARN"
     assert any("composition" in i for i in g["detail"]["sources"][0]["issues"])
     assert _gate(sa.run(sources=[s], fps=30.0, only={"ST05"}, strict=True), "ST05")["status"] == "FAIL"
+
+
+def test_st05_one_unreadable_source_makes_the_gate_notm_even_when_another_is_flagged(tmp_path):
+    s = _clip(tmp_path / "s.mp4", _moving(24), fps=24)          # flagged: 24 fps against a 30 fps composition
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video")
+    g = _gate(sa.run(sources=[s, bad], fps=30.0, only={"ST05"}), "ST05")
+    assert g["status"] == "NOTM" and g["value"] == 1
+    assert any("error" in r for r in g["detail"]["sources"])
+    assert sa.main(["--source", str(s), "--source", str(bad), "--fps", "30", "--only", "ST05"]) == 1
+
+
+def test_st05_animation_on_twos_is_reported_without_a_conversion_claim(tmp_path):
+    twos = _clip(tmp_path / "twos.mp4", [_texture(i // 2) for i in range(60)])
+    g = _gate(sa.run(sources=[twos], fps=30.0, only={"ST05"}), "ST05")
+    issue = g["detail"]["sources"][0]["issues"][0]
+    assert issue.startswith("regular duplicate pattern (native rate about 1") and "conversion" not in issue
 
 
 def test_regular_pattern_helper():
@@ -253,7 +406,7 @@ def test_st06_reports_the_lightness_jump_at_the_seam(tmp_path):
     light = [np.full((H, W, 3), 200, np.uint8)] * 8
     a, b, c = (_clip(tmp_path / f"{n}.mp4", f) for n, f in (("a", dark), ("b", light), ("c", light)))
     g = _gate(sa.run(sections=[a, b, c], only={"ST06"}), "ST06")
-    assert g["status"] == "INFO"
+    assert g["status"] == "PASS" and g["detail"]["informational"] is True
     j = g["detail"]["joins"]
     assert j[0]["delta_L"] > 40 and abs(j[1]["delta_L"]) < 1
     assert g["value"] == pytest.approx(j[0]["delta_L"], abs=1e-3)

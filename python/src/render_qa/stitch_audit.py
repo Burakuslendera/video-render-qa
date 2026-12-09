@@ -3,22 +3,29 @@
   ST01  per-section frame contract     exact frame count of every section vs --expected-frames (M, FAIL)
   ST02  freeze at a join               concat FILTER (settb/setpts per input) -> freezedetect; freezes touching a join
   ST03  duplicate frames               full-frame and per-cell duplicates at native size, runs of 2-4 duplicates
-                                       inside moving content (the "mid-motion stop")
+                                       inside real motion (the "mid-motion stop"); a join transition counts as a
+                                       duplicate when most grid cells repeat (a keyframe step hides it from the
+                                       frame-level test)
   ST04  outlier runs                   1-5 frames that differ from the frame before and after the run (which agree
-                                       with each other) and are self-similar inside the run
+                                       with each other) and are self-similar inside the run; --intended excludes
+                                       declared flash/pop/glitch/cut events
   ST05  source clip                    r_frame_rate vs avg_frame_rate vs the composition fps; duplicate ratio of the
-                                       untrimmed clip; the regular duplicate pattern of a 24/25 -> 30 fps conversion
-  ST06  seam lightness (info)          mean CIELAB L* of the last frame of section i vs the first of section i+1
+                                       untrimmed clip; a regular duplicate pattern (for example a 24/25 fps clip held
+                                       to 30, or animation on twos), reported with the native rate it implies
+  ST06  seam lightness                 mean CIELAB L* of the last frame of section i vs the first of section i+1
+                                       (measurement only, PASS whenever it could be measured)
 
 Measurements are taken on the encodes you give, at their native size (nothing is downscaled). An encode with a
 visible quantisation floor hides small differences: measure a low-crf (about 15) native-size encode of the same
 sections when a result is borderline. This tool never re-encodes anything.
 
 Defaults never FAIL on a style threshold: ST02-ST05 report WARN, and only `--strict` turns a finding into FAIL. The
-one exception is ST01, an exact contract.
+one exception is ST01, an exact contract. ST02 uses its own freeze noise floor (-45 dB): the -60 dB of final-mux is
+below the keyframe step every section starts with, so it splits a freeze at the join into two halves too short to report.
 
   python -m render_qa.stitch_audit --sections a.mp4,b.mp4 --expected-frames 90,120 [--input final.mp4]
-         [--source clip.mp4 ...] [--fps 30] [--grid 12x8] [--strict] [--only ST01,...] [-o result.json]
+         [--source clip.mp4 ...] [--fps 30] [--grid 12x8] [--intended events.json] [--strict] [--only ST01,...]
+         [-o result.json]
 """
 from __future__ import annotations
 
@@ -38,8 +45,9 @@ import numpy as np
 from . import gates as G
 from .common import decode_filter, ffmpeg_path, ffprobe_path, read_video_frames, srgb_to_lab, video_info
 from .config import guard as _config_guard
-from .final_mux import DEFAULT_FREEZE_MIN_DURATION_S, DEFAULT_FREEZE_NOISE_DB, probe_media
+from .final_mux import DEFAULT_FREEZE_MIN_DURATION_S, probe_media
 from .frame_stream import _stream, rgb_frames
+from .intended import CUT_KINDS, FLICKER_KINDS, IntendedError, IntendedEvent, classify_span, load_intended
 from .pathscrub import safe_name, scrub_text
 
 TOOL = "render_qa.stitch_audit"
@@ -62,7 +70,10 @@ OUTLIER_MAX_RUN_FRAMES = 5             # threshold-source: S (provisional, agent
 OUTLIER_MIN_DIFF_LEVELS = 2.0          # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; every run frame must differ from both neighbours by at least this mean absolute difference in 8-bit levels)
 OUTLIER_NEIGHBOUR_RATIO = 0.5          # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; the frames before and after the run must agree with each other within this fraction of the smallest run-to-neighbour difference, so a hard cut or fast pan is not an outlier)
 OUTLIER_SELF_RATIO = 0.5               # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; frames inside the run must differ from each other by less than this fraction of the jump into and out of the run)
-JOIN_MARGIN_FRAMES = 2                 # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a freeze touches a join when it overlaps the join time by this many frames of margin)
+JOIN_MARGIN_FRAMES = 2                 # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a freeze touches a join when its first or last frozen frame lies within this many frames of the join, counted the same on both sides)
+STITCH_FREEZE_NOISE_DB = -45.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; freezedetect noise floor for ST02, 1.4 levels of 255: every section starts on a keyframe whose first frame differs from the frame before by more than the 0.255 levels of -60 dB, which splits a freeze at the join into two halves shorter than the minimum duration; measured detecting a 24-frame freeze across the join at crf 8, 18 and 23)
+JOIN_DUP_CELL_SHARE = 0.5              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a join transition counts as a duplicate when at least this share of grid cells repeat, measured 79 to 96 of 96 cells at crf 8, 18 and 23 for a boundary frame repeated across the join while the frame-level test sees the keyframe step and reports none)
+MOTION_MIN_ACTIVE_CELLS = 2            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a transition is real motion only when at least this many grid cells changed by more than the cell duplicate level, so 8-bit rounding steps of a slow fade, which change no cell by that much, are not motion)
 SOURCE_FPS_REL_TOL = 1e-3              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative tolerance when comparing two frame rates)
 PATTERN_MIN_DUPS = 4                   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; fewest duplicates (three gaps) needed to call a duplicate pattern regular)
 PATTERN_GAP_SHARE_MIN = 0.8            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; share of gaps between duplicates within one frame of the median gap for the pattern to count as regular)
@@ -166,15 +177,23 @@ class ScanResult:
     full_dup: list[bool] = field(default_factory=list)       # index t-1 = transition between frame t-1 and t
     cell_dup: list[np.ndarray] = field(default_factory=list)  # per transition, rows x cols bool
     outliers: list[dict] = field(default_factory=list)
+    diffs: list[float] = field(default_factory=list)          # mean absolute difference per transition
+    active_cells: list[int] = field(default_factory=list)     # cells above the cell duplicate level per transition
+    joins: list[dict] = field(default_factory=list)           # one record per join transition
 
     @property
     def transitions(self) -> int:
         return len(self.full_dup)
 
 
-def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int], *, outliers: bool = True) -> ScanResult:
+def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int], *, outliers: bool = True,
+                joins: Sequence[int] = ()) -> ScanResult:
+    """One pass over the frames. `joins` are the frame indices of the first frame of every section after the first;
+    the transition into such a frame is a join transition, judged by the share of repeating cells (a keyframe step
+    lifts its frame-level difference above the duplicate level even when the content is repeated)."""
     cols, rows = grid
     res = ScanResult(grid=grid)
+    join_at = {int(j): i for i, j in enumerate(joins)}
     ring: deque[tuple[int, np.ndarray]] = deque(maxlen=OUTLIER_MAX_RUN_FRAMES + 3)
     d: list[float] = []                  # d[t-1] = mean abs difference between frame t-1 and t (all pixels)
     prev: np.ndarray | None = None
@@ -197,7 +216,15 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
             cd = cells <= CELL_DUP_EPS_LEVELS
             mean = float(per.sum() / (per.size * cur.shape[2]))
             res.cell_dup.append(cd)
-            res.full_dup.append(bool(cd.all() and mean <= DUP_EPS_LEVELS))
+            dup = bool(cd.all() and mean <= DUP_EPS_LEVELS)
+            if t in join_at:
+                share = float(cd.mean())
+                dup = share >= JOIN_DUP_CELL_SHARE
+                res.joins.append({"join": join_at[t] + 1, "first_frame": t, "mean_difference": round(mean, 4),
+                                  "duplicate_cells": int(cd.sum()), "cells": int(cd.size), "duplicate": dup})
+            res.full_dup.append(dup)
+            res.diffs.append(mean)
+            res.active_cells.append(int((~cd).sum()))
             d.append(mean)
         ring.append((t, cur))
         prev = cur
@@ -253,7 +280,9 @@ def duplicate_summary(res: ScanResult) -> dict:
     stops: list[dict] = []
     for i, length in runs_of_true(res.full_dup):
         hist[str(length)] = hist.get(str(length), 0) + 1
-        inside = i > 0 and i + length < n          # a moving transition before and after the run
+        # real motion before and after the run: enough cells changed, not just an 8-bit rounding step of a slow fade
+        inside = (i > 0 and i + length < n and res.active_cells[i - 1] >= MOTION_MIN_ACTIVE_CELLS
+                  and res.active_cells[i + length] >= MOTION_MIN_ACTIVE_CELLS)
         if inside and DUP_RUN_MIN_FRAMES <= length <= DUP_RUN_MAX_FRAMES:
             stops.append({"first_frame": i, "last_frame": i + length, "duplicate_frames": length})
     cols, rows = res.grid
@@ -263,6 +292,8 @@ def duplicate_summary(res: ScanResult) -> dict:
         ratio = per_cell / n
         active = ratio < CELL_ACTIVE_MAX_DUP_RATIO
         not_full = ~np.array(res.full_dup)
+        for j in res.joins:                                   # a keyframe step is not a cell-only duplicate
+            not_full[j["first_frame"] - 1] = False
         only = (stack & active[None] & not_full[:, None, None])
         cell_only_total = int(only.sum())
         event_t = np.nonzero(only.reshape(n, -1).any(axis=1))[0]
@@ -277,13 +308,13 @@ def duplicate_summary(res: ScanResult) -> dict:
         "full_frame_duplicate_ratio": round(dup_count / n, 5) if n else None,
         "run_length_histogram": hist, "mid_motion_stops": stops[:MAX_EVENTS], "mid_motion_stop_count": len(stops),
         "cell_duplicate_counts": cell_counts, "active_cells": active_cells,
-        "cell_only_duplicates": cell_only_total, "cell_only_events": events,
+        "cell_only_duplicates": cell_only_total, "cell_only_events": events, "joins": res.joins,
         "note": MEASUREMENT_NOTE,
     }
 
 
 def regular_pattern(dup_transitions: Sequence[int]) -> dict:
-    """Is the duplicate positions' spacing regular (a rate conversion) rather than random or a hold?"""
+    """Is the duplicate positions' spacing regular (a fixed repeat cadence) rather than random or a hold?"""
     if len(dup_transitions) < PATTERN_MIN_DUPS:
         return {"regular": False, "dups": len(dup_transitions)}
     gaps = np.diff(np.asarray(dup_transitions))
@@ -326,8 +357,11 @@ def _uniform_sections(paths: Sequence[Path]) -> tuple[dict | None, str | None]:
     """(size/fps info of the first section, reason when the sections cannot be joined without scaling)."""
     first = None
     for p in paths:
-        s = _probe(p)
-        key = (int(s["width"]), int(s["height"]), _fps(s.get("r_frame_rate")))
+        try:
+            s = _probe(p)
+            key = (int(s["width"]), int(s["height"]), _fps(s.get("r_frame_rate")))
+        except (IndexError, KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+            return None, f"section {safe_name(p)} has no readable video stream"
         if first is None:
             first = key
         elif key[:2] != first[:2]:
@@ -339,8 +373,8 @@ def _uniform_sections(paths: Sequence[Path]) -> tuple[dict | None, str | None]:
 
 def parse_freezes(stderr: str, total_s: float) -> list[tuple[float, float]]:
     """(start, end) of every freeze in the order ffmpeg reported it; a freeze open at the end runs to `total_s`."""
-    starts = [float(x) for x in re.findall(r"freeze_start:\s*([0-9.]+)", stderr)]
-    durs = [float(x) for x in re.findall(r"freeze_duration:\s*([0-9.]+)", stderr)]
+    starts = [float(x) for x in re.findall(r"lavfi\.freezedetect\.freeze_start:\s*([0-9.]+)", stderr)]
+    durs = [float(x) for x in re.findall(r"lavfi\.freezedetect\.freeze_duration:\s*([0-9.]+)", stderr)]
     out = [(s, s + du) for s, du in zip(starts, durs)]
     if len(starts) > len(durs):
         out.append((starts[-1], max(total_s, starts[-1])))
@@ -349,20 +383,25 @@ def parse_freezes(stderr: str, total_s: float) -> list[tuple[float, float]]:
 
 def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, strict: bool) -> dict:
     name = "freeze at a join"
-    thr = f"no freeze (freezedetect n={noise_db}dB d={min_duration_s}s) within {JOIN_MARGIN_FRAMES} frames of a join"
+    thr = (f"no freeze (freezedetect n={noise_db}dB d={min_duration_s}s) with a frozen frame within "
+           f"{JOIN_MARGIN_FRAMES} frames of a join")
     if len(paths) < 2:
         return G.make_gate("ST02", name, G.SKIP, None, thr, LESSON, {"reason": "fewer than two sections"})
     info, why = _uniform_sections(paths)
     if info is None or not info["fps"]:
         return G.make_gate("ST02", name, G.NOTM, None, thr, LESSON, {"reason": why or "frame rate unreadable"})
-    counts = [probe_media(p).video_frames for p in paths]
-    if any(c is None for c in counts):
+    try:
+        counts = [probe_media(p).video_frames for p in paths]
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
+        counts = [None]
+    if any(not c for c in counts):
         return G.make_gate("ST02", name, G.NOTM, None, thr, LESSON, {"reason": "section frame count unreadable"})
     fps = info["fps"]
-    joins, acc = [], 0
+    join_frames, acc = [], 0
     for c in counts[:-1]:
         acc += c
-        joins.append(acc / fps)
+        join_frames.append(acc)
+    joins = [j / fps for j in join_frames]
     total = sum(counts) / fps
     cmd = [ffmpeg_path(), "-hide_banner", "-nostats", "-nostdin"]
     for p in paths:
@@ -376,12 +415,15 @@ def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, str
     if r.returncode != 0:
         return G.make_gate("ST02", name, G.NOTM, None, thr, LESSON,
                            {"reason": scrub_text(f"ffmpeg concat/freezedetect failed (rc={r.returncode}): "
-                                                 f"{r.stderr.strip()[-300:]}")})
+                                                 f"{r.stderr.strip()}")[-300:]})
     freezes = parse_freezes(r.stderr, total)
-    margin = JOIN_MARGIN_FRAMES / fps
     touching, other = [], []
     for s, e in freezes:
-        hit = [i for i, j in enumerate(joins) if s <= j + margin and e >= j - margin]
+        # frame indices: the first frozen frame and the last one (the freeze ends at the first moving frame); a join
+        # is touched when a frozen frame lies in the JOIN_MARGIN_FRAMES frames before it or after it, counted alike
+        first_f, last_f = round(s * fps), round(e * fps) - 1
+        hit = [i for i, jf in enumerate(join_frames)
+               if last_f >= jf - JOIN_MARGIN_FRAMES and first_f <= jf + JOIN_MARGIN_FRAMES - 1]
         row = {"start_s": round(s, 4), "end_s": round(e, 4), "joins": hit}
         (touching if hit else other).append(row)
     detail = {"joins_s": [round(j, 4) for j in joins], "freezes_at_joins": touching[:MAX_EVENTS],
@@ -391,20 +433,31 @@ def gate_st02(paths: Sequence[Path], noise_db: float, min_duration_s: float, str
 
 def gate_st03(res: ScanResult, strict: bool) -> dict:
     name = "duplicate frames"
-    thr = (f"info; mid-motion stops ({DUP_RUN_MIN_FRAMES}-{DUP_RUN_MAX_FRAMES} duplicates inside moving content) "
-           f"warn; duplicate = frame mean abs difference <= {DUP_EPS_LEVELS} levels, cell <= {CELL_DUP_EPS_LEVELS}")
+    thr = (f"no mid-motion stop ({DUP_RUN_MIN_FRAMES}-{DUP_RUN_MAX_FRAMES} duplicates between transitions that change "
+           f">= {MOTION_MIN_ACTIVE_CELLS} grid cells); duplicate = frame mean abs difference <= {DUP_EPS_LEVELS} levels, "
+           f"cell <= {CELL_DUP_EPS_LEVELS}, join transition = >= {JOIN_DUP_CELL_SHARE} of cells; the duplicate counts are "
+           "reported either way")
     det = duplicate_summary(res)
     found = det["mid_motion_stop_count"] > 0
-    status = (G.FAIL if strict else G.WARN) if found else G.INFO
-    return G.make_gate("ST03", name, status, det["full_frame_duplicate_ratio"], thr, LESSON, det)
+    return G.make_gate("ST03", name, _status(strict, found), det["full_frame_duplicate_ratio"], thr, LESSON, det)
 
 
-def gate_st04(res: ScanResult, strict: bool) -> dict:
+def gate_st04(res: ScanResult, strict: bool, intended: Sequence[IntendedEvent] = ()) -> dict:
     name = "outlier runs"
     thr = (f"no run of 1-{OUTLIER_MAX_RUN_FRAMES} frames that differs from the frames before and after it "
-           f"(by >= {OUTLIER_MIN_DIFF_LEVELS} levels) while those two agree")
-    det = {"outlier_runs": res.outliers[:MAX_EVENTS], "frames": res.frames, "note": MEASUREMENT_NOTE}
-    return G.make_gate("ST04", name, _status(strict, bool(res.outliers)), len(res.outliers), thr, LESSON, det)
+           f"(by >= {OUTLIER_MIN_DIFF_LEVELS} levels) while those two agree; runs inside a declared "
+           "flash/pop/glitch/cut event (--intended) are excluded")
+    defects, declared = [], []
+    for o in res.outliers:
+        kind, ev = classify_span(o["first_frame"], o["first_frame"] + o["length"] - 1, intended,
+                                 intended_kinds=FLICKER_KINDS, cut_kinds=CUT_KINDS)
+        if ev is None:
+            defects.append(o)
+        else:
+            declared.append({**o, "event_kind": ev.kind, "event_frames": [ev.start, ev.end]})
+    det = {"outlier_runs": defects[:MAX_EVENTS], "declared_runs": declared[:MAX_EVENTS], "frames": res.frames,
+           "note": MEASUREMENT_NOTE}
+    return G.make_gate("ST04", name, _status(strict, bool(defects)), len(defects), thr, LESSON, det)
 
 
 def gate_st05(sources: Sequence[Path], comp_fps: float | None, strict: bool) -> dict:
@@ -424,6 +477,8 @@ def gate_st05(sources: Sequence[Path], comp_fps: float | None, strict: bool) -> 
         dup_idx = [i for i, f in enumerate(res.full_dup) if f]
         pat = regular_pattern(dup_idx)
         issues = []
+        ratio = len(dup_idx) / res.transitions if res.transitions else None
+        native = round(r_fps * (1.0 - ratio), 3) if pat["regular"] and r_fps and ratio is not None else None
 
         def differ(a, b):
             return a is not None and b is not None and abs(a - b) > SOURCE_FPS_REL_TOL * max(a, b)
@@ -432,51 +487,74 @@ def gate_st05(sources: Sequence[Path], comp_fps: float | None, strict: bool) -> 
         if comp_fps is not None and differ(r_fps, comp_fps):
             issues.append("r_frame_rate differs from the composition fps")
         if pat["regular"]:
-            issues.append("regular duplicate pattern (rate conversion footprint)")
-        ratio = len(dup_idx) / res.transitions if res.transitions else None
+            issues.append("regular duplicate pattern" + (f" (native rate about {native:g} fps)" if native else ""))
         row = {"source": safe_name(p), "r_frame_rate": r_fps, "avg_frame_rate": a_fps, "composition_fps": comp_fps,
                "frames": res.frames, "duplicate_frames": len(dup_idx),
                "duplicate_ratio": round(ratio, 5) if ratio is not None else None, "pattern": pat, "issues": issues}
-        if pat["regular"] and r_fps and ratio is not None:
-            row["estimated_native_fps"] = round(r_fps * (1.0 - ratio), 3)
+        if native is not None:
+            row["estimated_native_fps"] = native
         rows.append(row)
         flagged += bool(issues)
-    if failed and not flagged:
-        status = G.NOTM
-    else:
-        status = _status(strict, flagged > 0)
+    # a source that could not be read is not measured: NOTM whatever the other sources show
+    status = G.NOTM if failed else _status(strict, flagged > 0)
     return G.make_gate("ST05", name, status, flagged, thr, LESSON, {"sources": rows, "note": MEASUREMENT_NOTE})
 
 
 def gate_st06(paths: Sequence[Path]) -> dict:
-    name = "seam lightness (info)"
-    thr = "informational only"
+    name = "seam lightness"
+    thr = "measurement only: PASS when every seam could be measured, never WARN or FAIL"
     if len(paths) < 2:
         return G.make_gate("ST06", name, G.SKIP, None, thr, LESSON, {"reason": "fewer than two sections"})
     lstar, joins = [], []
     for p in paths:
-        info = video_info(p)
-        n = probe_media(p).video_frames
-        if not n:
-            return G.make_gate("ST06", name, G.NOTM, None, thr, LESSON, {"reason": "section frame count unreadable"})
-        flt, _ = decode_filter(info)
-        got = read_video_frames(p, [0, n - 1], flt)
-        lstar.append((float(srgb_to_lab(got[0])[..., 0].mean()), float(srgb_to_lab(got[n - 1])[..., 0].mean())))
+        try:
+            info = video_info(p)
+            n = probe_media(p).video_frames
+            if not n:
+                raise ValueError("no frames")
+            flt, _ = decode_filter(info)
+            got = read_video_frames(p, [0, n - 1], flt)
+            lstar.append((float(srgb_to_lab(got[0])[..., 0].mean()), float(srgb_to_lab(got[n - 1])[..., 0].mean())))
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, KeyError, IndexError, ValueError,
+                RuntimeError, SystemExit):
+            return G.make_gate("ST06", name, G.NOTM, None, thr, LESSON,
+                               {"reason": f"section {safe_name(p)} has no readable video frames"})
     for i in range(len(paths) - 1):
         last, first = lstar[i][1], lstar[i + 1][0]
         joins.append({"join": i + 1, "last_frame_L": round(last, 3), "next_first_frame_L": round(first, 3),
                       "delta_L": round(first - last, 3)})
     worst = max(abs(j["delta_L"]) for j in joins)
-    return G.make_gate("ST06", name, G.INFO, round(worst, 3), thr, LESSON,
-                       {"joins": joins, "unit": "CIELAB L* (0-100)", "note": MEASUREMENT_NOTE})
+    return G.make_gate("ST06", name, G.PASS, round(worst, 3), thr, LESSON,
+                       {"joins": joins, "unit": "CIELAB L* (0-100)", "informational": True, "note": MEASUREMENT_NOTE})
 
 
 # ------------------------------------------------------------------ driver
 
+def _join_frames(sections: Sequence[Path], input_path: Path | None) -> list[int]:
+    """Frame index of the first frame of every section after the first, in the scanned stream; empty when the
+    section frame counts are unreadable or do not add up to the joined `--input`."""
+    if len(sections) < 2:
+        return []
+    try:
+        counts = [probe_media(p).video_frames for p in sections]
+        if any(not c for c in counts):
+            return []
+        if input_path is not None and probe_media(input_path).video_frames != sum(counts):
+            return []
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
+        return []
+    out, acc = [], 0
+    for c in counts[:-1]:
+        acc += c
+        out.append(acc)
+    return out
+
+
 def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None = None, input_path: Path | None = None,
         sources: Sequence[Path] = (), fps: float | None = None, grid: tuple[int, int] = DEFAULT_GRID,
-        strict: bool = False, only: set[str] | None = None, freeze_noise_db: float = DEFAULT_FREEZE_NOISE_DB,
-        freeze_min_duration_s: float = DEFAULT_FREEZE_MIN_DURATION_S) -> dict:
+        strict: bool = False, only: set[str] | None = None, freeze_noise_db: float = STITCH_FREEZE_NOISE_DB,
+        freeze_min_duration_s: float = DEFAULT_FREEZE_MIN_DURATION_S,
+        intended: Sequence[IntendedEvent] = ()) -> dict:
     if not (sections or input_path or sources):
         raise ValueError("give --sections, --input and/or --source")
     if expected_frames is not None and len(expected_frames) != len(sections):
@@ -506,7 +584,8 @@ def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None 
         res = None
         if why is None:
             try:
-                res = scan_frames(concat_frames(scan_inputs), grid, outliers=want("ST04"))
+                res = scan_frames(concat_frames(scan_inputs), grid, outliers=want("ST04"),
+                                  joins=_join_frames(sections, input_path))
             except (RuntimeError, ValueError, subprocess.CalledProcessError) as e:
                 why = scrub_text(str(e))
         for gid, fn, nm in (("ST03", gate_st03, "duplicate frames"), ("ST04", gate_st04, "outlier runs")):
@@ -515,7 +594,7 @@ def run(*, sections: Sequence[Path] = (), expected_frames: Sequence[int] | None 
             if res is None:
                 out.append(G.make_gate(gid, nm, G.NOTM, None, None, LESSON, {"reason": why}))
             else:
-                out.append(fn(res, strict))
+                out.append(fn(res, strict, intended) if gid == "ST04" else fn(res, strict))
     if sources and want("ST05"):
         out.append(gate_st05(sources, fps, strict))
     if len(sections) >= 2 and want("ST06"):
@@ -541,7 +620,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--source", action="append", default=[], help="source clip for ST05 (repeatable)")
     ap.add_argument("--fps", type=float, default=None, help="composition frame rate for ST05")
     ap.add_argument("--grid", default="12x8", help="per-cell duplicate grid, columns x rows (default 12x8)")
-    ap.add_argument("--freeze-noise-db", type=float, default=DEFAULT_FREEZE_NOISE_DB, help="ST02 freezedetect noise floor")
+    ap.add_argument("--freeze-noise-db", type=float, default=STITCH_FREEZE_NOISE_DB,
+                    help="ST02 freezedetect noise floor in dB (default -45: the -60 dB of final-mux is below the "
+                         "keyframe step at a join and misses a freeze there)")
+    ap.add_argument("--intended", default=None,
+                    help="JSON file of declared intended events (intended-events/1); ST04 excludes outlier runs inside a "
+                         "declared flash, pop, glitch or cut (frame indices of the scanned stream)")
     ap.add_argument("--freeze-min-duration-s", type=float, default=DEFAULT_FREEZE_MIN_DURATION_S,
                     help="ST02 freezedetect minimum duration")
     ap.add_argument("--strict", action="store_true", help="a finding in ST02-ST05 is FAIL instead of WARN")
@@ -550,15 +634,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     x = ap.parse_args(argv)
     try:
         sections = _paths(x.sections) if x.sections else []
+        intended = load_intended(x.intended) if x.intended else []
         expected = _int_list(x.expected_frames, "--expected-frames") if x.expected_frames else None
         doc = run(sections=sections, expected_frames=expected, input_path=Path(x.input) if x.input else None,
                   sources=[Path(s) for s in x.source], fps=x.fps, grid=parse_grid(x.grid), strict=x.strict,
                   only=_parse_only(x.only) if x.only else None, freeze_noise_db=x.freeze_noise_db,
-                  freeze_min_duration_s=x.freeze_min_duration_s)
+                  freeze_min_duration_s=x.freeze_min_duration_s, intended=intended)
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as e:
         print(scrub_text(f"io error: {type(e).__name__}: {e}"), file=sys.stderr)
         return G.EXIT_IO
-    except ValueError as e:
+    except (ValueError, IntendedError) as e:
         print(f"usage error: {scrub_text(str(e))}", file=sys.stderr)
         return G.EXIT_USAGE
     except Exception as e:  # noqa: BLE001 - exit-code contract: internal errors are 4, never FAIL

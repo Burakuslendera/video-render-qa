@@ -24,6 +24,7 @@ import numpy as np
 
 from .common import (IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, decode_filter, ffmpeg_path, image_sequence, read_image_rgb,
                      video_info)
+from .pathscrub import scrub_text
 
 DEFAULT_FPS = 30.0
 _TRAILING_NUMBER = re.compile(r"^(.*?)(\d+)(\.[A-Za-z0-9]+)$")
@@ -139,7 +140,7 @@ def _stream(cmd: list[str], frame_bytes: int) -> Iterator[bytes]:
         if finished and rc != 0:
             err.seek(0)
             msg = err.read().decode("utf-8", "replace").strip()
-            raise RuntimeError(f"ffmpeg failed (exit {rc}): {msg[:300]}")
+            raise RuntimeError(f"ffmpeg failed (exit {rc}): {scrub_text(msg)[:300]}")
 
 
 def gray_frames(source, width: int, height: int, *, fps: float = DEFAULT_FPS, start_s: float = 0.0,

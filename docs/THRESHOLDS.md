@@ -96,23 +96,28 @@ Provisional `[T]` thresholds tagged `S` are promoted to `M` only through a froze
 
 ## 5. stitch-audit thresholds (ST01-ST06)
 
-`python/src/render_qa/stitch_audit.py` (issue #189). Only ST01 is an exact contract (`M`: a per-section frame count either equals the expected number or it does not). Every other number below is `S (provisional, agent-set 2026-12-10, pending owner label)`; a violated `S` threshold is `WARN` by default and `FAIL` only with `--strict`. ST03 and ST06 never fail without `--strict`, ST06 never at all.
+`python/src/render_qa/stitch_audit.py` (issue #189). Only ST01 is an exact contract (`M`: a per-section frame count either equals the expected number or it does not). Every other number below is `S (provisional, agent-set 2026-12-10, pending owner label)`; a violated `S` threshold is `WARN` by default and `FAIL` only with `--strict`. ST06 is a measurement and is `PASS` whenever every seam could be measured (never `WARN` or `FAIL`), ST03 is `PASS` when it finds no mid-motion stop (its duplicate counts are reported either way). A gate that could not be measured (unreadable source, section without a video stream, sections of different size) is `NOTM`.
 
 | Constant | Value | Tag | Meaning |
 | --- | --- | --- | --- |
 | ST01 frame count | exact equality | `M` | each section frame count equals its `--expected-frames` entry |
 | `DUP_EPS_LEVELS` | 0.25 | `S` | frame mean absolute difference (8-bit levels) at or below which a frame is a full duplicate |
 | `CELL_DUP_EPS_LEVELS` | 4.0 | `S` | cell mean absolute difference at or below which a grid cell is a duplicate (encoder noise concentrates in a few cells) |
-| `DUP_RUN_MIN_FRAMES` / `DUP_RUN_MAX_FRAMES` | 2 / 4 | `S` | run lengths reported as a mid-motion stop (needs a moving transition before and after) |
+| `DUP_RUN_MIN_FRAMES` / `DUP_RUN_MAX_FRAMES` | 2 / 4 | `S` | run lengths reported as a mid-motion stop (needs real motion before and after) |
+| `MOTION_MIN_ACTIVE_CELLS` | 2 | `S` | a transition is real motion when at least this many grid cells changed by more than `CELL_DUP_EPS_LEVELS`; the 8-bit rounding steps of a slow fade change no cell that much, so a fade is not flagged as stops |
+| `JOIN_DUP_CELL_SHARE` | 0.5 | `S` | a join transition counts as a duplicate when at least this share of cells repeat (79 to 96 of 96 measured at crf 8, 18, 23 for a repeated boundary frame, while the frame-level test sees the keyframe step); the join's mean difference and cell counts are listed in ST03 `detail.joins`, and a run of duplicates includes the join |
 | `CELL_ACTIVE_MAX_DUP_RATIO` | 0.5 | `S` | cells that are duplicates in fewer transitions than this share count as moving, only those can have cell-only duplicates |
 | `OUTLIER_MAX_RUN_FRAMES` | 5 | `S` | longest outlier run |
 | `OUTLIER_MIN_DIFF_LEVELS` | 2.0 | `S` | minimum difference of every run frame to the frame before and after |
 | `OUTLIER_NEIGHBOUR_RATIO` | 0.5 | `S` | frame before vs after the run must differ by less than this fraction of the smallest run-to-neighbour difference (so cuts and pans are not outliers) |
 | `OUTLIER_SELF_RATIO` | 0.5 | `S` | frames inside the run differ from each other by less than this fraction of the jump in and out |
-| `JOIN_MARGIN_FRAMES` | 2 | `S` | margin around a join for ST02 |
-| freezedetect noise / duration | reused from `final_mux` | `S` | `DEFAULT_FREEZE_NOISE_DB` (-60 dB) and `DEFAULT_FREEZE_MIN_DURATION_S` (0.5 s); a lossy encode may sit above -60 dB, then pass `--freeze-noise-db` |
+| `JOIN_MARGIN_FRAMES` | 2 | `S` | a freeze touches a join when a frozen frame lies within this many frames before it or after it (counted alike on both sides) |
+| `STITCH_FREEZE_NOISE_DB` | -45 dB | `S` | ST02 freezedetect noise floor. Not the -60 dB of `final_mux`: every section starts on a keyframe whose first frame differs from the frame before by more than the 0.255 levels of -60 dB, so a freeze at the join is split into two halves shorter than the minimum duration and passes (measured at crf 8, 18 and 23); -45 dB (about 1.4 levels) detects it at all three |
+| freezedetect minimum duration | 0.5 s | `S` | `DEFAULT_FREEZE_MIN_DURATION_S` reused from `final_mux` |
 | `SOURCE_FPS_REL_TOL` | 1e-3 | `S` | relative frame-rate comparison tolerance (ST05) |
 | `PATTERN_MIN_DUPS` / `PATTERN_GAP_SHARE_MIN` / `PATTERN_MIN_PERIOD` | 4 / 0.8 / 2 | `S` | a duplicate pattern is regular when at least 4 duplicates have 80 percent of their gaps within one frame of the median gap and the median gap is at least 2 |
 | `DEFAULT_GRID` | 12x8 | `S` | columns x rows of the per-cell duplicate grid |
+
+`--intended events.json` (intended-events/1) excludes ST04 outlier runs fully inside a declared flash, pop, glitch or cut event; frame indices are those of the scanned stream (`--input`, or the sections joined). The excluded runs stay listed in `detail.declared_runs`. Joins are known for ST03 when `--sections` is given (also together with `--input` when the section frame counts add up to the input).
 
 All measurements are made at native size on the encode given; nothing is re-encoded. Measure a low-crf (about 15) native-size encode of the same sections for a borderline result.
