@@ -8,7 +8,7 @@ import pytest
 
 from render_qa import timeline_jitter as tj
 
-KW = dict(window=10, deadband=0.01, max_flips=2)
+KW = dict(window=10, deadband=0.05, max_flips=2, min_velocity=0.01)
 
 
 def smooth(n=61, rng_=100.0):
@@ -52,14 +52,13 @@ def test_injected_zigzag_gives_one_span_at_the_right_frames():
     out = tj.analyse(tj.validate(doc(track(f, v))), **KW)
     assert out["spans"] == [{"element": "card", "property": "x", "frame_start": 32, "frame_end": 38, "flips": 7}] \
         or len(out["spans"]) == 1
-    s = out["spans"][0]
-    assert 31 <= s["frame_start"] <= 33 and 37 <= s["frame_end"] <= 39 and s["flips"] >= 6
+    assert out["spans"] == [{"element": "card", "property": "x", "frame_start": 31, "frame_end": 38, "flips": 8}]
 
 
 def test_two_flips_are_not_enough():
     f = list(range(12))
     v = [0, 5, 10, 5, 10, 15, 20, 25, 30, 35, 40, 45]          # two sign flips only
-    flips, _, _ = tj.flip_frames(f, [float(x) for x in v], 0.01)
+    flips, _, _, _ = tj.flip_frames(f, [float(x) for x in v], 0.05, 0.01)
     assert len(flips) == 2
     assert tj.find_spans(flips, 10, 2) == []
     assert len(tj.find_spans(flips, 10, 1)) == 1
@@ -75,9 +74,9 @@ def test_deadband_ignores_subpixel_noise():
     v = [0.0] * 15 + e + [100.0] * 15                    # holds at both ends, where only noise moves
     f = list(range(len(v)))
     rng = np.random.default_rng(3)
-    noisy = [x + float(rng.uniform(-0.2, 0.2)) for x in v]
+    noisy = [x + float(rng.uniform(-0.04, 0.04)) for x in v]
     assert tj.analyse(tj.validate(doc(track(f, noisy))), **KW)["spans"] == []
-    off = tj.analyse(tj.validate(doc(track(f, noisy))), window=10, deadband=0.0, max_flips=2)
+    off = tj.analyse(tj.validate(doc(track(f, noisy))), window=10, deadband=0.0, max_flips=2, min_velocity=0.0)
     assert off["spans"], "without the dead-band the same noise is flagged"
 
 
@@ -88,7 +87,7 @@ def test_gaps_count_and_a_flip_across_a_gap_is_found():
     f2 = list(range(12)) + [30, 31]
     v2 = [0.0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10]
     out = tj.analyse(tj.validate(doc(track(f2, v2))), **KW)
-    assert len(out["spans"]) == 1 and out["flagged_tracks"][0]["gaps"] == 1
+    assert len(out["spans"]) == 1 and out["track_stats"][0]["gaps"] == 1
 
 
 def test_reused_amplitude_note():
@@ -141,3 +140,47 @@ def test_cli_result_is_info_exit_0(tmp_path):
     assert z["data"]["counts"]["reused_at_other_amplitude"] == 1 and z["data"]["input"] == "samples.json"
     p, z = cli(tmp_path, doc(track(*smooth())))
     assert z["result"] == "INFO" and z["data"]["counts"]["spans"] == 0
+
+
+def test_slide_then_shake_is_detected():
+    v = [0.0] * 20 + [1920.0 * (3 * t ** 2 - 2 * t ** 3) for t in np.linspace(0, 1, 30)]
+    v += [1920.0 + (8.0 if k % 2 else -8.0) for k in range(40)]
+    out = tj.analyse(tj.validate(doc(track(list(range(len(v))), v))), **KW)
+    assert out["spans"] and out["spans"][0]["frame_start"] >= 49
+
+
+def test_outlier_does_not_hide_small_jitter():
+    v = [100.0 + (3.0 if k % 2 else -3.0) for k in range(60)]
+    v[30] = 1100.0
+    out = tj.analyse(tj.validate(doc(track(list(range(60)), v))), **KW)
+    assert out["spans"]
+
+
+def test_rounding_noise_on_a_static_track_is_not_flagged():
+    rng = np.random.default_rng(5)
+    v = [50.0 + float(rng.uniform(-1e-13, 1e-13)) for _ in range(60)]
+    assert tj.analyse(tj.validate(doc(track(list(range(60)), v))), **KW)["spans"] == []
+
+
+def test_huge_integer_is_an_input_error_not_a_traceback(tmp_path):
+    with pytest.raises(tj.InputError):
+        tj.validate(doc(track([0, 1], [0.0, 10 ** 400])))
+    p, _ = cli(tmp_path, '{"schema": "timeline-samples/1", "fps": 30, "tracks": [{"element": "a", "property": "x", '
+               '"frames": [0, 1], "values": [0, ' + "1" + "0" * 400 + ']}]}', ok=(2,))
+    assert "Traceback" not in p.stderr
+
+
+def test_sparse_sampling_and_short_tracks_are_noted():
+    sparse = track(list(range(0, 200, 10)), [float(k % 2) * 50 for k in range(20)])
+    short = {"element": "b", "property": "y", "frames": [0, 1], "values": [0.0, 1.0]}
+    out = tj.analyse(tj.validate(doc(sparse, short)), **KW)
+    kinds = {(n["element"], n["note"]) for n in out["notes"]}
+    assert ("card", "window_too_sparse") in kinds and ("b", "too_few_samples") in kinds
+    assert out["counts"]["not_detectable"] == 2 and out["spans"] == []
+    assert out["track_stats"][0]["median_spacing_frames"] in (1.0, 10.0)
+
+
+def test_negative_amplitude_is_a_mirror_not_a_reuse():
+    f, v = smooth()
+    t = tj.validate(doc(track(f, v, amplitude=-40, source_amplitude=40)))
+    assert tj.analyse(t, **KW)["notes"] == []

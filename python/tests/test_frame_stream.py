@@ -133,3 +133,8 @@ def test_window_pre_roll_is_limited_by_the_start(tmp_path):
     assert frame_stream.window(tmp_path / "s", 30.0, 0.0, 5) == (190, 0.0, 0)
     n, ss, pre = frame_stream.window(tmp_path / "s", 30.0, 10 / 30, 4)
     assert (n, pre) == (200, 4) and abs(ss - 6 / 30) < 1e-12
+
+
+def test_stream_refuses_a_zero_frame_size():
+    with pytest.raises(ValueError):
+        next(frame_stream._stream(["ffmpeg"], 0))

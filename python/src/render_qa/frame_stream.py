@@ -119,6 +119,8 @@ def _input_args(source, fps: float, start_s: float) -> list[str]:
 
 
 def _stream(cmd: list[str], frame_bytes: int) -> Iterator[bytes]:
+    if frame_bytes <= 0:
+        raise ValueError(f"frame size must be positive (got {frame_bytes} bytes per frame)")
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL,
                                 bufsize=frame_bytes * 4)

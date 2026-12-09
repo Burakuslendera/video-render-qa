@@ -103,7 +103,11 @@ numbers are agent-set starting points, not calibrated against labelled clips.
 | Tool | Constant (CLI flag) | Value | Tag | Meaning |
 | --- | --- | --- | --- | --- |
 | `timeline-jitter` | `DEFAULT_WINDOW_FRAMES` (`--window`) | 10 | `S` | "short span" of the review, in frames |
-| `timeline-jitter` | `DEFAULT_DEADBAND` (`--deadband`) | 0.01 | `S` | velocities below this share of the track range per frame are ignored (scale-free) |
+| `timeline-jitter` | `DEFAULT_DEADBAND` (`--deadband`) | 0.05 | `S` | velocities below this share of the track's typical speed (95th percentile of `abs(v)`, not the range) are ignored |
+| `timeline-jitter` | `DEFAULT_MIN_VELOCITY` (`--min-velocity`) | 0.01 | `S` | absolute velocity floor in value units per frame; unit-dependent (suits pixels; lower it for opacity or scale tracks); effective dead-band is the larger of the two |
+| `timeline-jitter` | `SPEED_PERCENTILE` | 95 | `S` | percentile of `abs(v)` used as the typical speed |
+| `timeline-jitter` | `MAX_ABS_VALUE` | 1e150 | `M` | input contract: larger values are rejected so differences stay finite |
+| `timeline-jitter` | `MAX_TRACKS_LISTED` | 500 | `S` | output size cap of `track_stats`; counts stay exact |
 | `timeline-jitter` | `DEFAULT_MAX_FLIPS` (`--max-flips`) | 2 | `S` | the review's rule: a span has more than this many sign flips inside the window |
 | `timeline-jitter` | `AMPLITUDE_RTOL` | 1e-9 | `M` | floating-point equality tolerance of `amplitude` and `source_amplitude` |
 | `timeline-jitter` | `MAX_SPANS_LISTED` | 500 | `S` | output size cap; counts stay exact |
@@ -111,10 +115,14 @@ numbers are agent-set starting points, not calibrated against labelled clips.
 | `change-rate` | `DEFAULT_TILE` (`--tile`) | 20 | `S` | tile size in analysis px (16 x 9 tiles) |
 | `change-rate` | `DEFAULT_TILE_LEVEL` (`--tile-level`) | 8.0 | `S` | mean grey-level difference a tile must exceed |
 | `change-rate` | `DEFAULT_AREA` (`--area`) | 0.25 | `S` | share of changed tiles that makes a frame a picture change |
-| `change-rate` | `DEFAULT_MERGE_FRAMES` (`--merge-frames`) | 8 | `S` | change frames closer than this are one event |
+| `change-rate` | `DEFAULT_MERGE_SECONDS` (`--merge-seconds`) | 0.2 | `S` | a cut run starting within this time of the previous event's start joins it (no chaining past the window) |
+| `change-rate` | `DEFAULT_SLOW_SECONDS` (`--slow-seconds`) | 0.5 | `S` | comparison distance for gradual changes (cross-fades) |
+| `change-rate` | `SUSTAINED_RUN_FRAMES` | 3 | `S` | adjacent cut frames from this length on are labelled `sustained` (a pan) |
+| `change-rate` | `SHORT_CLIP_SECONDS` | 10.0 | `S` | clips shorter than this get the `short_clip` note |
+| `change-rate` | `VFR_RATE_TOLERANCE` | 0.01 | `S` | relative gap of `r_frame_rate` and `avg_frame_rate` that gives the `variable_frame_rate` note (the average rate is then used) |
 | `change-rate` | `MAX_LISTED_EVENTS` | 200 | `S` | output size cap; counts stay exact |
 
 `timeline-samples/1` input: `{"schema", "fps", "tracks": [{"element", "property", "frames", "values",
 "amplitude"?, "source_amplitude"?}]}`. Frames are strictly increasing non-negative integers, values finite numbers,
-both lists of equal length; `amplitude` and `source_amplitude` come together and differ for a table reused at
-another amplitude. Unknown keys are rejected.
+both lists of equal length (at most 1e150 in size); `amplitude` and `source_amplitude` come together, are non-zero,
+and differ in absolute value for a table reused at another amplitude (a negative amplitude is a mirror). Unknown keys are rejected.
