@@ -93,3 +93,28 @@ Provisional `[T]` thresholds tagged `S` are promoted to `M` only through a froze
    - Update the constant's inline/header comment from `S (provisional, agent-set ..., pending owner label; ...)` to `M (calibrated on <manifest-id> <sha256-prefix>: good max <X>, bad min <Y>)`.
    - Update the inventory table in `docs/THRESHOLDS.md`.
    - Add or update unit tests to pin the calibrated constant and verify no regression on synthetic boundary cases.
+
+## 5. Motion indicators (`timeline-jitter`, `change-rate`)
+
+Both tools are indicators: the result is always `INFO` and the exit code is 0 when the input could be measured (2
+for an unusable input). No value below can produce `WARN` or `FAIL`, so the `S` tags only record provenance. The
+numbers are agent-set starting points, not calibrated against labelled clips.
+
+| Tool | Constant (CLI flag) | Value | Tag | Meaning |
+| --- | --- | --- | --- | --- |
+| `timeline-jitter` | `DEFAULT_WINDOW_FRAMES` (`--window`) | 10 | `S` | "short span" of the review, in frames |
+| `timeline-jitter` | `DEFAULT_DEADBAND` (`--deadband`) | 0.01 | `S` | velocities below this share of the track range per frame are ignored (scale-free) |
+| `timeline-jitter` | `DEFAULT_MAX_FLIPS` (`--max-flips`) | 2 | `S` | the review's rule: a span has more than this many sign flips inside the window |
+| `timeline-jitter` | `AMPLITUDE_RTOL` | 1e-9 | `M` | floating-point equality tolerance of `amplitude` and `source_amplitude` |
+| `timeline-jitter` | `MAX_SPANS_LISTED` | 500 | `S` | output size cap; counts stay exact |
+| `change-rate` | `DEFAULT_WIDTH`, `DEFAULT_HEIGHT` (`--width`, `--height`) | 320, 180 | `S` | analysis size (area downscale, grey) |
+| `change-rate` | `DEFAULT_TILE` (`--tile`) | 20 | `S` | tile size in analysis px (16 x 9 tiles) |
+| `change-rate` | `DEFAULT_TILE_LEVEL` (`--tile-level`) | 8.0 | `S` | mean grey-level difference a tile must exceed |
+| `change-rate` | `DEFAULT_AREA` (`--area`) | 0.25 | `S` | share of changed tiles that makes a frame a picture change |
+| `change-rate` | `DEFAULT_MERGE_FRAMES` (`--merge-frames`) | 8 | `S` | change frames closer than this are one event |
+| `change-rate` | `MAX_LISTED_EVENTS` | 200 | `S` | output size cap; counts stay exact |
+
+`timeline-samples/1` input: `{"schema", "fps", "tracks": [{"element", "property", "frames", "values",
+"amplitude"?, "source_amplitude"?}]}`. Frames are strictly increasing non-negative integers, values finite numbers,
+both lists of equal length; `amplitude` and `source_amplitude` come together and differ for a table reused at
+another amplitude. Unknown keys are rejected.

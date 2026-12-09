@@ -352,3 +352,39 @@ def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, 
     d = machine.machine_state(interval=0.1)
     assert d["gpu"].get("error")
     assert_no_leak(d, tmp_path, extra=(account,))
+
+
+# ---------------------------------------------------------------- timeline-jitter, change-rate
+
+def test_timeline_jitter_stores_the_input_name_only(tmp_path):
+    src = tmp_path / "samples" / "tracks_a.json"
+    src.parent.mkdir()
+    src.write_text(json.dumps({"schema": "timeline-samples/1", "fps": 30, "tracks": [
+        {"element": "card", "property": "x", "frames": list(range(12)),
+         "values": [0.0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10]}]}), encoding="utf-8")
+    out = tmp_path / "res" / "tj.json"
+    run_cli("render_qa.timeline_jitter", src, "--no-machine", "-o", out)
+    z = load(out)
+    assert z["data"]["input"] == "tracks_a.json" and z["data"]["counts"]["spans"] == 1
+    assert_no_leak(z, tmp_path)
+
+
+def test_timeline_jitter_error_text_has_no_path(tmp_path):
+    src = tmp_path / "samples" / "bad.json"
+    src.parent.mkdir()
+    src.write_text("{", encoding="utf-8")
+    p = run_cli("render_qa.timeline_jitter", src, "--no-machine", ok=(2,))
+    assert_no_leak({"stderr": p.stderr}, tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+def test_change_rate_stores_the_input_name_only(tmp_path):
+    from synth_media import moving_frames, write_video
+    src = tmp_path / "renders" / "clip_a.mp4"
+    src.parent.mkdir()
+    write_video(src, moving_frames(20), fps=10)
+    out = tmp_path / "res" / "cr.json"
+    run_cli("render_qa.change_rate", src, "--no-machine", "-o", out)
+    z = load(out)
+    assert z["data"]["input"] == "clip_a.mp4"
+    assert_no_leak(z, tmp_path)
