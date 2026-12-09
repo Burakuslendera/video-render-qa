@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import getpass
 import json
 import os
 import re
@@ -46,6 +47,11 @@ _RATIO_TOKEN = re.compile(r"^[+-]?[\d.]+/[\d.]+$")  # 30000/1001: a number, not 
 _NOT_PATH_OPTIONS = frozenset({"--trajectory-path"})  # a slash-separated key inside a JSON file, not a file
 
 
+def _keep_value(v: str) -> str:
+    """A value that is not a file (a key path): kept, unless it looks like an absolute path."""
+    return _redact_value(v, False) if _ABS_TOKEN.match(v.strip("\"'")) else v
+
+
 def _takes_path(opt: str) -> bool:
     opt = opt.lower()
     return opt in _PATH_OPTIONS or (opt.startswith("--") and opt.endswith(_PATH_OPTION_SUFFIXES)
@@ -73,7 +79,7 @@ def _redact_value(v: str, force: bool) -> str:
     return v
 
 
-def redact_command(argv) -> list[str]:
+def _redact_tokens(argv) -> list[str]:
     """The command line as stored in a result: ``argv[0]`` reduced to its base name and every path-like
     argument reduced to its base name, so a result never carries the user's folders. A token is path-like when
     it is absolute (drive, UNC, ``/``, ``~``), contains a path separator, or is the value of an option that takes
@@ -85,12 +91,12 @@ def redact_command(argv) -> list[str]:
     expect = None  # None, "path" (next value is a path) or "keep" (next value is an option value that must stay)
     for a in args[1:]:
         if expect:
-            out.append(_redact_value(a, True) if expect == "path" else a)
+            out.append(_redact_value(a, True) if expect == "path" else _keep_value(a))
             expect = None
         elif a.startswith("-") and len(a) > 1:
             opt, sep, val = a.partition("=")
             if opt.lower() in _NOT_PATH_OPTIONS:
-                out.append(a)
+                out.append(f"{opt}={_keep_value(val)}" if sep else a)
                 expect = None if sep else "keep"
             elif sep:
                 out.append(f"{opt}={_redact_value(val, _takes_path(opt))}")
@@ -101,6 +107,29 @@ def redact_command(argv) -> list[str]:
                 expect = "path" if _takes_path(opt) else None
         else:
             out.append(_redact_value(a, False))
+    return out
+
+
+def _account_names() -> set[str]:
+    """Lower-cased account and home-folder names of this machine (empty or very short names are ignored)."""
+    names = set()
+    for fn in (lambda: Path.home().name, getpass.getuser):
+        try:
+            n = str(fn()).strip().lower()
+        except Exception:
+            continue
+        if len(n) >= 3:
+            names.add(n)
+    return names
+
+
+def redact_command(argv) -> list[str]:
+    """``_redact_tokens`` plus a scrub: the home-folder or account name may survive as a base name (a path whose
+    last part is the home folder, ``HOME=...``, ``~name``), so it is replaced by ``<user>`` in every token."""
+    out = _redact_tokens(argv)
+    for n in sorted(_account_names(), key=len, reverse=True):
+        pat = re.compile(re.escape(n), re.I)
+        out = [pat.sub("<user>", t) for t in out]
     return out
 
 
