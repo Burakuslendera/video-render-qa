@@ -23,6 +23,8 @@ export interface BackdropParamMeta {
   /** Narrower or wider limits for some modes (p2 up to 2 and p5 up to 90 for risograph). */
   modeMax?: Partial<Record<BackdropMode, number>>;
   default?: unknown;
+  /** Default per mode where it differs from `default` (plaster `texture.subStyle` is 1, marmorino). */
+  modeDefault?: Partial<Record<BackdropMode, unknown>>;
   options?: readonly string[];
   /** True when the meaning depends on the mode (texture p1..p5, subStyle, frameStyle). */
   perMode: boolean;
@@ -35,6 +37,10 @@ const PER_MODE = new Set(['texture.p1', 'texture.p2', 'texture.p3', 'texture.p4'
 const MODE_MAX: Record<string, BackdropParamMeta['modeMax']> = {
   'texture.p2': { plaster: 1, grid: 1, topo: 1, linen: 1, glass: 1, risograph: 2 },
   'texture.p5': { risograph: 90 },
+};
+// Mirrors the schema's `allOf` branch for `mode: plaster` (the property default stays 0 for the other modes).
+const MODE_DEFAULT: Record<string, BackdropParamMeta['modeDefault']> = {
+  'texture.subStyle': { plaster: 1 },
 };
 
 function deref(n: Node): Node {
@@ -71,6 +77,7 @@ function collect(props: Record<string, Node>, prefix: string, out: BackdropParam
     if (typeof n.maximum === 'number') meta.max = n.maximum;
     if (MODE_MAX[key]) meta.modeMax = MODE_MAX[key];
     if (n.default !== undefined) meta.default = n.default;
+    if (MODE_DEFAULT[key]) meta.modeDefault = MODE_DEFAULT[key];
     if (Array.isArray(n.enum)) meta.options = n.enum as string[];
     out.push(meta);
   }

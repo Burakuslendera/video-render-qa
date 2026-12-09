@@ -451,6 +451,18 @@ test('backdrop params: every entry is a schema leaf with a stable English i18n k
   assert.deepEqual(BACKDROP_PARAMS.find((p) => p.key === 'texture.p2')!.modeMax!.risograph, 2);
 });
 
+// A panel that resets a parameter to its default must get the same look the renderer uses: plaster is marmorino (1).
+test('BACKDROP_PARAMS gives texture.subStyle the per-mode default of the schema (plaster 1, other modes 0)', () => {
+  const sub = BACKDROP_PARAMS.find((p) => p.key === 'texture.subStyle')!;
+  assert.equal(sub.default, 0);
+  assert.deepEqual(sub.modeDefault, { plaster: 1 });
+  const schema = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'schema', 'shader-backdrop-recipe.schema.json'), 'utf8'));
+  const branch = schema.allOf.find((b: { if: { properties: { mode: { const: string } } } }) => b.if.properties.mode.const === 'plaster');
+  assert.equal(branch.then.properties.texture.properties.subStyle.default, sub.modeDefault!.plaster);
+  // no other parameter carries a per-mode default
+  assert.deepEqual(BACKDROP_PARAMS.filter((p) => p.modeDefault).map((p) => p.key), ['texture.subStyle']);
+});
+
 // ---- sources ------------------------------------------------------------------------------------------------------
 
 test('backdrop shaders: every mode compiles from the shared prelude plus one main, and the vertex shader is the quad', () => {

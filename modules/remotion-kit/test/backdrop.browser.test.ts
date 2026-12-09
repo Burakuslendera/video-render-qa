@@ -18,16 +18,20 @@ import type { ClockCase, ClockOutcome } from './compositions/BackdropClocks.js';
  * they must fail the same check, or the check has stopped detecting a non-deterministic backdrop.
  *
  * The GL path follows the harness default (no `--gl`). `KIT_BACKDROP_GL` (for example `angle`) renders with that value
- * and `force_high_performance_gpu` instead: the pinned render profile. `KIT_BACKDROP_TIMEOUT_MS` raises the Remotion
- * timeout (default 30000), which also bounds the shader compile in the first frame (see docs/SHADER_BACKDROP.md).
+ * and `force_high_performance_gpu` instead: the pinned render profile. `KIT_BACKDROP_TIMEOUT_MS` sets the Remotion
+ * timeout for every render here (default 120000, 300000 for the pixel comparisons), which also bounds the shader compile in the first frame (see docs/SHADER_BACKDROP.md).
  */
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const LAST = BACKDROP_PROBE.frames - 1;
 const STARTS = [8, 16];
 const gl = process.env.KIT_BACKDROP_GL;
 const chromium: ChromiumOptions | undefined = gl ? { gl: gl as ChromiumOptions['gl'], flags: { force_high_performance_gpu: true } } : undefined;
-const timeoutInMilliseconds = process.env.KIT_BACKDROP_TIMEOUT_MS ? Number(process.env.KIT_BACKDROP_TIMEOUT_MS) : undefined;
-const renderOpts = { chromiumOptions: chromium, timeoutInMilliseconds };
+// KIT_BACKDROP_TIMEOUT_MS overrides every timeout below. Unset, the Remotion default of 30 s is too short for the slow
+// cases on a software GL path (SwiftShader): the first frame of a tab compiles the shader, so the ordinary renders get
+// 120 s, and the pixel-comparison renders (13 cases, each drawn twice, in one frame) get 300 s.
+const timeoutFromEnv = process.env.KIT_BACKDROP_TIMEOUT_MS ? Number(process.env.KIT_BACKDROP_TIMEOUT_MS) : undefined;
+const renderOpts = { chromiumOptions: chromium, timeoutInMilliseconds: timeoutFromEnv ?? 120_000 };
+const pixelOpts = { chromiumOptions: chromium, timeoutInMilliseconds: timeoutFromEnv ?? 300_000 };
 /** Set KIT_BACKDROP_HASH_LOG to a file to append the frame hashes of every check (the PR records them). */
 const hashLog = process.env.KIT_BACKDROP_HASH_LOG;
 
@@ -247,7 +251,7 @@ for (const [mode, grain] of [['plaster', 'generator'], ['glass', 'engine']] as c
 // ---- pixel comparisons in the page (96 x 54, one draw pair per case) -------------------------------------------------
 
 async function pixelCases(cases: PixelCase[]): Promise<PixelOutcome[]> {
-  const r = await renderFrame('BackdropPixels', 0, { cases }, 1, renderOpts);
+  const r = await renderFrame('BackdropPixels', 0, { cases }, 1, pixelOpts);
   const all = probeJson(r.logs);
   const lines = (all[all.length - 1] ?? []) as PixelOutcome[];
   assert.equal(lines.length, cases.length, `the page reported ${lines.length} of ${cases.length} cases: ${JSON.stringify(r.console.filter((c) => c.type === 'error'))}`);
