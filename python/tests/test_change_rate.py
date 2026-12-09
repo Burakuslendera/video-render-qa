@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 
 from conftest import needs_ffmpeg
 from synth_media import H, W, moving_frames, write_video
@@ -38,11 +39,33 @@ def test_cuts_every_three_seconds(tmp_path):
     assert d["interval_s"]["median"] == 3.0 and d["interval_s"]["p10"] == 3.0 and d["input"] == "cuts.mp4"
 
 
-def test_one_second_crossfade_at_30_fps_is_one_gradual_event(tmp_path):
-    a, b = np.full((H, W, 3), 30.0), np.full((H, W, 3), 230.0)
-    frames = [a.astype(np.uint8)] * 40 + [((1 - t) * a + t * b).astype(np.uint8) for t in np.linspace(0, 1, 30)]         + [b.astype(np.uint8)] * 40
-    d = cli(tmp_path, write_video(tmp_path / "fade.mp4", frames, fps=30))["data"]
-    assert d["changes"] == 1 and d["by_kind"]["gradual"] == 1 and d["events"][0]["duration_frames"] >= 25
+def grey(x):
+    return np.full((H, W, 3), x, np.uint8)
+
+
+def fade_frames(shape, n_fade, hold=20, tail=30, cut_after=None):
+    t = np.linspace(0, 1, n_fade)
+    w = t if shape == "linear" else 3 * t ** 2 - 2 * t ** 3
+    frames = [grey(30)] * hold + [grey(30 + 200 * x) for x in w] + [grey(230)] * tail
+    if cut_after is not None:                       # a hard cut to another grey ``cut_after`` frames after the fade
+        k = hold + n_fade + cut_after
+        frames = frames[:k] + [grey(120)] * (len(frames) - k)
+    return frames
+
+
+def test_fades_are_one_gradual_event_with_the_right_span(tmp_path):
+    for shape, n in (("linear", 30), ("smoothstep", 30), ("smoothstep", 20)):
+        d = cli(tmp_path, write_video(tmp_path / "fade.mp4", fade_frames(shape, n), fps=30))["data"]
+        assert d["changes"] == 1 and d["by_kind"]["gradual"] == 1, (shape, n, d["events"])
+        e = d["events"][0]
+        assert abs(e["frame"] - 21) <= 2 and abs(e["duration_frames"] - (n - 1)) <= 3, (shape, n, e)
+
+
+def test_a_cut_after_a_fade_is_its_own_event(tmp_path):
+    d = cli(tmp_path, write_video(tmp_path / "fc.mp4", fade_frames("linear", 30, cut_after=8), fps=30))["data"]
+    assert d["by_kind"]["gradual"] == 1 and d["by_kind"]["cut"] == 1 and d["changes"] == 2
+    d = cli(tmp_path, write_video(tmp_path / "fc2.mp4", fade_frames("smoothstep", 30, cut_after=8), fps=30))["data"]
+    assert d["by_kind"]["gradual"] == 1 and d["by_kind"]["cut"] == 1 and d["changes"] == 2
 
 
 def test_cuts_every_seven_frames_are_not_chained_into_one(tmp_path):
@@ -67,6 +90,23 @@ def test_zero_or_negative_size_exits_2_without_hanging(tmp_path):
         p = subprocess.run([sys.executable, "-m", "render_qa.change_rate", str(v), "--no-machine", *args],
                            capture_output=True, text=True, timeout=60)
         assert p.returncode == 2, args
+
+
+def test_variable_frame_rate_clip_is_noted_and_measured_with_the_average_rate(tmp_path):
+    from render_qa import change_rate as cr
+    from render_qa.common import ffmpeg_path
+    src = write_video(tmp_path / "cfr.mp4", [shot(0)] * 30 + [shot(1)] * 30, fps=30)
+    vfr = tmp_path / "vfr.mp4"
+    # frames 0-29 at 30 fps, frames 30-59 at 5 fps: variable frame rate
+    subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-i", str(src), "-vf",
+                    "setpts='if(lt(N,30),N/30,1+(N-30)/5)/TB'", "-fps_mode", "vfr", "-c:v", "libx264",
+                    str(vfr)], check=True)
+    note = cr.probe_rates(vfr)
+    if note is None:
+        pytest.skip("this ffmpeg build wrote a constant-rate container for the variable-timestamp clip")
+    assert note["note"] == "variable_frame_rate"
+    d = cli(tmp_path, vfr)["data"]
+    assert any(n["note"] == "variable_frame_rate" for n in d["notes"]) and abs(d["fps"] - note["avg_fps"]) < 1e-6
 
 
 def test_variable_frame_rate_note_and_short_clip_note():

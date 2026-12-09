@@ -47,23 +47,31 @@ DEFAULT_AREA = 0.25       # threshold-source: S (provisional, agent-set 2026-12-
 DEFAULT_MERGE_SECONDS = 0.2  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; cut runs starting within this time of an event start join that event)
 DEFAULT_SLOW_SECONDS = 0.5   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; comparison distance that lets a cross-fade accumulate to a visible change)
 SUSTAINED_RUN_FRAMES = 3     # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; adjacent cut frames from this length on are labelled sustained, not cut)
+HARD_CUT_LEVEL = 32.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; mean grey-level difference of the changed tiles from which a single step is a hard change, far above the 10 levels of an eased 1 s fade)
+ACTIVITY_LEVEL = 1.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; mean absolute step in grey levels above which a frame still counts as moving when the start and end of a gradual event are located)
 SHORT_CLIP_SECONDS = 10.0    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; below this the per-minute rate is extrapolated from a short clip and noted)
 VFR_RATE_TOLERANCE = 0.01    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative difference of r_frame_rate and avg_frame_rate that marks a variable-frame-rate video)
 MAX_LISTED_EVENTS = 200   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; output size cap, the count is always exact)
 
 
-def tile_share(prev: np.ndarray, cur: np.ndarray, tile: int, level: float) -> float:
-    """Share of tiles whose mean absolute difference between two grey frames exceeds ``level``."""
+def tile_stats(prev: np.ndarray, cur: np.ndarray, tile: int, level: float) -> tuple[float, float]:
+    """(share of tiles whose mean absolute difference exceeds ``level``, mean difference of those tiles)."""
     h, w = cur.shape
     d = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).astype(np.float32)
     tiles = d.reshape(h // tile, tile, w // tile, tile).mean(axis=(1, 3))
-    return float((tiles > level).mean())
+    over = tiles > level
+    return float(over.mean()), (float(tiles[over].mean()) if over.any() else 0.0)
+
+
+def tile_share(prev: np.ndarray, cur: np.ndarray, tile: int, level: float) -> float:
+    """Share of tiles whose mean absolute difference between two grey frames exceeds ``level``."""
+    return tile_stats(prev, cur, tile, level)[0]
 
 
 def runs_of(frames: list[int]) -> list[tuple[int, int]]:
     """(first, last) of every run of adjacent frame numbers."""
     out: list[list[int]] = []
-    for f in frames:
+    for f in sorted(frames):
         if out and f == out[-1][1] + 1:
             out[-1][1] = f
         else:
@@ -71,10 +79,28 @@ def runs_of(frames: list[int]) -> list[tuple[int, int]]:
     return [(a, b) for a, b in out]
 
 
-def build_events(cut_frames: list[int], slow_frames: list[int], *, merge: int, slow: int) -> list[dict]:
-    """Events from the cut frames (vs the previous frame) and the slow-change frames (vs the frame ``slow`` back)."""
+def build_events(cut_frames: list[int], slow_frames: list[int], *, merge: int, slow: int,
+                 strength: dict[int, float] | None = None, activity: list[float] | None = None) -> list[dict]:
+    """Events from the cut frames (vs the previous frame) and the slow-change frames (vs the frame ``slow`` back).
+
+    A cut frame is HARD when the mean difference of its changed tiles reaches ``HARD_CUT_LEVEL`` (all of them when
+    ``strength`` is not given), otherwise SOFT (one step of a fade or dissolve). Rules:
+
+    - Hard cut frames form runs (adjacent frames); a run of ``SUSTAINED_RUN_FRAMES`` or more is ``sustained`` (a pan),
+      shorter is ``cut``; a run starting within ``merge`` frames of the previous event's start joins that event.
+    - Slow-change frames within ``slow`` frames after a hard cut frame are echoes of that cut and are dropped.
+    - The remaining slow frames and all soft cut frames form runs; each run is ONE ``gradual`` event, so a fade
+      whose middle steps are above the tile level (an eased fade) is still one event.
+    - A hard cut that follows a fade closer than ``slow`` frames stays its own event: hard frames are never
+      absorbed into a gradual one.
+    - A gradual event is placed with ``activity`` (mean absolute step per frame, when given): its start is the first
+      moving frame in the ``slow`` frames before the first flagged frame, its end the last moving frame in the
+      ``slow`` frames before the last one, because a frame compared with the one ``slow`` back lags the change.
+    """
+    hard = [f for f in cut_frames if strength is None or strength.get(f, 0.0) >= HARD_CUT_LEVEL]
+    soft = [f for f in cut_frames if f not in set(hard)]
     events: list[dict] = []
-    for a, b in runs_of(cut_frames):
+    for a, b in runs_of(hard):
         n = b - a + 1
         if events and a - events[-1]["frame"] < merge:          # relative to the event START: no endless chaining
             events[-1]["duration_frames"] = max(events[-1]["duration_frames"], b - events[-1]["frame"] + 1)
@@ -82,10 +108,18 @@ def build_events(cut_frames: list[int], slow_frames: list[int], *, merge: int, s
         events.append({"frame": a, "kind": "sustained" if n >= SUSTAINED_RUN_FRAMES else "cut",
                        "duration_frames": n})
     covered = set()
-    for f in cut_frames:
+    for f in hard:
         covered.update(range(f, f + slow))
-    for a, b in runs_of([f for f in slow_frames if f not in covered]):
-        events.append({"frame": a, "kind": "gradual", "duration_frames": b - a + 1})
+    flagged = {f for f in slow_frames if f not in covered} | set(soft)
+    for a, b in runs_of(list(flagged)):
+        start, end = a, b
+        if activity is not None:
+            lo = [k for k in range(max(1, a - slow), a + 1) if k < len(activity) and activity[k] > ACTIVITY_LEVEL]
+            hi = [k for k in range(max(1, b - slow), b + 1) if k < len(activity) and activity[k] > ACTIVITY_LEVEL]
+            if lo and hi:
+                start = min(lo)
+                end = max(hi) if max(hi) >= start else b
+        events.append({"frame": start, "kind": "gradual", "duration_frames": end - start + 1})
     return sorted(events, key=lambda e: e["frame"])
 
 
@@ -130,13 +164,17 @@ def measure(source, *, fps: float, width: int, height: int, tile: int, level: fl
         merge, slow = max(1, round(merge_s * fps)), max(2, round(slow_s * fps))
     history: list[np.ndarray] = []
     cut_frames, slow_frames, max_share, max_slow, n = [], [], 0.0, 0.0, 0
+    strength: dict[int, float] = {}
+    activity: list[float] = [0.0]
     for i, g in gray_frames(source, width, height, fps=fps):
         n = i + 1
         if history:
-            c = tile_share(history[-1], g, tile, level)
+            c, st = tile_stats(history[-1], g, tile, level)
             max_share = max(max_share, c)
+            activity.append(float(np.abs(g.astype(np.int16) - history[-1].astype(np.int16)).mean()))
             if c > area:
                 cut_frames.append(i)
+                strength[i] = st
         if len(history) >= slow:
             sl = tile_share(history[-slow], g, tile, level)
             max_slow = max(max_slow, sl)
@@ -147,7 +185,7 @@ def measure(source, *, fps: float, width: int, height: int, tile: int, level: fl
             history.pop(0)
     if n < 2:
         raise ValueError("fewer than 2 frames: nothing to compare")
-    events = build_events(cut_frames, slow_frames, merge=merge, slow=slow)
+    events = build_events(cut_frames, slow_frames, merge=merge, slow=slow, strength=strength, activity=activity)
     duration = n / fps
     starts = [e["frame"] for e in events]
     gaps_s = [(b - a) / fps for a, b in zip(starts, starts[1:])]

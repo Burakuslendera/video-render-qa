@@ -8,8 +8,9 @@ Input (JSON, schema ``timeline-samples/1``)::
 
     {"schema": "timeline-samples/1", "fps": 30,
      "tracks": [{"element": "card", "property": "x", "frames": [0, 1, 2], "values": [0.0, 1.5, 3.1],
-                 "amplitude": 40, "source_amplitude": 40}]}
+                 "unit": "px", "min_velocity": 0.5, "amplitude": 40, "source_amplitude": 40}]}
 
+``unit`` (``px``, ``deg`` or ``ratio``) and ``min_velocity`` (finite, 0 or more) are optional per track.
 ``amplitude`` and ``source_amplitude`` are optional and must be given together: the amplitude the track is used
 at and the amplitude the sampled table was built for. Unknown keys are rejected so a typo is not silently ignored.
 
@@ -17,11 +18,14 @@ Method, per track:
 
 1. Velocity is the finite difference of consecutive samples divided by the frame distance, so a gap in the
    sampled frames gives the mean velocity across the gap. A velocity is attributed to the later frame.
-2. Velocities with ``|v| <= max(deadband * scale, min_velocity)`` are ignored. ``scale`` is the 95th percentile
-   of the track's ``|v|`` (a robust typical speed: one long slide or one outlier sample does not hide jitter in
-   the rest of the track, which a range-based dead-band would). ``min_velocity`` is an absolute floor in value
-   units per frame; it is unit-dependent (0.01 suits pixels, set it lower for opacity or scale tracks) and stops
-   rounding noise on a static track from being read as motion.
+2. Velocities with ``|v| <= max(deadband * scale, floor)`` are ignored. ``floor`` is an absolute velocity in
+   value units per frame and depends on the unit of the track: the track's own ``min_velocity`` if given, else the
+   default of its ``unit`` (``px`` and ``deg`` 0.5, ``ratio`` 0.002 for opacity or scale values around 0 to 1);
+   a track without a unit uses the ``px`` default and gets the note ``unit_not_declared``. The command line
+   ``--min-velocity`` overrides every track. The floor stops sub-pixel noise and rounding noise from being read as
+   motion, wherever the track is. ``scale`` is the median ``|v|`` of the moving samples (those above the floor), a
+   typical speed that one long slide or one outlier does not distort the way a range would; ``deadband`` is the
+   share of it that is also ignored.
 3. A flip is a sign change between two consecutive kept velocities, placed at the turning sample (the frame
    where the earlier velocity ends and the direction reverses).
 4. A span is a run of flips with more than ``--max-flips`` flips inside ``--window`` frames (the review's rule:
@@ -52,15 +56,17 @@ from .pathscrub import safe_name, scrub_text
 SCHEMA = "timeline-samples/1"
 DEFAULT_WINDOW_FRAMES = 10   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; "short span" of the review in frames, about a third of a second at 30 fps)
 DEFAULT_DEADBAND = 0.05      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; ignored velocity as a share of the track's 95th-percentile speed, so sub-pixel noise on a long move is ignored)
-DEFAULT_MIN_VELOCITY = 0.01  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; absolute velocity floor in value units per frame, unit-dependent: 0.01 px suits position tracks)
-SPEED_PERCENTILE = 95        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; percentile of |v| used as the typical speed of a track)
+MIN_VELOCITY_PX = 0.5        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor in px per frame: half a pixel per frame is below what reads as motion, also the default of a track without a unit)
+MIN_VELOCITY_DEG = 0.5       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor in degrees per frame)
+MIN_VELOCITY_RATIO = 0.002   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor for ratio tracks (opacity, scale around 0 to 1) per frame)
 MAX_ABS_VALUE = 1e150        # threshold-source: M (input contract: keeps differences and percentiles finite in float64)
 DEFAULT_MAX_FLIPS = 2        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; the review's rule: more than twice within the window)
 AMPLITUDE_RTOL = 1e-9        # threshold-source: M (floating-point equality tolerance of two amplitudes, not a quality bound)
 MAX_SPANS_LISTED = 500       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; output size cap, the count is always exact)
 MAX_TRACKS_LISTED = 500      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; output size cap for the per-track list, the counts are always exact)
 
-_TRACK_KEYS = {"element", "property", "frames", "values", "amplitude", "source_amplitude"}
+_TRACK_KEYS = {"element", "property", "frames", "values", "amplitude", "source_amplitude", "unit", "min_velocity"}
+UNIT_FLOORS = {"px": MIN_VELOCITY_PX, "deg": MIN_VELOCITY_DEG, "ratio": MIN_VELOCITY_RATIO}
 _TOP_KEYS = {"schema", "fps", "tracks"}
 
 
@@ -121,6 +127,10 @@ def validate(doc) -> list[dict]:
             raise InputError(f"{where}: frames must be strictly increasing")
         if not all(_is_num(v) for v in va):
             raise InputError(f"{where}: values must be finite numbers of at most {MAX_ABS_VALUE:g} in size")
+        if "unit" in t and t["unit"] not in UNIT_FLOORS:
+            raise InputError(f"{where}: unit must be one of {', '.join(UNIT_FLOORS)}")
+        if "min_velocity" in t and not (_is_num(t["min_velocity"]) and t["min_velocity"] >= 0):
+            raise InputError(f"{where}: min_velocity must be a finite number of 0 or more")
         a, s = t.get("amplitude"), t.get("source_amplitude")
         if (a is None) != (s is None):
             raise InputError(f"{where}: amplitude and source_amplitude must be given together")
@@ -136,12 +146,13 @@ def velocities(frames: list[int], values: list[float]) -> list[tuple[int, float]
 
 
 def flip_frames(frames: list[int], values: list[float], deadband: float,
-                min_velocity: float) -> tuple[list[int], float, float, int]:
-    """(turning-sample frames of the sign flips, absolute dead-band in value units per frame, typical speed,
-    kept velocity count). The turning sample of a flip is the frame where the earlier kept velocity ends."""
+                floor: float) -> tuple[list[int], float, float, int]:
+    """(turning-sample frames of the sign flips, absolute dead-band in value units per frame, typical speed of
+    the moving samples, kept velocity count). The turning sample of a flip is the frame where the earlier kept velocity ends."""
     vel = velocities(frames, values)
-    speed = float(np.percentile([abs(v) for _, v in vel], SPEED_PERCENTILE)) if vel else 0.0
-    db = max(deadband * speed, min_velocity)
+    moving = [abs(v) for _, v in vel if abs(v) > floor]
+    speed = float(np.median(moving)) if moving else 0.0
+    db = max(deadband * speed, floor)
     kept = [(f, v) for f, v in vel if abs(v) > db]
     flips = [f0 for (f0, v0), (_, v1) in zip(kept, kept[1:]) if (v0 > 0) != (v1 > 0)]
     return flips, db, speed, len(kept)
@@ -166,12 +177,15 @@ def find_spans(flips: list[int], window: int, max_flips: int) -> list[tuple[int,
 
 
 def analyse(tracks: list[dict], *, window: int, deadband: float, max_flips: int,
-            min_velocity: float) -> dict:
+            min_velocity: float | None = None) -> dict:
     spans, notes, stats = [], [], []
     total_spans = 0
     for t in tracks:
         fr, va = t["frames"], t["values"]
-        flips, db, speed, kept = flip_frames(fr, va, deadband, min_velocity)
+        unit = t.get("unit")
+        floor = (min_velocity if min_velocity is not None
+                 else t["min_velocity"] if "min_velocity" in t else UNIT_FLOORS[unit or "px"])
+        flips, db, speed, kept = flip_frames(fr, va, deadband, floor)
         found = find_spans(flips, window, max_flips)
         steps = [b - a for a, b in zip(fr, fr[1:])]
         gaps = sum(1 for d in steps if d > 1)
@@ -181,9 +195,11 @@ def analyse(tracks: list[dict], *, window: int, deadband: float, max_flips: int,
             spans.append({"element": t["element"], "property": t["property"], "frame_start": a, "frame_end": b,
                           "flips": n})
         stats.append({"element": t["element"], "property": t["property"], "samples": len(fr), "gaps": gaps,
-                      "median_spacing_frames": med, "typical_speed": speed, "deadband_abs": db,
+                      "median_spacing_frames": med, "unit": unit, "floor": floor, "typical_speed": speed, "deadband_abs": db,
                       "kept_velocities": kept, "flips": len(flips), "spans": len(found)})
         base = {"element": t["element"], "property": t["property"]}
+        if unit is None and min_velocity is None and "min_velocity" not in t:
+            notes.append({**base, "note": "unit_not_declared", "assumed": "px", "floor": floor})
         if len(fr) < 3:
             notes.append({**base, "note": "too_few_samples", "samples": len(fr)})
         elif med is not None and max_flips * med >= window:
@@ -201,10 +217,11 @@ def analyse(tracks: list[dict], *, window: int, deadband: float, max_flips: int,
             "counts": {"tracks": len(tracks), "tracks_with_spans": sum(1 for d in stats if d["spans"]),
                        "spans": total_spans,
                        "reused_at_other_amplitude": sum(1 for n in notes if n["note"] == "reused_at_other_amplitude"),
+                       "unit_not_declared": sum(1 for n in notes if n["note"] == "unit_not_declared"),
                        "not_detectable": sum(1 for n in notes if n["note"] in ("window_too_sparse", "too_few_samples"))}}
 
 
-def run(path, *, window: int, deadband: float, max_flips: int, min_velocity: float) -> dict:
+def run(path, *, window: int, deadband: float, max_flips: int, min_velocity: float | None) -> dict:
     try:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
     except OSError:
@@ -227,13 +244,14 @@ def main(argv=None):
     ap.add_argument("--window", type=int, default=DEFAULT_WINDOW_FRAMES, help="window in frames")
     ap.add_argument("--deadband", type=float, default=DEFAULT_DEADBAND,
                     help="ignored velocity as a share of the track's typical speed (95th percentile of |v|)")
-    ap.add_argument("--min-velocity", type=float, default=DEFAULT_MIN_VELOCITY,
-                    help="ignored velocity floor in value units per frame (unit-dependent; 0 disables)")
+    ap.add_argument("--min-velocity", type=float, default=None,
+                    help="ignored velocity floor in value units per frame for every track (default: per track "
+                         "min_velocity, else the default of its unit; 0 disables)")
     ap.add_argument("--max-flips", type=int, default=DEFAULT_MAX_FLIPS,
                     help="a span has more than this many sign flips inside the window")
     add_common_args(ap)
     x = ap.parse_args(argv)
-    if x.window < 2 or x.max_flips < 1 or not (0 <= x.deadband < 1) or not (x.min_velocity >= 0):
+    if x.window < 2 or x.max_flips < 1 or not (0 <= x.deadband < 1) or not (x.min_velocity is None or x.min_velocity >= 0):
         print("timeline-jitter: --window must be >= 2, --max-flips >= 1 and --deadband in [0, 1) and --min-velocity >= 0", file=sys.stderr)
         return 2
     try:

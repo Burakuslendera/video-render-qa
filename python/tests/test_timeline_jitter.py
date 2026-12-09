@@ -8,7 +8,7 @@ import pytest
 
 from render_qa import timeline_jitter as tj
 
-KW = dict(window=10, deadband=0.05, max_flips=2, min_velocity=0.01)
+KW = dict(window=10, deadband=0.05, max_flips=2, min_velocity=None)
 
 
 def smooth(n=61, rng_=100.0):
@@ -74,7 +74,7 @@ def test_deadband_ignores_subpixel_noise():
     v = [0.0] * 15 + e + [100.0] * 15                    # holds at both ends, where only noise moves
     f = list(range(len(v)))
     rng = np.random.default_rng(3)
-    noisy = [x + float(rng.uniform(-0.04, 0.04)) for x in v]
+    noisy = [x + float(rng.uniform(-0.2, 0.2)) for x in v]
     assert tj.analyse(tj.validate(doc(track(f, noisy))), **KW)["spans"] == []
     off = tj.analyse(tj.validate(doc(track(f, noisy))), window=10, deadband=0.0, max_flips=2, min_velocity=0.0)
     assert off["spans"], "without the dead-band the same noise is flagged"
@@ -92,11 +92,11 @@ def test_gaps_count_and_a_flip_across_a_gap_is_found():
 
 def test_reused_amplitude_note():
     f, v = smooth()
-    t = tj.validate(doc(track(f, v, amplitude=80, source_amplitude=40)))
+    t = tj.validate(doc(track(f, v, unit="px", amplitude=80, source_amplitude=40)))
     n = tj.analyse(t, **KW)["notes"]
     assert n == [{"element": "card", "property": "x", "note": "reused_at_other_amplitude", "amplitude": 80,
                   "source_amplitude": 40, "ratio": 2.0}]
-    same = tj.validate(doc(track(f, v, amplitude=40, source_amplitude=40.0)))
+    same = tj.validate(doc(track(f, v, unit="px", amplitude=40, source_amplitude=40.0)))
     assert tj.analyse(same, **KW)["notes"] == []
 
 
@@ -182,5 +182,46 @@ def test_sparse_sampling_and_short_tracks_are_noted():
 
 def test_negative_amplitude_is_a_mirror_not_a_reuse():
     f, v = smooth()
-    t = tj.validate(doc(track(f, v, amplitude=-40, source_amplitude=40)))
+    t = tj.validate(doc(track(f, v, unit="px", amplitude=-40, source_amplitude=40)))
     assert tj.analyse(t, **KW)["notes"] == []
+
+
+def spans_of(v, **extra):
+    return tj.analyse(tj.validate(doc(track(list(range(len(v))), v, **extra))), **KW)["counts"]["spans"]
+
+
+def test_short_move_inside_a_long_hold_with_subpixel_noise_is_clean():
+    t = np.arange(11) / 10
+    v = [0.0] * 200 + list(100.0 * (3 * t ** 2 - 2 * t ** 3)) + [100.0] * 200
+    rng = np.random.default_rng(1)
+    assert spans_of([x + float(rng.uniform(-0.1, 0.1)) for x in v], unit="px") == 0
+
+
+def test_jitter_throughout_is_found():
+    assert spans_of([100.0 + (3.0 if k % 2 else -3.0) for k in range(60)], unit="px") == 1
+
+
+def test_ratio_tracks_use_a_small_floor():
+    flick = [k / 15 for k in range(16)] + [0.98 - (0.02 if k % 2 else 0.0) for k in range(30)]
+    assert spans_of(flick, unit="ratio") >= 1
+    wobble = [1.0 + (0.005 if k % 2 else -0.005) for k in range(40)]
+    assert spans_of(wobble, unit="ratio") == 1
+    assert spans_of(wobble, unit="px") == 0, "the same wobble is below the px floor"
+
+
+def test_track_min_velocity_and_cli_override():
+    wobble = [1.0 + (0.005 if k % 2 else -0.005) for k in range(40)]
+    assert spans_of(wobble, min_velocity=0.002) == 1
+    out = tj.analyse(tj.validate(doc(track(list(range(40)), wobble, min_velocity=0.002))), **{**KW, "min_velocity": 5.0})
+    assert out["counts"]["spans"] == 0
+
+
+def test_unit_not_declared_note_and_bad_unit():
+    f, v = smooth()
+    out = tj.analyse(tj.validate(doc(track(f, v))), **KW)
+    assert out["counts"]["unit_not_declared"] == 1
+    assert tj.analyse(tj.validate(doc(track(f, v, unit="px"))), **KW)["counts"]["unit_not_declared"] == 0
+    with pytest.raises(tj.InputError):
+        tj.validate(doc(track(f, v, unit="furlong")))
+    with pytest.raises(tj.InputError):
+        tj.validate(doc(track(f, v, min_velocity=-1)))
