@@ -185,6 +185,21 @@ test('backdrop recipe: resolve fills the defaults, grain source defaults to engi
   assert.equal(resolveBackdropRecipe(r), r, 'a resolved recipe passes through');
 });
 
+test('backdrop recipe: the plaster look defaults to marmorino (subStyle 1), an explicit 0 keeps the original look, other modes default to 0', () => {
+  const texture = (r: unknown) => (r as { texture: { subStyle: number } }).texture.subStyle;
+  const { subStyle: _drop, ...tex } = (base as { texture: Record<string, unknown> }).texture;
+  const unpinned = (mode: string) => ({ ...base, mode, texture: tex }) as unknown as BackdropRecipeInput;
+  assert.equal(texture(resolveBackdropRecipe(unpinned('plaster'))), 1, 'plaster without subStyle');
+  assert.equal(texture(resolveBackdropRecipe(withPath(unpinned('plaster'), 'texture.subStyle', 0) as BackdropRecipeInput)), 0, 'plaster with an explicit 0');
+  assert.equal(texture(resolveBackdropRecipe(withPath(unpinned('plaster'), 'texture.subStyle', 1) as BackdropRecipeInput)), 1);
+  for (const mode of ['grid', 'topo', 'linen', 'glass', 'risograph']) assert.equal(texture(resolveBackdropRecipe(unpinned(mode))), 0, `${mode} without subStyle`);
+  // the schema says the same: the plaster branch of the schema defaults subStyle to 1, the property default stays 0
+  const schema = loadShaderBackdropSchema() as any;
+  assert.equal(schema.properties.texture.properties.subStyle.default, 0);
+  assert.equal(schema.allOf[0].if.properties.mode.const, 'plaster');
+  assert.equal(schema.allOf[0].then.properties.texture.properties.subStyle.default, 1);
+});
+
 test('backdrop recipe: English undertone ids reach the core unchanged; other ids are rejected', () => {
   for (const u of BACKDROP_UNDERTONES) {
     const r = resolveBackdropRecipe(withPath(base, 'color.pigment.undertone', u)) as any;
@@ -423,6 +438,21 @@ test('backdrop shader defines: the specialisation reads the uniform it replaces,
   assert.equal(defs('grid', {}, 'engine', { staticDither: true }), '#define STATIC_DITHER\n');
   assert.equal(defs('risograph', { subStyle: 1 }, 'engine', { specialize: false, staticDither: true }), '#define STATIC_DITHER\n');
   assert.equal(defs('plaster', {}, 'generator', { specialize: false }), '');
+  // warm light (contract section 13b): the hue-guard program exists only for a tint with red above blue
+  const warm = (mode: 'plaster' | 'grid' | 'topo' | 'linen' | 'glass' | 'risograph', temperatureK: number, opts = {}) => {
+    const p = probeRecipe(mode, 'generator');
+    const r = resolveBackdropRecipe({ ...p, light: { ...p.light, temperatureK } } as BackdropRecipeInput);
+    return backdropShaderDefines(r.mode, backdropUniforms(r, frame), opts);
+  };
+  for (const m of ['grid', 'topo', 'linen', 'glass'] as const) {
+    assert.equal(warm(m, 2700), '#define WARM_GUARD\n', `${m} at 2700 K`);
+    assert.equal(warm(m, 5400), '', `${m} at 5400 K`);
+    assert.equal(warm(m, 8500), '', `${m} at 8500 K`);
+  }
+  assert.equal(warm('plaster', 2700), '#define PLASTER_MARM 1\n#define WARM_GUARD\n');
+  assert.equal(warm('plaster', 2700, { specialize: false }), '#define WARM_GUARD\n', 'the guard is not an optimisation: specialize false keeps it');
+  assert.equal(warm('plaster', 5400), '#define PLASTER_MARM 1\n');
+  assert.match(backdropFragmentShader('grid', '#define WARM_GUARD\n'), /#ifdef WARM_GUARD/);
   // the defines come before common.glsl; without them the source is the plain contract program
   const withDefs = backdropFragmentShader('risograph', '#define RISO_STYLE 1.0\n');
   assert.ok(withDefs.startsWith('#define RISO_STYLE 1.0\n') && withDefs.includes(COMMON_GLSL));

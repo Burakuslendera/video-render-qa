@@ -30,7 +30,7 @@ export const GLASS_FRAG = `void main() {
     else if (u_modP.w >= 1.5) N = vec3(rot2(-0.55) * N.xy, N.z);
     N = normalize(N);
     Lit L = studioLight(F, N, mix(48.0, 10.0, frost));
-    col = col * L.diffuse;
+    col = WARM(col * L.diffuseN, col * L.diffuse);
     col += L.spec * (0.22 - frost * 0.12) * mix(vec3(1.0), tintN, 0.3) * (1.0 - col * 0.5);
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }

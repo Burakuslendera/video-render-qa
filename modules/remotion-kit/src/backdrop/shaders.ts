@@ -43,7 +43,7 @@ export interface BackdropShaderOptions {
  * The compile-time specialisation of one program (contract section 13): `#define` lines that make the risograph
  * sub-style, the risograph fluid switch and the plaster sub-style constants of the program, so the compiler drops the
  * branches this frame never takes. Each value is read from the uniform it replaces, so the image is the same as with the
- * uniform path; the renderer keeps one program per distinct string. Empty for the other modes (unless `staticDither`).
+ * uniform path; the renderer keeps one program per distinct string. Empty for the other modes (unless `staticDither`, or a warm light, which adds `WARM_GUARD`).
  */
 export function backdropShaderDefines(mode: BackdropMode, u: BackdropUniforms, opts: BackdropShaderOptions = {}): string {
   let d = '';
@@ -55,6 +55,10 @@ export function backdropShaderDefines(mode: BackdropMode, u: BackdropUniforms, o
     if (sub === 0 && u.u_fluidP) d += `#define RISO_FLUID ${u.u_fluidP[0] >= 1e-5 ? '1.0' : '0.0'}\n`;
   }
   if (specialize && mode === 'plaster' && sub !== undefined) d += `#define PLASTER_MARM ${sub > 0.5 ? 1 : 0}\n`;
+  // light below 5400 K (red above blue in the tint): the program with the warm-light chroma guard (contract section 13b); a
+  // program without the define is the earlier program. Not an optimisation, so `specialize: false` keeps it.
+  const tint = u.u_lightTint;
+  if (tint && tint[0] > tint[2]) d += '#define WARM_GUARD\n';
   if (opts.staticDither) d += '#define STATIC_DITHER\n';
   return d;
 }

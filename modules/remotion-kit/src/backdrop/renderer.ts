@@ -11,6 +11,8 @@ export interface BackdropRenderer {
   readonly gl: WebGLRenderingContext;
   /** The unmasked GL renderer string, or the masked one when the debug extension is not exposed. */
   readonly adapter: string;
+  /** The `#define` lines of the program the last `draw` used (empty before the first draw and for a plain program). */
+  readonly defines: string;
   /**
    * Draws one frame. The program is compiled on first use for the mode and for the compile-time specialisation of this
    * frame (see `backdropShaderDefines`); `options.staticDither` selects the static-dither variant.
@@ -62,12 +64,6 @@ export function assertBackdropBufferSize(gl: { drawingBufferWidth: number; drawi
   }
 }
 
-/** True when the canvas' WebGL context was lost (for example released by `dispose({ loseContext: true })`). */
-export function backdropCanvasContextLost(canvas: HTMLCanvasElement): boolean {
-  const gl = canvas.getContext('webgl') as WebGLRenderingContext | null;
-  return !!gl && gl.isContextLost();
-}
-
 interface Program {
   program: WebGLProgram;
   position: number;
@@ -108,6 +104,7 @@ export function createBackdropRenderer(canvas: HTMLCanvasElement, rendererOption
   const adapter = adapterOf(gl);
   // one program per (mode, defines): the risograph sub-style and fluid switch, the plaster sub-style, the dither seed
   const programs = new Map<string, Program>();
+  let lastDefines = '';
 
   const programOf = (mode: BackdropMode, defines: string): Program => {
     const key = `${mode}|${defines}`;
@@ -136,9 +133,13 @@ export function createBackdropRenderer(canvas: HTMLCanvasElement, rendererOption
   return {
     gl,
     adapter,
+    get defines() {
+      return lastDefines;
+    },
     draw(mode, u, options) {
       if (gl.isContextLost()) throw new Error('ShaderBackdrop: the WebGL context was lost');
-      const p = programOf(mode, backdropShaderDefines(mode, u, { ...options, specialize }));
+      lastDefines = backdropShaderDefines(mode, u, { ...options, specialize });
+      const p = programOf(mode, lastDefines);
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
       gl.useProgram(p.program);
       gl.bindBuffer(gl.ARRAY_BUFFER, quad);

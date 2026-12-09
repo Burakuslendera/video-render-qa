@@ -46,7 +46,7 @@ void main() {
     vec3 N = normalize(vec3(-dg.x * (0.10 + drapeAmt * 0.55) - gw.x * 0.06 * (0.4 + threadAmt),
                             -dg.y * (0.10 + drapeAmt * 0.55) - gw.y * 0.06 * (0.4 + threadAmt), 1.0));
     Lit L = studioLight(F, N, 14.0);
-    vec3 col = threadCol * L.diffuse + L.spec * (0.03 + u_modP2.z * 0.10) * (0.5 + 0.5 * hw * wLod + 0.25 * (1.0 - wLod));
+    vec3 col = WARM(threadCol * L.diffuseN, threadCol * L.diffuse) + L.spec * (0.03 + u_modP2.z * 0.10) * (0.5 + 0.5 * hw * wLod + 0.25 * (1.0 - wLod));
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }
 `;

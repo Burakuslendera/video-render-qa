@@ -177,8 +177,11 @@ vec3 marmorino(Frame F, float relief, float trowel, float satin, float layers, f
     float shin = mix(14.0, 26.0, satin);
     Lit L = studioLight(F, N, shin);
     vec3 Ld = 1.0 + (L.diffuse - 1.0) * mix(MARM_LIGHTK, MARM_LIGHTK_LIGHT, lightFactor);
+#ifdef WARM_GUARD
+    vec3 LdN = 1.0 + (L.diffuseN - 1.0) * mix(MARM_LIGHTK, MARM_LIGHTK_LIGHT, lightFactor);
+#endif
     float specI = (0.04 + satin * 0.14) * 0.35;
-    vec3 col = alb * Ld + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
+    vec3 col = WARM(alb * LdN, alb * Ld) + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
     vec3 P; float lw; float lr; vec3 ltint; float isKey;
     rigLight(0, u_light.x, lightAnchor(u_light.x, F.t, F.hw), F.hw, P, lw, lr, ltint, isKey);
     vec3 Ldir = normalize(P - vec3(F.rawC, 0.0));
@@ -192,7 +195,12 @@ vec3 marmorino(Frame F, float relief, float trowel, float satin, float layers, f
 
 void main() {
     Frame F = setupFrame();
-#if defined(PLASTER_MARM) && PLASTER_MARM
+#ifdef PLASTER_MARM
+#if PLASTER_MARM
+#define PLASTER_MARM_ONLY
+#endif
+#endif
+#ifdef PLASTER_MARM_ONLY
     gl_FragColor = vec4(marmorino(F, u_modP.x, u_modP.y, u_modP.z, u_modP2.x, radians(u_modP2.y), u_modP2.z), 1.0);
 #else
 #ifndef PLASTER_MARM
@@ -248,8 +256,11 @@ void main() {
     float shin = mix(14.0, 26.0, satin) * mix(1.0, mix(0.6, 3.0, gloss), step(0.001, layers));
     Lit L = studioLight(F, N, shin);
     vec3 Ld = 1.0 + (L.diffuse - 1.0) * mix(1.0, 0.42, lightFactor);
+#ifdef WARM_GUARD
+    vec3 LdN = 1.0 + (L.diffuseN - 1.0) * mix(1.0, 0.42, lightFactor);
+#endif
     float specI = (0.04 + satin * 0.14) * mix(1.0, mix(0.4, 1.8, gloss), layers) * 0.35;
-    vec3 col = alb * Ld + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
+    vec3 col = WARM(alb * LdN, alb * Ld) + L.spec * specI * mix(u_col3, vec3(1.0), 0.5);
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 #endif
 }

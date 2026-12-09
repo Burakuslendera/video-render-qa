@@ -59,7 +59,7 @@
         "p3": { "$ref": "#/definitions/unit" },
         "p4": { "$ref": "#/definitions/unit" },
         "p5": { "type": "number", "minimum": 0, "maximum": 180, "description": "Degrees: risograph screen angle 0..90, plaster trowel angle 0..180." },
-        "subStyle": { "type": "integer", "minimum": 0, "maximum": 9, "default": 0, "description": "Mode variant (contract section 4): grid 0..5, glass 0..2, risograph 0..3, plaster 0..1 (0 the original look)." },
+        "subStyle": { "type": "integer", "minimum": 0, "maximum": 9, "default": 0, "description": "Mode variant (contract section 4): grid 0..5, glass 0..2, risograph 0..3, plaster 0..1 (0 the original look, 1 marmorino). The default is 0, except for plaster: a plaster recipe without `texture.subStyle` renders marmorino (1); set 0 for the original look." },
         "frameStyle": { "type": "integer", "minimum": 0, "maximum": 9, "default": 0 },
         "fluid": {
           "type": "object",
@@ -162,5 +162,11 @@
         "roll": { "$ref": "#/definitions/unit", "default": 0 }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "mode": { "const": "plaster" } }, "required": ["mode"] },
+      "then": { "properties": { "texture": { "properties": { "subStyle": { "default": 1 } } } } }
+    }
+  ]
 }

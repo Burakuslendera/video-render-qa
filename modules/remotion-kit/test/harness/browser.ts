@@ -183,11 +183,20 @@ export interface RangeOutcome {
  * Renders frames [from, to] serially (no image output) in the shared browser and reports how it ended: the error
  * message of a failed render (a guard in throw mode) and every console line, guard report lines parsed.
  */
-export async function renderRange(id: string, from: number, to: number, inputProps: Record<string, unknown> = {}): Promise<RangeOutcome> {
+export async function renderRange(
+  id: string,
+  from: number,
+  to: number,
+  inputProps: Record<string, unknown> = {},
+  opts: { chromiumOptions?: ChromiumOptions; timeoutInMilliseconds?: number } = {},
+): Promise<RangeOutcome> {
+  const { chromiumOptions, timeoutInMilliseconds } = opts;
   const url = await getBundle();
-  const puppeteerInstance = await getSharedBrowser();
+  // the shared browser has the default launch flags; a `gl` value or flags are launch arguments, so they get their own browser
+  const own = chromiumOptions ? await openBrowser('chrome', { browserExecutable, chromiumOptions }) : undefined;
+  const puppeteerInstance = own ?? (await getSharedBrowser());
   const port = await freePort();
-  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port });
+  const composition = await selectComposition({ serveUrl: url, id, inputProps, browserExecutable, puppeteerInstance, port, chromiumOptions, timeoutInMilliseconds });
   const all: { type: string; text: string }[] = [];
   let error: string | null = null;
   try {
@@ -202,12 +211,16 @@ export async function renderRange(id: string, from: number, to: number, inputPro
       browserExecutable,
       puppeteerInstance,
       port,
+      chromiumOptions,
+      timeoutInMilliseconds,
       onBrowserLog: (log) => all.push({ type: log.type, text: log.text }),
       onStart: () => undefined,
       onFrameUpdate: () => undefined,
     });
   } catch (e) {
     error = String((e as Error).message ?? e);
+  } finally {
+    await own?.close({ silent: true });
   }
   const guardLines = all
     .map((c) => c.text.indexOf('[GUARD] '))

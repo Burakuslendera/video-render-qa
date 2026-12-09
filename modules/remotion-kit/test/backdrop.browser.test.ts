@@ -125,6 +125,13 @@ test(`ShaderBackdrop topo with CRT on (flicker, roll): every frame byte-identica
   assertDeterministic(await measure(recipe, 'none', 'topo/crt'), 'topo crt');
 });
 
+// The plaster rows above leave the look unpinned (the default is marmorino); the original look is an explicit `subStyle: 0`.
+test(`ShaderBackdrop plaster, original look (subStyle 0): every frame byte-identical across reruns and starts ${STARTS.join(', ')}`, { skip: browserSkip }, async () => {
+  const p = probeRecipe('plaster', 'generator');
+  const recipe = { ...p, texture: { ...p.texture, subStyle: 0 } } satisfies BackdropRecipeInput;
+  assertDeterministic(await measure(recipe, 'none', 'plaster/original'), 'plaster original');
+});
+
 // Risograph fluid motion (contract section 12) is stateless: any frame renders on its own.
 test(`ShaderBackdrop risograph sand flow with fluid motion: every frame byte-identical across reruns and starts ${STARTS.join(', ')}`, { skip: browserSkip }, async () => {
   const p = probeRecipe('risograph', 'generator');
@@ -212,6 +219,10 @@ test('ShaderBackdrop specialised programs draw the same image as the plain contr
   // the probe size and the frames where the sand flow with fluid motion differs on SwiftShader
   for (const f of [0, 6, 9, 16, 21]) cases.push({ label: `risograph/sub0+fluid 480x270 frame ${f}`, kind: 'specialize', recipe: withTexture(probeRecipe('risograph'), { subStyle: 0, fluid: { enabled: true, speed: 1 } }), frame: f, size: [480, 270] });
   for (const o of await pixelCases(cases)) {
+    // control: the first renderer is specialised, the second is the plain contract program; a renderer that stops
+    // honouring `specialize` would make the comparison meaningless (two identical programs)
+    assert.match(o.definesA, /#define (RISO_STYLE|PLASTER_MARM) /, `${o.label}: the specialised renderer used no compile-time define`);
+    assert.doesNotMatch(o.definesB, /RISO_STYLE|RISO_FLUID|PLASTER_MARM/, `${o.label}: the plain renderer still specialised its program`);
     assert.ok(o.maxDiff <= 1, `${o.label}: the specialised program differs from the plain one by up to ${o.maxDiff} levels`);
     assert.ok(o.diffValues <= o.pixels * 4 * 1e-4, `${o.label}: ${o.diffValues} values differ between the specialised and the plain program`);
   }
@@ -241,11 +252,11 @@ const SCENES = 24; // more than the 16 active contexts a browser keeps
 // keeps the active context count under the limit. The pre-fix behaviour (programs freed, context kept) must warn.
 test(`ShaderBackdrop releases its WebGL context on unmount: ${SCENES} sequential scenes raise no "Too many active WebGL contexts"`, { skip: browserSkip }, async () => {
   try {
-    const leak = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control: 'leak' });
+    const leak = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control: 'leak' }, renderOpts);
     assert.equal(leak.error, null, `leak control failed to render: ${leak.error}`);
     assert.ok(leak.console.some((c) => TOO_MANY.test(c.text)), 'the control that keeps its contexts raised no warning: the test cannot detect a leak');
     for (const control of ['kit', 'strict'] as const) {
-      const out = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control });
+      const out = await renderRange('BackdropScenes', 0, SCENES - 1, { recipe: probeRecipe('grid', 'engine'), count: SCENES, control }, renderOpts);
       assert.equal(out.error, null, `${control}: ${out.error}`);
       const warn = out.console.filter((c) => TOO_MANY.test(c.text));
       assert.deepEqual(warn, [], `${control}: the browser warned about too many WebGL contexts`);
@@ -260,7 +271,7 @@ test(`ShaderBackdrop releases its WebGL context on unmount: ${SCENES} sequential
 // path (the effects run again after the cleanup released the context) is reached by hiding and re-showing a subtree.
 test('ShaderBackdrop in a re-shown subtree (effects re-run after the cleanup) releases the context and draws on a fresh canvas', { skip: browserSkip }, async () => {
   try {
-    const out = await renderRange('BackdropReshown', 0, 3, { recipe: probeRecipe('grid', 'engine') });
+    const out = await renderRange('BackdropReshown', 0, 3, { recipe: probeRecipe('grid', 'engine') }, renderOpts);
     assert.equal(out.error, null, String(out.error));
     assert.deepEqual(out.console.filter((c) => c.type === 'error'), []);
     type Seen = { id: number; absent: boolean; lost: boolean | null; lit: boolean; prevLost: boolean | null };

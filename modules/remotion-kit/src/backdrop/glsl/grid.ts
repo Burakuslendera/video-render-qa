@@ -101,7 +101,7 @@ void main() {
 
     vec3 N = normalize(vec3(paperTex * 0.6, paperTex * 0.4, 1.0));
     Lit L = studioLight(F, N, 6.0);
-    col = col * L.diffuse + L.spec * 0.015;
+    col = WARM(col * L.diffuseN, col * L.diffuse) + L.spec * 0.015;
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }
 `;

@@ -294,7 +294,7 @@ export function defaultRecipe(mode = 'plaster') {
       base: { palette: ['#1a3650', '#3b6688', '#719cbb'], second: '#4a6f8a' },
       pigment: { hue: 0, sat: 1, val: 0, undertone: 'none', undertoneAmount: 0, mixSeed: null }
     },
-    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: mode === 'plaster' ? 0 : 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: 0, frameStyle: 0, ...(mode === 'risograph' ? { fluid: defaultFluid() } : {}) },
+    texture: { scale: 1, detail: 0.5, p1: 0.5, p2: 0.5, p3: 0.4, p4: mode === 'plaster' ? 0 : 0.5, p5: mode === 'risograph' ? 45 : 35, subStyle: mode === 'plaster' ? 1 : 0, frameStyle: 0, ...(mode === 'risograph' ? { fluid: defaultFluid() } : {}) },
     light: { rig: 'softbox', exposure: 1, contrast: 0.45, temperatureK: 5400, haze: 0.08, anchor: null,
       gobo: { type: 'none', strength: 0.5, size: 1, softness: 0.4 }, dust: false },
     film: { stock: '35mm', grain: { amount: 0.22, source: 'generator' }, halation: 0.16, vignette: 0.22 },
@@ -334,7 +334,7 @@ export function normalizeRecipe(input) {
       scale: num(tx.scale, 1, 0.1, 3), detail: num(tx.detail, 0.5, 0, 1),
       p1: num(tx.p1, d.texture.p1, 0, 1), p2: num(tx.p2, d.texture.p2, 0, mode === 'risograph' ? 2 : 1), p3: num(tx.p3, d.texture.p3, 0, 1),
       p4: num(tx.p4, d.texture.p4, 0, 1), p5: num(tx.p5, d.texture.p5, 0, mode === 'risograph' ? 90 : 180),
-      subStyle: Number.isInteger(tx.subStyle) ? clamp(tx.subStyle, 0, 9) : 0,
+      subStyle: Number.isInteger(tx.subStyle) ? clamp(tx.subStyle, 0, 9) : d.texture.subStyle,
       frameStyle: Number.isInteger(tx.frameStyle) ? clamp(tx.frameStyle, 0, 9) : 0,
       ...(mode === 'risograph' ? { fluid: normalizeFluid(tx.fluid) } : {})
     },
@@ -445,23 +445,33 @@ export function createRenderer(gl, shaders) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
   const programs = {};
-  for (const m of MODES) {
-    if (!shaders.frag || !shaders.frag[m]) continue;   // a player may ship only the modes it needs
-    const fs = compile(gl.FRAGMENT_SHADER, shaders.common + '\n' + shaders.frag[m], m);
-    if (!vs || !fs) continue;
+  const warmPrograms = {};   // WARM_GUARD variants (contract section 13b), compiled the first time a frame needs one
+  const build = (m, defines, label) => {
+    const fs = compile(gl.FRAGMENT_SHADER, defines + shaders.common + '\n' + shaders.frag[m], label);
+    if (!vs || !fs) return null;
     const prog = gl.createProgram();
     gl.attachShader(prog, vs); gl.attachShader(prog, fs);
     gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { errors[m] = gl.getProgramInfoLog(prog); continue; }
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { errors[label] = gl.getProgramInfoLog(prog); return null; }
     const u = {};
     for (const n of UNIFORM_NAMES) u[n] = gl.getUniformLocation(prog, n);
-    programs[m] = { prog, u, pos: gl.getAttribLocation(prog, 'a_position') };
+    return { prog, u, pos: gl.getAttribLocation(prog, 'a_position') };
+  };
+  for (const m of MODES) {
+    if (!shaders.frag || !shaders.frag[m]) continue;   // a player may ship only the modes it needs
+    const P = build(m, '', m);
+    if (P) programs[m] = P;
   }
   function render(recipe, frame, fps, width, height, opts = {}) {
     const r = opts.normalized ? recipe : normalizeRecipe(recipe);
-    const P = programs[r.mode];
+    let P = programs[r.mode];
     if (!P) return false;
     const U = packUniforms(r, frame, fps, width, height, opts);
+    // light below 5400 K (red above blue in the tint): the program with the chroma guard (contract section 13b)
+    if (U.u_lightTint[0] > U.u_lightTint[2]) {
+      if (!(r.mode in warmPrograms)) warmPrograms[r.mode] = build(r.mode, '#define WARM_GUARD\n', r.mode + '+warm');
+      if (warmPrograms[r.mode]) P = warmPrograms[r.mode];
+    }
     gl.viewport(0, 0, width, height);
     gl.useProgram(P.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -499,6 +509,7 @@ export function createRenderer(gl, shaders) {
   }
   function dispose() {
     for (const m in programs) gl.deleteProgram(programs[m].prog);
+    for (const m in warmPrograms) if (warmPrograms[m]) gl.deleteProgram(warmPrograms[m].prog);
     gl.deleteBuffer(buf);
   }
   return { render, readPixels, dispose, programs, errors, isContextLost: () => gl.isContextLost() };

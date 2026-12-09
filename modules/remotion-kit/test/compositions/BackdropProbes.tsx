@@ -39,13 +39,14 @@ export function probeRecipe(mode: BackdropMode, grain: 'engine' | 'generator' = 
     risograph: ['#e8e4d6', '#1c46b4', '#2a3c9a', '#c2405a'],
   };
   const [c1, c2, c3, second] = palette[mode];
-  const sub: Record<BackdropMode, [number, number]> = { plaster: [0, 0], grid: [1, 2], topo: [0, 0], linen: [0, 0], glass: [2, 0], risograph: [1, 0] };
+  // plaster leaves the look unpinned: the default (marmorino) is what the plaster rows of the determinism table draw
+  const sub: Record<BackdropMode, [number | undefined, number]> = { plaster: [undefined, 0], grid: [1, 2], topo: [0, 0], linen: [0, 0], glass: [2, 0], risograph: [1, 0] };
   return {
     schemaVersion: 1,
     mode,
     seed: 7,
     color: { base: { palette: [c1, c2, c3], second }, pigment: { undertone: 'clay', undertoneAmount: 0.3 } },
-    texture: { p5: mode === 'risograph' ? 45 : 35, subStyle: sub[mode][0], frameStyle: sub[mode][1] },
+    texture: { p5: mode === 'risograph' ? 45 : 35, ...(sub[mode][0] === undefined ? {} : { subStyle: sub[mode][0] }), frameStyle: sub[mode][1] },
     light: { rig: 'dual', anchor: null, gobo: { type: 'leaf', strength: 0.5 }, dust: true },
     film: { stock: '16mm', grain: { amount: 0.4, source: grain }, halation: 0.3 },
     motion: { speed: 0.6, breath: { enabled: true, amount: 0.1, periodSec: 3 } },
@@ -168,6 +169,9 @@ export interface PixelOutcome {
   maxDiff: number;
   /** drawArrays calls of the second draw (bands: one per band) */
   drawCalls: number;
+  /** the `#define` lines of the program each draw used (the renderer's own record, not a recomputation) */
+  definesA: string;
+  definesB: string;
   pixels: number;
 }
 
@@ -201,6 +205,11 @@ export const BackdropPixels: React.FC<{ cases: PixelCase[] }> = ({ cases }) => {
         drawCalls++;
         real(...args);
       };
+      // the two renderers share the canvas' one context: clear to a sentinel, or the pixels of the first draw would hide
+      // whatever the second one failed to draw (a misplaced or missing band)
+      b.gl.disable(b.gl.SCISSOR_TEST);
+      b.gl.clearColor(0, 0, 0, 0);
+      b.gl.clear(b.gl.COLOR_BUFFER_BIT);
       b.draw(r.mode, backdropUniforms(r, { frame: c.frameB ?? c.frame ?? 0, fps, width, height }), opts);
       b.gl.drawArrays = real;
       const second = read(b.gl);
@@ -211,9 +220,11 @@ export const BackdropPixels: React.FC<{ cases: PixelCase[] }> = ({ cases }) => {
         if (d) diffValues++;
         if (d > maxDiff) maxDiff = d;
       }
+      const definesA = a.defines;
+      const definesB = b.defines;
       a.dispose();
       b.dispose({ loseContext: true });
-      out.push({ label: c.label, kind: c.kind, diffValues, maxDiff, drawCalls, pixels: width * height });
+      out.push({ label: c.label, kind: c.kind, diffValues, maxDiff, drawCalls, definesA, definesB, pixels: width * height });
     }
     console.log('probe:' + JSON.stringify(out));
   }, [cases, fps, compWidth, compHeight]);

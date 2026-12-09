@@ -259,7 +259,7 @@ void main() {
     col *= mix(vec3(1.0), inkAc, spk * 0.75 * (1.0 - mA));
     vec3 N = normalize(vec3(fib * 0.04, cloud * 0.04, 1.0));
     Lit L = studioLight(F, N, 6.0);
-    col = col * L.diffuse + L.spec * 0.01;
+    col = WARM(col * L.diffuseN, col * L.diffuse) + L.spec * 0.01;
     gl_FragColor = vec4(applyPost(col, F, L.level), 1.0);
 }
 `;

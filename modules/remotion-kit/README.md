@@ -88,6 +88,10 @@ export const Scene = () => (
   key in them has a default). Blocks: `color.pigment` (`hue`, `sat`, `val`, `undertone`, `undertoneAmount`, `mixSeed`),
   `texture` (`scale`, `detail`, `p1`..`p5`, `subStyle`, `frameStyle`, their meaning per mode is in the contract; and the
   optional risograph `fluid` block, contract section 12, off unless enabled),
+  Plaster's `subStyle` defaults to 1 (marmorino); a recipe that sets `subStyle: 0` keeps the original look, and a plaster recipe
+  without `subStyle` renders marmorino (it rendered the original look before 2026-12-09). Every other mode defaults to 0.
+  Light below 5400 K keeps a saturated wall's hue within 20 degrees (contract section 13b: a blue wall goes blue-grey at 2700 K,
+  not olive); 5400 K and cool light are unchanged.
   `light` (`rig`, `exposure`, `contrast`, `temperatureK`, `haze`, `anchor`, `gobo.{type,strength,size,softness}`, `dust`),
   `film` (`stock`, `grain.{amount,source}`, `halation`, `vignette`), `motion` (`speed`, `breath.{enabled,amount,periodSec}`),
   and the optional `crt` block (`enabled`, `enabledBy`, `scanlines`, `lines`, `mask`, `maskStrength`, `curvature`, `edge`,
@@ -138,7 +142,7 @@ export const Scene = () => (
   folder; it removes GLSL comments, applies the listed identifier renames and refuses non-ASCII text.
   `BACKDROP_GLSL_PROVENANCE` records the source label, contract and sha256 of every input and output; a sync is a re-run
   plus a diff review. The sources carry optional compile-time `#define`s (contract section 13: `RISO_STYLE`, `RISO_FLUID`,
-  `PLASTER_MARM`, `STATIC_DITHER`); the renderer prepends them (`backdropShaderDefines`) and keeps one program per
+  `PLASTER_MARM`, `STATIC_DITHER`, and section 13b's `WARM_GUARD` for light below 5400 K); the renderer prepends them (`backdropShaderDefines`) and keeps one program per
   (mode, sub-style, fluid on or off); without a define a program is the plain contract one (`specialize: false`).
 - **Render cost and settings.** Under the pinned `--gl=angle` (Direct3D 11 on Windows) a frame draws in 2 to 50 ms at
   1080p and the frame time is capture (about 0.17 to 0.25 s at 1080p, 1 to 1.3 s at 2160p on the test laptop), but the
