@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import getpass
 import json
 import os
 import re
@@ -33,6 +34,128 @@ def now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+_PATH_OPTIONS = frozenset({
+    "-o", "--output", "--out", "-d", "--output-dir", "-i", "--input", "--artifact", "--lock", "--blender", "--blend",
+    "--ffmpeg", "--python", "--repo", "--studio-repo", "--cwd", "--config", "--mix", "--events", "--dump",
+    "--trajectory", "--manifest", "--heatmap", "--diff-png", "--framemd5", "--frame-dir", "--log",
+    "--video",
+})
+_PATH_OPTION_SUFFIXES = ("-dir", "-file", "-path", "-png", "-out")
+_ABS_TOKEN = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~|file:)", re.I)
+_SEP = re.compile(r"[\\/]")
+_RATIO_TOKEN = re.compile(r"^[+-]?[\d.]+/[\d.]+$")  # 30000/1001: a number, not a path
+_NOT_PATH_OPTIONS = frozenset({"--trajectory-path"})  # a slash-separated key inside a JSON file, not a file
+
+
+def _keep_value(v: str) -> str:
+    """A value that is not a file (a key path): kept, unless it looks like an absolute path."""
+    return _redact_value(v, False) if _ABS_TOKEN.match(v.strip("\"'")) else v
+
+
+def _takes_path(opt: str) -> bool:
+    opt = opt.lower()
+    return opt in _PATH_OPTIONS or (opt.startswith("--") and opt.endswith(_PATH_OPTION_SUFFIXES)
+                                    and opt not in _NOT_PATH_OPTIONS)
+
+
+def _path_basename(v: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", v) if p]
+    return parts[-1] if parts else v
+
+
+def _redact_value(v: str, force: bool) -> str:
+    """One argument value: its file name when it is path-like (absolute, has a path separator, or ``force``:
+    it follows an option that takes a path), unchanged otherwise. ``NAME=PATH`` keeps NAME."""
+    if not v:
+        return v
+    v = v.strip("\"'")  # a quoted path (the shell normally removes the quotes; a wrapper may not)
+    if _ABS_TOKEN.match(v):
+        return _path_basename(v)
+    name, sep, rest = v.partition("=")
+    if sep and name and not re.search(r"[\\/:]", name) and (force or _ABS_TOKEN.match(rest) or _SEP.search(rest)):
+        return f"{name}={_redact_value(rest, force)}"
+    if force or (_SEP.search(v) and not _RATIO_TOKEN.match(v)):
+        return _path_basename(v)
+    return v
+
+
+def _redact_tokens(argv) -> list[str]:
+    """The command line as stored in a result: ``argv[0]`` reduced to its base name and every path-like
+    argument reduced to its base name, so a result never carries the user's folders. A token is path-like when
+    it is absolute (drive, UNC, ``/``, ``~``), contains a path separator, or is the value of an option that takes
+    a path (``-o out.json``, ``--blender=...``). Flags and other values are kept as they are."""
+    args = [str(a) for a in argv]
+    if not args:
+        return []
+    out = [_path_basename(args[0])]
+    expect = None  # None, "path" (next value is a path) or "keep" (next value is an option value that must stay)
+    for a in args[1:]:
+        if expect:
+            out.append(_redact_value(a, True) if expect == "path" else _keep_value(a))
+            expect = None
+        elif a.startswith("-") and len(a) > 1:
+            opt, sep, val = a.partition("=")
+            if opt.lower() in _NOT_PATH_OPTIONS:
+                out.append(f"{opt}={_keep_value(val)}" if sep else a)
+                expect = None if sep else "keep"
+            elif sep:
+                out.append(f"{opt}={_redact_value(val, _takes_path(opt))}")
+            elif not a.startswith("--") and len(a) > 2 and (_takes_path(a[:2]) or _SEP.search(a) or _ABS_TOKEN.match(a[2:])):
+                out.append(a[:2] + _redact_value(a[2:], True))  # glued short option: -oC:\dir\out.json
+            else:
+                out.append(a)
+                expect = "path" if _takes_path(opt) else None
+        else:
+            out.append(_redact_value(a, False))
+    return out
+
+
+def _account_names() -> set[str]:
+    """Lower-cased account and home-folder names of this machine (empty or very short names are ignored)."""
+    names = set()
+    for fn in (lambda: Path.home().name, getpass.getuser):
+        try:
+            n = str(fn()).strip().lower()
+        except Exception:
+            continue
+        if len(n) >= 3:
+            names.add(n)
+    return names
+
+
+def _short_home_patterns() -> list:
+    """Windows 8.3 short spellings of the home folder (such as ``ABCDEF~1``): the real short name when the OS
+    gives one, and the ``PREFIX~N`` form derived from the home-folder name (first six letters or digits)."""
+    pats = []
+    try:
+        home = Path.home()
+        prefix = re.sub(r"[^A-Za-z0-9]", "", home.name)[:6]
+        if len(prefix) >= 3:
+            pats.append(re.compile(re.escape(prefix) + r"~\d+", re.I))
+        if os.name == "nt":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(str(home), buf, 1024):
+                short = Path(buf.value).name
+                if len(short) >= 3 and short.lower() != home.name.lower():
+                    pats.append(re.compile(re.escape(short), re.I))
+    except Exception:
+        pass
+    return pats
+
+
+def redact_command(argv) -> list[str]:
+    """``_redact_tokens`` plus a scrub: the home-folder or account name may survive as a base name (a path whose
+    last part is the home folder, ``HOME=...``, ``~name``), so it is replaced by ``<user>`` in every token."""
+    out = _redact_tokens(argv)
+    for n in sorted(_account_names(), key=len, reverse=True):
+        pat = re.compile(re.escape(n), re.I)
+        out = [pat.sub("<user>", t) for t in out]
+    for pat in _short_home_patterns():
+        out = [pat.sub("<user>", t) for t in out]
+    return out
+
+
 def envelope(tool: str, *, groups=None, result=RESULT_INFO, summary="", criterion="", machine=None,
              data=None) -> dict:
     """Common JSON envelope of every tool. The `summary` tool reads these fields."""
@@ -44,7 +167,7 @@ def envelope(tool: str, *, groups=None, result=RESULT_INFO, summary="", criterio
         "tool": tool,
         "version": __version__,
         "measured_at": now_iso(),
-        "command": [str(a) for a in sys.argv],
+        "command": redact_command(sys.argv),
         "groups": list(groups),
         "result": result,
         "summary": summary,

@@ -146,6 +146,10 @@ or unpadded; a `%` in a path is fine.
 }
 ```
 
+`command` is the command line with every path reduced to a file name (`argv[0]` to its base name; absolute or
+separator-containing arguments and the values of path options to their base names; flags and other values unchanged),
+so a result carries no folder of the machine that wrote it. The account and home-folder name of the machine is also replaced by `<user>` wherever it still appears. `command_sha256` in a provenance record is a separate matter.
+
 Common flags (all tools except `summary`, `machine-idle` and `resource-sampler`): `-o/--output FILE`
 (stdout if omitted), `--group NAME` (repeatable; `summary` groups by it), `--no-machine` (skip the
 machine-idle record). `resource-sampler` writes several files and takes `-d/--output-dir DIR` instead of
