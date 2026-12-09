@@ -18,19 +18,8 @@ async function failsAt(cases: string[], frame: number, needle: RegExp, extra: Re
   assert.match(r.error!, needle, r.error!);
 }
 
-// Each channel-strict rule in throw mode: the render fails at the first violating frame and names the rule.
-test('channel-strict throw: a single blurred box-shadow layer fails at its first frame', { skip: browserSkip }, async () => {
-  await failsAt(['blur1'], STYLE_START.blur1, /blurred box-shadow layer \(blur 12px/);
-});
-test('channel-strict throw: an off-palette color fails at its first frame', { skip: browserSkip }, async () => {
-  await failsAt(['palette'], STYLE_START.palette, /background-color rgb\(18, 200, 160\) is not in the channel palette/);
-});
-test('channel-strict throw: a shadow offset outside shadowOffsets fails at its first frame', { skip: browserSkip }, async () => {
-  await failsAt(['offset'], STYLE_START.offset, /box-shadow offset 5px 5px is not in shadowOffsets/);
-});
-test('channel-strict throw: a rounded corner fails at its first frame and names the chamfer', { skip: browserSkip }, async () => {
-  await failsAt(['radius'], STYLE_START.radius, /border-radius 8px.*chamfer of 6px/);
-});
+// Two classes in channel-strict (owner decision 2026-12-09): technical safeguards (an escape hatch, a bad config)
+// fail the render; taste checks (blur, off-palette colour) are warnings that never do.
 test('channel-strict throw: data-style-exempt fails at the frame it appears, for empty, "true", "*" and a reason text', { skip: browserSkip }, async () => {
   for (const exemptValue of ['', 'true', '*', 'a documented reason']) {
     await failsAt(['exempt'], STYLE_START.exempt, /data-style-exempt, which is not permitted in channel-strict/, { exemptValue });
@@ -40,37 +29,44 @@ test('channel-strict throw: allow fails at frame 0 even though it names a real e
   await failsAt(['blur1'], 0, /allow not permitted in channel-strict/, { allow: [{ id: 'blur1', frameRange: [0, 39], reason: 'looks nicer' }] });
 });
 
-// report mode: nothing is thrown early, every violation is a log line, and the render still fails at its end.
-test('channel-strict report: violations are logged per frame and the render fails on the last frame', { skip: browserSkip }, async () => {
-  for (const [c, kind] of [['blur1', 'box-shadow-blur'], ['palette', 'palette'], ['offset', 'shadow-offset'], ['radius', 'border-radius'], ['exempt', 'style-escape']] as const) {
-    const r = await render([c], { mode: 'report' });
-    const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === kind && l.severity === 'error');
-    assert.ok(lines.length > 0, `${c}: expected ${kind} report lines`);
-    assert.equal(Math.min(...lines.map((l) => l.frame)), STYLE_START[c], `${c}: first reported frame`);
-    assert.ok(r.error, `${c}: the render must fail in report mode too`);
-    assert.match(r.error!, new RegExp(`STYLE @frame ${LAST}: channel-strict style recorded [0-9]+ violation`), r.error!);
+test('channel-strict throw: taste checks (text-shadow, off-palette colour) only warn; the render completes', { skip: browserSkip }, async () => {
+  for (const [c, kind] of [['blur1', 'text-shadow'], ['palette', 'palette']] as const) {
+    for (const mode of ['throw', 'report']) {
+      const r = await render([c], { mode });
+      assert.equal(r.error, null, `${c}/${mode}: ${String(r.error)}`);
+      const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === kind);
+      assert.ok(lines.length > 0, `${c}/${mode}: expected a ${kind} warning`);
+      assert.ok(lines.every((l) => l.severity === 'warn'), `${c}/${mode}: severity`);
+      assert.equal(Math.min(...lines.map((l) => l.frame)), STYLE_START[c], `${c}/${mode}: first warned frame`);
+    }
   }
 });
 
-test('channel-strict report: the spacing grid only warns (logged once, the render completes)', { skip: browserSkip }, async () => {
-  const r = await render(['spacing'], { mode: 'report' });
-  assert.equal(r.error, null, String(r.error));
-  const lines = r.guardLines.filter((l) => l.kind === 'spacing-grid');
-  assert.equal(lines.length, 1, 'deduplicated to one line');
-  assert.equal(lines[0].severity, 'warn');
-  assert.equal(lines[0].frame, STYLE_START.spacing);
-  assert.match(String(lines[0].msg), /padding-top 10px/);
-  // and throw mode does not fail on a warning either
-  const t = await render(['spacing'], { mode: 'throw' });
-  assert.equal(t.error, null, String(t.error));
+test('channel-strict: soft odd-offset shadows, rounded corners and off-grid spacing are not checked at all (no failure, no log line)', { skip: browserSkip }, async () => {
+  for (const mode of ['throw', 'report']) {
+    const r = await render(['offset', 'radius', 'spacing'], { mode });
+    assert.equal(r.error, null, String(r.error));
+    assert.deepEqual(r.guardLines.filter((l) => l.guard === 'style'), []);
+  }
 });
 
-test('channel-strict: a typed exception covers exactly its frames; a violation past the range still fails there', { skip: browserSkip }, async () => {
-  const ok = await render(['blur1'], { exceptions: [{ kind: 'box-shadow-blur', frameRange: [20, LAST], reason: 'rack-focus beat', id: 'blur1' }] });
-  assert.equal(ok.error, null, String(ok.error));
-  await failsAt(['blur1'], 31, /blurred box-shadow layer/, { exceptions: [{ kind: 'box-shadow-blur', frameRange: [20, 30], reason: 'rack-focus beat', note: 'shot 2' }] });
-  // an invalid exception (no reason, wildcard kind) is not an escape hatch and is itself reported
-  await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: 'box-shadow-blur', frameRange: [0, LAST], reason: '' }] });
+// report mode: nothing is thrown early, every technical violation is a log line, and the render still fails at its end.
+test('channel-strict report: escapes are logged per frame and the render fails on the last frame', { skip: browserSkip }, async () => {
+  const r = await render(['exempt'], { mode: 'report' });
+  const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'style-escape' && l.severity === 'error');
+  assert.ok(lines.length > 0, 'expected style-escape report lines');
+  assert.equal(Math.min(...lines.map((l) => l.frame)), STYLE_START.exempt, 'first reported frame');
+  assert.ok(r.error, 'the render must fail in report mode too');
+  assert.match(r.error!, new RegExp(`STYLE @frame ${LAST}: channel-strict style recorded [0-9]+ violation`), r.error!);
+});
+
+test('channel-strict: a typed exception silences a taste warning for exactly its frames; an invalid exception is a violation', { skip: browserSkip }, async () => {
+  const exceptions = [{ kind: 'text-shadow', frameRange: [20, 30], reason: 'rack-focus beat', id: 'blur1' }];
+  const r = await render(['blur1'], { mode: 'report', exceptions });
+  assert.equal(r.error, null, String(r.error));
+  const frames = r.guardLines.filter((l) => l.kind === 'text-shadow').map((l) => l.frame);
+  assert.equal(Math.min(...frames), 31, 'warned only past the excepted range');
+  await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: 'text-shadow', frameRange: [0, LAST], reason: '' }] });
   await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: '*', frameRange: [0, LAST], reason: 'all' }] });
 });
 
@@ -84,8 +80,8 @@ test('channel-strict: no false positives, every element present but quiet passes
 });
 
 // default profile: the strict escapes are tightened, but nothing the channel rules add leaks in.
-test('default profile: channel rules are off (single blur, off-palette, off-offset, radius all pass)', { skip: browserSkip }, async () => {
-  const r = await render(['blur1', 'palette', 'offset', 'radius', 'spacing'], { profile: 'default' });
+test('default profile: channel rules are off (off-palette, soft offset, radius all pass silently)', { skip: browserSkip }, async () => {
+  const r = await render(['palette', 'offset', 'radius', 'spacing'], { profile: 'default' });
   assert.equal(r.error, null, String(r.error));
   assert.equal(r.guardLines.length, 0);
 });

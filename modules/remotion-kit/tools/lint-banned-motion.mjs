@@ -16,42 +16,6 @@ const EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.json', '.css
 const SKIP_DIRS = new Set(['node_modules', 'out', 'dist', '.git', '.typecheck-lab', '.kit-test-out']);
 const SKIP_FILES = new Set(['package.json', 'package-lock.json']);
 
-/** Count comma separated layers of a CSS shadow list, ignoring commas inside parentheses. */
-function splitLayers(value) {
-  const layers = [];
-  let depth = 0;
-  let current = '';
-  for (const ch of value) {
-    if (ch === '(') depth++;
-    if (ch === ')') depth--;
-    if (ch === ',' && depth === 0) {
-      layers.push(current.trim());
-      current = '';
-    } else current += ch;
-  }
-  if (current.trim()) layers.push(current.trim());
-  return layers;
-}
-
-/** Blur radius of one box-shadow layer: the third length. Unknown (variables) counts as blurred. */
-function layerBlur(layer) {
-  const stripped = layer.replace(/\b(?:rgba?|hsla?|oklch|oklab|color-mix)\([^)]*\)/gi, ' ').replace(/#[0-9a-f]{3,8}\b/gi, ' ');
-  const lengths = stripped.match(/-?\d*\.?\d+(?:px|em|rem)?|\$\{[^}]*\}/g) ?? [];
-  if (lengths.length < 3) return 0;
-  const blur = lengths[2];
-  if (blur.startsWith('${')) return Infinity;
-  return Math.abs(parseFloat(blur));
-}
-
-function boxShadowGlow(line) {
-  const m = /box-?shadow["']?\s*:\s*([`'"])([^`'"]*)\1/i.exec(line) ?? /box-?shadow["']?\s*:\s*([^;}]+)/i.exec(line);
-  if (!m) return false;
-  const value = m[2] ?? m[1];
-  const layers = splitLayers(value).filter((l) => !/^(none|inherit|initial|unset)$/i.test(l));
-  const blurred = layers.filter((l) => layerBlur(l) > 0);
-  return blurred.length >= 2;
-}
-
 /**
  * @typedef {'technical' | 'style'} LintCategory
  * @typedef {'technical-only' | 'strict' | 'off'} LintPreset
@@ -67,21 +31,16 @@ const MAX_CONTINUATION_LINES = 12;
 
 /**
  * Spring, bounce, overshoot easing and motion blur are allowed (owner decision 2026-12-09); the rules that banned them were removed.
+ * Box shadows (soft, blurred, multi-layer), drop shadows on objects, SVG blur / drop-shadow primitives, blur filters,
+ * trails, glow / bloom / chromatic aberration, CSS case mapping and animated grain are not checked at all (owner
+ * decisions 2026-12-09; the rules were deleted). Determinism (no Math.random; every animation a pure function of the
+ * frame) is the technical gate. Text shadow and the mascot name check are taste checks and only warn.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.
  * `anchor` marks rules whose value may continue on the next lines (`boxShadow:` + newline + value); when the anchor
  * line leaves the value open, the following lines are joined and tested again.
  */
 export const RULES = [
-  { id: 'trail', category: 'style', why: 'trail effects', hint: 'remove the Trail element; draw the final path as a static line if the path is needed', re: /\bTrail\b/ },
-  { id: 'filter-blur', category: 'style', why: 'CSS blur filter', hint: 'remove the blur; use a crisp edge, opacity or a stepped hard shadow instead', re: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:\s*[`'"][^`'"]*blur\(/i, anchor: /(?:filter|backdropFilter|backdrop-filter)["']?\s*:/i },
-  { id: 'filter-blur-fn', category: 'style', why: 'blur() with a non-zero radius', hint: 'remove the blur() call or use blur(0)', re: /\bblur\(\s*[1-9.]/, anchor: /\bblur\s*\(/ },
-  { id: 'drop-shadow', category: 'style', why: 'drop-shadow() filter (glow)', hint: 'remove drop-shadow(); use a stepped hard shadow (offset, 0 blur) instead', re: /\bdrop-shadow\s*\(/i },
   { id: 'text-shadow', category: 'style', why: 'text-shadow (glow)', hint: 'remove text-shadow; raise contrast with colour or a solid offset duplicate of the text', re: /text-?shadow["']?\s*:/i },
-  { id: 'svg-blur', category: 'style', why: 'SVG blur / drop-shadow filter primitive', hint: 'remove the feGaussianBlur / feDropShadow primitive (and stdDeviation); use feOffset with a hard fill if a shadow is needed', re: /feGaussianBlur|feDropShadow|stdDeviation/ },
-  { id: 'box-shadow-glow', category: 'style', why: 'multi-layer blurred box-shadow reads as a glow; use stepped hard shadows', hint: 'use hard shadows with 0 blur, e.g. "2px 2px 0 0 rgba(0,0,0,0.2), 4px 4px 0 0 rgba(0,0,0,0.1)"', test: boxShadowGlow, anchor: /box-?shadow["']?\s*:/i },
-  { id: 'animated-grain', category: 'technical', why: 'grain must be static in screen space', hint: 'render the grain as a static texture; never derive it from the frame number', re: /animated?Grain|grainAnim|movingGrain/i },
-  { id: 'bloom-glow-ca', category: 'style', why: 'bloom, glow, chromatic aberration', hint: 'remove the bloom / glow / chromatic-aberration effect', re: /\b(?:UnrealBloom|BloomEffect|Bloom|ChromaticAberration|glowFilter)\b/ },
-  { id: 'text-transform-case', category: 'technical', why: 'CSS case mapping ignores locale rules (Turkish dotted I); use upper(text, locale)', hint: 'map the text with upper(text, locale) / lower(text, locale) and render the result; do not use CSS text-transform', re: /text-?transform["']?\s*:\s*[`'"]?\s*(?:uppercase|lowercase)/i, anchor: /text-?transform["']?\s*:/i },
   { id: 'math-random', category: 'technical', why: 'Math.random breaks frame determinism; use the seeded generator', hint: 'use a seeded generator such as mulberry32(seed) or remotion random(seed)', re: /\bMath\s*\.\s*random\s*\(/ },
   { id: 'mascot', category: 'style', why: 'no mascot / character imagery', hint: 'remove the mascot / character; rename identifiers and assets that mention it', re: /mascot|maskot/i },
   // #137: a composited layer keeps raster from earlier frames of the same tab, so a frame depends on the render start
@@ -121,7 +80,19 @@ export const META_RULES = [
 /** Every id that `--disable`, `disableRules` and `lint-allow:` accept. */
 export const RULE_IDS = [...RULES.map((r) => r.id), ...PATH_RULES.map((r) => r.id)];
 
+/**
+ * Severity of a finding. Two classes (owner decision, 2026-12-09):
+ *  - technical safeguards are errors (determinism, composited layers, asset provenance, a bad lint configuration);
+ *  - taste checks are warnings: every `style` rule. Warnings are reported and never fail the CLI, the bundle or a test.
+ */
+export const severityOf = (id) => (META_IDS.has(id) ? 'error' : CATEGORY_BY_ID.get(id) === 'style' ? 'warn' : 'error');
+/** The findings that fail a run (errors only). */
+export const errorsOf = (findings) => findings.filter((f) => f.severity !== 'warn');
+/** The findings that are reported without failing a run. */
+export const warningsOf = (findings) => findings.filter((f) => f.severity === 'warn');
+
 const CATEGORY_BY_ID = new Map([...RULES, ...PATH_RULES].map((r) => [r.id, r.category]));
+const META_IDS = new Set(META_RULES.map((m) => m.id));
 const INFO_BY_ID = new Map([...RULES, ...PATH_RULES, ...META_RULES].map((r) => [r.id, r]));
 
 const validIdsMessage = () => `Valid rule ids: ${RULE_IDS.join(', ')}.`;
@@ -259,7 +230,7 @@ function ruleHit(rule, cleaned, i) {
  * @param {string} text
  * @param {string} [file='<memory>']
  * @param {LintOptions} [options={}]
- * @returns {{file:string,line:number,rule:string,text:string,hint?:string}[]}
+ * @returns {{file:string,line:number,rule:string,text:string,hint?:string,severity:'error'|'warn'}[]}
  */
 export function lintSource(text, file = '<memory>', options = {}) {
   const { profile, preset, disabled } = resolveLintSettings(options);
@@ -299,7 +270,7 @@ export function lintSource(text, file = '<memory>', options = {}) {
       if (!allowed) out.push({ file, line: i + 1, rule: r.id, text: raw.trim().slice(0, 160) });
     }
   });
-  return out.sort((a, b) => a.line - b.line);
+  return out.map((f) => ({ ...f, severity: severityOf(f.rule) })).sort((a, b) => a.line - b.line);
 }
 
 /**
@@ -341,7 +312,7 @@ export function lintPaths(paths, options = {}) {
     findings.push(...lintSource(fs.readFileSync(p, 'utf8'), path.relative(root, p), { preset, profile, disableRules: options?.disableRules }));
   };
   for (const p of paths) visit(path.resolve(root, p));
-  return findings;
+  return findings.map((f) => (f.severity ? f : { ...f, severity: severityOf(f.rule) }));
 }
 
 /** One block per finding: location and source line, then why the rule exists and how to fix it. */

@@ -46,6 +46,21 @@ test('user webpack override is composed after the kit override', () => {
   assert.equal(out.plugins.length, 1);
 });
 
+/** Runs `fn` and returns what it logged through console.warn. */
+function captureWarnings(fn: () => void): string[] {
+  const seen: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => {
+    seen.push(a.map(String).join(' '));
+  };
+  try {
+    fn();
+  } finally {
+    console.warn = orig;
+  }
+  return seen;
+}
+
 test('plugin reports lint findings as compilation errors, and nothing for a clean tree', () => {
   const run = (lintDirs: string[], argv: string[] = [], extra: Partial<StyleKitConfigOptions> = {}) => {
     const errors: Error[] = [];
@@ -59,11 +74,16 @@ test('plugin reports lint findings as compilation errors, and nothing for a clea
   const badDefault = run(['lint/bad.tsx']);
   assert.equal(badDefault.length, 1);
   assert.match(badDefault[0].message, /math-random/);
-  assert.doesNotMatch(badDefault[0].message, /filter-blur/);
+  assert.doesNotMatch(badDefault[0].message, /text-shadow/);
 
-  const badStrict = run(['lint/bad.tsx'], [], { lintPreset: 'strict' });
-  assert.equal(badStrict.length, 1);
-  assert.match(badStrict[0].message, /filter-blur/);
+  // strict adds the taste checks as WARNINGS: the only compilation error stays the technical one
+  const warned = captureWarnings(() => {
+    const badStrict = run(['lint/bad.tsx'], [], { lintPreset: 'strict' });
+    assert.equal(badStrict.length, 1);
+    assert.match(badStrict[0].message, /math-random/);
+    assert.doesNotMatch(badStrict[0].message, /text-shadow/);
+  });
+  assert.match(warned.join(' '), /text-shadow/);
 
   assert.deepEqual(run(['lint/good.tsx', 'does-not-exist']), []);
 });
@@ -72,7 +92,7 @@ test('default lintPreset (technical-only) allows aesthetic motion and blur, catc
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
-      "export const A = () => <div style={{ filter: 'blur(4px)' }}><Trail width={2} /></div>;\n",
+      "export const A = () => <div style={{ textShadow: '0 0 4px red' }}><Mascot width={2} /></div>;\n",
     );
     fs.writeFileSync(
       path.join(dir, 'nondet.tsx'),
@@ -85,16 +105,20 @@ test('default lintPreset (technical-only) allows aesthetic motion and blur, catc
   });
 });
 
-test('lintPreset strict catches aesthetic motion and blur rules', () => {
+test('lintPreset strict reports aesthetic motion and blur rules as warnings, not failures', () => {
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, 'aesthetic.tsx'),
-      "export const A = () => <div style={{ filter: 'blur(4px)' }}><Trail width={2} /></div>;\n",
+      "export const A = () => <div style={{ textShadow: '0 0 4px red' }}><Mascot width={2} /></div>;\n",
     );
-    const strict = collectBundleProblems({ lintDirs: ['aesthetic.tsx'], root: dir, argv: [], lintPreset: 'strict' });
-    assert.equal(strict.length, 1);
-    assert.match(strict[0], /filter-blur/);
-    assert.match(strict[0], /trail/);
+    let strict: string[] = [];
+    const warned = captureWarnings(() => {
+      strict = collectBundleProblems({ lintDirs: ['aesthetic.tsx'], root: dir, argv: [], lintPreset: 'strict' });
+    }).join(' ');
+    assert.deepEqual(strict, [], 'taste checks never fail the bundle');
+    assert.match(warned, /warnings/);
+    assert.match(warned, /text-shadow/);
+    assert.match(warned, /mascot/);
   });
 });
 
@@ -136,11 +160,16 @@ test('a command line concurrency other than 1 fails the bundle; 1 passes', () =>
 });
 
 test('profile channel-strict lints with the strict preset by default and rejects every way around it', () => {
-  const strictProblems = collectBundleProblems({ lintDirs: ['lint/bad.tsx'], root: fixtures, argv: [], profile: 'channel-strict' });
+  let strictProblems: string[] = [];
+  const warned = captureWarnings(() => {
+    strictProblems = collectBundleProblems({ lintDirs: ['lint/bad.tsx'], root: fixtures, argv: [], profile: 'channel-strict' });
+  }).join(' ');
   assert.equal(strictProblems.length, 1);
-  assert.match(strictProblems[0], /filter-blur/);
+  assert.match(strictProblems[0], /math-random/);
+  assert.doesNotMatch(strictProblems[0], /text-shadow/);
   assert.match(strictProblems[0], /fix: /);
-  for (const options of [{ lintPreset: 'off' }, { lintPreset: 'technical-only' }, { disableLintRules: ['trail'] }] as StyleKitConfigOptions[]) {
+  assert.match(warned, /text-shadow/);
+  for (const options of [{ lintPreset: 'off' }, { lintPreset: 'technical-only' }, { disableLintRules: ['mascot'] }] as StyleKitConfigOptions[]) {
     const problems = collectBundleProblems({ lintDirs: ['lint/good.tsx'], root: fixtures, argv: [], profile: 'channel-strict', ...options });
     assert.equal(problems.length, 1, JSON.stringify(options));
     assert.match(problems[0], /lint configuration error: .*channel-strict/);

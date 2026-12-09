@@ -3,26 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { RULES, lintSource, lintPaths } from '../tools/lint-banned-motion.mjs';
+import { RULES, errorsOf, lintSource, lintPaths, severityOf, warningsOf } from '../tools/lint-banned-motion.mjs';
 import type { LintPreset } from '../tools/lint-banned-motion.mjs';
 
 const STRICT = { preset: 'strict' as const };
 
 // Each rule has one failing and one passing sample. Samples that contain locale-sensitive text use escapes.
 const SAMPLES: Record<string, { bad: string; good: string }> = {
-  trail: { bad: '<Trail width={2} />', good: '<Line width={2} />' },
-  'filter-blur': { bad: "style={{filter: 'blur(4px)'}}", good: "style={{filter: 'none'}}" },
-  'filter-blur-fn': { bad: 'const f = `blur(${3}px)`; const g = blur(4);', good: 'const f = blur(0);' },
-  'drop-shadow': { bad: "filter: 'drop-shadow(0 0 8px red)'", good: "filter: 'none'" },
   'text-shadow': { bad: "textShadow: '0 0 4px #fff'", good: "color: '#fff'" },
-  'svg-blur': { bad: '<feGaussianBlur stdDeviation="3" />', good: '<feOffset dx="1" />' },
-  'box-shadow-glow': {
-    bad: "boxShadow: '0 0 8px red, 0 0 16px blue'",
-    good: "boxShadow: '2px 2px 0 0 rgba(0,0,0,0.2), 4px 4px 0 0 rgba(0,0,0,0.1)'",
-  },
-  'animated-grain': { bad: 'const animatedGrain = true;', good: 'const staticGrain = true;' },
-  'bloom-glow-ca': { bad: 'new UnrealBloom();', good: 'new Light();' },
-  'text-transform-case': { bad: "textTransform: 'uppercase'", good: "textTransform: 'none'" },
   'math-random': { bad: 'const r = Math.random();', good: 'const r = mulberry32(seed)();' },
   mascot: { bad: 'const mascot = 1;', good: 'const label = 1;' },
   'will-change-transform': { bad: "style={{willChange: 'transform'}}", good: "style={{willChange: 'opacity'}}" },
@@ -33,8 +21,8 @@ test('every rule has a sample, valid category, and no rule is untested', () => {
   assert.deepEqual(Object.keys(SAMPLES).sort(), RULES.map((r) => r.id).sort());
   const technical = RULES.filter((r) => r.category === 'technical').map((r) => r.id).sort();
   const style = RULES.filter((r) => r.category === 'style').map((r) => r.id);
-  assert.deepEqual(technical, ['animated-grain', 'math-random', 'text-transform-case', 'transform-3d', 'will-change-transform']);
-  assert.equal(style.length, 9);
+  assert.deepEqual(technical, ['math-random', 'transform-3d', 'will-change-transform']);
+  assert.deepEqual(style.sort(), ['mascot', 'text-shadow']);
   assert.equal(technical.length + style.length, RULES.length);
 });
 
@@ -50,29 +38,55 @@ for (const rule of RULES) {
   });
 }
 
-test('single-layer or unblurred box-shadow is not a glow; variable blur counts as blurred', () => {
+test('box shadows (soft, blurred, multi-layer, variable blur) are not findings; text shadows are warnings', () => {
   assert.equal(lintSource("boxShadow: '0 0 8px red'", '<memory>', STRICT).length, 0);
   assert.equal(lintSource("boxShadow: '1px 1px 0 red, 2px 2px 0 blue'", '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('boxShadow: `0 0 ${b}px red, 0 0 ${c}px blue`', '<memory>', STRICT).length, 1);
+  assert.equal(lintSource("boxShadow: '0 0 8px red, 0 0 16px blue'", '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('boxShadow: `0 0 ${b}px red, 0 0 ${c}px blue`', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource("filter: 'drop-shadow(0 4px 8px red)'", '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('<feGaussianBlur stdDeviation="3" />', '<memory>', STRICT).length, 0);
+  const t = lintSource("textShadow: '0 0 4px #fff'", '<memory>', STRICT);
+  assert.deepEqual(t.map((f) => [f.rule, f.severity]), [['text-shadow', 'warn']]);
 });
 
-test('turkish dotted capital: the helper-free CSS route is flagged, written with escapes only', () => {
-  const sample = `style={{textTransform: 'uppercase'}} // F\u0130K\u0130R`;
-  assert.equal(lintSource(sample, '<memory>', STRICT).filter((f) => f.rule === 'text-transform-case').length, 1);
+test('severity: taste checks warn (style rules and the case transform), technical safeguards are errors', () => {
+  for (const rule of ['text-shadow', 'mascot']) {
+    assert.equal(severityOf(rule), 'warn', rule);
+  }
+  for (const rule of ['math-random', 'will-change-transform', 'transform-3d', 'asset-without-meta']) {
+    assert.equal(severityOf(rule), 'error', rule);
+  }
+  const found = lintSource(`${SAMPLES['math-random'].bad}
+${SAMPLES['text-shadow'].bad}`, '<memory>', STRICT);
+  assert.deepEqual(errorsOf(found).map((f) => f.rule), ['math-random']);
+  assert.deepEqual(warningsOf(found).map((f) => f.rule).sort(), ['text-shadow']);
+});
+
+test('deleted checks: blur filters, trails, glow / bloom, CSS case mapping and animated-grain names are not findings', () => {
+  for (const src of [
+    "filter: 'blur(4px)'",
+    "backdropFilter: 'blur(8px)'",
+    'const f = blur(4);',
+    '<Trail width={2} />',
+    'import { Bloom } from "x";',
+    'const e = <ChromaticAberration />;',
+    "textTransform: 'uppercase'",
+    'const animatedGrain = 1;',
+  ]) assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
 });
 
 test('comments are skipped and lint-allow suppresses exactly the named rule', () => {
-  assert.equal(lintSource('// <Trail />', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('/* <Trail /> */', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('/*\n <Trail />\n*/\nconst x = 1;', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('<Trail /> // lint-allow: trail', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('<Trail /> // lint-allow: mascot', '<memory>', STRICT).length, 1);
+  assert.equal(lintSource('// Math.random()', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('/* Math.random() */', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('/*\n <Mascot />\n*/\nconst x = 1;', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('<Mascot /> // lint-allow: text-shadow', '<memory>', STRICT).length, 1);
 });
 
 test('fixture directory (strict): bad files fail, good files pass', () => {
   const dir = path.join(import.meta.dirname, 'fixtures', 'lint');
   const bad = lintPaths([path.join(dir, 'bad.tsx')], { root: dir, preset: 'strict' });
-  assert.ok(bad.length >= 3);
+  assert.ok(bad.length >= 2);
   assert.deepEqual(lintPaths([path.join(dir, 'good.tsx')], { root: dir, preset: 'strict' }), []);
 });
 
@@ -108,17 +122,26 @@ test('cli: exits 1 on findings, 0 when clean', () => {
   const good = spawnSync(process.execPath, [tool, '--preset=strict', path.join(dir, 'good.tsx')], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.equal(good.status, 0);
+  // a file with taste findings only: reported as warnings, exit 0
+  const dirTmp = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
+  try {
+    fs.writeFileSync(path.join(dirTmp, 'taste.tsx'), "export const t = { textShadow: '0 0 4px #fff', textShadow: '0 0 4px red' };" + String.fromCharCode(10));
+    const warn = spawnSync(process.execPath, [tool, '--preset=strict', path.join(dirTmp, 'taste.tsx')], { encoding: 'utf8' });
+    assert.equal(warn.status, 0, warn.stderr);
+    assert.match(warn.stderr, /warnings \(\d+/);
+    assert.match(warn.stderr, /\[text-shadow\]/);
+    assert.doesNotMatch(warn.stderr, /lint failed/);
+  } finally {
+    fs.rmSync(dirTmp, { recursive: true, force: true });
+  }
 });
 
-test('audit M1: quoted property keys (JSON, string keys) are flagged for shadow, glow, case and filter rules', () => {
+test('audit M1: quoted property keys (JSON, string keys) are flagged for the text-shadow and will-change rules', () => {
   const probes: [string, string][] = [
     ['{ "textShadow": "0 0 6px #fff" }', 'text-shadow'],
     ["{ 'text-shadow': '0 0 6px #fff' }", 'text-shadow'],
-    ['{ "boxShadow": "0 0 8px red, 0 0 16px blue" }', 'box-shadow-glow'],
-    ["{ 'text-transform': 'uppercase' }", 'text-transform-case'],
-    ['{ "textTransform": "uppercase" }', 'text-transform-case'],
-    ['{ "filter": "blur(4px)" }', 'filter-blur'],
-    ["{ 'backdropFilter': 'blur(8px)' }", 'filter-blur'],
+    ["{ 'will-change': 'transform' }", 'will-change-transform'],
+    ['{ "willChange": "transform" }', 'will-change-transform'],
   ];
   for (const [src, rule] of probes) assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule), `${rule}: ${src}`);
 });
@@ -134,14 +157,17 @@ test('spring, bounce, overshoot easing and motion blur are allowed in every pres
     "const c = 'cubic-bezier(0.2, 0, 0.2, 1.3)';",
     "const c = 'cubic-bezier(0.2, -0.2, 0.2, 1)';",
     'import {CameraMotionBlur} from "x";',
+    "boxShadow: '0 0 8px red, 0 0 16px blue'",
+    "filter: 'drop-shadow(0 4px 8px red)'",
+    '<feGaussianBlur stdDeviation="3" />',
     'const motionBlur = true;',
   ];
   for (const src of allowed) assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
-  for (const src of [SAMPLES['drop-shadow'].bad, SAMPLES['text-shadow'].bad, SAMPLES['bloom-glow-ca'].bad, SAMPLES['animated-grain'].bad, SAMPLES['math-random'].bad, SAMPLES['text-transform-case'].bad]) {
+  for (const src of [SAMPLES['text-shadow'].bad, SAMPLES['math-random'].bad, SAMPLES['transform-3d'].bad]) {
     assert.ok(lintSource(src, '<memory>', STRICT).length > 0, src);
   }
   const ids = new Set(RULES.map((r: { id: string }) => r.id));
-  for (const gone of ['spring', 'easing-elastic-back-bounce', 'overshoot', 'bezier-overshoot', 'motion-blur']) assert.equal(ids.has(gone), false, gone);
+  for (const gone of ['spring', 'easing-elastic-back-bounce', 'overshoot', 'bezier-overshoot', 'motion-blur', 'trail', 'filter-blur', 'filter-blur-fn', 'bloom-glow-ca', 'text-transform-case', 'animated-grain', 'box-shadow-glow', 'drop-shadow', 'svg-blur']) assert.equal(ids.has(gone), false, gone);
 });
 
 test('a CSS universal selector line is linted; comment continuation lines are still skipped', () => {
@@ -165,17 +191,13 @@ test('a raster image without a sidecar json is flagged; svg and images with a si
 
 test('default preset (technical-only) allows style rules and catches technical rules', () => {
   const styleSamples = [
-    SAMPLES.trail.bad,
-    SAMPLES['filter-blur'].bad,
-    SAMPLES['filter-blur-fn'].bad,
-    SAMPLES['drop-shadow'].bad,
     SAMPLES.mascot.bad,
   ];
   for (const src of styleSamples) {
     assert.deepEqual(lintSource(src), [], `default preset must allow style sample: ${src}`);
   }
 
-  for (const ruleId of ['math-random', 'text-transform-case', 'animated-grain', 'will-change-transform', 'transform-3d'] as const) {
+  for (const ruleId of ['math-random', 'will-change-transform', 'transform-3d'] as const) {
     const findings = lintSource(SAMPLES[ruleId].bad);
     assert.deepEqual(findings.map((f) => f.rule), [ruleId], `default preset must catch ${ruleId}`);
   }
@@ -185,7 +207,7 @@ test('default preset (technical-only) allows style rules and catches technical r
     fs.writeFileSync(path.join(dir, 'mascot_wave.png'), '');
     fs.writeFileSync(path.join(dir, 'mascot_wave.json'), '{}');
     fs.writeFileSync(path.join(dir, 'paper.png'), '');
-    fs.writeFileSync(path.join(dir, 'scene.tsx'), 'const v = <Trail />; const r = Math.random();');
+    fs.writeFileSync(path.join(dir, 'scene.tsx'), 'const v = <Mascot />; const r = Math.random();');
     const findings = lintPaths([dir], { root: dir });
     assert.deepEqual(
       findings.map((f) => `${f.file}:${f.rule}`).sort(),
@@ -212,13 +234,13 @@ test('off preset skips all source and path rules', () => {
 });
 
 test('disableRules suppresses both source and path rules', () => {
-  const src = `${SAMPLES['math-random'].bad}\n${SAMPLES['text-transform-case'].bad}`;
+  const src = `${SAMPLES['math-random'].bad}\n${SAMPLES['transform-3d'].bad}`;
   assert.deepEqual(
     lintSource(src, '<memory>', { disableRules: ['math-random'] }).map((f) => f.rule),
-    ['text-transform-case'],
+    ['transform-3d'],
   );
   assert.deepEqual(
-    lintSource(SAMPLES.trail.bad, '<memory>', { preset: 'strict', disableRules: ['trail'] }),
+    lintSource(SAMPLES.mascot.bad, '<memory>', { preset: 'strict', disableRules: ['mascot'] }),
     [],
   );
 
@@ -256,14 +278,14 @@ test('cli supports --preset and --disable flags', () => {
 
   const disabled = spawnSync(
     process.execPath,
-    [tool, '--preset=technical-only', '--disable=math-random,text-transform-case', badFile],
+    [tool, '--preset=technical-only', '--disable=math-random,text-shadow', badFile],
     { encoding: 'utf8' },
   );
   assert.equal(disabled.status, 0);
 
   const disabledSpace = spawnSync(
     process.execPath,
-    [tool, '--disable', 'math-random,text-transform-case', badFile],
+    [tool, '--disable', 'math-random,text-shadow', badFile],
     { encoding: 'utf8' },
   );
   assert.equal(disabledSpace.status, 0);

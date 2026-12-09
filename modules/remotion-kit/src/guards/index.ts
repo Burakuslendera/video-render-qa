@@ -8,7 +8,7 @@ export { DataGuard, checkData } from './DataGuard.js';
 export { EdgeGuard, checkEdges, cameraSpeedAt, isAllowed, allowProblems } from './EdgeGuard.js';
 export type { EdgeInsets, Occluder, EdgeAllow, EdgeCheckOptions } from './EdgeGuard.js';
 export { RouteGuard, checkRoutes } from './RouteGuard.js';
-export { StyleGuard, checkStyles, isStyleAllowed, filterProblem, shadowBlur, splitTopLevel } from './StyleGuard.js';
+export { StyleGuard, checkStyles, isStyleAllowed, shadowBlur, splitTopLevel } from './StyleGuard.js';
 export type { StyleAllow, StyleRuleKind, StyleCheckOptions, StyleGuardProps } from './StyleGuard.js';
 export { overlaps, gap, intersect, separation, printedNumber } from './geom.js';
 export type { Rect } from './geom.js';

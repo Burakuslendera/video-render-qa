@@ -8,9 +8,9 @@
 export type StyleProfile = 'default' | 'channel-strict';
 
 /** Rule kinds that exist in every profile. */
-export const BASE_STYLE_KINDS = ['filter', 'text-shadow', 'box-shadow-glow', 'svg-blur'] as const;
+export const BASE_STYLE_KINDS = ['text-shadow'] as const;
 /** Rule kinds that only the `channel-strict` profile produces. */
-export const STRICT_STYLE_KINDS = ['box-shadow-blur', 'shadow-offset', 'palette', 'border-radius', 'spacing-grid'] as const;
+export const STRICT_STYLE_KINDS = ['palette'] as const;
 /** Findings about escape routes and missing tokens; never exceptable. */
 export const META_STYLE_KINDS = ['style-escape', 'style-config'] as const;
 
@@ -19,19 +19,14 @@ export type StyleRuleKind =
   | (typeof STRICT_STYLE_KINDS)[number]
   | (typeof META_STYLE_KINDS)[number];
 
-/** WARN-level kinds: logged, never fail the render. */
-export const WARN_STYLE_KINDS: readonly StyleRuleKind[] = ['spacing-grid'];
+/** WARN-level kinds (taste checks, owner decision 2026-12-09): logged, never fail the render. */
+export const WARN_STYLE_KINDS: readonly StyleRuleKind[] = ['text-shadow', 'palette'];
 
 // threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) palette channel tolerance for rounding in computed colors
 export const PALETTE_TOLERANCE = 1;
-// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) default spacing step in px
-export const DEFAULT_SPACING_GRID_PX = 4;
-// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) sub-pixel slack for the spacing grid
-export const SPACING_TOLERANCE_PX = 0.5;
-// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) slack when matching a shadow offset token
-export const SHADOW_OFFSET_TOLERANCE_PX = 0.01;
-// threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) a corner radius below this is read as 0
-export const RADIUS_EPSILON_PX = 0.01;
+// Shadow offsets, corner radius and the spacing grid are no longer enforced (2026-12-09): each scene chooses them from its
+// subject. Blur filters, glow and blurred or drop shadows on objects are not checked either. Text shadows and the palette
+// are taste checks (warnings).
 
 // ---------------------------------------------------------------------------------------------------------------
 // CSS list and shadow parsing
@@ -82,29 +77,6 @@ export interface ShadowLayer {
 export function parseShadowLayer(layer: string): ShadowLayer {
   const [x = 0, y = 0, blur = 0, spread = 0] = shadowLengths(layer);
   return { x, y, blur: Math.abs(blur), spread, inset: /\binset\b/i.test(layer) };
-}
-
-/** True when `[x, y]` equals one of the allowed offset tokens. */
-export function offsetAllowed(layer: ShadowLayer, offsets: ReadonlyArray<readonly [number, number]>): boolean {
-  return offsets.some(([ox, oy]) => Math.abs(layer.x - ox) <= SHADOW_OFFSET_TOLERANCE_PX && Math.abs(layer.y - oy) <= SHADOW_OFFSET_TOLERANCE_PX);
-}
-
-/** True when a computed radius value (`"0px"`, `"10px 5px"`, `"50%"`) has a non-zero part. */
-export function radiusNonZero(value: string): boolean {
-  const parts = value.match(/-?\d*\.?\d+/g) ?? [];
-  return parts.some((p) => Math.abs(parseFloat(p)) > RADIUS_EPSILON_PX);
-}
-
-/** True when a `clip-path` rounds corners (`circle()`, `ellipse()`, `inset(.. round ..)`), a radius bypass. */
-export function clipPathRounds(value: string): boolean {
-  return /\b(?:circle|ellipse)\s*\(/i.test(value) || /\binset\s*\([^)]*\bround\b/i.test(value);
-}
-
-/** True when `px` is off the `grid` step by more than the sub-pixel slack. */
-export function offSpacingGrid(px: number, grid: number): boolean {
-  if (!(grid > 0) || !Number.isFinite(px)) return false;
-  const rem = Math.abs(px) % grid;
-  return Math.min(rem, grid - rem) > SPACING_TOLERANCE_PX;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

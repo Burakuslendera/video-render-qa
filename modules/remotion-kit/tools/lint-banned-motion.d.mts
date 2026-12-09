@@ -21,6 +21,8 @@ export interface LintFinding {
   text: string;
   /** Overrides the rule's fix hint (used by findings about the lint configuration itself). */
   hint?: string;
+  /** `error` fails a run (technical safeguards); `warn` is a taste check that is only reported. */
+  severity?: 'error' | 'warn';
 }
 
 export interface LintRule {
@@ -61,3 +63,10 @@ export function resolveLintSettings(options?: LintOptions): { profile: LintProfi
 export function lintSource(text: string, file?: string, options?: LintOptions): LintFinding[];
 export function lintPaths(paths: string[], options?: LintOptions): LintFinding[];
 export function formatFindings(findings: LintFinding[]): string;
+
+/** Severity of a rule id: taste checks and `text-transform-case` warn, everything else is an error. */
+export function severityOf(id: string): 'error' | 'warn';
+/** The findings that fail a run. */
+export function errorsOf<T extends { severity?: 'error' | 'warn' }>(findings: readonly T[]): T[];
+/** The findings that are only reported. */
+export function warningsOf<T extends { severity?: 'error' | 'warn' }>(findings: readonly T[]): T[];

@@ -12,32 +12,26 @@ import {
 import {
   addToTally,
   classifyPaint,
-  clipPathRounds,
   inPalette,
   newStrictTally,
   normalizePalette,
-  offSpacingGrid,
   parseCssColor,
   parseShadowLayer,
-  radiusNonZero,
   styleExceptionProblem,
   tallyFailure,
 } from '../src/guards/style-rules.js';
 import { MockElement, makeRoot, withMockComputedStyle, type MockStyle } from './harness/style-mock.js';
 
+// Since 2026-12-09 the strict profile has two classes. Technical safeguards (a bad configuration, an escape hatch,
+// a failed tally) are hard violations. Taste checks (blur filter, text-shadow, palette) are WARNINGS: reported,
+// never a violation, never a failed render. Spacing grid, radius and box-shadow offsets are not checked at all.
+
 // Channel tokens as the channel theme would pass them.
 const PALETTE = ['#111111', '#f5f0e6', '#ff3b30'];
-const STRICT: StyleCheckOptions = {
-  profile: 'channel-strict',
-  palette: PALETTE,
-  shadowOffsets: [[4, 4], [8, 8]],
-  chamfer: 6,
-  frame: 10,
-};
+const STRICT: StyleCheckOptions = { profile: 'channel-strict', palette: PALETTE, frame: 10 };
 const INK = 'rgb(17, 17, 17)';
 const PAPER = 'rgb(245, 240, 230)';
 const RED = 'rgb(255, 59, 48)';
-const HARD = `${INK} 4px 4px 0px 0px`;
 
 const strictRun = (els: MockElement[], extra: Partial<StyleCheckOptions> = {}): StyleCheckResult =>
   withMockComputedStyle(() => checkStylesDetailed(makeRoot(els), { ...STRICT, ...extra }));
@@ -54,7 +48,7 @@ beforeEach(() => resetStyleGuardState());
 
 test('channel-strict: an element inside every token is clean (no violations, no warnings)', () => {
   const r = strictRun([
-    div({ color: INK, backgroundColor: PAPER, boxShadow: HARD, borderTopStyle: 'solid', borderTopWidth: '2px', borderTopColor: INK, paddingLeft: '16px', marginTop: '8px' }, { text: 'title' }),
+    div({ color: INK, backgroundColor: PAPER, borderTopStyle: 'solid', borderTopWidth: '2px', borderTopColor: INK, paddingLeft: '16px', marginTop: '8px' }, { text: 'title' }),
   ]);
   assert.deepEqual(r.violations, []);
   assert.deepEqual(r.warnings, []);
@@ -66,8 +60,9 @@ test('channel-strict: an element inside every token is clean (no violations, no 
 
 test('channel-strict: allow is ignored for style kinds AND reported, even when no element violates', () => {
   const allow = [{ id: 'hero', reason: 'soft reveal' }, { id: '*', frameRange: [0, 99] as [number, number], reason: 'scene' }];
-  const withBlur = strictRun([div({ filter: 'blur(4px)' }, { id: 'hero' })], { allow });
-  assert.deepEqual(kinds(withBlur.violations), ['style-escape', 'style-escape', 'filter'], 'the blur still fails; both allow entries are escapes');
+  const withBlur = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })], { allow });
+  assert.deepEqual(kinds(withBlur.violations), ['style-escape', 'style-escape'], 'both allow entries are escapes (technical, hard)');
+  assert.deepEqual(kinds(withBlur.warnings), ['text-shadow'], 'the blur is a taste check: a warning, and allow does not silence it in strict');
   assert.match(withBlur.violations[0].msg, /allow not permitted in channel-strict/);
 
   const clean = strictRun([div({ color: INK }, { id: 'hero', text: 'x' })], { allow });
@@ -75,7 +70,7 @@ test('channel-strict: allow is ignored for style kinds AND reported, even when n
 });
 
 test('default profile: the same allow entries suppress (the strict reading does not leak into default)', () => {
-  const r = defaultRun([div({ filter: 'blur(4px)' }, { id: 'hero' })], { allow: [{ id: 'hero', reason: 'soft reveal' }] });
+  const r = defaultRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })], { allow: [{ id: 'hero', reason: 'soft reveal' }] });
   assert.deepEqual(r.violations, []);
   assert.deepEqual(r.warnings, []);
 });
@@ -85,112 +80,105 @@ test('default profile: the same allow entries suppress (the strict reading does 
 // --------------------------------------------------------------------------------------------------------------
 
 test('channel-strict: data-style-exempt is ignored and reported for empty, "true", "*", reason text and kind lists', () => {
-  for (const val of ['', 'true', '*', 'a documented reason', 'filter', 'filter, text-shadow']) {
-    const r = strictRun([div({ filter: 'blur(4px)' }, { id: 'x', attrs: { 'data-style-exempt': val } })]);
-    assert.deepEqual(kinds(r.violations), ['style-escape', 'filter'], `value "${val}"`);
+  for (const val of ['', 'true', '*', 'a documented reason', 'text-shadow', 'filter, text-shadow']) {
+    const r = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'x', attrs: { 'data-style-exempt': val } })]);
+    assert.deepEqual(kinds(r.violations), ['style-escape'], `value "${val}"`);
+    assert.deepEqual(kinds(r.warnings), ['text-shadow'], `value "${val}"`);
     assert.match(r.violations[0].msg, /data-style-exempt, which is not permitted in channel-strict/);
   }
 });
 
 test('channel-strict: a descendant of an exempt carrier is checked normally and the carrier is reported once', () => {
-  const child = div({ filter: 'blur(3px)' }, { id: 'child' });
+  const child = div({ textShadow: '1px 1px 0 #000' }, { id: 'child' });
   const carrier = new MockElement('section', { attrs: { 'data-style-exempt': 'whole scene' }, children: [child] });
   const r = strictRun([carrier]);
-  assert.deepEqual(kinds(r.violations), ['style-escape', 'filter']);
+  assert.deepEqual(kinds(r.violations), ['style-escape']);
+  assert.deepEqual(kinds(r.warnings), ['text-shadow']);
 });
 
 // --------------------------------------------------------------------------------------------------------------
 // the one legitimate exception: typed exceptions
 // --------------------------------------------------------------------------------------------------------------
 
-const exc = (over: Partial<StyleException> = {}): StyleException => ({ kind: 'filter', frameRange: [5, 15], reason: 'camera focus pull', note: 'scene 3', ...over });
+const exc = (over: Partial<StyleException> = {}): StyleException => ({ kind: 'text-shadow', frameRange: [5, 15], reason: 'camera focus pull', note: 'scene 3', ...over });
 
-test('exceptions: a valid typed exception suppresses exactly its kind, frame range and element', () => {
-  const el = () => div({ filter: 'blur(4px)', textShadow: '1px 1px 0 #000' }, { id: 'hero' });
-  const hit = strictRun([el()], { exceptions: [exc()] });
-  assert.deepEqual(kinds(hit.violations), ['text-shadow'], 'filter excepted, text-shadow still fails');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc()], frame: 4 }).violations), ['filter', 'text-shadow'], 'before the range');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc()], frame: 16 }).violations), ['filter', 'text-shadow'], 'after the range');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc()], frame: 5 }).violations), ['text-shadow'], 'inclusive start');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc()], frame: 15 }).violations), ['text-shadow'], 'inclusive end');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc({ id: 'other' })] }).violations), ['filter', 'text-shadow'], 'wrong element id');
-  assert.deepEqual(kinds(strictRun([el()], { exceptions: [exc({ id: 'hero' })] }).violations), ['text-shadow'], 'right element id');
-  assert.deepEqual(strictRun([el()], { exceptions: [exc({ kind: 'filter' }), exc({ kind: 'text-shadow' })] }).violations, []);
+test('exceptions: a valid typed exception silences exactly its kind, frame range and element (warnings)', () => {
+  const el = () => div({ backgroundColor: 'rgb(1, 2, 3)', textShadow: '1px 1px 0 #000' }, { id: 'hero' });
+  const w = (extra: Partial<StyleCheckOptions>) => kinds(strictRun([el()], extra).warnings);
+  const ex = (over: Partial<StyleException> = {}) => exc({ kind: 'text-shadow', ...over });
+  assert.deepEqual(kinds(strictRun([el()], { exceptions: [ex()] }).violations), [], 'taste checks never become violations');
+  assert.deepEqual(w({ exceptions: [ex()] }), ['palette'], 'text-shadow excepted, the palette still warns');
+  assert.deepEqual(w({ exceptions: [ex()], frame: 4 }), ['text-shadow', 'palette'], 'before the range');
+  assert.deepEqual(w({ exceptions: [ex()], frame: 16 }), ['text-shadow', 'palette'], 'after the range');
+  assert.deepEqual(w({ exceptions: [ex()], frame: 5 }), ['palette'], 'inclusive start');
+  assert.deepEqual(w({ exceptions: [ex()], frame: 15 }), ['palette'], 'inclusive end');
+  assert.deepEqual(w({ exceptions: [ex({ id: 'other' })] }), ['text-shadow', 'palette'], 'wrong element id');
+  assert.deepEqual(w({ exceptions: [ex({ id: 'hero' })] }), ['palette'], 'right element id');
+  assert.deepEqual(w({ exceptions: [ex(), ex({ kind: 'palette' })] }), []);
 });
 
 test('exceptions: invalid entries ("*", no frameRange, bad range, empty reason, id "*", meta kinds) never match and are reported', () => {
   const bad: Array<[string, unknown]> = [
     ['kind *', { kind: '*', frameRange: [0, 99], reason: 'r' }],
-    ['no frameRange', { kind: 'filter', reason: 'r' }],
-    ['inverted range', { kind: 'filter', frameRange: [9, 1], reason: 'r' }],
-    ['fractional range', { kind: 'filter', frameRange: [1.5, 9], reason: 'r' }],
-    ['empty reason', { kind: 'filter', frameRange: [0, 99], reason: '' }],
-    ['blank reason', { kind: 'filter', frameRange: [0, 99], reason: '  \t' }],
-    ['missing reason', { kind: 'filter', frameRange: [0, 99] }],
-    ['id *', { kind: 'filter', frameRange: [0, 99], reason: 'r', id: '*' }],
+    ['no frameRange', { kind: 'text-shadow', reason: 'r' }],
+    ['inverted range', { kind: 'text-shadow', frameRange: [9, 1], reason: 'r' }],
+    ['fractional range', { kind: 'text-shadow', frameRange: [1.5, 9], reason: 'r' }],
+    ['empty reason', { kind: 'text-shadow', frameRange: [0, 99], reason: '' }],
+    ['blank reason', { kind: 'text-shadow', frameRange: [0, 99], reason: '  \t' }],
+    ['missing reason', { kind: 'text-shadow', frameRange: [0, 99] }],
+    ['id *', { kind: 'text-shadow', frameRange: [0, 99], reason: 'r', id: '*' }],
     ['meta kind', { kind: 'style-escape', frameRange: [0, 99], reason: 'r' }],
     ['unknown kind', { kind: 'nonsense', frameRange: [0, 99], reason: 'r' }],
   ];
   for (const [label, entry] of bad) {
     assert.notEqual(styleExceptionProblem(entry), null, label);
-    const r = strictRun([div({ filter: 'blur(4px)' }, { id: 'hero' })], { exceptions: [entry as StyleException] });
-    assert.deepEqual(kinds(r.violations), ['style-escape', 'filter'], `${label}: reported and not honored`);
+    const r = strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })], { exceptions: [entry as StyleException] });
+    assert.deepEqual(kinds(r.violations), ['style-escape'], `${label}: reported`);
+    assert.deepEqual(kinds(r.warnings), ['text-shadow'], `${label}: not honored`);
     assert.match(r.violations[0].msg, /invalid style exception #0/);
   }
   assert.equal(styleExceptionProblem(exc()), null);
 });
 
 test('exceptions: an unknown frame (undefined) never matches', () => {
-  const r = strictRun([div({ filter: 'blur(4px)' })], { exceptions: [exc()], frame: undefined });
-  assert.deepEqual(kinds(r.violations), ['filter']);
+  const r = strictRun([div({ textShadow: '1px 1px 0 #000' })], { exceptions: [exc()], frame: undefined });
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(kinds(r.warnings), ['text-shadow']);
 });
 
 // --------------------------------------------------------------------------------------------------------------
-// box-shadow
+// shadows, radius, spacing: not checked
 // --------------------------------------------------------------------------------------------------------------
 
-test('channel-strict: a single blurred box-shadow layer is a violation; default keeps only the 2-layer glow rule', () => {
-  const single = `${INK} 4px 4px 12px 0px`;
-  const strict = strictRun([div({ boxShadow: single })]);
-  assert.deepEqual(kinds(strict.violations), ['box-shadow-blur']);
-  assert.match(strict.violations[0].msg, /blur 12px/);
-  assert.deepEqual(kinds(defaultRun([div({ boxShadow: single })]).violations), [], 'default: one blurred layer passes');
-  assert.deepEqual(kinds(defaultRun([div({ boxShadow: `${single}, ${single}` })]).violations), ['box-shadow-glow']);
-  assert.deepEqual(kinds(strictRun([div({ boxShadow: `${single}, ${single}` })]).violations), ['box-shadow-glow'], 'two blurred layers stay one glow finding');
-});
-
-test('channel-strict: every box-shadow layer must use an allowed offset', () => {
-  assert.deepEqual(strictRun([div({ boxShadow: `${INK} 8px 8px 0px 0px, ${INK} 4px 4px 0px 0px` })]).violations, []);
-  const off = strictRun([div({ boxShadow: `${INK} 4px 4px 0px 0px, ${INK} 5px 5px 0px 0px` })]);
-  assert.deepEqual(kinds(off.violations), ['shadow-offset']);
-  assert.match(off.violations[0].msg, /5px 5px/);
-  assert.deepEqual(kinds(strictRun([div({ boxShadow: `${INK} 4px 5px 0px 0px` })]).violations), ['shadow-offset'], 'one axis off is off');
-  assert.deepEqual(kinds(strictRun([div({ boxShadow: `inset ${INK} 3px 3px 0px 0px` })]).violations), ['shadow-offset'], 'inset layers count');
-  assert.deepEqual(kinds(strictRun([div({ boxShadow: `${INK} 4px 4px 6px 0px` })]).violations), ['box-shadow-blur'], 'an allowed offset with blur fails on the blur');
-});
-
-test('channel-strict: shadowOffsets [] forbids every box-shadow; a missing token is a config violation', () => {
-  assert.deepEqual(kinds(strictRun([div({ boxShadow: HARD })], { shadowOffsets: [] }).violations), ['shadow-offset']);
-  assert.deepEqual(strictRun([div({})], { shadowOffsets: [] }).violations, []);
-  const missing = strictRun([div({ boxShadow: HARD })], { shadowOffsets: undefined });
-  assert.deepEqual(kinds(missing.violations), ['style-config']);
-  assert.match(missing.violations[0].msg, /shadowOffsets/);
-  assert.equal(kinds(strictRun([div({})], { shadowOffsets: [[1, Number.NaN]] }).violations)[0], 'style-config');
+test('box shadows (soft, blurred, any offset), corner radius and off-grid spacing produce neither violations nor warnings', () => {
+  const r = strictRun([
+    div({
+      boxShadow: `${INK} 3px 7px 12px 0px, ${INK} 0px 0px 9px 2px`,
+      borderTopLeftRadius: '12px',
+      borderTopRightRadius: '50%',
+      clipPath: 'circle(50% at 50% 50%)',
+      marginTop: '10px',
+      paddingLeft: '13px',
+      columnGap: '6px',
+    }),
+  ]);
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(r.warnings, []);
 });
 
 // --------------------------------------------------------------------------------------------------------------
 // palette
 // --------------------------------------------------------------------------------------------------------------
 
-test('palette: color, background-color and border colors must come from the palette', () => {
+test('palette (taste, WARNING): color, background-color and border colors must come from the palette', () => {
   const r = strictRun([
     div({ color: 'rgb(10, 200, 30)', backgroundColor: 'rgb(1, 2, 3)' }, { id: 'a', text: 'hello' }),
     div({ borderLeftStyle: 'solid', borderLeftWidth: '2px', borderLeftColor: 'rgb(9, 9, 9)' }, { id: 'b' }),
   ]);
-  assert.deepEqual(kinds(r.violations), ['palette', 'palette', 'palette']);
-  assert.match(r.violations[0].msg, /div#a color rgb\(10, 200, 30\)/);
-  assert.match(r.violations[1].msg, /background-color rgb\(1, 2, 3\)/);
-  assert.match(r.violations[2].msg, /border-left-color rgb\(9, 9, 9\)/);
+  assert.deepEqual(kinds(r.warnings), ['palette', 'palette', 'palette']);
+  assert.match(r.warnings[0].msg, /div#a color rgb\(10, 200, 30\)/);
+  assert.match(r.warnings[1].msg, /background-color rgb\(1, 2, 3\)/);
+  assert.match(r.warnings[2].msg, /border-left-color rgb\(9, 9, 9\)/);
 });
 
 test('palette: alpha is ignored, transparent and currentColor are skipped, 1-step rounding is tolerated', () => {
@@ -200,18 +188,18 @@ test('palette: alpha is ignored, transparent and currentColor are skipped, 1-ste
     div({ backgroundColor: 'rgba(200, 10, 10, 0)' }),
     div({ backgroundColor: 'rgb(18, 16, 17)' }),
   ]);
-  assert.deepEqual(r.violations, []);
-  assert.deepEqual(kinds(strictRun([div({ backgroundColor: 'rgb(19, 17, 17)' })]).violations), ['palette'], '2 steps off is a miss');
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(kinds(strictRun([div({ backgroundColor: 'rgb(19, 17, 17)' })]).warnings), ['palette'], '2 steps off is a miss');
 });
 
 test('palette: a border color counts only where a border is painted; text color only on elements that own text', () => {
   const noBorder = strictRun([div({ borderTopStyle: 'none', borderTopWidth: '0px', borderTopColor: 'rgb(9, 9, 9)' })]);
-  assert.deepEqual(noBorder.violations, []);
+  assert.deepEqual(noBorder.warnings, []);
   const zeroWidth = strictRun([div({ borderTopStyle: 'solid', borderTopWidth: '0px', borderTopColor: 'rgb(9, 9, 9)' })]);
-  assert.deepEqual(zeroWidth.violations, []);
+  assert.deepEqual(zeroWidth.warnings, []);
   const container = strictRun([div({ color: 'rgb(9, 9, 9)' })]);
-  assert.deepEqual(container.violations, [], 'a container with an inherited text color is not checked');
-  assert.deepEqual(kinds(strictRun([div({ color: 'rgb(9, 9, 9)' }, { text: 'owns text' })]).violations), ['palette']);
+  assert.deepEqual(container.warnings, [], 'a container with an inherited text color is not checked');
+  assert.deepEqual(kinds(strictRun([div({ color: 'rgb(9, 9, 9)' }, { text: 'owns text' })]).warnings), ['palette']);
   assert.deepEqual(strictRun([div({ color: 'rgb(9, 9, 9)' }, { text: '   ' })]).violations, [], 'whitespace is not text');
 });
 
@@ -224,10 +212,10 @@ test('palette: SVG fill and stroke on painted shapes; none, currentColor and unp
     new MockElement('g', { svg: true, style: { fill: 'rgb(1, 2, 3)' } }),
     new MockElement('stop', { svg: true, style: { stopColor: 'rgb(7, 7, 7)' } }),
   ]);
-  assert.deepEqual(kinds(r.violations), ['palette', 'palette', 'palette']);
-  assert.match(r.violations[0].msg, /fill rgb\(1, 2, 3\)/);
-  assert.match(r.violations[1].msg, /stroke rgb\(4, 5, 6\)/);
-  assert.match(r.violations[2].msg, /stop-color rgb\(7, 7, 7\)/);
+  assert.deepEqual(kinds(r.warnings), ['palette', 'palette', 'palette']);
+  assert.match(r.warnings[0].msg, /fill rgb\(1, 2, 3\)/);
+  assert.match(r.warnings[1].msg, /stroke rgb\(4, 5, 6\)/);
+  assert.match(r.warnings[2].msg, /stop-color rgb\(7, 7, 7\)/);
 });
 
 test('palette: a paint server fill, an unreadable color function and a gradient with off-palette stops fail closed', () => {
@@ -238,13 +226,13 @@ test('palette: a paint server fill, an unreadable color function and a gradient 
     div({ backgroundImage: `linear-gradient(${INK}, ${PAPER})` }),
     div({ backgroundImage: 'url("art.png")' }),
   ]);
-  assert.deepEqual(kinds(r.violations), ['palette', 'palette', 'palette']);
-  assert.match(r.violations[0].msg, /paint server/);
-  assert.match(r.violations[1].msg, /not a color the palette check can read/);
-  assert.match(r.violations[2].msg, /gradient color rgb\(12, 99, 200\)/);
+  assert.deepEqual(kinds(r.warnings), ['palette', 'palette', 'palette']);
+  assert.match(r.warnings[0].msg, /paint server/);
+  assert.match(r.warnings[1].msg, /not a color the palette check can read/);
+  assert.match(r.warnings[2].msg, /gradient color rgb\(12, 99, 200\)/);
 });
 
-test('palette: a missing, empty or unparseable palette is a config violation, never a silent skip', () => {
+test('palette: a missing, empty or unparseable palette is a config violation (technical, hard), never a silent skip', () => {
   for (const palette of [undefined, [], ['nope']]) {
     const r = strictRun([div({ backgroundColor: 'rgb(1, 2, 3)' })], { palette });
     assert.equal(kinds(r.violations)[0], 'style-config', JSON.stringify(palette));
@@ -252,87 +240,53 @@ test('palette: a missing, empty or unparseable palette is a config violation, ne
 });
 
 test('palette: the default profile ignores the palette (a green fixture)', () => {
-  const r = defaultRun([div({ color: 'rgb(1, 2, 3)', backgroundColor: 'rgb(9, 9, 9)', borderTopLeftRadius: '12px', boxShadow: `${INK} 3px 3px 9px 0px` }, { text: 'x' })], { palette: PALETTE, shadowOffsets: [], allowRadius: false });
+  const r = defaultRun([div({ color: 'rgb(1, 2, 3)', backgroundColor: 'rgb(9, 9, 9)', borderTopLeftRadius: '12px', boxShadow: `${INK} 3px 3px 9px 0px` }, { text: 'x' })], { palette: PALETTE });
   assert.deepEqual(r.violations, []);
   assert.deepEqual(r.warnings, []);
-});
-
-// --------------------------------------------------------------------------------------------------------------
-// radius
-// --------------------------------------------------------------------------------------------------------------
-
-test('border-radius: any non-zero corner fails in channel-strict and names the chamfer; allowRadius lifts it', () => {
-  const r = strictRun([div({ borderTopLeftRadius: '0px', borderBottomRightRadius: '8px 4px' }, { id: 'card' })]);
-  assert.deepEqual(kinds(r.violations), ['border-radius']);
-  assert.match(r.violations[0].msg, /border-radius 8px 4px/);
-  assert.match(r.violations[0].msg, /chamfer of 6px/);
-  assert.deepEqual(kinds(strictRun([div({ borderTopRightRadius: '50%' })]).violations), ['border-radius']);
-  assert.deepEqual(strictRun([div({ borderTopLeftRadius: '0px', borderTopRightRadius: '0px' })]).violations, []);
-  assert.deepEqual(strictRun([div({ borderTopLeftRadius: '8px' })], { allowRadius: true }).violations, []);
-});
-
-test('border-radius: a rounding clip-path is the same escape; a polygon chamfer is fine', () => {
-  assert.deepEqual(kinds(strictRun([div({ clipPath: 'circle(50% at 50% 50%)' })]).violations), ['border-radius']);
-  assert.deepEqual(kinds(strictRun([div({ clipPath: 'inset(0px round 12px)' })]).violations), ['border-radius']);
-  assert.deepEqual(strictRun([div({ clipPath: 'polygon(6px 0, 100% 0, 100% 100%, 0 100%, 0 6px)' })]).violations, []);
-  assert.deepEqual(strictRun([div({ clipPath: 'circle(50%)' })], { allowRadius: true }).violations, []);
-});
-
-// --------------------------------------------------------------------------------------------------------------
-// spacing grid (WARN)
-// --------------------------------------------------------------------------------------------------------------
-
-test('spacing grid: off-grid margin, padding and gap are WARNINGS (never violations), once per element', () => {
-  const r = strictRun([div({ marginTop: '10px', paddingLeft: '13px', columnGap: '6px', paddingTop: '16px', rowGap: 'normal', marginLeft: 'auto' }, { id: 'box' })]);
-  assert.deepEqual(r.violations, []);
-  assert.equal(r.warnings.length, 1);
-  assert.equal(r.warnings[0].kind, 'spacing-grid');
-  assert.equal(r.warnings[0].severity, 'warn');
-  assert.match(r.warnings[0].msg, /margin-top 10px, padding-left 13px, column-gap 6px/);
-});
-
-test('spacing grid: on-grid values, sub-pixel slack and a custom spacingGrid', () => {
-  assert.deepEqual(strictRun([div({ marginTop: '12px', paddingLeft: '0px', paddingTop: '16.3px', marginBottom: '-8px' })]).warnings, []);
-  assert.equal(strictRun([div({ marginTop: '10px' })], { spacingGrid: 5 }).warnings.length, 0, 'a 5px grid accepts 10px');
-  assert.equal(strictRun([div({ marginTop: '12px' })], { spacingGrid: 5 }).warnings.length, 1);
-  assert.equal(strictRun([div({ marginTop: '10px' })], { exceptions: [exc({ kind: 'spacing-grid' })] }).warnings.length, 0, 'a typed exception silences the warning');
-  assert.equal(defaultRun([div({ marginTop: '10px' })]).warnings.length, 0, 'default profile has no spacing rule');
 });
 
 // --------------------------------------------------------------------------------------------------------------
 // other
 // --------------------------------------------------------------------------------------------------------------
 
-test('channel-strict: elements under display:none are not checked by the channel rules, the four base rules still are', () => {
+test('channel-strict: elements under display:none are not checked by the channel rules, the base taste checks still warn', () => {
   const hidden = new MockElement('div', {
     style: { display: 'none' },
-    children: [div({ backgroundColor: 'rgb(1, 2, 3)', borderTopLeftRadius: '9px', filter: 'blur(5px)' })],
+    children: [div({ backgroundColor: 'rgb(1, 2, 3)', borderTopLeftRadius: '9px', textShadow: '1px 1px 0 #000' })],
   });
   const r = strictRun([hidden]);
-  assert.deepEqual(kinds(r.violations), ['filter']);
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(kinds(r.warnings), ['text-shadow'], 'the palette and radius-like content is skipped, the blur still warns');
 });
 
 test('channel-strict: violations carry severity "error", warnings "warn"; default violations keep their original shape', () => {
-  const s = strictRun([div({ filter: 'blur(2px)', marginTop: '10px' })]);
+  const s = strictRun([div({ textShadow: '1px 1px 0 #000' }, { attrs: { 'data-style-exempt': 'x' } })]);
   assert.equal(s.violations[0].severity, 'error');
   assert.equal(s.warnings[0].severity, 'warn');
-  const d = defaultRun([div({ filter: 'blur(2px)' })]);
-  assert.equal('severity' in d.violations[0], false);
+  const d = defaultRun([div({ textShadow: '1px 1px 0 #000' })]);
+  assert.deepEqual(d.violations, [], 'default profile: the blur is a warning too');
+  assert.equal(d.warnings[0].severity, 'warn');
 });
 
 // --------------------------------------------------------------------------------------------------------------
 // mode handling: throw / report, end-of-render failure
 // --------------------------------------------------------------------------------------------------------------
 
-const oneViolation = (): StyleCheckResult => strictRun([div({ filter: 'blur(4px)' }, { id: 'hero' })]);
+// A technical violation (an escape hatch in strict); taste checks never produce one.
+const oneViolation = (): StyleCheckResult => strictRun([div({}, { id: 'hero', attrs: { 'data-style-exempt': 'x' } })]);
+const tasteOnly = (): StyleCheckResult => strictRun([div({ textShadow: '1px 1px 0 #000', backgroundColor: 'rgb(1, 2, 3)' }, { id: 'hero' })]);
 
 test('channel-strict + throw: violations go to the runtime (it cancels the render); default + report behaves as before', () => {
   const thrown = styleFrameOutcome(oneViolation(), { frame: 3, lastFrame: 79, mode: 'throw', strict: true });
   assert.equal(thrown.violations.length, 1);
   assert.equal(thrown.fail, null);
-  const dflt = styleFrameOutcome(defaultRun([div({ filter: 'blur(4px)' })]), { frame: 3, lastFrame: 79, mode: 'report', strict: false });
-  assert.equal(dflt.violations.length, 1, 'the runtime logs it');
+  const dflt = styleFrameOutcome(defaultRun([div({ textShadow: '1px 1px 0 #000' })]), { frame: 3, lastFrame: 79, mode: 'report', strict: false });
+  assert.equal(dflt.violations.length, 0, 'a taste check is a warning: nothing for the runtime to throw on');
+  assert.equal(dflt.lines.length, 1);
   assert.equal(dflt.fail, null);
+  const taste = styleFrameOutcome(tasteOnly(), { frame: 3, lastFrame: 79, mode: 'throw', strict: true });
+  assert.equal(taste.violations.length, 0, 'strict + throw: taste checks never throw');
+  assert.equal(taste.fail, null);
 });
 
 test('channel-strict + report: every violation is logged, nothing is handed to the runtime, the render fails on the LAST frame', () => {
@@ -344,15 +298,15 @@ test('channel-strict + report: every violation is logged, nothing is handed to t
   assert.deepEqual(JSON.parse(early.lines[0].slice('[GUARD] '.length)), {
     guard: 'style',
     frame: 3,
-    msg: 'div#hero uses blur(4)',
-    kind: 'filter',
+    msg: 'div#hero carries data-style-exempt, which is not permitted in channel-strict (any value, including empty, "true" and "*"; use a typed exception)',
+    kind: 'style-escape',
     el: 'div#hero',
     severity: 'error',
   });
   const clean = strictRun([div({ color: INK }, { text: 'ok' })]);
   const last = styleFrameOutcome(clean, { frame: 79, lastFrame: 79, mode: 'report', strict: true });
   assert.ok(last.fail, 'violations from earlier frames fail the render at the last frame even though the last frame is clean');
-  assert.match(last.fail!, /^STYLE @frame 79: channel-strict style recorded 1 violation\(s\) over 1 frame\(s\) in report mode; first: div#hero uses blur/);
+  assert.match(last.fail!, /^STYLE @frame 79: channel-strict style recorded 1 violation\(s\) over 1 frame\(s\) in report mode; first: div#hero carries data-style-exempt/);
 });
 
 test('channel-strict + report: a violation on the last frame itself fails; a fully clean render does not fail', () => {
@@ -363,8 +317,16 @@ test('channel-strict + report: a violation on the last frame itself fails; a ful
   assert.equal(styleFrameOutcome(clean, { frame: 79, lastFrame: 79, mode: 'report', strict: true }).fail, null);
 });
 
+test('channel-strict + report: taste checks over every frame never fail the render, even on the last frame', () => {
+  for (const frame of [0, 1, 2]) {
+    const out = styleFrameOutcome(tasteOnly(), { frame, lastFrame: 2, mode: 'report', strict: true });
+    assert.deepEqual(out.violations, []);
+    assert.equal(out.fail, null);
+  }
+});
+
 test('channel-strict + report: warnings alone never fail the render; a warning is logged once per distinct message', () => {
-  const warnOnly = () => strictRun([div({ marginTop: '10px' })]);
+  const warnOnly = () => strictRun([div({ textShadow: '1px 1px 0 #000' }, { id: 'hero' })]);
   const a = styleFrameOutcome(warnOnly(), { frame: 1, lastFrame: 2, mode: 'report', strict: true });
   assert.equal(a.lines.length, 1);
   assert.match(a.lines[0], /"severity":"warn"/);
@@ -402,23 +364,10 @@ test('parseCssColor / classifyPaint / palette membership', () => {
   assert.equal(inPalette({ r: 40, g: 17, b: 17, a: 1 }, colors), false);
 });
 
-test('parseShadowLayer / radiusNonZero / clipPathRounds / offSpacingGrid', () => {
+test('parseShadowLayer', () => {
   assert.deepEqual(parseShadowLayer('rgb(17, 17, 17) 4px 4px 0px 0px'), { x: 4, y: 4, blur: 0, spread: 0, inset: false });
   assert.deepEqual(parseShadowLayer('inset #000 -2px 3px 5px 1px'), { x: -2, y: 3, blur: 5, spread: 1, inset: true });
   assert.deepEqual(parseShadowLayer('4px 4px red'), { x: 4, y: 4, blur: 0, spread: 0, inset: false });
-  assert.equal(radiusNonZero('0px'), false);
-  assert.equal(radiusNonZero('0px 0px'), false);
-  assert.equal(radiusNonZero('0.5px'), true);
-  assert.equal(radiusNonZero('50%'), true);
-  assert.equal(clipPathRounds('none'), false);
-  assert.equal(clipPathRounds('inset(0px)'), false);
-  assert.equal(clipPathRounds('inset(0px round 4px)'), true);
-  assert.equal(offSpacingGrid(8, 4), false);
-  assert.equal(offSpacingGrid(10, 4), true);
-  assert.equal(offSpacingGrid(8.4, 4), false, 'slack 0.5px');
-  assert.equal(offSpacingGrid(8.6, 4), true);
-  assert.equal(offSpacingGrid(-6, 4), true);
-  assert.equal(offSpacingGrid(10, 0), false, 'invalid grid never flags');
 });
 
 test('strict tally: counts violations over frames and keeps the first message', () => {

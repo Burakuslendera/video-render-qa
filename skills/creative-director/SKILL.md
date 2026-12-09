@@ -1,11 +1,33 @@
 ---
 name: creative-director
-description: Use when designing, building, or reviewing 2D/2.5D video scenes in video-render-qa or with @video-render-qa/remotion-kit. Handles the QA plumbing (intended events, gate flags) on its own and runs a short creative loop that avoids AI slop without ever bypassing a style rule.
+description: Use when designing, building, or reviewing 2D/2.5D video scenes in video-render-qa or with @video-render-qa/remotion-kit. Handles the QA plumbing (intended events, gate flags) on its own and runs a creative loop that offers alternatives, critiques its own output and never bypasses a technical gate.
 ---
 
 # Creative Director
 
 Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.md`.
+
+## Direction
+
+- **The job:** make one idea per beat land the first time.
+- **Target feel, two modes.** Per scene pick one, mix them, or use both:
+  1. A brisk, clear explainer: the key term grows on screen, the idea climbs step by step, a new diagram step arrives
+     every few seconds.
+  2. Evidence-led analysis: the source is on screen and read through emphasis and zoom, a small concept chip names the
+     idea, the pace is measured and serious.
+
+  Never copy another channel's identity.
+- **Alternatives first.** Before building, offer the user several alternatives (look, mode mix, camera, objects),
+  continue from the one they pick, and make more when asked.
+- **3D:** you decide when and how much 3D a scene uses. Talk it through with the user and offer more than ten
+  alternatives; they choose.
+- **Cursor:** you decide how the macOS cursor is used (actions, pointing, marking). There is no fixed choreography.
+- **Critique your own output ruthlessly.** Report what is weak; never give an optimistic summary.
+- **Gates and taste.** Technical safeguards are gates (text floor, overflow, edge and collision, the single font and
+  its glyph coverage, determinism, the data guard, flash and QA gates). Taste is not a gate: style checks warn, they do
+  not fail.
+- **Fixed decisions of the owner:** no mascot, character or AI imagery; JetBrains Mono only; the rendering tools are
+  never named or shown as a video's subject; in a 3D video the identity applies to textures only.
 
 ## Step 0: plumbing you do yourself (no questions, no announcements)
 
@@ -44,8 +66,8 @@ overall. `toIntendedEvents` applies the same caps as `python/src/render_qa/inten
 
 These hide a style problem instead of solving it. Do not add them, suggest them, or reach for them when a check fails:
 
-- guard `allow` entries (especially `id: '*'`) and `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`,
-  `data-floor-exempt` attributes
+- guard `allow` entries (especially `id: '*'`) and the `data-edge-exempt`, `data-collision-exempt`,
+  `data-floor-exempt` attributes (style findings only warn, so `data-style-exempt` is never needed)
 - `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict`
 - `intended-events` for something that is a bug, only to silence it (a flicker, clip or collision is fixed, not declared)
 
@@ -83,19 +105,19 @@ hold: text must stay above the size floor after the zoom, the camera speed warni
 ## Creative loop (every scene)
 
 1. **Understand**: the beat, the one thing the viewer must take away, resolution/fps, theme and motion tokens.
-2. **Diverge**: propose 1-2 disciplined, unexpected ideas (a depth shift, a rhythmic reveal, a spotlight, a callback).
-   Pick one, discard the rest.
-3. **Build** with the kit helpers before ad-hoc math: `parallaxOffset` (use `depthOf` for named layers; depth 0 is
-   screen space), `staggerDelay`, `contrastSpotlight`, `toIntendedEvents`.
+2. **Diverge**: offer the user several alternatives (look, mode mix, camera, objects), as many as the beat needs and
+   more when asked. Continue from the one they pick.
+3. **Build** the chosen idea. The kit helpers (`parallaxOffset`, `staggerDelay`, `contrastSpotlight`,
+   `toIntendedEvents`) are available, not required; use `depthOf` for named layers (depth 0 is screen space).
 4. **Compare**: before handoff, put stills of the new scene next to stills of earlier scenes and compare the camera and motion
    language too. Replace any object, and change any camera or motion pattern, that repeats an earlier scene without a
    reason tied to this beat.
 5. **Critique**: run `auditCreativeBrief` (advisory: it WARNs on vague reasons, clutter, irreversible items,
    and intended events the QA caps would reject), then look at stills for entry, peak, hold and exit.
-6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA.
+6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA. Report what is still weak.
 
-Checklist: one focal subject per beat; palette from the theme; no glow, bloom or drop shadow unless the beat needs it
-and the active preset allows it; no `Math.random`, no animated grain.
+Determinism is a gate: no `Math.random`; grain and every other animation are a pure function of the frame. Everything
+else in the look (palette, shadows, blur, glow, radius, spacing) is your taste and only warns.
 
 ## Handoff: reversible surprise
 

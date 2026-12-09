@@ -126,7 +126,7 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 
 - Text measured before the real font loaded gives boxes 3 to 6 percent too narrow. Wait for the font-ready promise before measuring.
 - Text inside a zero-width layer breaks into lines; use no-wrap and do not draw at progress 0.
-- CSS `text-transform: uppercase` is locale-blind (Turkish dotted and dotless i); use locale-correct upper-casing in code.
+- CSS `text-transform: uppercase` is locale-blind (Turkish dotted and dotless i). It is not checked or banned; if the text is Turkish, upper-case it in code with the locale instead.
 - A font subset without the locale's glyphs falls back silently and `document.fonts.check` cannot see it. Check glyph **coverage** for the required code points in a browser, not in jsdom.
 - Detect: a still with sample text in the target locale; OCR on stills, tolerating known diacritic drops.
 
@@ -147,7 +147,7 @@ numbers are written here, together with the build, `--gl` value, machine and dat
 
 ## 8. Motion and cursor
 
-- **Every cursor action has an immediate result.** The cursor must not click an element whose effect already finished; time cursor actions from the result they cause, and size a carried cursor from its content, not from the operating system's scale.
+- **The agent decides how the cursor is used** (actions, pointing, marking); there is no fixed choreography and the kit enforces none. A cursor speed above `maxSpeed` is only a warning. As a craft note, a click usually reads best when its result is immediate: avoid clicking an element whose effect already finished; time cursor actions from the result they cause, and size a carried cursor from its content, not from the operating system's scale.
 - **Avoid accidental dead holds and unplanned hard blinks.** Three or four unintended static seconds without narration often read as a stall, and an unplanned hard blink trips `flicker-scan`. By default, prefer minimal meaningful motion (such as a soft eased pulse around 1.1 s); if a static hold, offscreen/cutaway beat, or hard blink is an intentional creative choice, declare and justify it in an `intended-events/1` manifest passed via `screen-gates --intended` (`hold`, `offscreen`, `cutaway`) or `flicker-scan --intended` rather than treating the gates as an aesthetic ban.
 - **Avoid accidental single-frame effects.** An unplanned one-frame drop or pop registers as a flash in `flicker-scan` (for accidental drops, a height drop with shadow compression is a safer default). If a single-frame cut, flash, pop, or glitch beat is intentional, declare and justify it in an `intended-events/1` manifest passed via `flicker-scan --intended` (or pass source cut frames via `flicker-scan --cuts`) instead of treating the scanner as a blanket ban on single-frame styling.
 - **Easing from measurement.** Fitting a curve to one event of 5 to 15 frames is under-determined and a pixel-difference curve is biased toward ease-out. Estimate with phase correlation over a pooled set of many events and compare candidate curves by their fit error over that set. Neutral engine defaults are standard CSS curves; measured values belong to the project that measured them.

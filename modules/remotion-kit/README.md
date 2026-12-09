@@ -216,7 +216,7 @@ the guard's `mode` prop, the input prop `guardMode` (for a whole render), then t
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
-| `StyleGuard` | computed styles, `data-style-exempt` | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives. Default profile: `data-style-exempt="<reason text>"` (optionally with `data-style-exempt-kinds`) and `allow` entries `{id, kinds?, frameRange?, reason}` exempt intentional effects; a bare kind list or an empty/`"true"`/`"*"` value warns because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: no escapes (`data-style-exempt` and `allow` are ignored and reported), a single blurred box-shadow layer fails, and the channel tokens are enforced (`palette`, `shadowOffsets`, `allowRadius`/`chamfer`, `spacingGrid` as a warning); only the typed `exceptions` list may excuse a finding |
+| `StyleGuard` | computed styles, `data-style-exempt` | WARNS (never fails a render) about text shadows and, in `channel-strict`, off-palette colours. Blur filters, glow, soft or drop shadows, SVG blur, corner radius, shadow offsets and spacing are not checked. Default profile: `data-style-exempt="<reason text>"` (optionally with `data-style-exempt-kinds`) and `allow` entries `{id, kinds?, frameRange?, reason}` silence a warning; a bare kind list or an empty/`"true"`/`"*"` value warns because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: `data-style-exempt` and `allow` are ignored and reported as hard `style-escape` violations, a missing or invalid `palette` is a hard `style-config` violation, and only the typed `exceptions` list silences a warning |
 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
@@ -327,32 +327,32 @@ read the preset the same way, so the lint and the runtime `StyleGuard` agree.
   on the guard, enforces the channel style tokens (see Guards).
 
 Standalone CLI: `node tools/kit-lint.mjs [--preset=technical-only|strict|off] [--disable=<rule-id,...>] <dir|file>...`
-(exit 1 with findings). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
+(exit 1 with error findings; warnings are printed and exit 0). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
 profile it is justified in review; under `channel-strict` the rules above apply (style rule: finding
 `lint-allow-forbidden`; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
 
-## Banned-motion rules
+## Lint rules
 
-- **Technical / determinism (default `technical-only` preset):** animated grain (`animated-grain`, grain
-  must be static in screen space), `Math.random` (`math-random`, breaks determinism; use the seeded
-  generator), CSS `text-transform` upper/lower case (`text-transform-case`, locale-wrong for some
-  languages; use `upper(text, locale)`), raster images without a sidecar `.json` (`asset-without-meta`,
-  source and license), `will-change: transform` (`will-change-transform`) and 3D transform functions
-  (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
-  raster is reused across frames so a frame depends on the render start frame (#137).
-- **Allowed since 2026-12-09:** spring, elastic/back/bounce easing, overshoot (key, or a `cubic-bezier(...)` /
-  `Easing.bezier(...)` ordinate outside 0..1) and motion blur components. The lint rules `spring`,
-  `easing-elastic-back-bounce`, `overshoot`, `bezier-overshoot` and `motion-blur` were removed. Still banned: glow and bloom,
-  chromatic aberration, drop and text shadows, animated grain, `Math.random`, case transforms (below).
-- **Aesthetic (opt-in `strict` preset):** trail, CSS blur filters,
-  drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow), bloom/chromatic
-  aberration, mascot or character imagery (also as asset file names).
+Two classes (owner decision 2026-12-09). Technical safeguards are errors and fail the CLI, the bundle and tests; taste
+checks are warnings that are printed and never fail anything (`severityOf`, `errorsOf`, `warningsOf` in the tool).
+
+- **Errors (technical / determinism, default `technical-only` preset):** `Math.random` (`math-random`, breaks
+  determinism; use the seeded generator or Remotion `random`), raster images without a sidecar `.json`
+  (`asset-without-meta`, source and license), `will-change: transform` (`will-change-transform`) and 3D transform
+  functions (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
+  raster is reused across frames so a frame depends on the render start frame (#137), and a bad lint configuration.
+  Grain and every other animation are allowed as long as they are a pure function of the frame.
+- **Warnings (taste, `strict` preset):** `text-shadow` (readability), and the mascot or character name check
+  (`mascot`, `banned-asset-name`).
+- **Not checked at all (rules deleted 2026-12-09):** spring, elastic/back/bounce easing, overshoot and motion blur;
+  trails, CSS blur filters and blur functions, SVG blur primitives, drop shadows and soft or multi-layer box shadows,
+  bloom, glow and chromatic aberration, CSS upper/lower case transforms, and animated-grain names.
 
 ## Blind spots
 
 | What | Why it is not caught | What covers it |
 |---|---|---|
-| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); it throws only under the strict preset and reports otherwise (see Guards) |
+| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); it warns and never fails a render for taste checks (see Guards) |
 | `renderMedia()` or `renderStill()` called from your own script | the API does not read `remotion.config.ts` | pass `concurrency: 1` yourself and call the lint first; studio render scripts do |
 | A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |

@@ -39,12 +39,12 @@ test('mutation: a misspelled --disable fails the CLI with exit 1 and the valid i
 });
 
 test('an unknown lint-allow id is a finding, and the line is not silenced', () => {
-  const src = 'const v = <Trail />; // lint-allow: sprnig';
+  const src = 'const v = <Mascot />; // lint-allow: sprnig';
   for (const options of [STRICT, {}, CHANNEL]) {
     assert.ok(rulesOf(src, options).includes('lint-allow-unknown-id'), JSON.stringify(options));
   }
-  assert.ok(rulesOf(src, STRICT).includes('trail'));
-  assert.match(formatFindings(lintSource(src, '<memory>', STRICT)), /"sprnig" is not a rule id\. Valid rule ids: trail,/);
+  assert.ok(rulesOf(src, STRICT).includes('mascot'));
+  assert.match(formatFindings(lintSource(src, '<memory>', STRICT)), /"sprnig" is not a rule id\. Valid rule ids: text-shadow,/);
   // a lint-allow inside a comment-only line has no effect and is not judged
   assert.deepEqual(lintSource('// lint-allow: sprnig', '<memory>', STRICT), []);
 });
@@ -64,8 +64,8 @@ test('formatFindings writes why and a fix hint for every rule, so the finding ca
 });
 
 test('profile channel-strict: preset is forced to strict, and technical-only or off is an error', () => {
-  assert.ok(rulesOf('<Trail />', CHANNEL).includes('trail'));
-  assert.ok(rulesOf("style={{filter: 'blur(4px)'}}", { ...CHANNEL, preset: 'strict' }).includes('filter-blur'));
+  assert.ok(rulesOf('<Mascot />', CHANNEL).includes('mascot'));
+  assert.ok(rulesOf("style={{textShadow: '0 0 4px red'}}", { ...CHANNEL, preset: 'strict' }).includes('text-shadow'));
   assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, preset: 'technical-only' }), /channel-strict.*"technical-only"/);
   assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, preset: 'off' }), /channel-strict.*"off"/);
   assert.throws(() => lintPaths(['.'], { ...CHANNEL, preset: 'off' }), /channel-strict/);
@@ -79,21 +79,21 @@ test('profile channel-strict: preset is forced to strict, and technical-only or 
 
 test('profile channel-strict: style rules cannot be disabled, technical rules can', () => {
   const styleIds = [...RULES.filter((r) => r.category === 'style').map((r) => r.id), ...PATH_RULES.filter((r) => r.category === 'style').map((r) => r.id)];
-  assert.ok(styleIds.length >= 10);
+  assert.ok(styleIds.length >= 3);
   for (const id of styleIds) {
     assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, disableRules: [id] }), /does not allow disabling the style rule/, id);
   }
   assert.deepEqual(rulesOf('const r = Math.random();', { ...CHANNEL, disableRules: ['math-random'] }), []);
   assert.deepEqual(rulesOf('const r = Math.random();', { ...CHANNEL, disableRules: ['asset-without-meta'] }), ['math-random']);
-  const cli = spawnSync(process.execPath, [KIT_LINT, '--profile=channel-strict', '--disable=trail', GOOD], { encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, [KIT_LINT, '--profile=channel-strict', '--disable=mascot', GOOD], { encoding: 'utf8' });
   assert.equal(cli.status, 1);
 });
 
 test('profile channel-strict: lint-allow is forbidden for style rules and needs a reason for technical rules', () => {
   // style: forbidden, with or without a reason; the rule itself still fires
-  assert.deepEqual(rulesOf('<Trail /> // lint-allow: trail', CHANNEL), ['lint-allow-forbidden', 'trail']);
-  assert.deepEqual(rulesOf('<Trail /> // lint-allow: trail -- the brief wants it', CHANNEL), ['lint-allow-forbidden', 'trail']);
-  assert.deepEqual(rulesOf('<Trail /> /* lint-allow: trail -- the brief wants it */', CHANNEL), ['lint-allow-forbidden', 'trail']);
+  assert.deepEqual(rulesOf('<Mascot /> // lint-allow: mascot', CHANNEL), ['lint-allow-forbidden', 'mascot']);
+  assert.deepEqual(rulesOf('<Mascot /> // lint-allow: mascot -- the brief wants it', CHANNEL), ['lint-allow-forbidden', 'mascot']);
+  assert.deepEqual(rulesOf('<Mascot /> /* lint-allow: mascot -- the brief wants it */', CHANNEL), ['lint-allow-forbidden', 'mascot']);
   // technical: a reason is required
   assert.deepEqual(rulesOf('const r = Math.random(); // lint-allow: math-random', CHANNEL), ['lint-allow-needs-reason', 'math-random']);
   assert.deepEqual(rulesOf('const r = Math.random(); // lint-allow: math-random --', CHANNEL), ['lint-allow-needs-reason', 'math-random']);
@@ -102,23 +102,22 @@ test('profile channel-strict: lint-allow is forbidden for style rules and needs 
   // the allowance names exactly one rule
   assert.deepEqual(rulesOf('const r = Math.random(); // lint-allow: transform-3d -- not this one', CHANNEL), ['math-random']);
   // a style allowance on a line with no style hit is still an error
-  assert.deepEqual(rulesOf('const a = 1; // lint-allow: trail', CHANNEL), ['lint-allow-forbidden']);
-  const out = formatFindings(lintSource('<Trail /> // lint-allow: trail', '<memory>', CHANNEL));
+  assert.deepEqual(rulesOf('const a = 1; // lint-allow: text-shadow', CHANNEL), ['lint-allow-forbidden']);
+  const out = formatFindings(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', CHANNEL));
   assert.match(out, /why: the channel-strict profile allows no lint-allow escape for a style rule/);
   assert.match(out, /fix: .*underlying rule/);
 });
 
 test('profile default: lint-allow keeps working without a reason (only unknown ids are new errors)', () => {
-  assert.deepEqual(lintSource('<Trail /> // lint-allow: trail', '<memory>', STRICT), []);
+  assert.deepEqual(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', STRICT), []);
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random', '<memory>', {}), []);
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random (negative control)', '<memory>', { profile: 'default' }), []);
-  assert.deepEqual(lintSource('<Trail />', '<memory>', { profile: 'default' }), []);
+  assert.deepEqual(lintSource('<Mascot />', '<memory>', { profile: 'default' }), []);
 });
 
 test('svg and html files are linted (style and technical rules)', () => {
   const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
   try {
-    fs.writeFileSync(path.join(dir, 'glow.svg'), '<svg>\n  <filter id="f">\n    <feGaussianBlur stdDeviation="4" />\n  </filter>\n</svg>\n');
     fs.writeFileSync(
       path.join(dir, 'page.html'),
       '<style>\n  .a { text-shadow: 0 0 4px red; }\n  .b { will-change: transform; }\n</style>\n<div style="filter: blur(3px)"></div>\n',
@@ -127,11 +126,11 @@ test('svg and html files are linted (style and technical rules)', () => {
     const strict = lintPaths([dir], { root: dir, ...STRICT })
       .map((f) => `${f.file}:${f.line}:${f.rule}`)
       .sort();
-    assert.deepEqual(strict, ['glow.svg:3:svg-blur', 'page.html:2:text-shadow', 'page.html:3:will-change-transform', 'page.html:5:filter-blur-fn']);
+    assert.deepEqual(strict, ['page.html:2:text-shadow', 'page.html:3:will-change-transform']);
     const channel = lintPaths([dir], { root: dir, ...CHANNEL })
       .map((f) => f.rule)
       .sort();
-    assert.deepEqual(channel, ['filter-blur-fn', 'svg-blur', 'text-shadow', 'will-change-transform']);
+    assert.deepEqual(channel, ['text-shadow', 'will-change-transform']);
     // default preset: only the technical rule fires in html
     assert.deepEqual(lintPaths([dir], { root: dir }).map((f) => `${f.file}:${f.rule}`), ['page.html:will-change-transform']);
   } finally {
@@ -142,13 +141,8 @@ test('svg and html files are linted (style and technical rules)', () => {
 test('multi-line values: a declaration whose value continues on the next lines is caught at its first line', () => {
   const hit = (src: string, rule: string, line = 1) =>
     assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule && f.line === line), `${rule}: ${src}`);
-  hit("const s = {\n  boxShadow:\n    '0 0 8px red, 0 0 16px blue',\n};", 'box-shadow-glow', 2);
-  hit('const s = {\n  boxShadow: `\n    0 0 8px red,\n    0 0 16px blue\n  `,\n};', 'box-shadow-glow', 2);
-  hit('.a {\n  box-shadow:\n    0 0 8px red,\n    0 0 16px blue;\n}', 'box-shadow-glow', 2);
-  hit("const s = {\n  filter:\n    'blur(4px)',\n};", 'filter-blur', 2);
-  hit('const f = blur(\n  4,\n);', 'filter-blur-fn');
+  hit('const f = blur(\n  4,\n);', 'text-shadow');
   hit("const s = {\n  willChange:\n    'transform',\n};", 'will-change-transform', 2);
-  hit("const s = {\n  textTransform:\n    'uppercase',\n};", 'text-transform-case', 2);
   // clean multi-line values stay clean
   const clean = [
     "const s = {\n  boxShadow:\n    '2px 2px 0 0 rgba(0,0,0,0.2), 4px 4px 0 0 rgba(0,0,0,0.1)',\n};",
@@ -160,10 +154,10 @@ test('multi-line values: a declaration whose value continues on the next lines i
   ];
   for (const src of clean) assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
   // a lint-allow on any line of the declaration covers it; channel-strict still rejects that allowance
-  const allowed = "const s = {\n  boxShadow:\n    '0 0 8px red, 0 0 16px blue', // lint-allow: box-shadow-glow\n};";
+  const allowed = "const s = {\n  willChange:\n    'transform', // lint-allow: will-change-transform\n};";
   assert.deepEqual(lintSource(allowed, '<memory>', STRICT), []);
-  assert.ok(lintSource(allowed, '<memory>', CHANNEL).some((f) => f.rule === 'lint-allow-forbidden'));
-  assert.ok(lintSource(allowed, '<memory>', CHANNEL).some((f) => f.rule === 'box-shadow-glow'));
+  assert.ok(lintSource(allowed, '<memory>', CHANNEL).some((f) => f.rule === 'lint-allow-needs-reason'));
+  assert.ok(lintSource(allowed, '<memory>', CHANNEL).some((f) => f.rule === 'will-change-transform'));
 });
 
 test('known limit: a token split in the middle across lines, or a value built at runtime, is not seen (StyleGuard covers it)', () => {

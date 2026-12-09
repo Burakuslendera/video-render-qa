@@ -33,7 +33,7 @@ export const START: Record<string, number> = {
 };
 export const GUARD_FIXTURE_CASES = Object.keys(START);
 
-// Banned effects are built at run time on purpose: the static lint cannot see them, the StyleGuard can.
+// Taste effects (warned) and allowed effects (soft shadows, SVG blur) are built at run time on purpose: the static lint cannot see them, the StyleGuard can.
 const BLUR = ['blur', '(4px)'].join('');
 const GLOW = ['0 0 8px #f00', '0 0 20px #f00'].join(', ');
 const TEXT_SHADOW_KEY = ['text', 'Shadow'].join('');
