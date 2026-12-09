@@ -18,15 +18,27 @@ async function failsAt(cases: string[], frame: number, needle: RegExp, extra: Re
   assert.match(r.error!, needle, r.error!);
 }
 
-// Two classes in channel-strict (owner decision 2026-12-09): technical safeguards (an escape hatch, a bad config)
-// fail the render; taste checks (blur, off-palette colour) are warnings that never do.
-test('channel-strict throw: data-style-exempt fails at the frame it appears, for empty, "true", "*" and a reason text', { skip: browserSkip }, async () => {
+// Two classes in channel-strict (owner decision 2026-12-09): technical safeguards (a bad config, an invalid typed
+// exception) fail the render; taste checks (text shadow, off-palette colour) and the ignored escapes that would hide them
+// are warnings that never do.
+test('channel-strict throw: data-style-exempt is ignored and warned at the frame it appears, for empty, "true", "*" and a reason text; the render completes', { skip: browserSkip }, async () => {
   for (const exemptValue of ['', 'true', '*', 'a documented reason']) {
-    await failsAt(['exempt'], STYLE_START.exempt, /data-style-exempt, which is not permitted in channel-strict/, { exemptValue });
+    const r = await render(['exempt'], { exemptValue });
+    assert.equal(r.error, null, `value "${exemptValue}": ${String(r.error)}`);
+    const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'style-escape');
+    assert.ok(lines.length > 0 && lines.every((l) => l.severity === 'warn'), `value "${exemptValue}": warn lines`);
+    assert.match(String(lines[0].msg), /data-style-exempt, which is not permitted in channel-strict/);
+    assert.equal(Math.min(...lines.map((l) => l.frame)), STYLE_START.exempt, 'first warned frame');
   }
 });
-test('channel-strict throw: allow fails at frame 0 even though it names a real element', { skip: browserSkip }, async () => {
-  await failsAt(['blur1'], 0, /allow not permitted in channel-strict/, { allow: [{ id: 'blur1', frameRange: [0, 39], reason: 'looks nicer' }] });
+test('channel-strict throw: allow is ignored and warned at frame 0 even though it names a real element; the render completes', { skip: browserSkip }, async () => {
+  const r = await render(['blur1'], { allow: [{ id: 'blur1', frameRange: [0, 39], reason: 'looks nicer' }] });
+  assert.equal(r.error, null, String(r.error));
+  const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'style-escape');
+  assert.ok(lines.length > 0 && lines.every((l) => l.severity === 'warn'));
+  assert.match(String(lines[0].msg), /allow not permitted in channel-strict/);
+  assert.equal(lines[0].frame, 0);
+  assert.ok(r.guardLines.some((l) => l.kind === 'text-shadow'), 'allow does not silence the text-shadow warning');
 });
 
 test('channel-strict throw: taste checks (text-shadow, off-palette colour) only warn; the render completes', { skip: browserSkip }, async () => {
@@ -51,11 +63,13 @@ test('channel-strict: soft odd-offset shadows, rounded corners and off-grid spac
 });
 
 // report mode: nothing is thrown early, every technical violation is a log line, and the render still fails at its end.
-test('channel-strict report: escapes are logged per frame and the render fails on the last frame', { skip: browserSkip }, async () => {
-  const r = await render(['exempt'], { mode: 'report' });
+test('channel-strict report: an invalid exception is logged and the render fails on the last frame; escapes alone only warn', { skip: browserSkip }, async () => {
+  const quiet = await render(['exempt'], { mode: 'report' });
+  assert.equal(quiet.error, null, String(quiet.error));
+  const r = await render(['blur1'], { mode: 'report', exceptions: [{ kind: 'nope', frameRange: [0, LAST], reason: 'r' }] });
   const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'style-escape' && l.severity === 'error');
   assert.ok(lines.length > 0, 'expected style-escape report lines');
-  assert.equal(Math.min(...lines.map((l) => l.frame)), STYLE_START.exempt, 'first reported frame');
+  assert.equal(Math.min(...lines.map((l) => l.frame)), 0, 'first reported frame');
   assert.ok(r.error, 'the render must fail in report mode too');
   assert.match(r.error!, new RegExp(`STYLE @frame ${LAST}: channel-strict style recorded [0-9]+ violation`), r.error!);
 });
