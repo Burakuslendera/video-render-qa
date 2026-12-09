@@ -10,20 +10,10 @@ on:
     branches: [main]
     paths:
       - "python/**"
-      # test_threshold_sources scans these source trees for untagged threshold constants
-      - "modules/remotion-kit/src/**"
-      - "modules/physanim/src/**"
-      - "modules/mjbx/crates/**"
-      - "docs/THRESHOLDS.md"
       - ".github/workflows/render-qa.yml"
   pull_request:
     paths:
       - "python/**"
-      # test_threshold_sources scans these source trees for untagged threshold constants
-      - "modules/remotion-kit/src/**"
-      - "modules/physanim/src/**"
-      - "modules/mjbx/crates/**"
-      - "docs/THRESHOLDS.md"
       - ".github/workflows/render-qa.yml"
   workflow_dispatch:
 

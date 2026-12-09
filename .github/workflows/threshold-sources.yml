@@ -1,0 +1,52 @@
+name: threshold-sources
+
+# test_threshold_sources scans source trees outside python/ (the kit, physanim, the mjbx crates) for threshold
+# constants without a threshold-source tag (docs/THRESHOLDS.md). The full render-qa workflow is path-filtered to
+# python/**, so a change in those trees never ran this test. This small job runs only that test, on ubuntu.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "modules/remotion-kit/src/**"
+      - "modules/physanim/src/**"
+      - "modules/mjbx/crates/**"
+      - "docs/THRESHOLDS.md"
+      - "python/tests/test_threshold_sources.py"
+      - ".github/workflows/threshold-sources.yml"
+  pull_request:
+    paths:
+      - "modules/remotion-kit/src/**"
+      - "modules/physanim/src/**"
+      - "modules/mjbx/crates/**"
+      - "docs/THRESHOLDS.md"
+      - "python/tests/test_threshold_sources.py"
+      - ".github/workflows/threshold-sources.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: threshold-sources-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  threshold-sources:
+    name: threshold tags (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - name: Sync the locked environment
+        run: uv sync --locked --python 3.13
+      - name: Every threshold constant carries a source tag
+        run: uv run --no-sync --python 3.13 pytest -q tests/test_threshold_sources.py

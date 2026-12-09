@@ -14,6 +14,10 @@ export const BACKDROP_GLSL_PROVENANCE = {
     "LEGACY_UNDERTONES",
     "LEGACY_PRESET_IDS"
   ],
+  "thresholdTags": {
+    "MINERAL_CHROMA_MAX": "threshold-source: S (provisional, agent-set 2026-12-09, pending owner label; design choice, not a measurement: OKLCH chroma bound of the mineral palette)",
+    "RISO_INK_CHROMA_MAX": "threshold-source: S (provisional, agent-set 2026-12-09, pending owner label; design choice, not a measurement: OKLCH chroma bound of risograph inks, a little above the mineral bound and still far from neon)"
+  },
   "inputs": {
     "glsl/common.glsl": "ec72a7e787cc98a89956fd5087e8df3594db34a0c70cba40d282e1883a273329",
     "glsl/fullscreen.vert": "789ad308812eb5fc0926c31a14ae674ddd3aae690d51dae2d704eb2c7a4137ad",
@@ -34,7 +38,7 @@ export const BACKDROP_GLSL_PROVENANCE = {
     "glsl/linen": "35c4e1ef5eb1641bcae05d036d07d0e06098c97108312c49934fd10f48bcf1e3",
     "glsl/glass": "38e7e95da4a8236232f6b7feafc732551ee2c2d24d8c29eb86b135f58d3b2fbb",
     "glsl/risograph": "102aad5b5fb5e935c97e3a4e05dfd719c669676bd23dc4a4e86a201acf4c9a00",
-    "core/render": "ae25b045bdc11b3d530cca236b41d9b90352c51232fe8502e228c87183f097c0"
+    "core/render": "3d06ceabaa0b37e965e01c55bf51aaddcf448790c8aeaf4d91144b36d8455ab4"
   },
   "core": "core/render.ts"
 } as const;
