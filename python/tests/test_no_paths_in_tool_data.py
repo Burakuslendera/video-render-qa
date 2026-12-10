@@ -354,6 +354,83 @@ def test_machine_record_gpu_error_text_is_scrubbed(account, fake_process_table, 
     assert_no_leak(d, tmp_path, extra=(account,))
 
 
+# ---------------------------------------------------------------- stitch-audit
+
+def test_stitch_audit_stores_base_names_only(tmp_path):
+    from synth_media import moving_frames, write_video
+    d = tmp_path / "work" / "sections"
+    d.mkdir(parents=True)
+    a = write_video(d / "sec_a.mp4", moving_frames(10, w=96, h=54))
+    b = write_video(d / "sec_b.mp4", moving_frames(10, seed=4, w=96, h=54))
+    out = tmp_path / "res" / "st.json"
+    out.parent.mkdir()
+    run_cli("render_qa.stitch_audit", "--sections", f"{a},{b}", "--expected-frames", "10,10", "--source", a,
+            "--grid", "4x3", "-o", out)
+    z = load(out)
+    assert {g["id"] for g in z["gates"]} >= {"ST01", "ST02", "ST03", "ST04", "ST05", "ST06"}
+    assert any("sec_a.mp4" in k for k in z["inputs"])
+    assert_no_leak(z, tmp_path)
+
+
+def test_stitch_audit_ffmpeg_failure_text_is_scrubbed(tmp_path):
+    from render_qa import stitch_audit
+    bad = tmp_path / "private_dir" / "not_a_video.mp4"
+    bad.parent.mkdir()
+    bad.write_bytes(b"not a video")
+    g = stitch_audit.gate_st05([bad], 30.0, False)
+    assert_no_leak(g, tmp_path)
+
+
+def _cut_mid_path_text(account):
+    """A long absolute path first, then filler: a 300-character cut (from either end) lands inside the path."""
+    path = win("Users", account, "AppData", "Local", "Temp", "private_render_dir_alpha", "private_render_dir_beta",
+               "private_render_dir_gamma", "private_render_dir_delta", "private_render_dir_epsilon", "section_a.mp4")
+    return path + ": Invalid data found when processing input " + "x" * 400 + " " + path
+
+
+def test_stitch_audit_ffmpeg_stderr_is_scrubbed_before_it_is_cut(tmp_path, monkeypatch):
+    from synth_media import moving_frames, write_video
+    from render_qa import stitch_audit
+    account = "Z" + chr(0xF6) + "e " + chr(0xDC) + "ser"
+    text = _cut_mid_path_text(account)
+    a = write_video(tmp_path / "a.mp4", moving_frames(8, w=96, h=54))
+    b = write_video(tmp_path / "b.mp4", moving_frames(8, seed=4, w=96, h=54))
+    real = subprocess.run
+
+    def fake(cmd, *args, **kw):
+        if any("freezedetect" in str(c) for c in cmd):
+            return SimpleNamespace(returncode=1, stdout="", stderr=text)
+        return real(cmd, *args, **kw)
+
+    monkeypatch.setattr(stitch_audit.subprocess, "run", fake)
+    g = stitch_audit.gate_st02([a, b], -45.0, 0.5, False)
+    assert g["status"] == "NOTM"
+    assert_no_leak(g, tmp_path, extra=(account, "private_render_dir"))
+
+
+def test_frame_stream_failure_text_is_scrubbed_before_it_is_cut(tmp_path, monkeypatch):
+    import io
+    from render_qa import frame_stream
+    account = "Z" + chr(0xF6) + "e " + chr(0xDC) + "ser"
+    text = _cut_mid_path_text(account)
+
+    class FakeFfmpeg:
+        def __init__(self, cmd, stdout=None, stderr=None, **kw):
+            stderr.write(text.encode("utf-8"))
+            self.stdout = io.BytesIO(b"")
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return 1
+
+    monkeypatch.setattr(frame_stream.subprocess, "Popen", FakeFfmpeg)
+    with pytest.raises(RuntimeError) as e:
+        list(frame_stream._stream(["ffmpeg"], 10))
+    msg = str(e.value)
+    assert "section_a.mp4" in msg and len(msg) < 400
+    assert_no_leak({"m": msg}, tmp_path, extra=(account, "private_render_dir"))
 # ---------------------------------------------------------------- glyph-check
 
 def test_glyph_check_stores_font_names_only(tmp_path):

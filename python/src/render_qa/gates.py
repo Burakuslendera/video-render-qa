@@ -69,6 +69,7 @@ NAMESPACES = {
     "S": "render_qa screen gates (S01-S07)",
     "RS": "render_qa resource-sampler (RS01-RS02)",
     "FM": "render_qa final-mux (FM01-FM04)",
+    "ST": "render_qa stitch-audit (ST01-ST06)",
     "GL": "render_qa glyph-check (GL01-GL02)",
 }
 

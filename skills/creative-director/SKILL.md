@@ -50,10 +50,12 @@ The user should not have to know about presets, guards or QA flags. You handle t
    ```
 
    `rejected` must be empty. Fix the cause: shorten the span, write a real reason, drop an event. Never raise a cap.
-3. **Run QA with the matching flags.** Only these two gates read the file:
+3. **Run QA with the matching flags.** Only these three tools read the file:
    - `uv run flicker-scan <video> --intended intended-events.json` (kinds `flash`, `pop`, `glitch`, `cut`)
    - `uv run screen-gates --video <video> --intended intended-events.json` (`offscreen`, `cutaway` for S02; `hold`
      for S01, see below)
+   - `uv run stitch-audit --sections a.mp4,b.mp4 --intended intended-events.json` (sectioned renders: `hold` for
+     ST02 freezes; `flash`, `pop`, `glitch`, `cut` for ST04 outlier runs)
 
    S01 still reports static windows and blank runs: a warning by default, a failure only with `--strict-style`. The
    dead-hold rule is no longer a scene rule, so do not shape a scene around it. `hold` declarations cover both static
@@ -63,9 +65,9 @@ The user should not have to know about presets, guards or QA flags. You handle t
 
 | Kind | Max span (frames) | Read by |
 | --- | --- | --- |
-| `flash`, `pop`, `glitch` | 15 | `flicker-scan` |
-| `cut` | 3 | `flicker-scan` |
-| `hold` | 180 | `screen-gates` S01 |
+| `flash`, `pop`, `glitch` | 15 | `flicker-scan`, `stitch-audit` ST04 |
+| `cut` | 3 | `flicker-scan`, `stitch-audit` ST04 |
+| `hold` | 180 | `screen-gates` S01, `stitch-audit` ST02 |
 | `offscreen`, `cutaway` | 180 | `screen-gates` S02 |
 
 Unique covered frames may not exceed 25% of the clip, checked per group (flicker+cut, hold, offscreen+cutaway) and
