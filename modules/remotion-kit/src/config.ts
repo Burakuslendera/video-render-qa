@@ -119,7 +119,7 @@ export class StyleKitLintPlugin {
  * Residual: `renderMedia()` called from your own code does not read `remotion.config.ts`.
  *
  * Throws at once for an invalid lint configuration (unknown rule id in `disableLintRules`, `profile: 'channel-strict'`
- * with a preset other than `strict` or with a style rule disabled). Records the effective profile and preset for
+ * with a preset other than `strict` or with a style rule disabled, or any profile with a fixed-owner-decision rule such as `mascot` disabled). Records the effective profile and preset for
  * `getActiveProfile()` / `getActiveLintPreset()`.
  */
 export function applyStyleKitConfig(config: RemotionConfigLike, options: StyleKitConfigOptions = {}): { concurrency: 1 } {

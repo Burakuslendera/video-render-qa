@@ -4,6 +4,8 @@ import {
   checkStylesDetailed,
   isStyleAllowed,
   type StyleAllow,
+  type StyleException,
+  styleExceptionProblem,
   type StyleRuleKind,
 } from '../src/guards/StyleGuard.js';
 import { MockElement, makeRoot, withMockComputedStyle, type MockStyle } from './harness/style-mock.js';
@@ -12,8 +14,8 @@ function kindsOf(findings: { kind: string }[]): StyleRuleKind[] {
   return findings.map((v) => v.kind as StyleRuleKind);
 }
 
-// Taste checks (text-shadow, palette) are warnings since 2026-12-09: they never become violations. These
-// helpers read them from `warnings`, leaving out the escape-hatch notes (`style-escape`).
+// Text shadow is free (owner decision): nothing here is checked in the default profile any more; the palette check is
+// strict-only and warns. These helpers read warnings, leaving out the escape-hatch notes (`style-escape`).
 type Taste = { kind: string; msg: string; severity?: string };
 const notesOf = (r: { warnings: Taste[] }): Taste[] => r.warnings.filter((w) => w.kind === 'style-escape');
 const tasteOf = (r: { warnings: Taste[] }): Taste[] => r.warnings.filter((w) => w.kind !== 'style-escape');
@@ -35,7 +37,7 @@ test('isStyleAllowed: matches id, wildcard, kinds, inclusive frameRange, and req
   ];
 
   assert.equal(isStyleAllowed(allow, 'card', 'palette', 10), true);
-  assert.equal(isStyleAllowed(allow, 'card', 'text-shadow', 20), true);
+  assert.equal(isStyleAllowed(allow, 'card', 'palette', 20), true);
   assert.equal(isStyleAllowed(allow, 'card', 'style-config', 15), false);
   assert.equal(isStyleAllowed(allow, 'card', 'palette', 9), false);
   assert.equal(isStyleAllowed(allow, 'card', 'palette', 21), false);
@@ -45,7 +47,7 @@ test('isStyleAllowed: matches id, wildcard, kinds, inclusive frameRange, and req
   // Wildcard matches any id, including empty id, but only together with a frameRange
   assert.equal(isStyleAllowed([{ id: '*', frameRange: [0, 100], reason: 'scene opt-out' }], '', 'palette', 5), true);
   assert.equal(isStyleAllowed([{ id: '*', kinds: ['palette'], frameRange: [0, 10], reason: 'svg only' }], 'any', 'palette', 10), true);
-  assert.equal(isStyleAllowed([{ id: '*', kinds: ['palette'], frameRange: [0, 10], reason: 'svg only' }], 'any', 'text-shadow', 5), false);
+  assert.equal(isStyleAllowed([{ id: '*', kinds: ['palette'], frameRange: [0, 10], reason: 'svg only' }], 'any', 'style-config', 5), false);
   assert.equal(isStyleAllowed([{ id: '*', frameRange: [0, 10], reason: 'range' }], 'any', 'palette', 11), false);
   assert.equal(isStyleAllowed([{ id: '*', reason: 'global opt-out' }], '', 'palette', 5), false, 'blanket wildcard is rejected');
   assert.equal(isStyleAllowed([{ id: '*', reason: 'global opt-out' }], 'any', 'palette'), false);
@@ -77,32 +79,21 @@ test('isStyleAllowed: matches id, wildcard, kinds, inclusive frameRange, and req
   );
 });
 
-test('checkStyles: reports only text-shadow (a warning); blur filters, soft box shadows and SVG blur primitives are not findings', () => {
+test('checkStyles: nothing is a finding in the default profile (text shadow, blur filters, soft box shadows, SVG blur)', () => {
   const root = makeRoot([
     new MockElement('div', { id: 'panel', style: ALL_CSS_VIOLATIONS }),
     new MockElement('div', { id: 'frosted', style: { backdropFilter: 'blur(6px)' } }),
     new MockElement('feGaussianBlur', { attrs: { stdDeviation: '3' } }),
   ]);
-
-  const violations = taste(root);
-  assert.deepEqual(kindsOf(violations), ['text-shadow']);
+  const res = withMockComputedStyle(() => checkStylesDetailed(root));
+  assert.deepEqual(res.violations, []);
+  assert.deepEqual(res.warnings, []);
 });
 
-test('checkStyles: data-style-exempt with a reason text exempts every rule kind', () => {
-  const root = makeRoot([
-    new MockElement('div', {
-      id: 'exempt-box',
-      attrs: { 'data-style-exempt': 'soft focus pull on the hero card' },
-      style: ALL_CSS_VIOLATIONS,
-    }),
-    new MockElement('feGaussianBlur', {
-      attrs: { 'data-style-exempt': 'soft focus pull on the hero card', stdDeviation: '2' },
-    }),
-  ]);
-
+test('checkStyles: a data-style-exempt reason text raises no warning', () => {
+  const root = makeRoot([new MockElement('div', { id: 'a', attrs: { 'data-style-exempt': 'soft focus pull on the hero card' }, style: ALL_CSS_VIOLATIONS })]);
   const res = withMockComputedStyle(() => checkStylesDetailed(root));
-  assert.deepEqual(tasteOf(res), []);
-  assert.deepEqual(notesOf(res), [], 'a clean reason text raises no warning');
+  assert.deepEqual(res.warnings, []);
 });
 
 test('checkStyles: empty, "true" and "*" data-style-exempt exempt nothing and warn (default profile)', () => {
@@ -112,29 +103,17 @@ test('checkStyles: empty, "true" and "*" data-style-exempt exempt nothing and wa
       new MockElement('feGaussianBlur', { attrs: { 'data-style-exempt': val, stdDeviation: '2' } }),
     ]);
     const res = withMockComputedStyle(() => checkStylesDetailed(root));
-    assert.deepEqual(kindsOf(tasteOf(res)), ['text-shadow'], `value "${val}" must not exempt`);
+    assert.deepEqual(tasteOf(res), [], `value "${val}"`);
     assert.equal(notesOf(res).length, 2, `value "${val}" warns once per carrying element`);
     assert.ok(notesOf(res).every((w) => w.kind === 'style-escape' && w.severity === 'warn' && /reason/.test(w.msg)));
   }
 });
 
-test('checkStyles: data-style-exempt-kinds narrows a reason text to the listed kinds', () => {
-  const root = makeRoot([
-    new MockElement('div', {
-      attrs: { 'data-style-exempt': 'frosted title plate', 'data-style-exempt-kinds': 'palette' },
-      style: ALL_CSS_VIOLATIONS,
-    }),
-  ]);
-  const res = withMockComputedStyle(() => checkStylesDetailed(root));
-  assert.deepEqual(kindsOf(tasteOf(res)), ['text-shadow']);
-  assert.deepEqual(notesOf(res), []);
-});
-
-test('checkStyles: data-style-exempt bare kind list (whitespace and comma separated) still works but warns about the missing reason', () => {
+test('checkStyles: a bare kind list (including the removed text-shadow and filter kinds) stays a kind list and warns about the missing reason', () => {
   const root = makeRoot([
     new MockElement('div', { id: 'one', attrs: { 'data-style-exempt': 'text-shadow' }, style: ALL_CSS_VIOLATIONS }),
     new MockElement('div', { id: 'two', attrs: { 'data-style-exempt': 'text-shadow,' }, style: ALL_CSS_VIOLATIONS }),
-    new MockElement('div', { id: 'three', attrs: { 'data-style-exempt': ' text-shadow ' }, style: ALL_CSS_VIOLATIONS }),
+    new MockElement('div', { id: 'three', attrs: { 'data-style-exempt': ' filter, svg-blur box-shadow-glow ' }, style: ALL_CSS_VIOLATIONS }),
   ]);
   const res = withMockComputedStyle(() => checkStylesDetailed(root));
   assert.deepEqual(tasteOf(res), []);
@@ -142,125 +121,9 @@ test('checkStyles: data-style-exempt bare kind list (whitespace and comma separa
   assert.ok(notesOf(res).every((w) => /without a reason/.test(w.msg)));
 });
 
-test('checkStyles: a legacy bare kind list that names a removed kind stays a kind list (only its live kinds are exempt)', () => {
-  const root = makeRoot([
-    // "filter" and "svg-blur" no longer exist; the list is still a kind list, not a reason text that exempts everything
-    new MockElement('div', { id: 'removed-only', attrs: { 'data-style-exempt': 'filter' }, style: ALL_CSS_VIOLATIONS }),
-    new MockElement('div', { id: 'removed-many', attrs: { 'data-style-exempt': 'filter, svg-blur box-shadow-glow' }, style: ALL_CSS_VIOLATIONS }),
-    new MockElement('div', { id: 'mixed', attrs: { 'data-style-exempt': 'filter, text-shadow' }, style: ALL_CSS_VIOLATIONS }),
-  ]);
-  const res = withMockComputedStyle(() => checkStylesDetailed(root));
-  // only the "mixed" element is exempt from text-shadow; the two removed-only lists exempt nothing live
-  assert.equal(tasteOf(res).filter((w) => w.kind === 'text-shadow').length, 2);
-  assert.ok(tasteOf(res).every((w) => !/mixed/.test(w.msg)), 'the element that lists text-shadow is exempt');
-  assert.equal(notesOf(res).length, 3, 'each bare kind list still warns about the missing reason');
-  assert.ok(notesOf(res).every((w) => /without a reason/.test(w.msg)));
-});
-
-test('checkStyles: data-style-exempt inherits from ancestor (full and partial)', () => {
-  const fullGroup = new MockElement('section', {
-    attrs: { 'data-style-exempt': 'intentional blur scene, approved' },
-    children: [
-      new MockElement('div', { style: ALL_CSS_VIOLATIONS }),
-      new MockElement('svg', {
-        children: [new MockElement('feGaussianBlur', { attrs: { stdDeviation: '4' } })],
-      }),
-    ],
-  });
-
-  const partialGroup = new MockElement('section', {
-    attrs: { 'data-style-exempt': 'intentional blur scene', 'data-style-exempt-kinds': 'palette' },
-    children: [
-      new MockElement('div', { id: 'child', style: ALL_CSS_VIOLATIONS }),
-      new MockElement('svg', {
-        children: [new MockElement('feGaussianBlur', { attrs: { stdDeviation: '4' } })],
-      }),
-    ],
-  });
-
-  const root = makeRoot([fullGroup, partialGroup]);
-  const violations = taste(root);
-  assert.deepEqual(kindsOf(violations), ['text-shadow']);
-});
-
-test('checkStyles: allow resolves element id via data-style-id, data-label, id, and wildcard', () => {
-  const root = makeRoot([
-    new MockElement('div', {
-      id: 'fallback-id',
-      attrs: { 'data-style-id': 'custom-style-id', 'data-label': 'ignored-label' },
-      style: { filter: 'blur(3px)' },
-    }),
-    new MockElement('div', {
-      id: 'ignored-id',
-      attrs: { 'data-label': 'card-label' },
-      style: { textShadow: '0px 1px 2px black' },
-    }),
-    new MockElement('div', {
-      id: 'plain-id',
-      style: { boxShadow: GLOW_SHADOW },
-    }),
-  ]);
-
-  // Verify data-style-id takes precedence over data-label and id
-  const wrongPriority = taste(root, {
-      allow: [
-        { id: 'ignored-label', reason: 'should not match when data-style-id is set' },
-        { id: 'fallback-id', reason: 'should not match when data-style-id is set' },
-        { id: 'ignored-id', reason: 'should not match when data-label is set' },
-      ],
-  });
-  assert.deepEqual(kindsOf(wrongPriority), ['text-shadow']);
-
-  // Verify exact matching for all three identity sources
-  const exactMatch = taste(root, {
-      allow: [
-        { id: 'custom-style-id', reason: 'backdrop blur card' },
-        { id: 'card-label', reason: 'title contrast shadow' },
-        { id: 'plain-id', reason: 'ambient glow panel' },
-      ],
-  });
-  assert.deepEqual(exactMatch, []);
-
-  // Verify wildcard matches unnamed elements including SVG blur primitives
-  const unnamedRoot = makeRoot([
-    new MockElement('div', { style: { textShadow: '0px 1px 2px black' } }),
-    new MockElement('feGaussianBlur', { attrs: { stdDeviation: '2' } }),
-  ]);
-  assert.deepEqual(kindsOf(taste(unnamedRoot, { frame: 12 })), ['text-shadow'], 'unnamed element: warned without an allow');
-  const wildcardMatch = taste(unnamedRoot, {
-      frame: 12,
-      allow: [{ id: '*', kinds: ['text-shadow', 'palette'], frameRange: [0, 30], reason: 'intentional blur scene' }],
-  });
-  assert.deepEqual(wildcardMatch, []);
-});
-
-test('checkStyles: allow enforces kinds, frameRange, and rejects empty reason', () => {
-  const root = makeRoot([
-    new MockElement('div', {
-      attrs: { 'data-style-id': 'hero' },
-      style: ALL_CSS_VIOLATIONS,
-    }),
-  ]);
-
-  const allow: StyleAllow[] = [
-    { id: 'hero', kinds: ['text-shadow'], frameRange: [30, 60], reason: 'hero title plate' },
-    { id: 'hero', kinds: ['text-shadow'], frameRange: [70, 80], reason: '   ' },
-    { id: 'hero', kinds: ['palette'], frameRange: [0, 99], reason: 'another kind' },
-  ];
-  const at = (frame?: number) => kindsOf(taste(root, { frame, allow }));
-  assert.deepEqual(at(45), [], 'inside the frame range with a reason: silenced');
-  assert.deepEqual(at(30), []);
-  assert.deepEqual(at(60), []);
-  assert.deepEqual(at(29), ['text-shadow'], 'before the range');
-  assert.deepEqual(at(61), ['text-shadow'], 'after the range');
-  assert.deepEqual(at(75), ['text-shadow'], 'a blank reason silences nothing');
-  assert.deepEqual(at(undefined), ['text-shadow'], 'unknown frame never matches');
-});
-
-test('taste checks warn and never become violations (default profile)', () => {
-  const root = makeRoot([new MockElement('div', { id: 'panel', style: ALL_CSS_VIOLATIONS })]);
-  const res = withMockComputedStyle(() => checkStylesDetailed(root));
-  assert.deepEqual(res.violations, [], 'no violation: nothing here may fail a render');
-  assert.deepEqual(kindsOf(tasteOf(res)), ['text-shadow']);
-  assert.ok(tasteOf(res).every((w) => (w as { severity?: string }).severity === 'warn'));
+test('types: removed kinds are accepted by StyleAllow.kinds and StyleException.kind so existing callers compile', () => {
+  const allow: StyleAllow[] = [{ id: 'hero', kinds: ['text-shadow', 'filter', 'border-radius'], reason: 'old entry' }];
+  const exceptions: StyleException[] = [{ kind: 'text-shadow', frameRange: [0, 5], reason: 'old entry' }];
+  assert.equal(isStyleAllowed(allow, 'hero', 'palette'), false, 'a removed kind never matches a live one');
+  assert.equal(styleExceptionProblem(exceptions[0]), null, 'a removed kind is a valid no-op exception');
 });

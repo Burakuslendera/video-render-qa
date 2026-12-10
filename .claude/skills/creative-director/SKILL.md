@@ -23,11 +23,15 @@ Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.
   looks); the user chooses. Do not settle it alone.
 - **Cursor:** you decide how the macOS cursor is used (actions, pointing, marking). There is no fixed choreography.
 - **Critique your own output ruthlessly.** Report what is weak; never give an optimistic summary.
-- **Gates and taste.** Technical safeguards are gates (text floor, overflow, edge and collision, the single font and
-  its glyph coverage, determinism, the data guard, flash and QA gates). Taste is not a gate: style checks warn, they do
-  not fail.
+- **Gates and taste.** Technical safeguards are gates (text floor, overflow, edge and collision, font-face glyph
+  coverage when `requiredChars` is given, determinism, the data guard, flash and QA gates). Taste is not a gate: the one style check left
+  (off-palette colour in a channel build) warns, it does not fail. Text shadow is available as an option: use it if the
+  scene calls for it, your call. It is not a substitute for contrast: text legibility stays a hard technical gate.
 - **Fixed decisions of the owner:** no mascot, character or AI imagery; JetBrains Mono only; the rendering tools are
-  never named or shown as a video's subject; in a 3D video the identity applies to textures only.
+  never named or shown as a video's subject; in a 3D video the identity applies to textures only. What the kit really
+  checks: source code only for the words `mascot` / `maskot` (an error in every lint profile, never disable-able);
+  the words character, karakter and ai-gen only in image asset file names. JetBrains Mono is not enforced by the kit (a
+  channel decision checked elsewhere or by review): you keep to it yourself.
 
 ## Step 0: plumbing you do yourself (no questions, no announcements)
 
@@ -48,10 +52,11 @@ The user should not have to know about presets, guards or QA flags. You handle t
 3. **Run QA with the matching flags.** Only these two gates read the file:
    - `uv run flicker-scan <video> --intended intended-events.json` (kinds `flash`, `pop`, `glitch`, `cut`)
    - `uv run screen-gates --video <video> --intended intended-events.json` (`offscreen`, `cutaway` for S02; `hold`
-     only matters for S01's blank-frame check, see below)
+     for S01, see below)
 
-   S01's blank-frame part is a technical check. Its static-window part is informational only: it is not a rule for
-   scenes, so do not shape a scene around it (the dead-hold rule was deleted by the owner).
+   S01 still reports static windows and blank runs: a warning by default, a failure only with `--strict-style`. The
+   dead-hold rule is no longer a scene rule, so do not shape a scene around it. `hold` declarations cover both static
+   and blank runs.
 
    Cut-jump (S07) does not read the file; it takes `--cuts` or `--auto-cuts`.
 
@@ -67,13 +72,14 @@ overall. `toIntendedEvents` applies the same caps as `python/src/render_qa/inten
 
 ## Escapes are for technical gates only
 
-Taste is not a gate, so a taste check (text shadow, palette) never needs an escape: leave the warning, or change the
-look if you disagree with it. Escapes exist only for technical gates, and these hide a real problem instead of solving it.
+Taste is not a gate, so a taste check (the channel palette) never needs an escape: leave the warning, or change the
+look if you disagree with it. Escapes are for technical gates only, and these hide a real problem instead of solving it.
 Do not add them, suggest them, or reach for them when a technical check fails:
 
 - guard `allow` entries (especially `id: '*'`) and the `data-edge-exempt`, `data-collision-exempt`,
   `data-floor-exempt` attributes (`data-style-exempt` is never needed: style findings only warn)
-- `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict`
+- `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, loosening `technical-only` or `strict` (the mascot
+  checks cannot be disabled or allowed in any profile; naming them is itself an error)
 - `intended-events` for something that is a bug, only to silence it (a flicker, clip or collision is fixed, not declared)
 
 If a deliberate overlap or exemption seems necessary, change the design. If it still seems necessary, stop and
@@ -124,7 +130,8 @@ hold: text must stay above the size floor after the zoom, the camera speed warni
 6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA. Report what is still weak.
 
 Determinism is a gate: no `Math.random`; grain and every other animation are a pure function of the frame. The rest of
-the look is your taste. Only two things are even warned about: text shadow and (in a channel build) off-palette colours.
+the look is your taste. Only a few things are even warned about: camera speed and cursor speed over their `maxSpeed`, and (in a channel build)
+off-palette colours. Text shadow is free.
 Blur, glow, bloom, box and drop shadows, corner radius, shadow offsets and spacing are not checked at all.
 
 ## Handoff: reversible surprise

@@ -63,9 +63,9 @@ Keep ranges tight and reasons concrete so frames outside the declared window are
 
 ## 4. Escapes are for technical gates only
 
-Taste is not a gate: a taste check (text shadow, palette) only warns and never needs an escape. Technical convenience is the agent's; exemptions are not. The skill lists these as things never to add, suggest, or use to make a failing technical check pass:
+Taste is not a gate: the one taste check left (the channel palette, in a channel build) only warns and never needs an escape. Escapes are for technical gates only. Technical convenience is the agent's; exemptions are not. The skill lists these as things never to add, suggest, or use to make a failing technical check pass:
 
-- guard `allow` entries (above all `id: '*'`) and the `data-style-exempt`, `data-edge-exempt`, `data-collision-exempt`, `data-floor-exempt` attributes
+- guard `allow` entries (above all `id: '*'`) and the `data-edge-exempt`, `data-collision-exempt`, `data-floor-exempt` attributes (`data-style-exempt` is never needed: style findings only warn)
 - `lint-allow:` comments, `disableLintRules`, `lintPreset: 'off'`, or any loosening of the active preset
 - declaring a bug in `intended-events.json` to silence it
 
@@ -100,7 +100,7 @@ Since 2026-12-09 the kit has no ready-made object components. Design agents kept
 
 ## 7. Camera and motion are designed too
 
-Since 2026-12-09 the kit no longer limits camera and motion language: any zoom (push-in, pull-out, punch zoom) and any easing, including spring, bounce, overshoot and motion blur, are allowed, and a scene may define its own named curves (`tokens.curves`) and durations. The motion tokens are defaults, not a cage. What stays: text above the size floor after the zoom (reported by `TextFloorGuard`), the camera speed warning (zoom counts toward the speed) and determinism (no `Math.random`; grain and every other animation must be a pure function of the frame, so animated grain is allowed when it is frame-deterministic). Glow, bloom, blur, soft and drop shadows, corner radius and spacing are not banned and not checked; only text shadow and, in a channel build, off-palette colours warn. The Compare step also compares camera and motion language with earlier scenes.
+Since 2026-12-09 the kit no longer limits camera and motion language: any zoom (push-in, pull-out, punch zoom) and any easing, including spring, bounce, overshoot and motion blur, are allowed, and a scene may define its own named curves (`tokens.curves`) and durations. The motion tokens are defaults, not a cage. What stays: text above the size floor after the zoom (reported by `TextFloorGuard`), the camera speed warning (zoom counts toward the speed) and determinism (no `Math.random`; grain and every other animation must be a pure function of the frame, so animated grain is allowed when it is frame-deterministic). Glow, bloom, blur, soft and drop shadows, corner radius and spacing are not banned and not checked; text shadow is free too (your call per scene; legibility is still a technical gate, so a shadow never replaces contrast), and only off-palette colours (in a channel build) warn. The camera and cursor speed warnings stay. The Compare step also compares camera and motion language with earlier scenes.
 
 ## 8. Reversible surprise contract
 
@@ -117,6 +117,10 @@ Creative flourish:
 - Declared the hold through toIntendedEvents (kind hold) for screen-gates --intended.
 - Revert: parallax factor 0 and delete the hold decision.
 ```
+
+## 9. Direction: why the skill is written this way
+
+The skill's Direction section follows decisions of the owner. Two target feels exist because the channel needs both: a brisk, clear explainer (key term grows, the idea climbs step by step, a new diagram step every few seconds) and evidence-led analysis (the source on screen, read through emphasis and zoom, a small concept chip, measured pace). Per scene the agent picks one, mixes them, or uses both; never another channel's identity. The agent offers alternatives (look, mode mix, camera, objects) and the user chooses, because taste is the user's call and one unrequested guess wastes a render. 3D is decided with the user: the agent proposes more than ten alternatives (when it appears, how much, how it looks) instead of settling it alone. The cursor is free: the agent decides how it is used, with no fixed choreography. Self-critique is ruthless: the agent reports what is weak and never gives an optimistic summary, since an optimistic summary hides exactly what the user needs to judge.
 
 ## Related
 

@@ -37,9 +37,11 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   `rot` stays reserved (roll is not implemented in the layer maths). Readability stays checked: `TextFloorGuard` measures the
   font size after the zoom scale (layout box), so a zoom that shrinks text under the floor is reported (`TextFloorGuard` is
   report-only by default; it fails the render only with `mode="throw"` / `guardMode="throw"`), and the `maxSpeed` warning stays.
-  The speed measure counts zoom too (1000 px per unit of zoom per frame, like `EdgeGuard`), so a fast punch zoom reports; the
-  report is a warning, not an error. The camera zoom is clamped to a small positive minimum (`MIN_CAMERA_ZOOM`, 0.05) and
-  `compilePath` warns once when an overshooting ease or a tiny zoom target needed the clamp.
+  The speed measure counts zoom too, with the same weight `EdgeGuard` uses (`ZOOM_SPEED_WEIGHT_PX`, 1000 px per unit of zoom per
+  frame, exported; the pan part is not scaled by zoom in `compilePath`), so a fast punch zoom reports; the report is a
+  warning, not an error. The camera zoom is clamped to a small positive minimum (`MIN_CAMERA_ZOOM`, 0.05, exported) and
+  `compilePath` warns once when an overshooting ease or a tiny zoom target needed the clamp. The clamp applies inside
+  `compilePath` only: a camera track built by hand is not clamped.
 - **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
   at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. While the zoom changes the
   translation stays fractional (no sawtooth). The rule does not blend between the two regimes: on the frame where the scale
@@ -222,7 +224,7 @@ the guard's `mode` prop, the input prop `guardMode` (for a whole render), then t
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
-| `StyleGuard` | computed styles, `data-style-exempt` | WARNS (never fails a render) about text shadows and, in `channel-strict`, off-palette colours. Blur filters, glow, soft or drop shadows, SVG blur, corner radius, shadow offsets and spacing are not checked. Default profile: `data-style-exempt="<reason text>"` (optionally with `data-style-exempt-kinds`) and `allow` entries `{id, kinds?, frameRange?, reason}` silence a warning; a bare kind list or an empty/`"true"`/`"*"` value warns because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: `data-style-exempt` and `allow` are ignored and reported as `style-escape` warnings (the findings they would hide only warn), a missing or invalid `palette` is a hard `style-config` violation, and only the typed `exceptions` list silences a warning (its removed kinds, e.g. `border-radius` or `spacing-grid`, are accepted as no-ops). The deprecated props `shadowOffsets`, `allowRadius`, `chamfer` and `spacingGrid` are accepted and ignored |
+| `StyleGuard` | computed styles, `data-style-exempt` | In the default profile it finds nothing (text shadow is free, owner decision). In `channel-strict` it WARNS (never fails a render) about off-palette colours. Text shadow, blur filters, glow, soft or drop shadows, SVG blur, corner radius, shadow offsets and spacing are not checked. Default profile: nothing is left for `data-style-exempt` or `allow` to silence, so they are never needed; a bare kind list or an empty/`"true"`/`"*"` value still warns (`style-escape`) because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: `data-style-exempt` and `allow` are ignored and reported as `style-escape` warnings (the findings they would hide only warn), a missing or invalid `palette` is a hard `style-config` violation, and only the typed `exceptions` list silences a warning (its removed kinds, e.g. `border-radius`, `spacing-grid` or `text-shadow`, are accepted as no-ops). The deprecated props `shadowOffsets`, `allowRadius`, `chamfer` and `spacingGrid` are accepted and ignored |
 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
@@ -298,7 +300,7 @@ import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
 applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
 // Opt into aesthetic rules, disable specific rules, or turn lint off:
-// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['text-shadow'] });
+// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['math-random'] }); // only technical rules can be disabled
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
 // A channel with a fixed look: strict preset, no escapes for style rules:
 // applyStyleKitConfig(Config, { profile: 'channel-strict' });
@@ -309,13 +311,17 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 `lintPreset` controls which rules are active:
 
 - `'technical-only'` (default): runs technical and determinism rules only (`math-random`,
-  `asset-without-meta`, `will-change-transform`, `transform-3d`) plus the mascot checks. Other aesthetic rules are opt-in.
-- `'strict'`: enables the remaining aesthetic rule (`text-shadow`, a warning) in addition to technical rules. The mascot /
-  character checks (`mascot`, `banned-asset-name`) run in every preset except `off`, including `technical-only`.
-- `'off'`: skips the lint entirely.
+  `asset-without-meta`, `will-change-transform`, `transform-3d`) plus the mascot checks. No aesthetic rule is left to opt into.
+- `'strict'`: the same set as `technical-only` today (text shadow is free and no other aesthetic rule exists); it stays as the
+  preset a channel profile forces. The mascot / character checks (`mascot`, `banned-asset-name`) run in every preset except
+  `off`, including `technical-only`.
+- `'off'`: skips the lint entirely, including the mascot checks. Nothing else can turn the mascot checks off: this is the one
+  way to skip them, so it is a visible, deliberate configuration (and `channel-strict` rejects it).
 
 `disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
-`disableLintRules: ['math-random']`). An unknown rule id (in `disableLintRules`, `--disable` or `lint-allow`) is an error,
+`disableLintRules: ['math-random']`). Only technical rules can be disabled: `mascot` and `banned-asset-name` are fixed owner
+decisions (error severity), so naming them in `disableLintRules` / `--disable` is itself an error in every profile, and a
+`lint-allow` for them is a `lint-allow-forbidden` error that grants nothing. An unknown rule id (in `disableLintRules`, `--disable` or `lint-allow`) is an error,
 never a silent no-op. A `--concurrency` other than 1 on the command line always fails the
 bundle, even when `lintPreset: 'off'`.
 
@@ -325,22 +331,23 @@ read the preset the same way, so the lint and the runtime `StyleGuard` agree.
 
 `profile` selects the kit profile:
 
-- `'default'` (default): the preset, `disableLintRules` and `lint-allow` work as configured.
+- `'default'` (default): the preset, `disableLintRules` and `lint-allow` work as configured for technical rules (the mascot checks accept neither, see above).
 - `'channel-strict'`: for a channel with a fixed look. The preset is forced to `strict` (leave `lintPreset` unset or `'strict'`;
   `'technical-only'` or `'off'` is an error). Style rules cannot be disabled (`disableLintRules`, `--disable`) or allowed
-  (`lint-allow`). A `lint-allow` for a technical rule is accepted only with a written reason:
+  (`lint-allow`); that holds for the mascot checks in every profile (see above). A `lint-allow` for a technical rule is accepted only with a written reason:
   `lint-allow: <rule-id> -- <reason>`. The runtime `StyleGuard` then runs strict (`throw`) and, with `profile="channel-strict"`
   on the guard, enforces the channel style tokens (see Guards).
 
 Standalone CLI: `node tools/kit-lint.mjs [--preset=technical-only|strict|off] [--disable=<rule-id,...>] <dir|file>...`
 (exit 1 with error findings; warnings are printed and exit 0). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
 profile it is justified in review; under `channel-strict` the rules above apply (style rule: finding
-`lint-allow-forbidden`, a warning when the ignored escape was for a warning-level rule; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
+`lint-allow-forbidden`, an error; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
 
 ## Lint rules
 
-Two classes (owner decision 2026-12-09). Technical safeguards are errors and fail the CLI, the bundle and tests; taste
-checks are warnings that are printed and never fail anything (`severityOf`, `errorsOf`, `warningsOf` in the tool).
+Technical safeguards and the fixed owner decisions are errors and fail the CLI, the bundle and tests. No lint rule is a
+warning any more (text shadow, the last one, was removed); the warning machinery (`severityOf`, `errorsOf`, `warningsOf`)
+stays for future taste checks.
 
 - **Errors (technical / determinism, default `technical-only` preset):** `Math.random` (`math-random`, breaks
   determinism; use the seeded generator or Remotion `random`), raster images without a sidecar `.json`
@@ -348,26 +355,30 @@ checks are warnings that are printed and never fail anything (`severityOf`, `err
   functions (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
   raster is reused across frames so a frame depends on the render start frame (#137), and a bad lint configuration.
   Grain and every other animation are allowed as long as they are a pure function of the frame.
-- **Warnings (taste, `strict` preset):** `text-shadow` (readability).
 - **Errors that are not technical (every preset except `off`, fixed owner decision):** the mascot / character / AI-imagery checks
-  (`mascot` in source, `banned-asset-name` for asset file names). No mascot, character or AI imagery is a fixed decision, not a
-  taste check, so these findings fail the CLI, the bundle and tests like the technical ones; `channel-strict` allows no
-  escape for them.
-- **Not checked at all (rules deleted 2026-12-09):** spring, elastic/back/bounce easing, overshoot and motion blur;
+  (`mascot` in source, `banned-asset-name` for asset file names). Real coverage: source code is checked only for the words
+  `mascot` / `maskot` (case-insensitive); `character`, `karakter` and AI-generation tags (`ai-gen`) are checked only in image
+  asset file names (`.png`, `.jpg`, `.webp`, `.svg`). The kit does not recognise a mascot by its look, and it does not enforce
+  the channel font (JetBrains Mono): that is a channel decision checked elsewhere or by review. No mascot, character or AI imagery is a fixed decision, not a
+  taste check, so these findings fail the CLI, the bundle and tests like the technical ones; no profile allows an escape
+  (`disableLintRules`, `--disable`, `lint-allow`) for them.
+- **Not checked at all (rules deleted 2026-12-09 and later):** text shadow (free, owner decision), spring, elastic/back/bounce easing, overshoot and motion blur;
   trails, CSS blur filters and blur functions, SVG blur primitives, drop shadows and soft or multi-layer box shadows,
   bloom, glow and chromatic aberration, CSS upper/lower case transforms, and animated-grain names.
   The removed ids (`spring`, `easing-elastic-back-bounce`, `overshoot`, `bezier-overshoot`, `motion-blur`, `trail`,
   `filter-blur`, `filter-blur-fn`, `drop-shadow`, `svg-blur`, `box-shadow-glow`, `animated-grain`, `bloom-glow-ca`,
-  `text-transform-case`; exported as `REMOVED_RULE_IDS`) are still accepted as no-op aliases: a `// lint-allow: spring`
+  `text-transform-case`, `text-shadow`; exported as `REMOVED_RULE_IDS`) are still accepted as no-op aliases: a `// lint-allow: spring`
   comment, `disableLintRules: ['spring']` or `--disable=spring` from an older project does not fail and does not report.
   Only an id that never existed is `lint-allow-unknown-id` / an "Unknown lint rule id" error. In the runtime `StyleGuard`,
-  the removed kinds (`filter`, `box-shadow-glow`, `svg-blur`) still parse in a bare `data-style-exempt` kind list.
+  the seven removed kinds (`filter`, `box-shadow-glow`, `svg-blur`, `box-shadow-blur`, `shadow-offset`, `border-radius`,
+  `spacing-grid`) and `text-shadow` (eight in all; exported as `REMOVED_STYLE_KINDS`) still parse in a bare `data-style-exempt`
+  kind list and are accepted as no-op typed exceptions and `allow` kinds.
 
 ## Blind spots
 
 | What | Why it is not caught | What covers it |
 |---|---|---|
-| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); it warns and never fails a render for taste checks (see Guards) |
+| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); in `channel-strict` it warns about off-palette colours and never fails a render for them (see Guards) |
 | `renderMedia()` or `renderStill()` called from your own script | the API does not read `remotion.config.ts` | pass `concurrency: 1` yourself and call the lint first; studio render scripts do |
 | A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |

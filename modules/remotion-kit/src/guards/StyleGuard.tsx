@@ -33,16 +33,16 @@ export type { StyleAllow, StyleException, StyleProfile, StyleRuleKind };
 
 /**
  * Runtime style assert, per frame (K-E4): the static lint cannot see styles built at run time, so this reads the
- * computed style of every element and WARNS about the taste effects the style discourages: any `text-shadow`, and (channel-strict) off-palette colours. Taste checks are warnings (logged once per
+ * computed style of every element and WARNS about off-palette colours (channel-strict only). Text shadow is free (owner decision: not checked at all). Taste checks are warnings (logged once per
  * message, never a violation, never a failed render); technical findings (`style-escape`, `style-config`) stay hard. Since 2026-12-09 box shadows (soft, blurred, multi-layer), drop
  * shadows on objects, SVG blur / drop-shadow primitives, blur filters, glow, corner radius, shadow offsets and off-grid spacing are NOT findings:
  * each scene chooses them from its subject.
  *
  * Profiles:
- *  - `default` (kit-wide): the rules above, with documented, reasoned escapes:
+ *  - `default` (kit-wide): no live check is left in this profile (text shadow is free); the escape grammar below is kept so old callers still compile and are told when an exemption is empty:
  *      - DOM attribute `data-style-exempt="reason text"` on the element or an ancestor exempts every rule kind
  *        (or only the kinds named in the sibling attribute `data-style-exempt-kinds`). A bare list of rule kinds
- *        (`data-style-exempt="text-shadow"`) still exempts only those kinds but warns about the missing
+ *        (`data-style-exempt="filter"`) still exempts only those kinds but warns about the missing
  *        reason. Empty, `"true"` and `"*"` exempt nothing and warn.
  *      - `allow` entries `{ id, kinds?, frameRange?, reason }` suppress matching violations when `reason` is
  *        non-empty; element identity resolves from `data-style-id`, then `data-label`, then `id`. `id: '*'` (any
@@ -52,7 +52,7 @@ export type { StyleAllow, StyleException, StyleProfile, StyleRuleKind };
  *    findings they would hide only warn. A bad configuration (missing or unreadable palette, an invalid typed exception) is a
  *    hard violation; in `report` mode those are recorded and the render fails on its last frame. The typed `exceptions`
  *    list is the legitimate exception route; its removed kinds (border-radius, spacing-grid, shadow-offset, box-shadow-blur,
- *    filter, box-shadow-glow, svg-blur) are valid no-ops.
+ *    filter, box-shadow-glow, svg-blur, text-shadow) are valid no-ops.
  *
  * The `palette` token comes in as a prop; the caller passes it from its theme. The deprecated props `shadowOffsets`,
  * `allowRadius`, `chamfer` and `spacingGrid` are accepted so existing callers compile and are IGNORED: corner radius,
@@ -181,10 +181,6 @@ export function checkStylesDetailed(root: ParentNode = document, opts: StyleChec
       }
     }
 
-    // --- the base rules ---------------------------------------------------------------------------------
-    if (cs.textShadow && cs.textShadow !== 'none' && !isExempt(el, 'text-shadow')) {
-      warn({ msg: `${name} has a text-shadow`, kind: 'text-shadow', el: name });
-    }
     // The page chrome (html, body) is not the composition: Remotion paints its own body background behind it.
     if (!strict || isHidden(el) || PAGE_CHROME.has(el.tagName.toLowerCase())) return;
 

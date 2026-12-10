@@ -11,7 +11,6 @@ const STRICT = { preset: 'strict' as const };
 
 // Each rule has one failing and one passing sample. Samples that contain locale-sensitive text use escapes.
 const SAMPLES: Record<string, { bad: string; good: string }> = {
-  'text-shadow': { bad: "textShadow: '0 0 4px #fff'", good: "color: '#fff'" },
   'math-random': { bad: 'const r = Math.random();', good: 'const r = mulberry32(seed)();' },
   mascot: { bad: 'const mascot = 1;', good: 'const label = 1;' },
   'will-change-transform': { bad: "style={{willChange: 'transform'}}", good: "style={{willChange: 'opacity'}}" },
@@ -23,7 +22,7 @@ test('every rule has a sample, valid category, and no rule is untested', () => {
   const technical = RULES.filter((r) => r.category === 'technical').map((r) => r.id).sort();
   const style = RULES.filter((r) => r.category === 'style').map((r) => r.id);
   assert.deepEqual(technical, ['math-random', 'transform-3d', 'will-change-transform']);
-  assert.deepEqual(style.sort(), ['mascot', 'text-shadow']);
+  assert.deepEqual(style.sort(), ['mascot']);
   assert.equal(technical.length + style.length, RULES.length);
 });
 
@@ -39,19 +38,21 @@ for (const rule of RULES) {
   });
 }
 
-test('box shadows (soft, blurred, multi-layer, variable blur) are not findings; text shadows are warnings', () => {
+test('box shadows (soft, blurred, multi-layer, variable blur) are not findings; text shadows are not checked either', () => {
   assert.equal(lintSource("boxShadow: '0 0 8px red'", '<memory>', STRICT).length, 0);
   assert.equal(lintSource("boxShadow: '1px 1px 0 red, 2px 2px 0 blue'", '<memory>', STRICT).length, 0);
   assert.equal(lintSource("boxShadow: '0 0 8px red, 0 0 16px blue'", '<memory>', STRICT).length, 0);
   assert.equal(lintSource('boxShadow: `0 0 ${b}px red, 0 0 ${c}px blue`', '<memory>', STRICT).length, 0);
   assert.equal(lintSource("filter: 'drop-shadow(0 4px 8px red)'", '<memory>', STRICT).length, 0);
   assert.equal(lintSource('<feGaussianBlur stdDeviation="3" />', '<memory>', STRICT).length, 0);
-  const t = lintSource("textShadow: '0 0 4px #fff'", '<memory>', STRICT);
-  assert.deepEqual(t.map((f) => [f.rule, f.severity]), [['text-shadow', 'warn']]);
+  // text shadow is free (owner decision): not checked in any preset or profile
+  for (const src of ["textShadow: '0 0 4px #fff'", 'text-shadow: 0 0 4px red;']) {
+    assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
+    assert.deepEqual(lintSource(src, '<memory>', { profile: 'channel-strict' }), [], src);
+  }
 });
 
-test('severity: taste checks warn, technical safeguards and the mascot / character checks are errors', () => {
-  assert.equal(severityOf('text-shadow'), 'warn');
+test('severity: technical safeguards and the mascot / character checks are errors (no warn-level lint rule is left)', () => {
   // fixed owner decision: no mascot, character or AI imagery. A style rule (no escape in channel-strict) that runs in every preset but off, never a warning.
   for (const rule of ['mascot', 'banned-asset-name']) {
     assert.equal(severityOf(rule), 'error', rule);
@@ -60,9 +61,9 @@ test('severity: taste checks warn, technical safeguards and the mascot / charact
     assert.equal(severityOf(rule), 'error', rule);
   }
   const found = lintSource(`${SAMPLES['math-random'].bad}
-${SAMPLES['text-shadow'].bad}`, '<memory>', STRICT);
+textShadow: '0 0 4px #fff'`, '<memory>', STRICT);
   assert.deepEqual(errorsOf(found).map((f) => f.rule), ['math-random']);
-  assert.deepEqual(warningsOf(found).map((f) => f.rule).sort(), ['text-shadow']);
+  assert.deepEqual(warningsOf(found), []);
 });
 
 test('mascot: a finding in source and a mascot asset name are errors (they fail errorsOf), never warnings', () => {
@@ -91,7 +92,7 @@ test('mascot: a finding in source and a mascot asset name are errors (they fail 
 });
 
 test('removed rule ids are no-op aliases: lint-allow, disableRules and --disable accept them and report nothing', () => {
-  assert.equal(REMOVED_RULE_IDS.length, 14);
+  assert.equal(REMOVED_RULE_IDS.length, 15);
   for (const id of REMOVED_RULE_IDS) {
     assert.ok(!RULE_IDS.includes(id), `${id} is not a live rule`);
     assert.deepEqual(lintSource(`const x = 1; // lint-allow: ${id}`, '<memory>', STRICT), [], id);
@@ -141,14 +142,15 @@ test('comments are skipped and lint-allow suppresses exactly the named rule', ()
   assert.equal(lintSource('// Math.random()', '<memory>', STRICT).length, 0);
   assert.equal(lintSource('/* Math.random() */', '<memory>', STRICT).length, 0);
   assert.equal(lintSource('/*\n <Mascot />\n*/\nconst x = 1;', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', STRICT).length, 0);
-  assert.equal(lintSource('<Mascot /> // lint-allow: text-shadow', '<memory>', STRICT).length, 1);
+  assert.equal(lintSource('const r = Math.random(); // lint-allow: math-random', '<memory>', STRICT).length, 0);
+  assert.equal(lintSource('const r = Math.random(); // lint-allow: transform-3d', '<memory>', STRICT).length, 1);
+  assert.equal(lintSource('<Mascot /> // lint-allow: text-shadow', '<memory>', STRICT).length, 1, 'a removed id grants nothing');
 });
 
 test('fixture directory (strict): bad files fail, good files pass', () => {
   const dir = path.join(import.meta.dirname, 'fixtures', 'lint');
   const bad = lintPaths([path.join(dir, 'bad.tsx')], { root: dir, preset: 'strict' });
-  assert.ok(bad.length >= 2);
+  assert.ok(bad.length >= 1);
   assert.deepEqual(lintPaths([path.join(dir, 'good.tsx')], { root: dir, preset: 'strict' }), []);
 });
 
@@ -185,31 +187,17 @@ test('cli: exits 1 on findings, 0 when clean', () => {
   const good = spawnSync(process.execPath, [tool, '--preset=strict', path.join(dir, 'good.tsx')], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.equal(good.status, 0);
-  // a file with taste findings only: reported as warnings, exit 0
-  const dirTmp = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
-  try {
-    fs.writeFileSync(path.join(dirTmp, 'taste.tsx'), "export const t = { textShadow: '0 0 4px #fff', textShadow: '0 0 4px red' };" + '\n');
-    const warn = spawnSync(process.execPath, [tool, '--preset=strict', path.join(dirTmp, 'taste.tsx')], { encoding: 'utf8' });
-    assert.equal(warn.status, 0, warn.stderr);
-    assert.match(warn.stderr, /warnings \(\d+/);
-    assert.match(warn.stderr, /\[text-shadow\]/);
-    assert.doesNotMatch(warn.stderr, /lint failed/);
-  } finally {
-    fs.rmSync(dirTmp, { recursive: true, force: true });
-  }
 });
 
-test('audit M1: quoted property keys (JSON, string keys) are flagged for the text-shadow and will-change rules', () => {
+test('audit M1: quoted property keys (JSON, string keys) are flagged for the will-change rule', () => {
   const probes: [string, string][] = [
-    ['{ "textShadow": "0 0 6px #fff" }', 'text-shadow'],
-    ["{ 'text-shadow': '0 0 6px #fff' }", 'text-shadow'],
     ["{ 'will-change': 'transform' }", 'will-change-transform'],
     ['{ "willChange": "transform" }', 'will-change-transform'],
   ];
   for (const [src, rule] of probes) assert.ok(lintSource(src, '<memory>', STRICT).some((f) => f.rule === rule), `${rule}: ${src}`);
 });
 
-test('spring, bounce, overshoot easing and motion blur are allowed in every preset; only text shadow (a warning), non-determinism and the composited-layer rules are flagged', () => {
+test('spring, bounce, overshoot easing and motion blur are allowed in every preset; only non-determinism and the composited-layer rules are flagged', () => {
   const allowed = [
     'const v = spring({frame, fps});',
     'const e = Easing.bounce;',
@@ -226,16 +214,16 @@ test('spring, bounce, overshoot easing and motion blur are allowed in every pres
     'const motionBlur = true;',
   ];
   for (const src of allowed) assert.deepEqual(lintSource(src, '<memory>', STRICT), [], src);
-  for (const src of [SAMPLES['text-shadow'].bad, SAMPLES['math-random'].bad, SAMPLES['transform-3d'].bad]) {
+  for (const src of [SAMPLES['math-random'].bad, SAMPLES['transform-3d'].bad]) {
     assert.ok(lintSource(src, '<memory>', STRICT).length > 0, src);
   }
   const ids = new Set(RULES.map((r: { id: string }) => r.id));
-  for (const gone of ['spring', 'easing-elastic-back-bounce', 'overshoot', 'bezier-overshoot', 'motion-blur', 'trail', 'filter-blur', 'filter-blur-fn', 'bloom-glow-ca', 'text-transform-case', 'animated-grain', 'box-shadow-glow', 'drop-shadow', 'svg-blur']) assert.equal(ids.has(gone), false, gone);
+  for (const gone of ['spring', 'easing-elastic-back-bounce', 'overshoot', 'bezier-overshoot', 'motion-blur', 'trail', 'filter-blur', 'filter-blur-fn', 'bloom-glow-ca', 'text-transform-case', 'animated-grain', 'box-shadow-glow', 'drop-shadow', 'svg-blur', 'text-shadow']) assert.equal(ids.has(gone), false, gone);
 });
 
 test('a CSS universal selector line is linted; comment continuation lines are still skipped', () => {
-  assert.ok(lintSource('* { text-shadow: 0 0 4px red; }', '<memory>', STRICT).some((f) => f.rule === 'text-shadow'));
-  assert.equal(lintSource('/*\n * text-shadow: 0 0 4px red\n */', '<memory>', STRICT).length, 0);
+  assert.ok(lintSource('* { will-change: transform; }', '<memory>', STRICT).some((f) => f.rule === 'will-change-transform'));
+  assert.equal(lintSource('/*\n * will-change: transform\n */', '<memory>', STRICT).length, 0);
 });
 
 test('a raster image without a sidecar json is flagged; svg and images with a sidecar are not', () => {
@@ -253,12 +241,8 @@ test('a raster image without a sidecar json is flagged; svg and images with a si
 });
 
 test('default preset (technical-only) allows style rules and catches technical rules', () => {
-  const styleSamples = [
-    SAMPLES['text-shadow'].bad,
-  ];
-  for (const src of styleSamples) {
-    assert.deepEqual(lintSource(src), [], `default preset must allow style sample: ${src}`);
-  }
+  assert.deepEqual(lintSource("textShadow: '0 0 4px #fff'"), [], 'text shadow is not a rule');
+  assert.ok(lintSource(SAMPLES['math-random'].bad).length > 0);
 
   for (const ruleId of ['math-random', 'will-change-transform', 'transform-3d'] as const) {
     const findings = lintSource(SAMPLES[ruleId].bad);
@@ -302,10 +286,7 @@ test('disableRules suppresses both source and path rules', () => {
     lintSource(src, '<memory>', { disableRules: ['math-random'] }).map((f) => f.rule),
     ['transform-3d'],
   );
-  assert.deepEqual(
-    lintSource(SAMPLES.mascot.bad, '<memory>', { preset: 'strict', disableRules: ['mascot'] }),
-    [],
-  );
+  assert.throws(() => lintSource(SAMPLES.mascot.bad, '<memory>', { preset: 'strict', disableRules: ['mascot'] }), /cannot be disabled in any profile/);
 
   const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
   try {
@@ -316,9 +297,9 @@ test('disableRules suppresses both source and path rules', () => {
       lintPaths([dir], {
         root: dir,
         preset: 'strict',
-        disableRules: ['banned-asset-name', 'asset-without-meta', 'math-random'],
+        disableRules: ['asset-without-meta', 'math-random'],
       }),
-      [],
+      [{ file: 'mascot_wave.png', line: 0, rule: 'banned-asset-name', text: 'mascot_wave.png', severity: 'error' }],
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -367,8 +348,6 @@ test('mascot checks run in every preset but off (also the default technical-only
     assert.deepEqual(lintSource(SAMPLES.mascot.bad, '<memory>', options).map((f) => [f.rule, f.severity]), [['mascot', 'error']], JSON.stringify(options));
   }
   assert.deepEqual(lintSource(SAMPLES.mascot.bad, '<memory>', { preset: 'off' }), []);
-  // the other style rule stays opt-in
-  assert.deepEqual(lintSource(SAMPLES['text-shadow'].bad, '<memory>', {}), []);
   const dir = fs.mkdtempSync(path.join(import.meta.dirname, '..', '.kit-test-out-lint-'));
   try {
     fs.writeFileSync(path.join(dir, 'character_idle.svg'), '<svg/>');
@@ -390,11 +369,9 @@ test('lintPaths: a banned asset name does not skip the other checks of that file
   }
 });
 
-test('channel-strict: an ignored lint-allow for a warning-level rule is a warning, for an error-level rule an error', () => {
+test('channel-strict: a lint-allow of a fixed owner decision is an error; one of a removed id (text-shadow) is a harmless no-op', () => {
   const CHANNEL = { profile: 'channel-strict' as const };
-  const soft = lintSource("textShadow: '0 0 4px #fff' // lint-allow: text-shadow", '<memory>', CHANNEL);
-  assert.deepEqual(soft.map((f) => [f.rule, f.severity]).sort(), [['lint-allow-forbidden', 'warn'], ['text-shadow', 'warn']]);
-  assert.deepEqual(errorsOf(soft), []);
+  assert.deepEqual(lintSource("textShadow: '0 0 4px #fff' // lint-allow: text-shadow", '<memory>', CHANNEL), []);
   const hard = lintSource('<Mascot /> // lint-allow: mascot', '<memory>', CHANNEL);
   assert.deepEqual(hard.map((f) => [f.rule, f.severity]).sort(), [['lint-allow-forbidden', 'error'], ['mascot', 'error']]);
 });

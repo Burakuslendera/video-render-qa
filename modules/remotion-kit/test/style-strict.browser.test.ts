@@ -19,7 +19,7 @@ async function failsAt(cases: string[], frame: number, needle: RegExp, extra: Re
 }
 
 // Two classes in channel-strict (owner decision 2026-12-09): technical safeguards (a bad config, an invalid typed
-// exception) fail the render; taste checks (text shadow, off-palette colour) and the ignored escapes that would hide them
+// exception) fail the render; the one taste check (off-palette colour; text shadow is free) and the ignored escapes that would hide them
 // are warnings that never do.
 test('channel-strict throw: data-style-exempt is ignored and warned at the frame it appears, for empty, "true", "*" and a reason text; the render completes', { skip: browserSkip }, async () => {
   for (const exemptValue of ['', 'true', '*', 'a documented reason']) {
@@ -32,17 +32,17 @@ test('channel-strict throw: data-style-exempt is ignored and warned at the frame
   }
 });
 test('channel-strict throw: allow is ignored and warned at frame 0 even though it names a real element; the render completes', { skip: browserSkip }, async () => {
-  const r = await render(['blur1'], { allow: [{ id: 'blur1', frameRange: [0, 39], reason: 'looks nicer' }] });
+  const r = await render(['palette'], { allow: [{ id: 'palette', frameRange: [0, 39], reason: 'looks nicer' }] });
   assert.equal(r.error, null, String(r.error));
   const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'style-escape');
   assert.ok(lines.length > 0 && lines.every((l) => l.severity === 'warn'));
   assert.match(String(lines[0].msg), /allow not permitted in channel-strict/);
   assert.equal(lines[0].frame, 0);
-  assert.ok(r.guardLines.some((l) => l.kind === 'text-shadow'), 'allow does not silence the text-shadow warning');
+  assert.ok(r.guardLines.some((l) => l.kind === 'palette'), 'allow does not silence the palette warning');
 });
 
-test('channel-strict throw: taste checks (text-shadow, off-palette colour) only warn; the render completes', { skip: browserSkip }, async () => {
-  for (const [c, kind] of [['blur1', 'text-shadow'], ['palette', 'palette']] as const) {
+test('channel-strict throw: the palette check only warns, and a text-shadow is not checked; the render completes', { skip: browserSkip }, async () => {
+  for (const [c, kind] of [['palette', 'palette']] as const) {
     for (const mode of ['throw', 'report']) {
       const r = await render([c], { mode });
       assert.equal(r.error, null, `${c}/${mode}: ${String(r.error)}`);
@@ -54,9 +54,9 @@ test('channel-strict throw: taste checks (text-shadow, off-palette colour) only 
   }
 });
 
-test('channel-strict: soft odd-offset shadows, rounded corners and off-grid spacing are not checked at all (no failure, no log line)', { skip: browserSkip }, async () => {
+test('channel-strict: a text shadow, soft odd-offset shadows, rounded corners and off-grid spacing are not checked at all (no failure, no log line)', { skip: browserSkip }, async () => {
   for (const mode of ['throw', 'report']) {
-    const r = await render(['offset', 'radius', 'spacing'], { mode });
+    const r = await render(['blur1', 'offset', 'radius', 'spacing'], { mode });
     assert.equal(r.error, null, String(r.error));
     assert.deepEqual(r.guardLines.filter((l) => l.guard === 'style'), []);
   }
@@ -75,12 +75,12 @@ test('channel-strict report: an invalid exception is logged and the render fails
 });
 
 test('channel-strict: a typed exception silences a taste warning for exactly its frames; an invalid exception is a violation', { skip: browserSkip }, async () => {
-  const exceptions = [{ kind: 'text-shadow', frameRange: [20, 30], reason: 'rack-focus beat', id: 'blur1' }];
-  const r = await render(['blur1'], { mode: 'report', exceptions });
+  const exceptions = [{ kind: 'palette', frameRange: [22, 30], reason: 'rack-focus beat', id: 'palette' }];
+  const r = await render(['palette'], { mode: 'report', exceptions });
   assert.equal(r.error, null, String(r.error));
-  const frames = r.guardLines.filter((l) => l.kind === 'text-shadow').map((l) => l.frame);
+  const frames = r.guardLines.filter((l) => l.kind === 'palette').map((l) => l.frame);
   assert.equal(Math.min(...frames), 31, 'warned only past the excepted range');
-  await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: 'text-shadow', frameRange: [0, LAST], reason: '' }] });
+  await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: 'palette', frameRange: [0, LAST], reason: '' }] });
   await failsAt(['blur1'], 0, /invalid style exception #0/, { exceptions: [{ kind: '*', frameRange: [0, LAST], reason: 'all' }] });
 });
 

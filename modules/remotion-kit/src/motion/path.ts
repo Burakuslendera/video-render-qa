@@ -21,8 +21,8 @@ type Seg = HoldSeg | MoveSeg;
  */
 // threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; smallest zoom at which the eye geometry stays well defined)
 export const MIN_CAMERA_ZOOM = 0.05;
-// threshold-source: S (provisional, agent-set 2026-12-10; same weight as EdgeGuard's ZOOM_SPEED_WEIGHT_PX: one unit of zoom per frame counts as 1000 px per frame)
-const ZOOM_SPEED_WEIGHT_PX = 1000;
+// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; converts a unit zoom delta to an equivalent px/frame camera speed). One constant for compilePath and EdgeGuard.cameraSpeedAt.
+export const ZOOM_SPEED_WEIGHT_PX = 1000;
 
 export interface CompilePathOptions {
   /** Receives one message per segment faster than `camera.maxSpeed`. Default: `console.warn`. */
@@ -35,7 +35,7 @@ export interface CompilePathOptions {
  * The camera starts at the centre of the first station. Holds are filler up to the next move's `at`.
  * Drift (push/slide) is zero with the neutral tokens; when set, it accumulates during a hold and the next move starts from the drifted state.
  * The track reports every segment whose peak speed exceeds `m.camera.maxSpeed` (T22): in `speedViolations` and as a warning.
- * Speed counts the zoom change too (1000 px per unit of zoom per frame, like EdgeGuard), so a fast punch zoom reports.
+ * Speed counts the zoom change too (`ZOOM_SPEED_WEIGHT_PX` = 1000 px per unit of zoom per frame, the same weight EdgeGuard uses; unlike EdgeGuard the pan part is not scaled by zoom), so a fast punch zoom reports.
  * A speed report is a warning, never an error. Zoom is clamped to `MIN_CAMERA_ZOOM`; a path that needed the clamp warns once.
  */
 export function compilePath(stations: Station[], steps: PathStep[], durationInFrames: number, m: Motion, options: CompilePathOptions = {}): CameraTrack {

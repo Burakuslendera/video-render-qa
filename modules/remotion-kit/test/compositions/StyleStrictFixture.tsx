@@ -10,7 +10,7 @@ import type { StyleException } from '../../src/guards/StyleGuard.js';
  */
 export const STYLE_FIXTURE_DURATION = 40;
 export const STYLE_START: Record<string, number> = {
-  blur1: 20, // a text-shadow (taste check, WARN)
+  blur1: 20, // a text-shadow (free: no finding)
   palette: 22, // an off-palette background (taste check, WARN)
   offset: 24, // a soft, odd-offset box-shadow (allowed: no finding)
   radius: 26, // a rounded corner (allowed: no finding)

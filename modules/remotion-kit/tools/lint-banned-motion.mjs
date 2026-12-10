@@ -8,7 +8,8 @@
 // Exception: an inline comment `lint-allow: <rule-id>` on the same line. Every allowance
 // must be justified in review; the rule ids are the ones listed in RULES below.
 // Nothing is ignored silently: an unknown rule id (in --disable, disableRules or lint-allow) is an error, not a
-// no-op. The `channel-strict` profile removes every escape for style rules (see resolveLintSettings).
+// no-op. The `channel-strict` profile removes every escape for style rules, and the error-severity rules (mascot, banned-asset-name) accept
+// no escape (disable or lint-allow) in any profile (see resolveLintSettings).
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -34,7 +35,7 @@ const MAX_CONTINUATION_LINES = 12;
  * Box shadows (soft, blurred, multi-layer), drop shadows on objects, SVG blur / drop-shadow primitives, blur filters,
  * trails, glow / bloom / chromatic aberration, CSS case mapping and animated grain are not checked at all (owner
  * decisions 2026-12-09; the rules were deleted). Determinism (no Math.random; every animation a pure function of the
- * frame) is the technical gate. Text shadow is a taste check and only warns. The mascot / character / AI-imagery
+ * frame) is the technical gate. Text shadow is free (owner decision: the rule was deleted; legibility is still a technical gate). The mascot / character / AI-imagery
  * checks (`mascot`, `banned-asset-name`) are a fixed owner decision: they stay `style` rules (no escape in
  * `channel-strict`) but they run in every preset except `off` (also the default `technical-only`) and are errors.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.
@@ -42,7 +43,6 @@ const MAX_CONTINUATION_LINES = 12;
  * line leaves the value open, the following lines are joined and tested again.
  */
 export const RULES = [
-  { id: 'text-shadow', category: 'style', why: 'text-shadow (glow)', hint: 'remove text-shadow; raise contrast with colour or a solid offset duplicate of the text', re: /text-?shadow["']?\s*:/i },
   { id: 'math-random', category: 'technical', why: 'Math.random breaks frame determinism; use the seeded generator', hint: 'use a seeded generator such as mulberry32(seed) or remotion random(seed)', re: /\bMath\s*\.\s*random\s*\(/ },
   { id: 'mascot', category: 'style', severity: 'error', why: 'no mascot / character imagery (fixed owner decision, not a taste check)', hint: 'remove the mascot / character; rename identifiers and assets that mention it', re: /mascot|maskot/i },
   // #137: a composited layer keeps raster from earlier frames of the same tab, so a frame depends on the render start
@@ -75,7 +75,7 @@ export const PATH_RULES = [
  */
 export const META_RULES = [
   { id: 'lint-allow-unknown-id', why: 'lint-allow names a rule id that does not exist, so it would silently allow nothing', hint: '' },
-  { id: 'lint-allow-forbidden', why: 'the channel-strict profile allows no lint-allow escape for a style rule', hint: 'remove the lint-allow comment and fix the code (see the fix of the underlying rule)' },
+  { id: 'lint-allow-forbidden', why: 'no lint-allow escape is allowed for a fixed owner decision (mascot, banned-asset-name) in any profile, nor for a style rule in channel-strict', hint: 'remove the lint-allow comment and fix the code (see the fix of the underlying rule)' },
   { id: 'lint-allow-needs-reason', why: 'the channel-strict profile requires a written reason for a technical lint-allow', hint: 'write it as "lint-allow: <rule-id> -- <reason>"' },
 ];
 
@@ -84,7 +84,7 @@ export const RULE_IDS = [...RULES.map((r) => r.id), ...PATH_RULES.map((r) => r.i
 
 /**
  * Ids of rules that were deleted on 2026-12-09 (spring, bounce, overshoot, blur, trail, glow, shadows, case mapping,
- * animated grain). They stay accepted as no-op aliases so a `lint-allow: spring` comment or a `disableLintRules`
+ * animated grain; `text-shadow` followed later). They stay accepted as no-op aliases so a `lint-allow: spring` comment or a `disableLintRules`
  * entry in an existing project does not start to fail: nothing is checked under these ids, and nothing is reported.
  */
 export const REMOVED_RULE_IDS = [
@@ -102,6 +102,7 @@ export const REMOVED_RULE_IDS = [
   'animated-grain',
   'bloom-glow-ca',
   'text-transform-case',
+  'text-shadow',
 ];
 const REMOVED_IDS = new Set(REMOVED_RULE_IDS);
 
@@ -128,6 +129,7 @@ const validIdsMessage = () => `Valid rule ids: ${RULE_IDS.join(', ')}.`;
  * Validate and normalize lint settings. Throws on anything that would otherwise be ignored silently:
  * - unknown profile or preset
  * - unknown rule id in `disableRules`
+ * - a rule of error severity from a fixed owner decision (mascot, banned-asset-name) in `disableRules`, in every profile
  * - `channel-strict`: a preset other than `strict`, or a style rule in `disableRules`
  * @param {LintOptions} [options]
  * @returns {{ profile: LintProfile, preset: LintPreset, disabled: Set<string> }}
@@ -153,6 +155,9 @@ export function resolveLintSettings(options = {}) {
   for (const id of options?.disableRules ?? []) {
     if (REMOVED_IDS.has(id)) continue; // a deleted rule: nothing to disable (accepted as a no-op alias)
     if (!CATEGORY_BY_ID.has(id)) throw new Error(`Unknown lint rule id "${String(id)}" in disableRules/--disable. ${validIdsMessage()}`);
+    if (SEVERITY_OVERRIDE.get(id) === 'error') {
+      throw new Error(`The lint rule "${id}" is a fixed owner decision (error severity) and cannot be disabled in any profile. Remove it from disableRules/--disable.`);
+    }
     if (profile === 'channel-strict' && CATEGORY_BY_ID.get(id) === 'style') {
       throw new Error(`The channel-strict profile does not allow disabling the style rule "${id}".`);
     }
@@ -280,6 +285,9 @@ export function lintSource(text, file = '<memory>', options = {}) {
         // a deleted rule: the escape is a harmless leftover; it grants nothing and is not reported
       } else if (!category) {
         finding('lint-allow-unknown-id', `"${id}" is not a rule id. ${validIdsMessage()}`);
+      } else if (SEVERITY_OVERRIDE.get(id) === 'error') {
+        // a fixed owner decision cannot be allowed in any profile: the escape is itself an error and grants nothing
+        finding('lint-allow-forbidden', undefined, 'error');
       } else if (channelStrict && category === 'style') {
         // an ignored escape for a taste check (warning) is itself a warning; for an error-level rule it is an error
         finding('lint-allow-forbidden', undefined, severityOf(id));

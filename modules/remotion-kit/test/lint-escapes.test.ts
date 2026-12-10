@@ -23,7 +23,7 @@ test('an unknown rule id in disableRules is an error that lists the valid ids (s
   assert.throws(() => lintPaths(['.'], { disableRules: ['nope'] }), /Unknown lint rule id "nope"/);
   // also when the preset is off: a typo is never ignored
   assert.throws(() => lintSource('const x = 1;', '<memory>', { preset: 'off', disableRules: ['nope'] }), /Unknown lint rule id/);
-  for (const id of RULE_IDS) assert.doesNotThrow(() => lintSource('const x = 1;', '<memory>', { ...STRICT, disableRules: [id] }), id);
+  for (const id of RULE_IDS.filter((x: string) => x !== 'mascot' && x !== 'banned-asset-name')) assert.doesNotThrow(() => lintSource('const x = 1;', '<memory>', { ...STRICT, disableRules: [id] }), id);
   assert.ok(RULE_IDS.includes('banned-asset-name') && RULE_IDS.includes('asset-without-meta'));
 });
 
@@ -44,7 +44,7 @@ test('an unknown lint-allow id is a finding, and the line is not silenced', () =
     assert.ok(rulesOf(src, options).includes('lint-allow-unknown-id'), JSON.stringify(options));
   }
   assert.ok(rulesOf(src, STRICT).includes('mascot'));
-  assert.match(formatFindings(lintSource(src, '<memory>', STRICT)), /"sprnig" is not a rule id\. Valid rule ids: text-shadow,/);
+  assert.match(formatFindings(lintSource(src, '<memory>', STRICT)), /"sprnig" is not a rule id\. Valid rule ids: math-random,/);
   // a lint-allow inside a comment-only line has no effect and is not judged
   assert.deepEqual(lintSource('// lint-allow: sprnig', '<memory>', STRICT), []);
 });
@@ -65,7 +65,7 @@ test('formatFindings writes why and a fix hint for every rule, so the finding ca
 
 test('profile channel-strict: preset is forced to strict, and technical-only or off is an error', () => {
   assert.ok(rulesOf('<Mascot />', CHANNEL).includes('mascot'));
-  assert.ok(rulesOf("style={{textShadow: '0 0 4px red'}}", { ...CHANNEL, preset: 'strict' }).includes('text-shadow'));
+  assert.deepEqual(rulesOf("style={{textShadow: '0 0 4px red'}}", CHANNEL), [], 'text shadow is free');
   assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, preset: 'technical-only' }), /channel-strict.*"technical-only"/);
   assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, preset: 'off' }), /channel-strict.*"off"/);
   assert.throws(() => lintPaths(['.'], { ...CHANNEL, preset: 'off' }), /channel-strict/);
@@ -77,11 +77,11 @@ test('profile channel-strict: preset is forced to strict, and technical-only or 
   assert.equal(cliOk.status, 0);
 });
 
-test('profile channel-strict: style rules cannot be disabled, technical rules can', () => {
+test('profile channel-strict: style rules (all fixed owner decisions) cannot be disabled, technical rules can', () => {
   const styleIds = [...RULES.filter((r) => r.category === 'style').map((r) => r.id), ...PATH_RULES.filter((r) => r.category === 'style').map((r) => r.id)];
-  assert.ok(styleIds.length >= 3);
+  assert.ok(styleIds.length >= 2);
   for (const id of styleIds) {
-    assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, disableRules: [id] }), /does not allow disabling the style rule/, id);
+    assert.throws(() => lintSource('', '<memory>', { ...CHANNEL, disableRules: [id] }), /cannot be disabled in any profile/, id);
   }
   assert.deepEqual(rulesOf('const r = Math.random();', { ...CHANNEL, disableRules: ['math-random'] }), []);
   assert.deepEqual(rulesOf('const r = Math.random();', { ...CHANNEL, disableRules: ['asset-without-meta'] }), ['math-random']);
@@ -101,15 +101,33 @@ test('profile channel-strict: lint-allow is forbidden for style rules and needs 
   assert.deepEqual(rulesOf('const r = Math.random(); /* lint-allow: math-random -- negative control */', CHANNEL), []);
   // the allowance names exactly one rule
   assert.deepEqual(rulesOf('const r = Math.random(); // lint-allow: transform-3d -- not this one', CHANNEL), ['math-random']);
-  // a style allowance on a line with no style hit is still an error
-  assert.deepEqual(rulesOf('const a = 1; // lint-allow: text-shadow', CHANNEL), ['lint-allow-forbidden']);
+  // an allowance of a fixed owner decision on a line with no hit is still an error; a removed id is a harmless no-op
+  assert.deepEqual(rulesOf('const a = 1; // lint-allow: banned-asset-name', CHANNEL), ['lint-allow-forbidden']);
+  assert.deepEqual(rulesOf('const a = 1; // lint-allow: text-shadow', CHANNEL), []);
   const out = formatFindings(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', CHANNEL));
-  assert.match(out, /why: the channel-strict profile allows no lint-allow escape for a style rule/);
+  assert.match(out, /why: no lint-allow escape is allowed for a fixed owner decision/);
   assert.match(out, /fix: .*underlying rule/);
 });
 
-test('profile default: lint-allow keeps working without a reason (only unknown ids are new errors)', () => {
-  assert.deepEqual(lintSource('<Mascot /> // lint-allow: mascot', '<memory>', STRICT), []);
+test('every profile: the mascot / asset-name checks cannot be disabled or allowed (an attempt is an error)', () => {
+  for (const id of ['mascot', 'banned-asset-name']) {
+    for (const options of [{}, { profile: 'default' as const }, STRICT, { preset: 'technical-only' as const }, CHANNEL, { preset: 'off' as const }]) {
+      assert.throws(() => lintSource('', '<memory>', { ...options, disableRules: [id] }), /fixed owner decision.*cannot be disabled in any profile/, `${id} ${JSON.stringify(options)}`);
+      assert.throws(() => lintPaths([], { ...options, disableRules: [id] }), /cannot be disabled/, id);
+    }
+  }
+  const cli = spawnSync(process.execPath, [KIT_LINT, '--disable=mascot', GOOD], { encoding: 'utf8' });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /cannot be disabled in any profile/);
+  for (const options of [{}, STRICT, CHANNEL]) {
+    const found = lintSource('<Mascot /> // lint-allow: mascot -- the brief wants it', '<memory>', options);
+    assert.deepEqual(found.map((f) => [f.rule, f.severity]).sort(), [['lint-allow-forbidden', 'error'], ['mascot', 'error']], JSON.stringify(options));
+  }
+  // preset off skips linting entirely, so it also skips the mascot checks
+  assert.deepEqual(lintSource('<Mascot />', '<memory>', { preset: 'off' }), []);
+});
+
+test('profile default: lint-allow keeps working for technical rules without a reason (only unknown ids are new errors)', () => {
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random', '<memory>', {}), []);
   assert.deepEqual(lintSource('const r = Math.random(); // lint-allow: math-random (negative control)', '<memory>', { profile: 'default' }), []);
   assert.deepEqual(rulesOf('<Mascot />', { profile: 'default' }), ['mascot'], 'the mascot check runs in every preset');
@@ -126,11 +144,11 @@ test('svg and html files are linted (style and technical rules)', () => {
     const strict = lintPaths([dir], { root: dir, ...STRICT })
       .map((f) => `${f.file}:${f.line}:${f.rule}`)
       .sort();
-    assert.deepEqual(strict, ['page.html:2:text-shadow', 'page.html:3:will-change-transform']);
+    assert.deepEqual(strict, ['page.html:3:will-change-transform']);
     const channel = lintPaths([dir], { root: dir, ...CHANNEL })
       .map((f) => f.rule)
       .sort();
-    assert.deepEqual(channel, ['text-shadow', 'will-change-transform']);
+    assert.deepEqual(channel, ['will-change-transform']);
     // default preset: only the technical rule fires in html
     assert.deepEqual(lintPaths([dir], { root: dir }).map((f) => `${f.file}:${f.rule}`), ['page.html:will-change-transform']);
   } finally {

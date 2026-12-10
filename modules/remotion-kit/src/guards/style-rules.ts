@@ -7,14 +7,16 @@
 /** `default`: the kit-wide style assert with documented, reasoned escapes. `channel-strict`: no escapes at all. */
 export type StyleProfile = 'default' | 'channel-strict';
 
-/** Rule kinds that exist in every profile. */
-export const BASE_STYLE_KINDS = ['text-shadow'] as const;
+/** Rule kinds that exist in every profile. None is left: every base style check was removed (owner decisions 2026-12-09 and later). */
+export const BASE_STYLE_KINDS = [] as const;
 /**
- * Kinds that existed before 2026-12-09 and are no longer produced (blur filters, glow shadows, SVG blur). They still
+ * Kinds that existed before and are no longer produced: `filter`, `box-shadow-glow`, `svg-blur`, `box-shadow-blur`,
+ * `shadow-offset`, `border-radius`, `spacing-grid` (2026-12-09) and `text-shadow` (removed later: text shadow is free). They still
  * parse as kind names in `data-style-exempt`, so an old bare kind list stays a kind list (it exempts only its live kinds)
  * instead of being read as a reason text that exempts everything.
  */
-export const REMOVED_STYLE_KINDS = ['filter', 'box-shadow-glow', 'svg-blur', 'box-shadow-blur', 'shadow-offset', 'border-radius', 'spacing-grid'] as const;
+export const REMOVED_STYLE_KINDS = ['filter', 'box-shadow-glow', 'svg-blur', 'box-shadow-blur', 'shadow-offset', 'border-radius', 'spacing-grid', 'text-shadow'] as const;
+export type RemovedStyleKind = (typeof REMOVED_STYLE_KINDS)[number];
 /** Rule kinds that only the `channel-strict` profile produces. */
 export const STRICT_STYLE_KINDS = ['palette'] as const;
 /** Findings about escape routes and missing tokens; never exceptable. */
@@ -25,14 +27,14 @@ export type StyleRuleKind =
   | (typeof STRICT_STYLE_KINDS)[number]
   | (typeof META_STYLE_KINDS)[number];
 
-/** WARN-level kinds (taste checks, owner decision 2026-12-09): logged, never fail the render. */
-export const WARN_STYLE_KINDS: readonly StyleRuleKind[] = ['text-shadow', 'palette'];
+/** WARN-level kinds (taste checks: the channel palette only; owner decision 2026-12-09): logged, never fail the render. */
+export const WARN_STYLE_KINDS: readonly StyleRuleKind[] = ['palette'];
 
 // threshold-source: S (provisional, agent-set 2026-12-07, pending owner label) palette channel tolerance for rounding in computed colors
 export const PALETTE_TOLERANCE = 1;
 // Shadow offsets, corner radius and the spacing grid are no longer enforced (2026-12-09): each scene chooses them from its
-// subject. Blur filters, glow and blurred or drop shadows on objects are not checked either. Text shadows and the palette
-// are taste checks (warnings).
+// subject. Blur filters, glow and blurred or drop shadows on objects are not checked either. Text shadow is free and not checked.
+// The channel palette is the one taste check left (a warning, channel-strict only).
 
 // ---------------------------------------------------------------------------------------------------------------
 // CSS list and shadow parsing
@@ -171,7 +173,8 @@ export function gradientColors(value: string): string[] {
 
 export interface StyleAllow {
   id: string;
-  kinds?: readonly StyleRuleKind[];
+  /** Removed kinds are accepted so existing callers compile; they match nothing. */
+  kinds?: readonly (StyleRuleKind | RemovedStyleKind)[];
   frameRange?: [number, number];
   reason: string;
 }
@@ -213,7 +216,7 @@ export interface ParsedDomExempt {
   /** why the value is not an exemption (empty, `true`, `*`) */
   problem?: 'empty' | 'true' | '*';
   /** the value is a legacy bare list of rule kinds, without a reason */
-  legacyKinds?: StyleRuleKind[];
+  legacyKinds?: (StyleRuleKind | RemovedStyleKind)[];
   /** the value is a reason text */
   reason?: string;
 }
@@ -232,7 +235,7 @@ export function parseDomExempt(raw: string): ParsedDomExempt {
   if (lower === '*') return { problem: '*' };
   const tokens = lower.split(/[\s,]+/).filter(Boolean);
   const known = (t: string) => (BASE_STYLE_KINDS as readonly string[]).includes(t) || (REMOVED_STYLE_KINDS as readonly string[]).includes(t);
-  if (tokens.every(known)) return { legacyKinds: tokens as StyleRuleKind[] };
+  if (tokens.every(known)) return { legacyKinds: tokens as (StyleRuleKind | RemovedStyleKind)[] };
   return { reason: text };
 }
 
@@ -268,7 +271,8 @@ export function domExemptWarning(parsed: ParsedDomExempt): string | null {
  * then `data-label`, then `id`); without it every element is excepted for that kind inside the range.
  */
 export interface StyleException {
-  kind: StyleRuleKind;
+  /** Removed kinds are accepted so existing typed lists compile; they are valid no-ops. */
+  kind: StyleRuleKind | RemovedStyleKind;
   frameRange: [number, number];
   reason: string;
   note?: string;

@@ -72,14 +72,10 @@ test('K-E2 allowlist: {id, frameRange, reason} suppresses exactly that range; a 
 test('F5 route: a route drawn across another label fails at the first frame it reaches it; the endsAt target is exempt', { skip: browserSkip }, async () => {
   await failsAt(['route'], START.route, 'route', /route "r1" crosses label "other"/);
 });
-test('K-E4 runtime style (taste check): a text-shadow from frame 24 only WARNS, even in throw mode and under the strict preset', { skip: browserSkip }, async () => {
+test('K-E4 runtime style: a text-shadow from frame 24 is free (owner decision): no failure and no log line, even in throw mode and under the strict preset', { skip: browserSkip }, async () => {
   const r = await renderRange('GuardFixture', 0, LAST, { cases: ['tshadow'], ...STRICT });
-  assert.equal(r.error, null, `a taste check must not fail the render (${String(r.error)})`);
-  const lines = r.guardLines.filter((l) => l.guard === 'style' && l.kind === 'text-shadow');
-  assert.ok(lines.length > 0, 'expected a warning line');
-  assert.ok(lines.every((l) => l.severity === 'warn'), 'severity');
-  assert.equal(Math.min(...lines.map((l) => l.frame)), START.tshadow, 'first warned frame');
-  assert.match(String(lines[0].msg), /has a text-shadow/);
+  assert.equal(r.error, null, String(r.error));
+  assert.deepEqual(r.guardLines.filter((l) => l.guard === 'style'), []);
 });
 
 test('K-E4 runtime style: blur filters, soft multi-layer box shadows and SVG blur primitives are allowed (no failure, no log line)', { skip: browserSkip }, async () => {
@@ -120,7 +116,6 @@ test('report mode lists every violation without failing: each guard reports from
     'edge:edge': START.edge,
     'edge:occluded': START.occluder,
     'route:route': START.route,
-    'style:text-shadow': START.tshadow,
     'data:balance': START.balance,
     'data:sum': START.sum,
     'overflow:fit': START.fit,
