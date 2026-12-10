@@ -1,4 +1,4 @@
-import { formatFindings, lintPaths, resolveLintSettings } from '../tools/lint-banned-motion.mjs';
+import { errorsOf, formatFindings, lintPaths, resolveLintSettings, warningsOf } from '../tools/lint-banned-motion.mjs';
 import { LINT_PRESET_DEFINE, PROFILE_DEFINE, setActiveStyleKitSettings, type StyleKitLintPreset, type StyleKitProfile } from './profile.js';
 
 export { getActiveLintPreset, getActiveProfile, type StyleKitLintPreset, type StyleKitProfile } from './profile.js';
@@ -52,7 +52,7 @@ export function concurrencyFromArgv(argv: readonly string[]): string | undefined
   return undefined;
 }
 
-/** Messages that must fail the bundle: lint findings and a non-serial command line request. */
+/** Messages that must fail the bundle: lint errors (taste checks only warn) and a non-serial command line request. */
 export function collectBundleProblems(options: StyleKitConfigOptions = {}): string[] {
   const root = options.root ?? process.cwd();
   const dirs = options.lintDirs ?? DEFAULT_LINT_DIRS;
@@ -67,7 +67,10 @@ export function collectBundleProblems(options: StyleKitConfigOptions = {}): stri
     // an invalid combination (unknown rule id, channel-strict with another preset) throws here and fails the bundle
     if (resolveLintSettings(lintOptions).preset !== 'off') {
       const findings = lintPaths(dirs, lintOptions);
-      if (findings.length) problems.push(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+      const errors = errorsOf(findings);
+      const warnings = warningsOf(findings);
+      if (warnings.length) console.warn(`banned-motion lint warnings (${warnings.length}, taste checks, not failures):\n${formatFindings(warnings)}`);
+      if (errors.length) problems.push(`banned-motion lint failed (${errors.length}):\n${formatFindings(errors)}`);
     }
   } catch (err) {
     problems.push(`banned-motion lint configuration error: ${err instanceof Error ? err.message : String(err)}`);
@@ -116,7 +119,7 @@ export class StyleKitLintPlugin {
  * Residual: `renderMedia()` called from your own code does not read `remotion.config.ts`.
  *
  * Throws at once for an invalid lint configuration (unknown rule id in `disableLintRules`, `profile: 'channel-strict'`
- * with a preset other than `strict` or with a style rule disabled). Records the effective profile and preset for
+ * with a preset other than `strict` or with a style rule disabled, or any profile with a fixed-owner-decision rule such as `mascot` disabled). Records the effective profile and preset for
  * `getActiveProfile()` / `getActiveLintPreset()`.
  */
 export function applyStyleKitConfig(config: RemotionConfigLike, options: StyleKitConfigOptions = {}): { concurrency: 1 } {

@@ -2,16 +2,12 @@ import React from 'react';
 import * as THREE from 'three';
 import { AbsoluteFill } from 'remotion';
 import {
-  Board3D,
-  CarriedTile3D,
   Cursor,
   Layer,
-  Lift,
   MotionProvider,
   NotebookThemeProvider,
   defaultNotebookTheme,
   QuadP,
-  SentenceBoard3D,
   Stage,
   World,
   compilePath,
@@ -19,9 +15,9 @@ import {
   eyeFrom,
   flatMaterial,
   inkLineMaterial,
-  paperMat,
-  toonMaterial,
+  kOf,
   proj,
+  toScreen,
   useEye,
   type CursorKind,
   type HandSet,
@@ -41,21 +37,19 @@ declare global {
 
 /**
  * Stage canvas checks (K3 relies on it): what colour reaches the frame, whether the canvas size is an integer, and
- * how often the GL context hook runs. `variant`: flat (MeshBasicMaterial, opted out of tone mapping), paper (the kit's
- * raw shader), basic (a default MeshBasicMaterial that is still tone-mapped: the glTF case), toon (kit toon material
- * under one light), ink (a line), frac (a fractional rect), tone (a colour that a tone-mapping curve would change).
+ * how often the GL context hook runs. `variant`: flat (MeshBasicMaterial, opted out of tone mapping), basic (a default
+ * MeshBasicMaterial that is still tone-mapped: the glTF case), ink (a line), frac (a fractional rect), tone (a colour
+ * that a tone-mapping curve would change).
  * The canvas is 20 px larger than the 200x120 quad on every side (except `frac`), so the page and the transparent
  * canvas can be told apart.
  */
-export const StageProbe: React.FC<{ variant: 'flat' | 'paper' | 'frac' | 'tone' | 'basic' | 'toon' | 'ink' }> = ({ variant }) => {
+export const StageProbe: React.FC<{ variant: 'flat' | 'frac' | 'tone' | 'basic' | 'ink' }> = ({ variant }) => {
   const eye = eyeFrom(CAM, 640, 360, false);
   const quad: Rect = { x: 100, y: 60, w: 200, h: 120 };
   const r: Rect = variant === 'frac' ? { x: 100.4, y: 60.7, w: 505.24, h: 120.3 } : { x: 80, y: 40, w: 240, h: 160 };
-  const colour = variant === 'tone' || variant === 'basic' || variant === 'toon' || variant === 'ink' ? '#d9a441' : '#336699';
+  const colour = variant === 'tone' || variant === 'basic' || variant === 'ink' ? '#d9a441' : '#336699';
   const mat = React.useMemo(() => {
-    if (variant === 'paper') return paperMat(colour);
     if (variant === 'basic') return new THREE.MeshBasicMaterial({ color: colour }); // toneMapped left at its default (true)
-    if (variant === 'toon') return toonMaterial(colour);
     return flatMaterial(colour);
   }, [variant, colour]);
   const line = React.useMemo(() => {
@@ -80,7 +74,6 @@ export const StageProbe: React.FC<{ variant: 'flat' | 'paper' | 'frac' | 'tone' 
           g.toneMapping = renderer.toneMapping;
         }}
       >
-        {variant === 'toon' && <directionalLight position={[0, 0, 1000]} intensity={Math.PI} />}
         {line ? <primitive object={line} /> : <QuadP r={variant === 'frac' ? r : quad} z={0} mat={mat} />}
       </Stage>
     </AbsoluteFill>
@@ -105,60 +98,6 @@ export const StageBare: React.FC = () => {
         <QuadP r={{ ...r, x: BARE_SPLIT, w: r.x + r.w - BARE_SPLIT }} z={0} mat={right} />
       </Stage>
     </AbsoluteFill>
-  );
-};
-
-/** Boards, tile and printed DOM text under a static camera; logs where the DOM text sits against the 3D top face. */
-export const DepthScene: React.FC = () => {
-  const m = React.useMemo(() => createMotion(), []);
-  const track = React.useMemo(() => compilePath([{ id: 'a', x: 0, y: 0, w: 1280, h: 720 }], [{ hold: 10, drift: 'none' }], 10, m), [m]);
-  return (
-    <MotionProvider motion={m}>
-      <World track={track} background="#f4f4f2">
-        <SceneInner />
-      </World>
-    </MotionProvider>
-  );
-};
-
-const SceneInner: React.FC = () => {
-  const e = useEye();
-  const board: Rect = { x: 160, y: 120, w: 420, h: 260 };
-  const sentence: Rect = { x: 700, y: 120, w: 440, h: 300 };
-  const slots: Rect[] = [
-    { x: 740, y: 200, w: 160, h: 60 },
-    { x: 940, y: 200, w: 160, h: 60 },
-  ];
-  const tileR: Rect = { x: 300, y: 460, w: 150, h: 64 };
-  const env = {
-    hole: { x: 100, y: 420, w: 560, h: 180 },
-    fillZ: -10,
-    card: { r: sentence, ch: 34, z: 30, slots, floorZ: 10 },
-  };
-  useProbe(() => {
-    const stages = [...document.querySelectorAll<HTMLElement>('[data-kit-stage]')].map((s) => {
-      const c = s.querySelector<HTMLCanvasElement>('canvas');
-      return { w: s.style.width, h: s.style.height, canvas: c ? [c.width, c.height] : null };
-    });
-    const tile = document.querySelector<HTMLElement>('[data-kit-tile]');
-    const label = document.querySelector<HTMLElement>('[data-label-on-board]');
-    return {
-      eye: { ex: e.ex, ey: e.ey, s: e.s },
-      projected: proj(e, board.x, board.y, 18),
-      stages,
-      tile: tile ? { text: tile.textContent, color: tile.style.color, left: tile.style.left, top: tile.style.top } : null,
-      label: label ? label.getBoundingClientRect().toJSON() : null,
-    };
-  }, [], () => document.querySelectorAll('[data-kit-stage] canvas').length >= 3 && [...document.querySelectorAll<HTMLCanvasElement>('[data-kit-stage] canvas')].every((c) => c.width !== 300));
-  return (
-    <>
-      <Board3D e={e} r={board} z0={14} z={18} tone="#ffffff" />
-      <Lift z={18}>
-        <div data-label-on-board="" style={{ position: 'absolute', left: board.x, top: board.y, width: 80, height: 30, background: '#c33' }} />
-      </Lift>
-      <SentenceBoard3D e={e} r={sentence} slots={slots} slot2Open={0.5} />
-      <CarriedTile3D e={e} t={{ r: tileR, z0: 20, z1: 30, color: '#2f67a8', word: 'tile', fs: 40, text: '#fafafa' }} env={env} />
-    </>
   );
 };
 
@@ -187,10 +126,105 @@ export const CursorSheet: React.FC<{ handScale?: Record<string, number> }> = ({ 
   );
 };
 
+/** Test-local: DOM content at height z, scaled about the eye's page point like a raised surface (the kit ships no such object). */
+const Raised: React.FC<{ z: number; children?: React.ReactNode }> = ({ z, children }) => {
+  const e = useEye();
+  const k = kOf(z, e.D);
+  return (
+    <div style={{ position: 'absolute', left: 0, top: 0, width: 0, height: 0, transformOrigin: '0 0', transform: `translate(${e.ex}px, ${e.ey}px) scale(${k}) translate(${-e.ex}px, ${-e.ey}px)` }}>
+      {children}
+    </div>
+  );
+};
+
+/** Test-local flat board: one `Stage` inside the foreground layer holding a flat quad at height `z`. */
+const FlatBoard: React.FC<{ r: Rect; z: number; color: string }> = ({ r, z, color }) => {
+  const e = useEye();
+  const mat = React.useMemo(() => flatMaterial(color), [color]);
+  const stage: Rect = { x: r.x - 24, y: r.y - 40, w: r.w + 72, h: r.h + 84 };
+  return (
+    <Stage r={stage} eye={e}>
+      <QuadP r={r} z={z} mat={mat} />
+    </Stage>
+  );
+};
+
+const CANVAS = { w: 600, h: 420 };
+
+/** Test-local screen-space tile: a `<Stage screen>` canvas centred on the projected quad, plus a DOM word at its projected top face. */
+const ScreenTile: React.FC<{ r: Rect; z: number; color: string; word: string; fs: number; text: string }> = ({ r, z, color, word, fs, text }) => {
+  const e = useEye();
+  const mat = React.useMemo(() => flatMaterial(color), [color]);
+  const ctr = proj(e, r.x + r.w / 2, r.y + r.h / 2, z);
+  const stage: Rect = { x: Math.round(ctr.x - CANVAS.w / 2 + 30), y: Math.round(ctr.y - CANVAS.h / 2 + 40), w: CANVAS.w, h: CANVAS.h };
+  const a = proj(e, r.x, r.y, z);
+  const s = toScreen(e, a);
+  return (
+    <>
+      <Stage r={stage} eye={e} screen>
+        <QuadP r={r} z={z} mat={mat} />
+      </Stage>
+      <div
+        data-kit-tile={word}
+        style={{ position: 'absolute', left: s.x, top: s.y, width: r.w * a.k, height: r.h * a.k, lineHeight: `${r.h * a.k}px`, textAlign: 'center', fontWeight: 800, fontSize: fs * a.k, color: text, whiteSpace: 'nowrap' }}
+      >
+        {word}
+      </div>
+    </>
+  );
+};
+
+/** Two flat boards (3D canvases in the foreground layer), a screen-space tile and a printed DOM label, under a static camera. */
+export const DepthScene: React.FC = () => {
+  const m = React.useMemo(() => createMotion(), []);
+  const track = React.useMemo(() => compilePath([{ id: 'a', x: 0, y: 0, w: 1280, h: 720 }], [{ hold: 10, drift: 'none' }], 10, m), [m]);
+  return (
+    <MotionProvider motion={m}>
+      <World track={track} background="#f4f4f2">
+        <SceneInner />
+      </World>
+    </MotionProvider>
+  );
+};
+
+const SceneInner: React.FC = () => {
+  const e = useEye();
+  const board: Rect = { x: 160, y: 120, w: 420, h: 260 };
+  const other: Rect = { x: 700, y: 120, w: 440, h: 300 };
+  const tileR: Rect = { x: 300, y: 460, w: 150, h: 64 };
+  useProbe(() => {
+    const stages = [...document.querySelectorAll<HTMLElement>('[data-kit-stage]')].map((s) => {
+      const c = s.querySelector<HTMLCanvasElement>('canvas');
+      return { w: s.style.width, h: s.style.height, canvas: c ? [c.width, c.height] : null };
+    });
+    const tile = document.querySelector<HTMLElement>('[data-kit-tile]');
+    const label = document.querySelector<HTMLElement>('[data-label-on-board]');
+    return {
+      eye: { ex: e.ex, ey: e.ey, s: e.s },
+      projected: proj(e, board.x, board.y, 18),
+      stages,
+      tile: tile ? { text: tile.textContent, color: tile.style.color } : null,
+      label: label ? label.getBoundingClientRect().toJSON() : null,
+    };
+  }, [], () => document.querySelectorAll('[data-kit-stage] canvas').length >= 3 && [...document.querySelectorAll<HTMLCanvasElement>('[data-kit-stage] canvas')].every((c) => c.width !== 300));
+  return (
+    <>
+      <Layer depth="fg">
+        <FlatBoard r={board} z={18} color="#ffffff" />
+        <Raised z={18}>
+          <div data-label-on-board="" style={{ position: 'absolute', left: board.x, top: board.y, width: 80, height: 30, background: '#c33' }} />
+        </Raised>
+        <FlatBoard r={other} z={18} color="#ffffff" />
+      </Layer>
+      <ScreenTile r={tileR} z={30} color="#2f67a8" word="tile" fs={40} text="#fafafa" />
+    </>
+  );
+};
+
 /**
- * A1: a board in the foreground layer (3D, z 18) with a DOM rect on its top face (`Lift`, `showLabel`), and a carried
- * tile in screen space, under a camera that pans and zooms (`zoomTo`), with `snap` on. `probe` reports the DOM word of
- * the tile. Composition size is the only thing that changes between the registered ids.
+ * A1: a flat board in the foreground layer (3D, z 18) with a DOM rect on its top face (`Raised`, `showLabel`), and a tile in
+ * screen space (`<Stage screen>`), under a camera that pans and zooms (`zoomTo`), with `snap` on. `probe` reports the DOM word
+ * of the tile. Composition size is the only thing that changes between the registered ids.
  */
 export const A1Probe: React.FC<{ zoomTo: number; showLabel: boolean; snap: boolean; probe?: boolean }> = ({ zoomTo, showLabel, snap, probe }) => {
   const m = React.useMemo(() => createMotion(), []);
@@ -204,23 +238,18 @@ export const A1Probe: React.FC<{ zoomTo: number; showLabel: boolean; snap: boole
   );
 };
 
-const A1Inner: React.FC<{ showLabel: boolean; probe: boolean }> = ({ showLabel, probe }) => {
-  const e = useEye();
-  const tile = { r: A1_TILE, z0: 20, z1: 30, color: A1_COLORS.tile, word: probe ? 'tile' : '', fs: 40, text: '#ffffff' };
-  const env = { hole: { x: 5000, y: 5000, w: 10, h: 10 }, fillZ: -10, card: { r: { x: 6000, y: 6000, w: 10, h: 10 }, ch: 2, z: 30, slots: [{ x: 6001, y: 6001, w: 2, h: 2 }], floorZ: 10 } };
-  return (
-    <>
-      <Layer depth="fg">
-        <Board3D e={e} r={A1_BOARD} z0={14} z={18} tone={A1_COLORS.board} />
-        <Lift z={18}>
-          <div style={{ position: 'absolute', left: A1_BOARD.x, top: A1_BOARD.y, width: A1_BOARD.w, height: A1_BOARD.h, background: A1_COLORS.dom, opacity: showLabel ? 1 : 0 }} />
-        </Lift>
-      </Layer>
-      <CarriedTile3D e={e} t={tile} env={env} />
-      {probe && <A1TileProbe />}
-    </>
-  );
-};
+const A1Inner: React.FC<{ showLabel: boolean; probe: boolean }> = ({ showLabel, probe }) => (
+  <>
+    <Layer depth="fg">
+      <FlatBoard r={A1_BOARD} z={18} color={A1_COLORS.board} />
+      <Raised z={18}>
+        <div style={{ position: 'absolute', left: A1_BOARD.x, top: A1_BOARD.y, width: A1_BOARD.w, height: A1_BOARD.h, background: A1_COLORS.dom, opacity: showLabel ? 1 : 0 }} />
+      </Raised>
+    </Layer>
+    <ScreenTile r={A1_TILE} z={30} color={A1_COLORS.tile} word={probe ? 'tile' : ''} fs={40} text="#ffffff" />
+    {probe && <A1TileProbe />}
+  </>
+);
 
 /** Reports where the tile's DOM word sits (screen px) once every canvas has its size. */
 const A1TileProbe: React.FC = () => {

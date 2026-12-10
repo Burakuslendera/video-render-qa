@@ -431,3 +431,57 @@ def test_frame_stream_failure_text_is_scrubbed_before_it_is_cut(tmp_path, monkey
     msg = str(e.value)
     assert "section_a.mp4" in msg and len(msg) < 400
     assert_no_leak({"m": msg}, tmp_path, extra=(account, "private_render_dir"))
+# ---------------------------------------------------------------- glyph-check
+
+def test_glyph_check_stores_font_names_only(tmp_path):
+    import struct
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_glyph_check import font, BASIC
+    d = tmp_path / "fonts" / "private_dir"
+    d.mkdir(parents=True)
+    f = d / "face.ttf"
+    f.write_bytes(font(BASIC))
+    out = tmp_path / "res" / "gl.json"
+    out.parent.mkdir()
+    run_cli("render_qa.glyph_check", "--font", f, "-o", out)
+    z = load(out)
+    assert z["inputs"] and list(z["inputs"]) == ["face.ttf"]
+    assert z["gates"][0]["detail"]["fonts"] == ["face.ttf"]
+    assert_no_leak(z, tmp_path)
+    bad = d / "w.woff"
+    bad.write_bytes(b"wOFF" + bytes(80))
+    p = run_cli("render_qa.glyph_check", "--font", bad, ok=(2,))
+    assert_no_leak({"stderr": p.stderr}, tmp_path)
+
+
+# ---------------------------------------------------------------- screen-gates --words
+
+def test_screen_gates_words_input_is_stored_by_name_only(tmp_path):
+    import synth_media as sm
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not available")
+    (tmp_path / "clips").mkdir()
+    v = sm.write_video(tmp_path / "clips" / "clip_a.mp4", sm.frozen_tail(sm.moving_frames(100), 40))
+    w = tmp_path / "narration" / "words_a.json"
+    w.parent.mkdir()
+    w.write_text(json.dumps({"schema": "word-timings/1", "words": [{"start_s": 1.0, "end_s": 2.0, "word": "x"}]}),
+                 encoding="utf-8")
+    out = tmp_path / "res" / "sg.json"
+    out.parent.mkdir()
+    run_cli("render_qa.screen_gates", "--video", v, "--words", w, "--only", "S01", "-o", out)
+    z = load(out)
+    s01 = z["gates"][0]
+    assert s01["detail"]["words_input"] == "words_a.json"
+    assert "words_a.json" in z["inputs"] and "clip_a.mp4" in z["inputs"]
+    assert_no_leak(z, tmp_path)
+
+
+def test_screen_gates_missing_words_file_does_not_print_the_path(tmp_path, capsys):
+    from render_qa import screen_gates
+    secret = tmp_path / "private_dir_xyz"
+    secret.mkdir()
+    rc = screen_gates.main(["--words", str(secret / "missing.json"), "--only", "S01"])
+    err = capsys.readouterr().err
+    assert rc == 3 and "io error" in err
+    assert str(tmp_path) not in err and "private_dir_xyz" not in err
+    assert_no_leak(err, tmp_path)

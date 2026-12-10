@@ -1,6 +1,6 @@
 import type { CameraState, CameraTrack } from '../../src/contracts.js';
 
-/** Numbers shared by the depth / ink probe compositions and their tests (no React, no three.js: importable from a plain node test). */
+/** Numbers shared by the stage / cursor probe compositions and their tests (no React, no three.js: importable from a plain node test). */
 interface Rect {
   x: number;
   y: number;
@@ -12,7 +12,7 @@ interface Rect {
 export const BARE_RECT: Rect = { x: 100.4, y: 60.7, w: 505.24, h: 120.3 };
 export const BARE_SPLIT = 353;
 
-/** `A1Probe` (A1): camera pan + optional zoom drift, board (3D top face at z 18) and carried tile in screen space. */
+/** `A1Probe` (A1): camera pan + optional zoom drift, a test-local board (3D top face at z 18) and a screen-space tile (z 30). */
 export const a1Track = (zoomTo: number): CameraTrack => ({
   at: (f: number): CameraState => ({ x: 700 + 3.7 * f, y: 420 + 1.3 * f, zoom: 1 + (zoomTo - 1) * Math.min(1, f / 10), rot: 0 }),
   events: [],

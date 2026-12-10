@@ -5,7 +5,7 @@ export type { Motion } from './motion/create.js';
 export { defaultMotionTokens } from './motion/tokens.js';
 export type { MotionTokens, DeepPartial, Bezier, MoveTokens } from './motion/tokens.js';
 export { MotionProvider, useMotion } from './motion/MotionProvider.js';
-export { compilePath } from './motion/path.js';
+export { compilePath, MIN_CAMERA_ZOOM, ZOOM_SPEED_WEIGHT_PX } from './motion/path.js';
 export type { CompilePathOptions } from './motion/path.js';
 
 export { World, Layer, useCamera } from './world/World.js';
@@ -25,8 +25,6 @@ export * from './type/index.js';
 export * from './guards/index.js';
 
 export * from './depth/index.js';
-
-export * from './ink/index.js';
 
 export * from './cursor/index.js';
 

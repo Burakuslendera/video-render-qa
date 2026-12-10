@@ -1,6 +1,7 @@
 import React from 'react';
 import { useVideoConfig } from 'remotion';
 import type { CameraTrack } from '../contracts.js';
+import { ZOOM_SPEED_WEIGHT_PX } from '../motion/path.js';
 import { attr, effOpacity, textBox } from './dom.js';
 import { fmtRect, overlaps, type Rect } from './geom.js';
 import { GUARD_PREFIX, useFrameGuard, type GuardMode, type Violation } from './runtime.js';
@@ -43,8 +44,6 @@ export interface EdgeAllow {
   reason: string;
 }
 
-// threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; converts unit zoom delta to equivalent px/frame camera speed)
-const ZOOM_SPEED_WEIGHT_PX = 1000;
 // threshold-source: S (provisional, agent-set 2026-12-06, pending owner label; text below 10% opacity is visually absent during fades)
 const DEFAULT_MIN_OPACITY = 0.1;
 // threshold-source: M (1.5px subpixel rounding tolerance for glyph-run rects vs safe area)
@@ -54,7 +53,7 @@ const DEFAULT_REST_PX = 0.5;
 const FIX_CUT = 'text cut by the safe area is unreadable or looks like a mistake; move the text inside the safe area, shrink it, or allow the exact id and frame range with a reason';
 const FIX_OCCLUDED = 'text under an overlay layer is hidden; move the text or the overlay, or allow the exact id and frame range with a reason';
 
-/** Camera speed at `frame` in px/frame (max of the steps before and after; zoom changes count as 1000 px per unit). */
+/** Camera speed at `frame` in px/frame (max of the steps before and after; zoom changes count as `ZOOM_SPEED_WEIGHT_PX` = 1000 px per unit). */
 export function cameraSpeedAt(track: CameraTrack, frame: number): number {
   const sp = (a: number, b: number) => {
     const p = track.at(a);

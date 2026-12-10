@@ -19,14 +19,12 @@ after(async () => {
 
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 
-test('X6 / K3: the stage canvas has sRGB output and no tone mapping; theme colours reach the frame unchanged on every material kind', { skip: browserSkip }, async () => {
-  // basic = a default MeshBasicMaterial that is still tone-mapped (the glTF case), toon = the kit toon material under one light
+test('X6 / K3: the stage canvas has sRGB output and no tone mapping; theme colours reach the frame unchanged on the material kinds the probe uses', { skip: browserSkip }, async () => {
+  // basic = a default MeshBasicMaterial that is still tone-mapped (the glTF case)
   const cases: [string, number[]][] = [
     ['flat', [51, 102, 153]],
-    ['paper', [51, 102, 153]],
     ['tone', [217, 164, 65]],
     ['basic', [217, 164, 65]],
-    ['toon', [217, 164, 65]],
   ];
   for (const [variant, want] of cases) {
     const r = await renderFrameShared('StageProbe', 0, { variant });
@@ -60,7 +58,7 @@ test('T20 / A1: a fractional rect gets an integer canvas; the GL hook runs once 
   assert.equal(probe.gl.calls, 1);
 });
 
-test('depth scene: boards, carried tile and printed text render; the DOM label sits on the projected top face', { skip: browserSkip }, async () => {
+test('depth scene: two flat boards and a screen-space tile render; the DOM label sits on the projected top face; the canvas view offset pins the board edges', { skip: browserSkip }, async () => {
   const r = await renderFrame('DepthScene', 3);
   const probe = probeJson(r.logs).slice(-1)[0];
   assert.ok(probe.stages.length >= 3, JSON.stringify(probe.stages));
@@ -83,59 +81,10 @@ test('depth scene: boards, carried tile and printed text render; the DOM label s
   near(img.at(150, 250), [244, 244, 242], 1, 'left of the board');
   near(img.at(162, 250), [255, 255, 255], 2, 'board near its left edge');
   near(img.at(570, 250), [255, 255, 255], 2, 'board near its right edge');
-  near(img.at(600, 250), [244, 244, 242], 12, 'right of the board (soft shadow only)');
+  near(img.at(600, 250), [244, 244, 242], 1, 'right of the board');
 });
 
-test('cursor sheet: hands are scaled by their artwork height, the arrow follows the pointer size, output is stable', { skip: browserSkip }, async () => {
-  const scale = (t: string) => parseFloat(/scale\(([\d.]+)\)/.exec(t)![1]);
-  const r = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 0.5, point: 0.75 } });
-  const t = probeJson(r.logs).slice(-1)[0].svgs as string[];
-  assert.equal(t.length, 12);
-  const [arrow, open, grab, point] = [t[0], t[3], t[6], t[9]].map(scale);
-  assert.ok(Math.abs(arrow - 24 / 25) < 1e-3, String(arrow));
-  // each hand is scaled by its own artwork height: drawn height = 24 x ratio (see the HandSizes test for the rendered bounding boxes)
-  assert.ok(Math.abs(open - 24 / 31) < 1e-3, String(open));
-  assert.ok(Math.abs(grab - 12 / 22.57) < 1e-3, String(grab));
-  assert.ok(Math.abs(point - 18 / 31.54) < 1e-3, String(point));
-  const again = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 0.5, point: 0.75 } });
-  assert.equal(sha(r.png), sha(again.png));
-  const other = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 1, point: 1 } });
-  assert.notEqual(sha(r.png), sha(other.png));
-});
-
-test('frame 0: a Stage with nothing else holding the render has the requested buffer, and frame 0 is the same bytes as a still and as the first frame of a sequence', { skip: browserSkip }, async () => {
-  const check = (png: Buffer, what: string) => {
-    const img = decodePng(png);
-    const R = BARE_RECT;
-    const blue = [51, 102, 153];
-    const red = [153, 51, 51];
-    const white = [255, 255, 255];
-    // seam between the two quads, left / right / top / bottom edge of the canvas content: a buffer of another size (R3F creates 300x150) moves them
-    assert.ok(Math.abs(edgePos(img, 'x', 120, 340, 366, blue, red) - BARE_SPLIT) <= 0.5, `${what}: seam at ${edgePos(img, 'x', 120, 340, 366, blue, red)}`);
-    assert.ok(Math.abs(edgePos(img, 'x', 120, 90, 112, white, blue) - R.x) <= 0.5, `${what}: left edge`);
-    assert.ok(Math.abs(edgeEnd(img, 'x', 120, 595, 620, white, red) - (R.x + R.w)) <= 0.5, `${what}: right edge`);
-    assert.ok(Math.abs(edgePos(img, 'y', 200, 50, 72, white, blue) - R.y) <= 0.5, `${what}: top edge`);
-    assert.ok(Math.abs(edgeEnd(img, 'y', 200, 170, 195, white, blue) - (R.y + R.h)) <= 0.5, `${what}: bottom edge`);
-  };
-  const still = await renderFrame('StageBare', 0);
-  check(still.png, 'still');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-bare-'));
-  try {
-    const seqA = await renderSequence('StageBare', path.join(dir, 'a'), 0, 2);
-    const seqB = await renderSequence('StageBare', path.join(dir, 'b'), 1, 2);
-    assert.equal(seqA.length, 3);
-    assert.equal(seqB.length, 2);
-    check(fs.readFileSync(seqA[0]), 'sequence frame 0');
-    assert.equal(sha(fs.readFileSync(seqA[0])), sha(still.png), 'frame 0: still vs first frame of a sequence');
-    // shifting the first frame of the render does not change any frame
-    assert.equal(sha(fs.readFileSync(seqA[1])), sha(fs.readFileSync(seqB[0])), 'frame 1');
-    assert.equal(sha(fs.readFileSync(seqA[2])), sha(fs.readFileSync(seqB[1])), 'frame 2');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('A1: the 3D top face, the Lift DOM rect and the screen-space tile land on the analytic anchors within 0.5 px at three sizes and during a 1 -> 1.05 zoom', { skip: browserSkip }, async () => {
+test('A1: the 3D top face, the DOM rect raised to it and the screen-space tile (<Stage screen>) land on the analytic anchors within 0.5 px at three sizes and during a 1 -> 1.05 zoom', { skip: browserSkip }, async () => {
   const cases: [string, number, number, number][] = [
     ['A1x1920', 1920, 1080, 1],
     ['A1x1280', 1280, 720, 1],
@@ -201,6 +150,55 @@ test('A1: the 3D top face, the Lift DOM rect and the screen-space tile land on t
   console.log('A1 worst deviations (px):', JSON.stringify(worst));
 });
 
+test('cursor sheet: hands are scaled by their artwork height, the arrow follows the pointer size, output is stable', { skip: browserSkip }, async () => {
+  const scale = (t: string) => parseFloat(/scale\(([\d.]+)\)/.exec(t)![1]);
+  const r = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 0.5, point: 0.75 } });
+  const t = probeJson(r.logs).slice(-1)[0].svgs as string[];
+  assert.equal(t.length, 12);
+  const [arrow, open, grab, point] = [t[0], t[3], t[6], t[9]].map(scale);
+  assert.ok(Math.abs(arrow - 24 / 25) < 1e-3, String(arrow));
+  // each hand is scaled by its own artwork height: drawn height = 24 x ratio (see the HandSizes test for the rendered bounding boxes)
+  assert.ok(Math.abs(open - 24 / 31) < 1e-3, String(open));
+  assert.ok(Math.abs(grab - 12 / 22.57) < 1e-3, String(grab));
+  assert.ok(Math.abs(point - 18 / 31.54) < 1e-3, String(point));
+  const again = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 0.5, point: 0.75 } });
+  assert.equal(sha(r.png), sha(again.png));
+  const other = await renderFrame('CursorSheet', 0, { handScale: { open: 1, grab: 1, point: 1 } });
+  assert.notEqual(sha(r.png), sha(other.png));
+});
+
+test('frame 0: a Stage with nothing else holding the render has the requested buffer, and frame 0 is the same bytes as a still and as the first frame of a sequence', { skip: browserSkip }, async () => {
+  const check = (png: Buffer, what: string) => {
+    const img = decodePng(png);
+    const R = BARE_RECT;
+    const blue = [51, 102, 153];
+    const red = [153, 51, 51];
+    const white = [255, 255, 255];
+    // seam between the two quads, left / right / top / bottom edge of the canvas content: a buffer of another size (R3F creates 300x150) moves them
+    assert.ok(Math.abs(edgePos(img, 'x', 120, 340, 366, blue, red) - BARE_SPLIT) <= 0.5, `${what}: seam at ${edgePos(img, 'x', 120, 340, 366, blue, red)}`);
+    assert.ok(Math.abs(edgePos(img, 'x', 120, 90, 112, white, blue) - R.x) <= 0.5, `${what}: left edge`);
+    assert.ok(Math.abs(edgeEnd(img, 'x', 120, 595, 620, white, red) - (R.x + R.w)) <= 0.5, `${what}: right edge`);
+    assert.ok(Math.abs(edgePos(img, 'y', 200, 50, 72, white, blue) - R.y) <= 0.5, `${what}: top edge`);
+    assert.ok(Math.abs(edgeEnd(img, 'y', 200, 170, 195, white, blue) - (R.y + R.h)) <= 0.5, `${what}: bottom edge`);
+  };
+  const still = await renderFrame('StageBare', 0);
+  check(still.png, 'still');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-bare-'));
+  try {
+    const seqA = await renderSequence('StageBare', path.join(dir, 'a'), 0, 2);
+    const seqB = await renderSequence('StageBare', path.join(dir, 'b'), 1, 2);
+    assert.equal(seqA.length, 3);
+    assert.equal(seqB.length, 2);
+    check(fs.readFileSync(seqA[0]), 'sequence frame 0');
+    assert.equal(sha(fs.readFileSync(seqA[0])), sha(still.png), 'frame 0: still vs first frame of a sequence');
+    // shifting the first frame of the render does not change any frame
+    assert.equal(sha(fs.readFileSync(seqA[1])), sha(fs.readFileSync(seqB[0])), 'frame 1');
+    assert.equal(sha(fs.readFileSync(seqA[2])), sha(fs.readFileSync(seqB[1])), 'frame 2');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('K-S7a: the DRAWN height of a hand is size x the theme ratio (bounding box of the rendered artwork), whatever the artwork height', { skip: browserSkip }, async () => {
   const ground = hexRgb(HAND_SIZES.ground);
   const black = [0, 0, 0];
@@ -222,26 +220,6 @@ test('K-S7a: the DRAWN height of a hand is size x the theme ratio (bounding box 
   // default theme: every hand is drawn at the pointer size, although the artworks are 31, 22.57 and 31.54 units tall
   const [o1, g1, p1] = heights((await renderFrameShared('HandSizes', 0, { handScale: { open: 1, grab: 1, point: 1 } })).png);
   for (const h of [o1, g1, p1]) assert.ok(Math.abs(h - S) <= S * 0.01, `default scale: ${[o1, g1, p1]}`);
-});
-
-test('K-S7c: a caret opens eased over the theme frames (never in one or two hard frames) and draws its whole path', { skip: browserSkip }, async () => {
-  const at = async (frame: number, props: Record<string, unknown> = {}) => {
-    const r = await renderFrameShared('CaretProbe', frame, props);
-    return probeJson(r.logs).slice(-1)[0] as { dash: number; offset: number; total: number } | null;
-  };
-  assert.equal(await at(5), null, 'nothing before the first frame of the opening');
-  const early = (await at(7))!;
-  const drawn = (c: { dash: number; offset: number }) => 1 - c.offset / c.dash;
-  assert.ok(drawn(early) > 0.05 && drawn(early) < 0.85, `2 frames in: drawn ${drawn(early)}`);
-  const mid = (await at(10))!;
-  assert.ok(drawn(mid) > drawn(early) && drawn(mid) < 1, `5 frames in: ${drawn(mid)}`);
-  const done = (await at(14))!;
-  assert.ok(Math.abs(drawn(done) - 1) < 1e-9, `9 frames in: ${drawn(done)}`);
-  // the dash covers the whole path: nothing of the right foot stays undrawn
-  assert.ok(Math.abs(done.dash - done.total) < 0.01, `dash ${done.dash} vs path ${done.total}`);
-  // a theme value below 6 frames is raised to 6
-  const fast = (await at(7, { openFrames: 1 }))!;
-  assert.ok(drawn(fast) < 0.9, `openFrames 1 is raised to the minimum: ${drawn(fast)}`);
 });
 
 test('K-S7b: the Cursor warns once about a jump (theme limit or the prop), and stays quiet on a calm path or a higher limit', { skip: browserSkip }, async () => {

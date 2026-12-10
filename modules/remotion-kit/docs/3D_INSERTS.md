@@ -3,7 +3,7 @@
 A 3D insert is a short clip rendered by Blender with a transparent background and placed in a 2D or 2.5D scene frame by
 frame. The kit side is `Insert3D`; the Blender side is `blender/insert_export.py`; the check before a render is
 `insert-check`. In 3D clips the notebook style applies to textures only: no cursor and no notebook scene appear in a 3D
-insert. Use 3D at the key, animated moments of a video, not everywhere. The covered area of an insert is reported as information and has no limit here: the limit on the share of the frame a 3D canvas may cover applies to 3D inside a 2.5D scene, not to full-frame inserts between scenes.
+insert. Use 3D at the key, animated moments of a video, not everywhere. The covered area of an insert (and of any 3D canvas in a scene) is reported as information only: there is no coverage limit and it never fails.
 
 ## Files
 

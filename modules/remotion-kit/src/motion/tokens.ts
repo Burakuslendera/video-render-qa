@@ -16,6 +16,11 @@ export interface MotionTokens {
   width: number;
   height: number;
   easing: { cam: Bezier; sym: Bezier; out: Bezier };
+  /**
+   * Scene-defined named curves (cubic-bezier control points; y may leave 0..1 for overshoot or bounce). Read them with
+   * `motion.curve(name)`. The three tokens above are defaults, not a cage.
+   */
+  curves: Record<string, Bezier>;
   camera: {
     pan: MoveTokens;
     nudge: MoveTokens;
@@ -51,6 +56,7 @@ export const defaultMotionTokens: MotionTokens = {
     sym: [0.42, 0, 0.58, 1],
     out: [0, 0, 0.58, 1],
   },
+  curves: {},
   camera: {
     pan: { ms: 1000, ease: 'cam' },
     nudge: { ms: 400, ease: 'cam' },

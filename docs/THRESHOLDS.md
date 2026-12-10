@@ -49,6 +49,7 @@ The `S` -> `WARN` policy of section 1 is **not** applied everywhere. Implemented
 | Place | `S` violation default | Strict opt-in |
 | --- | --- | --- |
 | `render_qa.screen_gates` S01, S02, S03, S07 | `WARN` (exit 0) | `--strict-style` (`Thresholds(strict_style=True)`) gives `FAIL` (exit 1) |
+| `render_qa.screen_gates` S01 with `--words <word-timings/1 json>` | a static or flat window that overlaps speech is informational detail only (`static_under_speech`); only a silent window is the violation of the row above. `Thresholds.speech_pad_s` = 0.15 s (S, provisional, agent-set 2026-12-10) widens each word before the overlap test (`--speech-pad-s`) | same `--strict-style` |
 | `modules/remotion-kit` `TextFloorGuard` | `report` mode (violations logged, render continues) | `mode="throw"` or input prop `guardMode="throw"` |
 | `render_qa.cut_jump`, `audio_sync`, `color_check`, `head_angle`, `grid_shimmer`, `machine`, `final_mux` (FM01 to FM03) | `FAIL` (or `NOTM`) | not available; the `S` tag only records provenance |
 | `render_qa.flicker_scan` | see its own documentation | see its own documentation |
