@@ -3,9 +3,10 @@
   ST01  per-section frame contract     exact frame count of every section vs --expected-frames (M, FAIL)
   ST02  freeze at a join               concat FILTER (settb/setpts per input) -> freezedetect; freezes touching a join
   ST03  duplicate frames               full-frame and per-cell duplicates at native size, runs of 2-4 duplicates
-                                       inside real motion (the "mid-motion stop"); a join transition counts as a
-                                       duplicate when most grid cells repeat (a keyframe step hides it from the
-                                       frame-level test)
+                                       inside real motion (the "mid-motion stop"); a join transition (where a keyframe
+                                       step hides a repeat from the frame-level test) is judged against the scene
+                                       around it: relative to the neighbouring motion on the moving 8x8 blocks, or by
+                                       block SSIM when nothing moves
   ST04  outlier runs                   1-5 frames that differ from the frame before and after the run (which agree
                                        with each other) and are self-similar inside the run; --intended excludes
                                        declared flash/pop/glitch/cut events
@@ -72,7 +73,12 @@ OUTLIER_NEIGHBOUR_RATIO = 0.5          # threshold-source: S (provisional, agent
 OUTLIER_SELF_RATIO = 0.5               # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; frames inside the run must differ from each other by less than this fraction of the jump into and out of the run)
 JOIN_MARGIN_FRAMES = 2                 # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a freeze touches a join when its first or last frozen frame lies within this many frames of the join, counted the same on both sides)
 STITCH_FREEZE_NOISE_DB = -45.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; freezedetect noise floor for ST02, 1.4 levels of 255: every section starts on a keyframe whose first frame differs from the frame before by more than the 0.255 levels of -60 dB, which splits a freeze at the join into two halves shorter than the minimum duration; measured detecting a 24-frame freeze across the join at crf 8, 18 and 23)
-JOIN_DUP_CELL_SHARE = 0.5              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a join transition counts as a duplicate when at least this share of the cells that are active in the transitions before and after it repeat across the join; judged on active cells only because a static background repeats at any clean join, measured 79 to 96 of 96 cells repeating for a repeated boundary frame at crf 8, 18 and 23 while the frame-level test sees the keyframe step and reports none)
+JOIN_BLOCK_PX = 8                      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; side of the square blocks the join test works on, the 8x8 block of ffmpeg mpdecimate: fine enough that a 6x6 cursor is not averaged away as it is in a 12x8 grid cell, measured in the join matrix of issue #189)
+JOIN_MOVING_HI_LEVELS = 12.0           # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a transition next to a join is real motion when one block changes by more than this mean absolute difference, ffmpeg mpdecimate's default hi=768 per 8x8 block; with the low-level count below, encoder settling of a still frame (frame mean 0.28-0.31 levels at crf 18-28) was not classed as motion in the join matrix of issue #189 and every moving scene, a 6x6 cursor and a 1 px/frame scroll included, was)
+JOIN_MOVING_LO_LEVELS = 5.0            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; ... or when more blocks than JOIN_MOVING_LO_FRAC of (width/16)*(height/16) change by more than this, ffmpeg mpdecimate's default lo=320 per 8x8 block and its block count limit, which catches a slow full-frame scroll without a block above the high level)
+JOIN_MOVING_LO_FRAC = 0.33             # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; ffmpeg mpdecimate's default frac, used with its (width/16)*(height/16) count limit)
+JOIN_REPEAT_RATIO = 0.65               # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative test next to motion: the join is a repeated frame when its mean difference over the moving blocks (those moving in a neighbouring transition, plus those the join changes by more than the high level) is at most this fraction of the larger moving neighbour's mean there; join matrix of issue #189, crf 8-28 at 320x180 and 192x108: clean joins 0.74 or more (the lowest a strong ease-out), repeated frames 0.00-0.65 except motion of about 1 px per frame at crf 23-28 (0.69-0.92), where the keyframe step is as large as the motion and the repeat is missed)
+JOIN_STATIC_MIN_SSIM = 0.5             # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; static test when neither neighbouring transition moves: the join is a repeated frame when every 8x8 luma block of the two join frames has a structural similarity (SSIM, Wang et al. 2004) of at least this; join matrix of issue #189: a held or repeated frame across the keyframe step 0.77 or more up to crf 28, a cut between two still shots or a local content change -0.15 or less)
 MOTION_MIN_ACTIVE_CELLS = 2            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a transition is real motion only when at least this many grid cells changed by more than the cell duplicate level, so 8-bit rounding steps of a slow fade, which change no cell by that much, are not motion)
 SOURCE_FPS_REL_TOL = 1e-3              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative tolerance when comparing two frame rates)
 PATTERN_MIN_DUPS = 4                   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; fewest duplicates (three gaps) needed to call a duplicate pattern regular)
@@ -195,12 +201,13 @@ class ScanResult:
 def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int], *, outliers: bool = True,
                 joins: Sequence[int] = ()) -> ScanResult:
     """One pass over the frames. `joins` are the frame indices of the first frame of every section after the first;
-    the transition into such a frame is a join transition, judged by the share of repeating cells (a keyframe step
-    lifts its frame-level difference above the duplicate level even when the content is repeated)."""
+    the transition into such a frame is a join transition. Every section starts on a keyframe, so the frame-level test
+    sees a step at a join even when the content repeats: a join is judged by `_judge_join` instead, on the frames
+    around it."""
     cols, rows = grid
     res = ScanResult(grid=grid)
     join_at = {int(j): i for i, j in enumerate(joins)}
-    join_t: list[int] = []
+    pending: list[int] = []
     ring: deque[tuple[int, np.ndarray]] = deque(maxlen=OUTLIER_MAX_RUN_FRAMES + 3)
     d: list[float] = []                  # d[t-1] = mean abs difference between frame t-1 and t (all pixels)
     prev: np.ndarray | None = None
@@ -225,7 +232,7 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
             res.cell_dup.append(cd)
             dup = bool(cd.all() and mean <= DUP_EPS_LEVELS)
             if t in join_at:
-                join_t.append(t)       # judged after the scan: it needs the transition after it
+                pending.append(t)      # judged once the frame after it has arrived
             res.full_dup.append(dup)
             res.diffs.append(mean)
             res.active_cells.append(int((~cd).sum()))
@@ -233,34 +240,101 @@ def scan_frames(frames: Iterator[tuple[int, np.ndarray]], grid: tuple[int, int],
         ring.append((t, cur))
         prev = cur
         res.frames = t + 1
+        if pending and pending[0] == t - 1:
+            j = pending.pop(0)
+            _judge_join(res, j, join_at[j] + 1, dict(ring))
         if outliers and len(d) >= 2:
             _check_outlier(res, d, ring, t, seen)
-    for t in join_t:
-        _judge_join(res, t, join_at[t] + 1)
+    for j in pending:                  # a join on the last frame: no transition after it
+        _judge_join(res, j, join_at[j] + 1, dict(ring))
     return res
 
 
-def _judge_join(res: ScanResult, t: int, number: int) -> None:
-    """Is the transition into frame `t` (a join) a repeated frame? Only cells that are active (not a duplicate) in the
-    transition before or after it can say: a static background repeats at every clean join. When no cell is active on
-    either side the scene is static there and the join is not a defect (never a duplicate)."""
+def _block_diffs(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Mean absolute difference (8-bit levels, all channels) of every JOIN_BLOCK_PX square block; the remainder
+    rows and columns go to the last block."""
+    per = np.abs(a.astype(np.int16) - b.astype(np.int16)).sum(axis=2, dtype=np.int32)
+    h, w = per.shape
+    re_, ce = edges(h, max(1, h // JOIN_BLOCK_PX)), edges(w, max(1, w // JOIN_BLOCK_PX))
+    area = np.outer(np.diff(re_ + [h]), np.diff(ce + [w])).astype(np.float64) * a.shape[2]
+    return np.add.reduceat(np.add.reduceat(per, re_, axis=0), ce, axis=1) / area
+
+
+def _moving(blocks: np.ndarray, w: int, h: int) -> bool:
+    """mpdecimate-style: the transition is not a near-duplicate (one block above the high level, or more blocks above
+    the low level than mpdecimate's count limit)."""
+    limit = JOIN_MOVING_LO_FRAC * max(1, w // 16) * max(1, h // 16)
+    return bool((blocks > JOIN_MOVING_HI_LEVELS).any() or int((blocks > JOIN_MOVING_LO_LEVELS).sum()) > limit)
+
+
+_SSIM_C1, _SSIM_C2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2   # threshold-source: M (the SSIM stabilising constants K1=0.01, K2=0.03 of Wang et al. 2004 for 8-bit data)
+
+
+def _block_ssim_min(a: np.ndarray, b: np.ndarray) -> float:
+    """Lowest SSIM over the non-overlapping JOIN_BLOCK_PX blocks of the BT.709 luma of two RGB frames."""
+    bs = max(1, min(JOIN_BLOCK_PX, a.shape[0], a.shape[1]))
+    coef = np.array([0.2126, 0.7152, 0.0722])
+    x, y = a.astype(np.float64) @ coef, b.astype(np.float64) @ coef
+    h, w = (x.shape[0] // bs) * bs, (x.shape[1] // bs) * bs
+
+    def blocks(z):
+        return z[:h, :w].reshape(h // bs, bs, w // bs, bs).swapaxes(1, 2).reshape(h // bs, w // bs, -1)
+    x, y = blocks(x), blocks(y)
+    mx, my = x.mean(-1), y.mean(-1)
+    cov = ((x - mx[..., None]) * (y - my[..., None])).mean(-1)
+    s = ((2 * mx * my + _SSIM_C1) * (2 * cov + _SSIM_C2)) / ((mx ** 2 + my ** 2 + _SSIM_C1) * (x.var(-1) + y.var(-1) + _SSIM_C2))
+    return float(s.min())
+
+
+def _judge_join(res: ScanResult, t: int, number: int, frames: dict[int, np.ndarray]) -> None:
+    """Is the transition into frame `t` (a join) a repeated frame? The section after the join starts on a keyframe,
+    so even a repeated frame differs from the frame before by the keyframe step; the step is judged against the
+    scene around it (issue #189 join matrix):
+      - relative test, when the transition before or after the join is real motion (mpdecimate-style): over the blocks
+        that move in those transitions, the join's mean difference is at most JOIN_REPEAT_RATIO of the larger
+        neighbour's (a sliding-window ratio test as in shot-boundary detection, applied the other way round);
+      - static test, when neither moves (a hold, or a change below the block floor such as grain or a slow fade):
+        every 8x8 luma block of the two join frames keeps an SSIM of at least JOIN_STATIC_MIN_SSIM (a re-encoded
+        repeat keeps its structure, a cut or a local content change does not)."""
     jt = t - 1
     cd = res.cell_dup[jt]
     active = np.zeros(cd.shape, bool)
     for k in (jt - 1, jt + 1):
         if 0 <= k < len(res.cell_dup):
             active |= ~res.cell_dup[k]
-    n_active = int(active.sum())
-    rec = {"join": number, "first_frame": t, "mean_difference": round(res.diffs[jt], 4),
-           "duplicate_cells": int(cd.sum()), "cells": int(cd.size), "active_cells": n_active}
-    if n_active:
-        rec["active_duplicate_cells"] = int((cd & active).sum())
-        dup = rec["active_duplicate_cells"] / n_active >= JOIN_DUP_CELL_SHARE
+    rec: dict = {"join": number, "first_frame": t, "mean_difference": round(res.diffs[jt], 4),
+                 "duplicate_cells": int(cd.sum()), "cells": int(cd.size), "active_cells": int(active.sum())}
+    f_prev, f_join = frames[t - 1], frames[t]
+    h, w = f_join.shape[:2]
+    bj = _block_diffs(f_prev, f_join)
+    refs = []
+    for a, b in ((t - 2, t - 1), (t, t + 1)):
+        if a in frames and b in frames:
+            blk = _block_diffs(frames[a], frames[b])
+            if _moving(blk, w, h):
+                refs.append(blk)
+    region = np.zeros(bj.shape, bool)
+    for blk in refs:
+        region |= blk > CELL_DUP_EPS_LEVELS
+    if region.any():
+        # plus the blocks the join itself changes strongly: with one moving neighbour only, an object that moves on
+        # at the join leaves that neighbour's blocks (a clean join read 0.67 on the neighbour's blocks alone)
+        region |= bj > JOIN_MOVING_HI_LEVELS
+        ref = max(float(blk[region].mean()) for blk in refs)
+        join = float(bj[region].mean())
+        ratio = join / ref if ref > 0 else float("inf")
+        dup = ratio <= JOIN_REPEAT_RATIO
+        rec.update(test="relative", moving_blocks=int(region.sum()), blocks=int(bj.size),
+                   join_block_difference=round(join, 3), neighbour_block_difference=round(ref, 3),
+                   ratio=round(ratio, 4))
     else:
-        dup = False
-        rec["note"] = "no active cells on either side: static scene, not judged as a repeated frame"
-    rec["duplicate"] = dup
-    res.full_dup[jt] = dup
+        ssim = _block_ssim_min(f_prev, f_join)
+        dup = ssim >= JOIN_STATIC_MIN_SSIM
+        rec.update(test="static", min_block_ssim=round(ssim, 4),
+                   note="no moving transition on either side (static scene, or a change below the block floor such "
+                        "as grain or a slow fade): judged by the structural similarity of the two join frames")
+    rec["duplicate"] = bool(dup)
+    res.full_dup[jt] = bool(dup)
     res.joins.append(rec)
 
 
@@ -471,8 +545,9 @@ def gate_st03(res: ScanResult, strict: bool) -> dict:
     name = "duplicate frames"
     thr = (f"no mid-motion stop ({DUP_RUN_MIN_FRAMES}-{DUP_RUN_MAX_FRAMES} duplicates between transitions that change "
            f">= {MOTION_MIN_ACTIVE_CELLS} grid cells); duplicate = frame mean abs difference <= {DUP_EPS_LEVELS} levels, "
-           f"cell <= {CELL_DUP_EPS_LEVELS}, join transition = >= {JOIN_DUP_CELL_SHARE} of cells; the duplicate counts are "
-           "reported either way")
+           f"cell <= {CELL_DUP_EPS_LEVELS}; a join transition is a duplicate when its difference over the moving blocks "
+           f"is <= {JOIN_REPEAT_RATIO} of the neighbouring motion, or with no motion around it when every 8x8 block keeps "
+           f"SSIM >= {JOIN_STATIC_MIN_SSIM}; the duplicate counts are reported either way")
     det = duplicate_summary(res)
     found = det["mid_motion_stop_count"] > 0
     status = _status(strict, found)
@@ -498,9 +573,9 @@ def gate_st04(res: ScanResult, strict: bool, intended: Sequence[IntendedEvent] =
     det = {"outlier_runs": defects[:MAX_EVENTS], "declared_runs": declared[:MAX_EVENTS], "frames": res.frames,
            "note": MEASUREMENT_NOTE}
     status = _status(strict, bool(defects))
-    if res.joins_unknown:
+    if res.joins_unknown:                 # ST04 does not use the joins: a note, never a status change
         det["joins_unknown"] = res.joins_unknown
-        status = _joins_unknown_status(status)
+        det["joins_unknown_note"] = "outlier runs do not depend on the joins; the status is unchanged"
     return G.make_gate("ST04", name, status, len(defects), thr, LESSON, det)
 
 

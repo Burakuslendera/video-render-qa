@@ -501,9 +501,168 @@ def test_st03_st04_say_so_when_the_joins_cannot_be_located(tmp_path):
     a, b = _clip(tmp_path / "a.mp4", _moving(20)), _clip(tmp_path / "b.mp4", _moving(20, 20))
     whole = _clip(tmp_path / "w.mp4", _moving(41))
     doc = sa.run(sections=[a, b], input_path=whole, only={"ST03", "ST04"})
+    reason = "joins unknown: input has 41 frames, sections sum to 40"
     for gid in ("ST03", "ST04"):
-        g = _gate(doc, gid)
-        assert g["status"] == "WARN" and g["detail"]["joins_unknown"] == "joins unknown: input has 41 frames, sections sum to 40"
+        assert _gate(doc, gid)["detail"]["joins_unknown"] == reason
+    # ST03 judges joins, so unknown joins keep it from a clean PASS; ST04 does not use them (review round 3, item 4):
+    # the reason is noted and its status is what the outlier scan found
+    assert _gate(doc, "ST03")["status"] == "WARN"
+    st04 = _gate(doc, "ST04")
+    assert st04["status"] == "PASS" and "do not depend on the joins" in st04["detail"]["joins_unknown_note"]
     assert _gate(doc, "ST03")["detail"]["joins"] == []
     ok = sa.run(sections=[a, b], input_path=_clip(tmp_path / "w2.mp4", _moving(40)), only={"ST03", "ST04"})
     assert all("joins_unknown" not in g["detail"] and g["status"] == "PASS" for g in ok["gates"])
+
+
+# ------------------------------------------------------------------ join matrix (issue #189, review rounds 1-3)
+# A representative subset of the measured join matrix (crf 8-28 x 9 scenes x clean / repeated boundary frame k=1-3,
+# at 320x180 and 192x108): each case is two sections encoded straight at the given crf, so the second one starts on a
+# keyframe, and the ground truth is known by construction.
+
+def _encode(path, frames, crf):
+    h, w = frames[0].shape[:2]
+    cmd = [ffmpeg_path(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "30",
+           "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf",
+           str(crf), "-preset", "veryfast", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+           "-color_range", "tv", str(path)]
+    subprocess.run(cmd, input=b"".join(f.tobytes() for f in frames), check=True, capture_output=True)
+    return path
+
+
+def _cursor(i):
+    f = np.full((H, W, 3), 60, np.uint8)
+    f[40:46, 10 + 2 * i:16 + 2 * i] = 250
+    return f
+
+
+def _scene(name):
+    """(A, B, is the clean join a repeat by construction?)"""
+    if name == "texture":
+        return _moving(20), _moving(20, 20), False
+    if name == "disc_bg":                          # small moving disc on a static textured background
+        mf = moving_frames(40, w=W, h=H)
+        return mf[:20], mf[20:], False
+    if name == "cursor":                           # 6x6 cursor on a flat background (1-2 active grid cells)
+        return [_cursor(i) for i in range(20)], [_cursor(i) for i in range(20, 40)], False
+    if name == "two_shots":
+        return [_disc(i) for i in range(20)], [_square(i) for i in range(20)], False
+    still = _texture(0)
+    if name == "hold6":                            # 3 + 3 still frames across the join
+        return _moving(17, 1) + [still] * 3, [still] * 3 + _moving(17, 40), True
+    if name == "freeze23":                         # 12 + 11 still frames across the join
+        return _moving(8, 1) + [still] * 12, [still] * 11 + _moving(9, 40), True
+    if name == "static_cut":                       # a cut between two different still shots
+        return [still] * 12, [_texture(3, seed=5)[:, ::-1].copy()] * 12, False
+    if name == "static_patch":                     # the same still shot with a local content change
+        b = still.copy()
+        b[30:60, 60:100] = 255 - b[30:60, 60:100]
+        return [still] * 12, [b] * 12, False
+    raise KeyError(name)
+
+
+def _join_case(tmp_path, scene, cond, crf):
+    A, B, clean_repeat = _scene(scene)
+    if cond.startswith("k"):
+        B = [A[-1]] * int(cond[1:]) + B
+    elif cond == "d1":                             # clean join, then one ordinary duplicate at the start of B
+        B = [B[0]] + B
+    a = _encode(tmp_path / f"{scene}_{cond}_{crf}_a.mp4", A, crf)
+    b = _encode(tmp_path / f"{scene}_{cond}_{crf}_b.mp4", B, crf)
+    g = _gate(sa.run(sections=[a, b], only={"ST03"}), "ST03")
+    truth = cond not in ("k0", "d1") or clean_repeat
+    return g, truth, len(A)
+
+
+@pytest.mark.parametrize("crf", [23])           # the crf of the review probes; crf 8 joins are covered above
+@pytest.mark.parametrize("scene", ["texture", "disc_bg", "cursor", "two_shots"])
+@pytest.mark.parametrize("cond", ["k0", "k1", "k2", "d1"])
+def test_join_matrix_moving_scenes(tmp_path, scene, cond, crf):
+    g, truth, n_a = _join_case(tmp_path, scene, cond, crf)
+    j = g["detail"]["joins"][0]
+    assert j["first_frame"] == n_a and j["duplicate"] is truth, j
+    if j["test"] == "relative":
+        assert (j["ratio"] <= sa.JOIN_REPEAT_RATIO) is truth
+    if cond == "k0":
+        assert g["detail"]["full_frame_duplicates"] == 0
+    if cond == "d1":                               # the ordinary duplicate stays a single one, never a 2-run stop
+        assert g["detail"]["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
+
+
+@pytest.mark.parametrize("crf", [8, 23, 28])
+def test_join_matrix_repeat_runs_include_the_join(tmp_path, crf):
+    for k in (1, 2, 3):
+        g, truth, _ = _join_case(tmp_path, "texture", f"k{k}", crf)
+        d = g["detail"]
+        assert d["joins"][0]["duplicate"] is True and d["run_length_histogram"] == {str(k): 1}
+        assert (g["status"] == "WARN") is (k >= 2) and d["mid_motion_stop_count"] == (1 if k >= 2 else 0)
+
+
+@pytest.mark.parametrize("crf", [8, 23, 28])
+def test_join_matrix_hold_and_freeze_across_the_join_are_one_run(tmp_path, crf):
+    """Review round 3 item 1: a hold across a join split into two short runs read as two mid-motion stops."""
+    g, truth, _ = _join_case(tmp_path, "hold6", "k0", crf)
+    d = g["detail"]
+    assert d["joins"][0]["duplicate"] is True and d["joins"][0]["test"] == "static"
+    assert d["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
+    # 5 duplicate transitions; at crf 23-28 the encoder may still refine the first still frame after the motion (about
+    # 0.3 levels, above the frame-level duplicate level), so the one run that holds the join is 3-5 there (3 measured)
+    if crf == 8:
+        assert d["run_length_histogram"] == {"5": 1}
+    else:
+        assert len(d["run_length_histogram"]) == 1 and 3 <= int(next(iter(d["run_length_histogram"]))) <= 5
+    g, truth, _ = _join_case(tmp_path, "freeze23", "k0", crf)
+    d = g["detail"]
+    assert d["joins"][0]["duplicate"] is True and d["run_length_histogram"].get("22") == 1
+    assert d["mid_motion_stop_count"] == 0
+
+
+@pytest.mark.parametrize("crf", [8, 28])
+@pytest.mark.parametrize("scene", ["static_cut", "static_patch"])
+def test_join_matrix_static_cut_is_not_a_repeat_and_a_repeat_is(tmp_path, scene, crf):
+    g, truth, _ = _join_case(tmp_path, scene, "k0", crf)
+    j = g["detail"]["joins"][0]
+    assert j["test"] == "static" and j["duplicate"] is False and j["min_block_ssim"] < sa.JOIN_STATIC_MIN_SSIM
+    assert "static scene" in j["note"]
+    g, truth, _ = _join_case(tmp_path, scene, "k2", crf)
+    j = g["detail"]["joins"][0]
+    assert j["test"] == "static" and j["duplicate"] is True and j["min_block_ssim"] >= sa.JOIN_STATIC_MIN_SSIM
+
+
+def test_join_matrix_small_disc_repeat_at_crf_23(tmp_path):
+    """Review round 3 item 2: only 1/9 active cells repeated for a small moving object, the clean join scored 1/11."""
+    rep, _, _ = _join_case(tmp_path, "disc_bg", "k1", 23)
+    clean, _, _ = _join_case(tmp_path, "disc_bg", "k0", 23)
+    r, c = rep["detail"]["joins"][0], clean["detail"]["joins"][0]
+    assert r["duplicate"] is True and c["duplicate"] is False
+    assert r["ratio"] < 0.5 * c["ratio"]            # well apart, not a coin toss
+
+
+def test_join_matrix_cursor_clean_join_with_an_adjacent_duplicate_is_no_stop(tmp_path):
+    """Review round 3 item 3: a 6x6 cursor gave 1-2 active cells, so one repeating cell made a clean join a
+    duplicate and an ordinary duplicate next to it a false stop."""
+    for crf in (8, 23):
+        g, _, _ = _join_case(tmp_path, "cursor", "d1", crf)
+        j = g["detail"]["joins"][0]
+        assert j["duplicate"] is False and j["test"] == "relative" and j["moving_blocks"] <= 8
+        assert g["detail"]["mid_motion_stop_count"] == 0 and g["status"] == "PASS"
+
+
+def test_join_helpers():
+    a = _texture(0)
+    assert sa._block_ssim_min(a, a) == pytest.approx(1.0)
+    assert sa._block_ssim_min(a, 255 - a) < 0
+    zero = np.zeros((H // 8, W // 8))
+    assert not sa._moving(zero, W, H)
+    one = zero.copy()
+    one[3, 3] = sa.JOIN_MOVING_HI_LEVELS + 1
+    assert sa._moving(one, W, H)
+    lo = np.full_like(zero, sa.JOIN_MOVING_LO_LEVELS + 1)
+    assert sa._moving(lo, W, H)
+    assert sa._block_diffs(a, a).shape == (H // 8, W // 8) and not sa._block_diffs(a, a).any()
+
+
+def test_join_on_the_last_frame_is_judged(tmp_path):
+    A = _moving(20)
+    a, b = _clip(tmp_path / "a.mp4", A), _clip(tmp_path / "b.mp4", [A[-1]])      # B is one repeated frame
+    j = _gate(sa.run(sections=[a, b], only={"ST03"}), "ST03")["detail"]["joins"][0]
+    assert j["first_frame"] == 20 and j["duplicate"] is True and j["test"] == "relative"
