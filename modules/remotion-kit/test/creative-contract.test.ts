@@ -492,11 +492,11 @@ test('skill tables state the same caps the kit enforces', () => {
   }
   assert.deepEqual([...seen].sort(), Object.keys(INTENDED_MAX_FRAMES).sort(), 'every kind incl. cut and cutaway is tabled');
   assert.match(skill, new RegExp(`${INTENDED_MAX_COVERAGE_RATIO * 100}%`));
-  // Only the two gates that really read --intended are named as readers; no stale gate mappings.
+  // Only the tools that really read --intended are named as readers; no stale gate mappings.
   assert.doesNotMatch(skill, /frame-diff/);
   assert.doesNotMatch(skill, /EdgeGuard/);
   assert.doesNotMatch(skill, /`cut-jump`/);
-  const readers = ['flicker_scan', 'screen_gates'];
+  const readers = ['flicker_scan', 'screen_gates', 'stitch_audit'];
   for (const f of readdirSync(join(repoRoot, 'python/src/render_qa'))) {
     if (!f.endsWith('.py')) continue;
     const consumes = readFileSync(join(repoRoot, 'python/src/render_qa', f), 'utf8').includes('"--intended"');
