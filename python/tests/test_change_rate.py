@@ -168,7 +168,8 @@ def events_of(frames, fps=30):
     from render_qa import change_rate as cr
     merge, slow = max(1, round(0.2 * fps)), max(2, round(0.5 * fps))
     st = cr.scan(enumerate(frames), tile=20, level=8.0, area=0.25, slow=slow)
-    ev, _ = cr.build_events(st["step"], st["residual"], st["window"], level=8.0, merge=merge, slow=slow)
+    ev, _ = cr.build_events(st["step"], st["residual"], st["window"], level=8.0, merge=merge, slow=slow, area=0.25,
+                            means=st["means"])
     return [(e["frame"], e["kind"], e["duration_frames"]) for e in ev]
 
 
@@ -233,7 +234,8 @@ def test_a_clip_that_pans_all_the_time_has_no_measured_noise_floor(tmp_path):
     base = np.tile(np.repeat(np.array([[40, 220]] * 2, np.uint8).reshape(1, 4), 10, axis=1), (H, 20))[:, :W * 2]
     frames = [np.stack([np.roll(base, 5 * i, axis=1)[:, :W]] * 3, axis=2) for i in range(60)]
     d = cli(tmp_path, write_video(tmp_path / "allpan.mp4", frames, fps=30))["data"]
-    assert d["noise_floor"] is None and any(n["note"] == "noise_floor_unmeasured" for n in d["notes"])
+    assert d["noise_floor"] is None
+    assert [n["reason"] for n in d["notes"] if n["note"] == "noise_floor_unmeasured"] == ["few_quiet_frames"]
     assert d["by_kind"]["sustained"] == 1
     d = cli(tmp_path, write_video(tmp_path / "still.mp4", [shot(0)] * 60, fps=30))["data"]
     assert d["noise_floor"] == 0 and not any(n["note"] == "noise_floor_unmeasured" for n in d["notes"])
@@ -246,3 +248,43 @@ def test_noise_floor_is_reported_and_heavy_noise_is_noted(tmp_path):
     assert not any(n["note"] == "noise_above_tile_level" for n in d["notes"])
     d = cli(tmp_path, write_video(tmp_path / "noisy.mp4", rgb(grain(g2(128, 30), amp=30)), fps=30))["data"]
     assert d["activity_level"] >= 8.0 and any(n["note"] == "noise_above_tile_level" for n in d["notes"])
+
+
+def blocks(seed):
+    return np.kron(np.random.default_rng(seed).uniform(40, 220, (19, 33)), np.ones((10, 10)))[:H, :W].astype(np.uint8)
+
+
+def test_long_fades_between_short_holds_are_one_gradual_event():
+    # review r4 finding 1: the fade's own steps were more than half of the noise sample and raised the floor
+    # above them (2 s fade to black between 20-frame holds -> 0 events); a 2 s dim fade (0.5 level per frame) and a
+    # 3 s dissolve vanished the same way
+    assert events_of(g2(100, 20) + ramp(100, 0, 60) + g2(0, 20)) == [(21, "gradual", 59)]
+    (f, kind, dur), = events_of(g2(60, 20) + ramp(60, 30, 60) + g2(30, 20))
+    assert kind == "gradual" and abs(f - 21) <= 3 and abs(dur - 59) <= 6
+    a, b = blocks(11), blocks(12)
+    dis = [a] * 20 + [((1 - x) * a + x * b).astype(np.uint8) for x in np.linspace(0, 1, 90)] + [b] * 20
+    assert events_of(dis) == [(21, "gradual", 89)]
+    up = ramp(0, 100, 30)
+    ev = events_of((g2(100, 30) + ramp(100, 0, 30) + g2(0, 30) + up) * 2)      # half of the clip is fading
+    assert ev == [(31, "gradual", 29), (91, "gradual", 29), (151, "gradual", 29), (211, "gradual", 29)]
+
+
+def test_two_cuts_one_or_two_frames_apart_are_one_cut_not_sustained():
+    # review r4 finding 2: these were (20, sustained, 2) and (20, sustained, 3)
+    a, b, c = blocks(11), blocks(12), blocks(13)
+    assert events_of([a] * 20 + [b] + [c] * 30) == [(20, "cut", 2)]
+    assert events_of([a] * 20 + [b] * 2 + [c] * 30) == [(20, "cut", 3)]
+    assert events_of([a] * 20 + [b] * 7 + [c] * 30) == [(20, "cut", 1), (27, "cut", 1)]
+
+
+def test_a_dim_slow_fade_through_a_crf_28_encode_is_one_event(tmp_path):
+    rgb = [np.repeat(f[:, :, None], 3, axis=2) for f in g2(60, 20) + ramp(60, 30, 60) + g2(30, 20)]
+    d = cli(tmp_path, write_video(tmp_path / "dim28.mp4", rgb, fps=30, crf=28))["data"]
+    assert d["changes"] == 1 and d["by_kind"]["gradual"] == 1, d["events"]
+
+
+def test_a_clip_shorter_than_the_window_names_short_clip_as_the_reason(tmp_path):
+    # review r4 finding 3
+    d = cli(tmp_path, write_video(tmp_path / "tiny.mp4", [shot(0)] * 4 + [shot(1)] * 4, fps=30))["data"]
+    assert d["noise_floor"] is None and d["change_frames"] == [4]
+    assert [n["reason"] for n in d["notes"] if n["note"] == "noise_floor_unmeasured"] == ["short_clip"]
