@@ -127,7 +127,7 @@ numbers are agent-set starting points, not calibrated against labelled clips.
 | `change-rate` | `MOTION_FRACTION` | 0.5 | `S` | share of a run's active frames explained by a shift from which it is `sustained`; matrix insensitive from 0.3 to 0.9 |
 | `change-rate` | `PHASE_REGULARISATION` | 0.01 | `S` | phase-correlation regularisation, share of the strongest cross-power bin; pure phase correlation missed 3 % of the frames of a crf-8 stripe pan, 0.001 to 0.1 miss none |
 | `change-rate` | `MAX_SHIFT_SHARE` | 0.25 | `S` | largest global shift tried, share of the analysis height and width |
-| `change-rate` | `SHIFT_PEAKS` | 3 | `S` | phase-correlation peaks tried for the global shift |
+| `change-rate` | `SHIFT_PEAKS` | 3 | `S` | phase-correlation peaks tried for the global shift; the scenario matrix gives zero errors with 1 and 3 (not constrained) |
 | `change-rate` | `SHORT_CLIP_SECONDS` | 10.0 | `S` | clips shorter than this get the `short_clip` note |
 | `change-rate` | `VFR_RATE_TOLERANCE` | 0.01 | `S` | relative gap of `r_frame_rate` and `avg_frame_rate` that gives the `variable_frame_rate` note (the average rate is then used) |
 | `change-rate` | `MAX_LISTED_EVENTS` | 200 | `S` | output size cap; counts stay exact |

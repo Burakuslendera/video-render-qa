@@ -221,6 +221,22 @@ def test_matrix_subset_through_a_crf_28_encode(tmp_path):
     assert d["events"][0]["duration_frames"] in (6, 7, 8)
     d = cli(tmp_path, write_video(tmp_path / "g28.mp4", rgb(grain(g2(128, 60))), fps=30, crf=28))["data"]
     assert d["changes"] == 0
+    # the crf-28 slow pan bounds MOTION_RATIO: its residual is 0.53 to 0.75 of the step, a fade's at least 0.98
+    tex = smooth_texture(W + 300)
+    pan = [tex[:, 2 * max(0, min(i - 20, 140)):][:, :W].copy() for i in range(180)]
+    d = cli(tmp_path, write_video(tmp_path / "p28.mp4", rgb(pan), fps=30, crf=28))["data"]
+    assert d["changes"] == 1 and d["by_kind"]["sustained"] == 1, d["events"]
+    assert abs(d["events"][0]["frame"] - 21) <= 2 and abs(d["events"][0]["duration_frames"] - 140) <= 14
+
+
+def test_a_clip_that_pans_all_the_time_has_no_measured_noise_floor(tmp_path):
+    base = np.tile(np.repeat(np.array([[40, 220]] * 2, np.uint8).reshape(1, 4), 10, axis=1), (H, 20))[:, :W * 2]
+    frames = [np.stack([np.roll(base, 5 * i, axis=1)[:, :W]] * 3, axis=2) for i in range(60)]
+    d = cli(tmp_path, write_video(tmp_path / "allpan.mp4", frames, fps=30))["data"]
+    assert d["noise_floor"] is None and any(n["note"] == "noise_floor_unmeasured" for n in d["notes"])
+    assert d["by_kind"]["sustained"] == 1
+    d = cli(tmp_path, write_video(tmp_path / "still.mp4", [shot(0)] * 60, fps=30))["data"]
+    assert d["noise_floor"] == 0 and not any(n["note"] == "noise_floor_unmeasured" for n in d["notes"])
 
 
 def test_noise_floor_is_reported_and_heavy_noise_is_noted(tmp_path):
