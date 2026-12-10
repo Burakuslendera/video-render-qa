@@ -44,6 +44,7 @@ from scipy import signal
 from scipy.ndimage import uniform_filter1d
 
 from . import gates as G
+from .config import guard as _config_guard
 from .pathscrub import safe_name, scrub_text
 from .word_timings import WordTiming, WordTimingsError, load_word_timings
 
@@ -828,6 +829,7 @@ def _write_clips(a: Audio, clips_dir: str | Path, pool: list[dict], max_clips: i
 
 # ------------------------------------------------------------------------------------------------ CLI
 
+@_config_guard
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="voice-cut-audit", description="Report-only speech-cut audit with listening clips.")
     ap.add_argument("--audio", required=True, help="WAV to audit (8/16/24/32-bit integer PCM)")
