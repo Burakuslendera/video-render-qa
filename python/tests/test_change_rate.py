@@ -137,3 +137,96 @@ def test_unreadable_source_exits_2(tmp_path):
     p = subprocess.run([sys.executable, "-m", "render_qa.change_rate", str(tmp_path / "nope.mp4"), "--no-machine"],
                        capture_output=True, text=True)
     assert p.returncode == 2 and str(tmp_path) not in p.stderr
+
+
+# --- scenario matrix (fast subset), ground truth by construction, in memory at 320 x 180 and 30 fps ---------------
+
+def g2(x, n=1):
+    return [np.full((H, W), int(round(x)), np.uint8) for _ in range(n)]
+
+
+def ramp(a, b, n, shape="linear"):
+    t = np.linspace(0, 1, n)
+    w = t if shape == "linear" else 3 * t ** 2 - 2 * t ** 3
+    return [np.full((H, W), a + (b - a) * x).astype(np.uint8) for x in w]
+
+
+def grain(frames, amp=3):
+    return [np.clip(f.astype(int) + np.random.default_rng(i).integers(-amp, amp + 1, f.shape), 0, 255).astype(np.uint8)
+            for i, f in enumerate(frames)]
+
+
+def smooth_texture(width, seed=7):
+    x = np.random.default_rng(seed).integers(0, 256, (H, width)).astype(float)
+    k = np.ones(15) / 15
+    x = np.apply_along_axis(lambda m: np.convolve(m, k, "same"), 1, x)
+    x = np.apply_along_axis(lambda m: np.convolve(m, k, "same"), 0, x)
+    return np.clip((x - x.mean()) * 4 + 128, 0, 255).astype(np.uint8)
+
+
+def events_of(frames, fps=30):
+    from render_qa import change_rate as cr
+    merge, slow = max(1, round(0.2 * fps)), max(2, round(0.5 * fps))
+    st = cr.scan(enumerate(frames), tile=20, level=8.0, area=0.25, slow=slow)
+    ev, _ = cr.build_events(st["step"], st["residual"], st["window"], level=8.0, merge=merge, slow=slow)
+    return [(e["frame"], e["kind"], e["duration_frames"]) for e in ev]
+
+
+def test_eased_fades_of_any_length_are_one_gradual_event_without_duplicates():
+    # review r3 finding 1: 10/8/6-frame smoothstep fades gave 4 overlapping events each, 4 frames gave 1 sustained
+    for n in (10, 8, 6, 4):
+        assert events_of(g2(30, 20) + ramp(30, 230, n, "smooth") + g2(230, 30)) == [(21, "gradual", n - 1)], n
+
+
+def test_single_steps_are_cuts_whatever_their_size_and_flashes_are_one_cut():
+    assert events_of(g2(100, 20) + g2(120, 30)) == [(20, "cut", 1)]                 # r3 finding 4: similar greys
+    assert events_of(g2(30, 20) + g2(230, 30)) == [(20, "cut", 1)]
+    assert events_of(g2(60, 20) + g2(85) + g2(60, 30)) == [(20, "cut", 2)]          # r3 finding 2: dim flash, once
+    assert events_of(g2(60, 20) + g2(255) + g2(60, 30)) == [(20, "cut", 2)]
+    assert events_of(g2(60, 20) + g2(255, 2) + g2(60, 30)) == [(20, "cut", 3)]
+    shades = [40, 200, 90, 160, 60, 220]
+    ev = events_of([g2(shades[(i // 7) % 6])[0] for i in range(140)])
+    assert ev == [(7 * k, "cut", 1) for k in range(1, 20)]
+
+
+def test_a_cut_right_next_to_a_fade_stays_its_own_event():
+    assert events_of(g2(30, 20) + ramp(30, 230, 30) + g2(120, 40)) == [(21, "gradual", 29), (50, "cut", 1)]
+    assert events_of(g2(30, 20) + ramp(120, 230, 30) + g2(230, 30)) == [(20, "cut", 1), (21, "gradual", 29)]
+
+
+def test_grain_is_no_change_and_does_not_move_the_start_of_a_fade():
+    assert events_of(grain(g2(128, 90))) == []
+    # r3 finding 3: the old fixed activity level put this fade at (7, 56); the level now follows the noise floor
+    (f, kind, dur), = events_of(grain(g2(30, 20) + ramp(30, 230, 30) + g2(230, 30)))
+    assert kind == "gradual" and abs(f - 21) <= 1 and abs(dur - 29) <= 2
+    tex1 = np.random.default_rng(0).integers(60, 200, (H, W)).astype(np.uint8)
+    tex2 = np.random.default_rng(1).integers(60, 200, (H, W)).astype(np.uint8)
+    dis = [tex1] * 20 + [((1 - x) * tex1 + x * tex2).astype(np.uint8) for x in np.linspace(0, 1, 30)] + [tex2] * 30
+    assert events_of(dis) == [(21, "gradual", 29)]
+
+
+def test_a_slow_pan_is_one_sustained_event_and_a_static_texture_is_none():
+    tex = smooth_texture(W + 300)
+    frames = [tex[:, 2 * max(0, min(i - 20, 140)):][:, :W].copy() for i in range(180)]
+    assert events_of(frames) == [(21, "sustained", 140)]
+    assert events_of([tex[:, :W].copy()] * 60) == []
+
+
+def test_matrix_subset_through_a_crf_28_encode(tmp_path):
+    rgb = lambda fr: [np.repeat(f[:, :, None], 3, axis=2) for f in fr]          # noqa: E731
+    frames = (g2(30, 30) + ramp(30, 130, 8, "smooth") + g2(130, 30) + g2(155) + g2(130, 31) + g2(150, 30))
+    v = write_video(tmp_path / "m28.mp4", rgb(frames), fps=30, crf=28)
+    d = cli(tmp_path, v)["data"]
+    assert [(e["frame"], e["kind"]) for e in d["events"]] == [(31, "gradual"), (68, "cut"), (100, "cut")], d["events"]
+    assert d["events"][0]["duration_frames"] in (6, 7, 8)
+    d = cli(tmp_path, write_video(tmp_path / "g28.mp4", rgb(grain(g2(128, 60))), fps=30, crf=28))["data"]
+    assert d["changes"] == 0
+
+
+def test_noise_floor_is_reported_and_heavy_noise_is_noted(tmp_path):
+    rgb = lambda fr: [np.repeat(f[:, :, None], 3, axis=2) for f in fr]          # noqa: E731
+    d = cli(tmp_path, write_video(tmp_path / "clean.mp4", rgb(g2(128, 30)), fps=30))["data"]
+    assert d["noise_floor"] == 0 and d["activity_level"] > 0
+    assert not any(n["note"] == "noise_above_tile_level" for n in d["notes"])
+    d = cli(tmp_path, write_video(tmp_path / "noisy.mp4", rgb(grain(g2(128, 30), amp=30)), fps=30))["data"]
+    assert d["activity_level"] >= 8.0 and any(n["note"] == "noise_above_tile_level" for n in d["notes"])

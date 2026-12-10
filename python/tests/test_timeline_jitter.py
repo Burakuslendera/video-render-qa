@@ -225,3 +225,12 @@ def test_unit_not_declared_note_and_bad_unit():
         tj.validate(doc(track(f, v, unit="furlong")))
     with pytest.raises(tj.InputError):
         tj.validate(doc(track(f, v, min_velocity=-1)))
+
+
+def test_subpixel_shimmer_under_the_px_floor_is_hidden_by_default_and_found_with_a_lower_track_floor():
+    # documented limit (review r3 finding 5): +-0.2 px alternation is 0.4 px per frame, under the 0.5 px floor
+    shimmer = [10.0 + (0.2 if k % 2 else -0.2) for k in range(60)]
+    assert spans_of(shimmer, unit="px") == 0
+    assert spans_of([10.0 + (0.3 if k % 2 else -0.3) for k in range(60)], unit="px") == 1
+    assert spans_of(shimmer, unit="px", min_velocity=0.1) == 1
+    assert spans_of(shimmer, unit="deg") == 0 and spans_of(shimmer, unit="deg", min_velocity=0.1) == 1

@@ -26,13 +26,13 @@ def _background(w: int, h: int, seed: int) -> np.ndarray:
     return img
 
 
-def write_video(path: Path, frames: Iterable[np.ndarray], fps: int = 30) -> Path:
-    """Encode RGB uint8 frames to H.264 yuv420p (BT.709 tagged, near lossless) through ffmpeg."""
+def write_video(path: Path, frames: Iterable[np.ndarray], fps: int = 30, crf: int = 8) -> Path:
+    """Encode RGB uint8 frames to H.264 yuv420p (BT.709 tagged; near lossless at the default crf) through ffmpeg."""
     it: Iterator[np.ndarray] = iter(frames)
     first = next(it)
     h, w = first.shape[:2]
     cmd = [ffmpeg_path(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
-           "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf", "8",
+           "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf", str(crf),
            "-preset", "veryfast", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
            "-color_range", "tv", str(path)]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)

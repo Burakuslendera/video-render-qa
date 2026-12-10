@@ -23,7 +23,11 @@ Method, per track:
    default of its ``unit`` (``px`` and ``deg`` 0.5, ``ratio`` 0.002 for opacity or scale values around 0 to 1);
    a track without a unit uses the ``px`` default and gets the note ``unit_not_declared``. The command line
    ``--min-velocity`` overrides every track. The floor stops sub-pixel noise and rounding noise from being read as
-   motion, wherever the track is. ``scale`` is the median ``|v|`` of the moving samples (those above the floor), a
+   motion, wherever the track is. It also hides real sub-floor shimmer: an alternating +-0.2 px wobble (velocity
+   0.4 px per frame) or +-0.2 degree rotation wobble stays under the 0.5 default and is not reported, although it
+   can be visible on thin anti-aliased lines; +-0.3 px (velocity 0.6) is reported. For such tracks give the track a
+   lower ``min_velocity`` (for example 0.1) or run with ``--min-velocity``. ``scale`` is the median ``|v|`` of the
+   moving samples (those above the floor), a
    typical speed that one long slide or one outlier does not distort the way a range would; ``deadband`` is the
    share of it that is also ignored.
 3. A flip is a sign change between two consecutive kept velocities, placed at the turning sample (the frame
@@ -55,7 +59,7 @@ from .pathscrub import safe_name, scrub_text
 
 SCHEMA = "timeline-samples/1"
 DEFAULT_WINDOW_FRAMES = 10   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; "short span" of the review in frames, about a third of a second at 30 fps)
-DEFAULT_DEADBAND = 0.05      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; ignored velocity as a share of the track's 95th-percentile speed, so sub-pixel noise on a long move is ignored)
+DEFAULT_DEADBAND = 0.05      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; ignored velocity as a share of the track's typical speed, the median abs(v) of the samples above the floor, so sub-pixel noise on a long move is ignored)
 MIN_VELOCITY_PX = 0.5        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor in px per frame: half a pixel per frame is below what reads as motion, also the default of a track without a unit)
 MIN_VELOCITY_DEG = 0.5       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor in degrees per frame)
 MIN_VELOCITY_RATIO = 0.002   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; velocity floor for ratio tracks (opacity, scale around 0 to 1) per frame)
@@ -243,10 +247,12 @@ def main(argv=None):
     ap.add_argument("samples", help="timeline-samples/1 JSON file")
     ap.add_argument("--window", type=int, default=DEFAULT_WINDOW_FRAMES, help="window in frames")
     ap.add_argument("--deadband", type=float, default=DEFAULT_DEADBAND,
-                    help="ignored velocity as a share of the track's typical speed (95th percentile of |v|)")
+                    help="ignored velocity as a share of the track's typical speed (median |v| of the samples "
+                         "above the velocity floor)")
     ap.add_argument("--min-velocity", type=float, default=None,
                     help="ignored velocity floor in value units per frame for every track (default: per track "
-                         "min_velocity, else the default of its unit; 0 disables)")
+                         "min_velocity, else the default of its unit; 0 disables; the 0.5 px default hides an "
+                         "alternating +-0.2 px shimmer, use 0.1 for thin anti-aliased lines)")
     ap.add_argument("--max-flips", type=int, default=DEFAULT_MAX_FLIPS,
                     help="a span has more than this many sign flips inside the window")
     add_common_args(ap)

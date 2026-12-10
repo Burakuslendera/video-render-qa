@@ -104,8 +104,8 @@ numbers are agent-set starting points, not calibrated against labelled clips.
 | --- | --- | --- | --- | --- |
 | `timeline-jitter` | `DEFAULT_WINDOW_FRAMES` (`--window`) | 10 | `S` | "short span" of the review, in frames |
 | `timeline-jitter` | `DEFAULT_DEADBAND` (`--deadband`) | 0.05 | `S` | velocities below this share of the track's typical speed (median `abs(v)` of the moving samples, those above the floor) are ignored |
-| `timeline-jitter` | `MIN_VELOCITY_PX` | 0.5 | `S` | velocity floor in px per frame; also the default of a track with no `unit` (note `unit_not_declared`) |
-| `timeline-jitter` | `MIN_VELOCITY_DEG` | 0.5 | `S` | velocity floor in degrees per frame |
+| `timeline-jitter` | `MIN_VELOCITY_PX` | 0.5 | `S` | velocity floor in px per frame; also the default of a track with no `unit` (note `unit_not_declared`). It hides an alternating +-0.2 px shimmer (0.4 px per frame), which can show on thin anti-aliased lines; +-0.3 px is reported. Give such a track `min_velocity` 0.1, or use `--min-velocity` |
+| `timeline-jitter` | `MIN_VELOCITY_DEG` | 0.5 | `S` | velocity floor in degrees per frame; hides an alternating +-0.2 degree rotation shimmer in the same way |
 | `timeline-jitter` | `MIN_VELOCITY_RATIO` | 0.002 | `S` | velocity floor per frame for `ratio` tracks (opacity, scale around 0 to 1) |
 | `timeline-jitter` | `MAX_ABS_VALUE` | 1e150 | `M` | input contract: larger values are rejected so differences stay finite |
 | `timeline-jitter` | `MAX_TRACKS_LISTED` | 500 | `S` | output size cap of `track_stats`; counts stay exact |
@@ -116,11 +116,18 @@ numbers are agent-set starting points, not calibrated against labelled clips.
 | `change-rate` | `DEFAULT_TILE` (`--tile`) | 20 | `S` | tile size in analysis px (16 x 9 tiles) |
 | `change-rate` | `DEFAULT_TILE_LEVEL` (`--tile-level`) | 8.0 | `S` | mean grey-level difference a tile must exceed |
 | `change-rate` | `DEFAULT_AREA` (`--area`) | 0.25 | `S` | share of changed tiles that makes a frame a picture change |
-| `change-rate` | `DEFAULT_MERGE_SECONDS` (`--merge-seconds`) | 0.2 | `S` | a cut run starting within this time of the previous event's start joins it (no chaining past the window) |
-| `change-rate` | `DEFAULT_SLOW_SECONDS` (`--slow-seconds`) | 0.5 | `S` | comparison distance for gradual changes (cross-fades) |
-| `change-rate` | `SUSTAINED_RUN_FRAMES` | 3 | `S` | adjacent hard cut frames from this length on are labelled `sustained` (a pan) |
-| `change-rate` | `HARD_CUT_LEVEL` | 32.0 | `S` | mean grey-level step of the changed tiles from which a cut frame is hard; softer steps are part of a gradual event (an eased 1 s fade peaks near 10) |
-| `change-rate` | `ACTIVITY_LEVEL` | 1.0 | `S` | mean absolute grey-level step above which a frame counts as moving when the start and end of a gradual event are located |
+| `change-rate` | `DEFAULT_MERGE_SECONDS` (`--merge-seconds`) | 0.2 | `S` | a cut starting within this time of the previous cut's start joins it (no chaining past the window); a flash up to this long is one cut |
+| `change-rate` | `DEFAULT_SLOW_SECONDS` (`--slow-seconds`) | 0.5 | `S` | comparison distance K for the accumulated change of gradual events (cross-fades) |
+| `change-rate` | `CUT_RATIO` | 5.0 | `S` | a cut's residual must be this many times every residual within `CUT_WINDOW_FRAMES`; scenario matrix 2026-12-10: largest ratio inside a fade 1.87 (4-frame eased fade), smallest for a cut 15.9 (cut right after a fade, crf 28); zero errors from 2 to 10 |
+| `change-rate` | `CUT_WINDOW_FRAMES` | 2 | `S` | neighbours on each side a cut must stand out from (a 2-frame flash is one event); matrix insensitive from 1 to 3 |
+| `change-rate` | `GAP_FRAMES` | 2 | `S` | quiet frames allowed inside a run (middle of a 2-frame flash, zero steps of a slow 8-bit fade); matrix insensitive from 0 to 5 |
+| `change-rate` | `NOISE_MARGIN` | 0.25 | `S` | least distance of the activity level above the noise floor, grey levels; matrix: zero errors from 0.1 to 0.5, at 1.0 a crf-28 dissolve starts 6 frames late |
+| `change-rate` | `NOISE_MAD_SIGMAS` | 3.0 | `S` | robust sigmas (1.4826 x MAD) of the activity level above the noise floor; matrix insensitive from 1 to 6 |
+| `change-rate` | `MOTION_RATIO` | 0.85 | `S` | a step is camera motion when a global shift leaves less than this share of it; matrix: pans at most 0.75 (p90, crf 28), fades and dissolves at least 0.98 (p10); zero errors from 0.8 to 0.95 |
+| `change-rate` | `MOTION_FRACTION` | 0.5 | `S` | share of a run's active frames explained by a shift from which it is `sustained`; matrix insensitive from 0.3 to 0.9 |
+| `change-rate` | `PHASE_REGULARISATION` | 0.01 | `S` | phase-correlation regularisation, share of the strongest cross-power bin; pure phase correlation missed 3 % of the frames of a crf-8 stripe pan, 0.001 to 0.1 miss none |
+| `change-rate` | `MAX_SHIFT_SHARE` | 0.25 | `S` | largest global shift tried, share of the analysis height and width |
+| `change-rate` | `SHIFT_PEAKS` | 3 | `S` | phase-correlation peaks tried for the global shift |
 | `change-rate` | `SHORT_CLIP_SECONDS` | 10.0 | `S` | clips shorter than this get the `short_clip` note |
 | `change-rate` | `VFR_RATE_TOLERANCE` | 0.01 | `S` | relative gap of `r_frame_rate` and `avg_frame_rate` that gives the `variable_frame_rate` note (the average rate is then used) |
 | `change-rate` | `MAX_LISTED_EVENTS` | 200 | `S` | output size cap; counts stay exact |

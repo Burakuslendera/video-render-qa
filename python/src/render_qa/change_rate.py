@@ -4,25 +4,51 @@ An INDICATOR, not a target and never a gate: the result is always INFO and the e
 could be measured (2 when it cannot). A low or high rate is neither good nor bad; it is a number to read next to
 the stillness figures of ``flicker-scan`` and ``screen-gates`` S01.
 
-Method (one choice, no ffmpeg scene score): frames are decoded as grey, area-downscaled to ``--width`` x
-``--height`` (320 x 180 by default; the downscale is deliberate, a composition change is a large-area event and
-fine detail only adds noise). The large-area change between two frames is the share of tiles whose mean absolute
-difference exceeds ``--tile-level`` grey levels. Two comparisons run on every frame i:
+Measure (no ffmpeg scene score): frames are decoded as grey, area-downscaled to ``--width`` x ``--height`` (320 x
+180 by default; a composition change is a large-area event and fine detail only adds noise) and cut into tiles of
+``--tile`` px. The large-area difference of two frames is the tile level that ``--area`` of the tiles exceed (the
+mean absolute difference of the tile at that rank); it is above ``--tile-level`` exactly when more than ``--area`` of
+the tiles changed by more than ``--tile-level`` grey levels. Three values per frame i:
 
-- against frame i-1: a share above ``--area`` is a CUT frame. Cut frames that are adjacent form one run (a pan
-  or a continuous scene change is one sustained run, not one event per frame); run starts closer than
-  ``--merge-seconds`` to the START of the previous event join that event (it cannot chain past that window).
-- against frame i-K (K = ``--slow-seconds`` in frames): a share above ``--area`` marks a SLOW change, which
-  catches cross-fades and dissolves whose single step is below the tile level. Frames within K frames after a
-  cut frame are skipped (they differ from i-K because of that cut); the rest form runs, each one event.
+- ``step``: frame i against frame i-1;
+- ``residual``: the same after the best global shift of frame i-1 (phase correlation, the three strongest non-zero
+  peaks are tried), the part of the step that camera motion does not explain;
+- ``window``: frame i against frame i-K (K = ``--slow-seconds`` in frames), the change accumulated over K frames.
 
-Each event has a kind (``cut``, ``sustained`` for a run of 3 or more adjacent cut frames, ``gradual``), its start
-frame and its duration in frames. A continuous pan or zoom therefore shows up as one long ``sustained`` event, which
-counts as a change. Reported: events, events per minute (events / duration), the intervals between consecutive event
-starts (median, p10, p90, seconds) and the events (capped). Limits: a change between two shots of similar colour and
-layout can stay under ``--area``; two cuts closer than ``--merge-seconds`` count once; a short clip gives a rate
-extrapolated from few events (note ``short_clip``); a variable-frame-rate video is measured with its average rate
-(note ``variable_frame_rate``).
+Events, after the twin-comparison method of shot-boundary detection (a high threshold for cuts, a low one that opens
+a candidate gradual transition, the accumulated difference against the frame before the candidate decides):
+
+1. Noise floor: median and MAD of the steps that camera motion does not explain; the low threshold (``activity
+   level``) is the median plus the larger of ``NOISE_MARGIN`` grey levels and ``NOISE_MAD_SIGMAS`` robust sigmas.
+   Frames whose step is above it are active. Start and end of an event are the first and last active frame, so they
+   do not drift into the noise of a grainy clip. With fewer than K such frames (a clip that pans all the time) the
+   floor is not measured (note ``noise_floor_unmeasured``) and the activity level is ``NOISE_MARGIN``; when the
+   activity level reaches ``--tile-level`` the clip is too noisy to see gradual changes (note
+   ``noise_above_tile_level``). The global shift comes from phase correlation regularised by
+   ``PHASE_REGULARISATION`` of the strongest cross-power bin.
+2. Cut: a step above ``--tile-level`` that no global shift explains (residual at least ``MOTION_RATIO`` of the
+   step) and whose residual is at least ``CUT_RATIO`` times every residual within ``CUT_WINDOW_FRAMES`` frames on
+   either side (and the activity level). The shape decides, not the size: a 4-frame eased fade has steps up to 97
+   levels and a cut between two similar greys (100 to 120) a single step of 20, but the cut stands alone, so it is a
+   ``cut`` however small its step.
+3. The other active frames form runs (up to ``GAP_FRAMES`` quiet frames inside a run are allowed; a cut ends a run).
+   A run is a change when its accumulated difference, the ``window`` value from the frame before the run to a frame
+   after it (for runs longer than K: across K frames inside the run), exceeds ``--tile-level``. A run whose picture
+   comes back (a flash) is still one change when one of its steps exceeds ``--tile-level``: a ``cut`` when it is no
+   longer than ``--merge-seconds``. Runs below both are noise and dropped.
+4. Kind: ``cut`` (a cut, a flash, or a 1-frame run), ``sustained`` when most active frames of the run are explained by
+   a global shift (residual below ``MOTION_RATIO`` of the step: a pan or a scroll), else ``gradual`` (fade,
+   dissolve, a change that no shift explains). A continuous pan is therefore one long ``sustained`` event, which counts
+   as a change. Cuts starting within ``--merge-seconds`` of the previous cut's START join it (no chaining).
+
+Reported: events, events per minute (events / duration), the intervals between consecutive event starts (median,
+p10, p90, seconds), the noise floor and activity level, and the events (capped). Limits: a change between two shots
+of similar colour and layout can stay under ``--area``; two cuts closer than ``--merge-seconds`` count once, and two
+cuts 2 frames apart may be one ``gradual`` event; a cut directly next to a fade shorter than about 6 frames, or a cut
+inside a pan whose shift the phase correlation misses, joins that run; zooms and rotations are not explained by a
+shift and are labelled ``gradual``; a very slow pan (well under 1 px per frame at the analysis size) may be labelled
+``gradual``; a short clip gives a rate extrapolated from few events (note ``short_clip``); a variable-frame-rate video
+is measured with its average rate (note ``variable_frame_rate``).
 """
 from __future__ import annotations
 
@@ -44,83 +70,184 @@ DEFAULT_HEIGHT = 180      # threshold-source: S (provisional, agent-set 2026-12-
 DEFAULT_TILE = 20         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; tile size in analysis px, gives 16 x 9 tiles)
 DEFAULT_TILE_LEVEL = 8.0  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; mean grey-level difference a tile must exceed, well above encode noise of 1 to 2 levels)
 DEFAULT_AREA = 0.25       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; share of tiles that must change for a picture change, above a small moving object)
-DEFAULT_MERGE_SECONDS = 0.2  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; cut runs starting within this time of an event start join that event)
+DEFAULT_MERGE_SECONDS = 0.2  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; cuts starting within this time of a cut start join it, and a flash up to this long is one cut)
 DEFAULT_SLOW_SECONDS = 0.5   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; comparison distance that lets a cross-fade accumulate to a visible change)
-SUSTAINED_RUN_FRAMES = 3     # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; adjacent cut frames from this length on are labelled sustained, not cut)
-HARD_CUT_LEVEL = 32.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; mean grey-level difference of the changed tiles from which a single step is a hard change, far above the 10 levels of an eased 1 s fade)
-ACTIVITY_LEVEL = 1.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; mean absolute step in grey levels above which a frame still counts as moving when the start and end of a gradual event are located)
+CUT_RATIO = 5.0              # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; scenario matrix 2026-12-10: largest residual-to-neighbour ratio inside a fade 1.87, a 4-frame eased fade; smallest for a cut 15.9, a cut right after a fade at crf 28; 5 is near the geometric middle, the sweep gives zero errors from 2 to 10)
+CUT_WINDOW_FRAMES = 2        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; neighbours on each side a cut must stand out from, so a 2-frame flash is one event and not two cuts)
+GAP_FRAMES = 2               # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; quiet frames allowed inside a run: the middle of a 2-frame flash, 0-level steps of a slow fade after 8-bit rounding)
+NOISE_MARGIN = 0.25          # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; least distance in grey levels of the activity level above the noise floor; scenario-matrix sweep 2026-12-10: zero errors from 0.1 to 0.5, at 1.0 the start of a crf-28 dissolve whose first steps are 0.8 to 1.0 levels moves 6 frames late)
+NOISE_MAD_SIGMAS = 3.0       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; robust sigmas, 1.4826 x MAD, of the activity level above the noise floor)
+MOTION_RATIO = 0.85          # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; scenario matrix 2026-12-10: residual-to-step ratio at most 0.75 for pans up to crf 28 at p90, at least 0.98 for fades and dissolves at p10)
+MOTION_FRACTION = 0.5        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; share of active frames explained by a shift from which a run is sustained, a majority)
+MAX_SHIFT_SHARE = 0.25       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; largest global shift tried, as a share of the analysis height and width)
+PHASE_REGULARISATION = 0.01  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; scenario matrix 2026-12-10: pure phase correlation, 0 here, misses 3 % of the frames of a crf-8 stripe pan because whitening lifts codec noise in empty frequency bins; 0.001 to 0.1 and plain cross-correlation explain 100 % of pan frames and 0 % of fade frames)
+SHIFT_PEAKS = 3             # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; phase-correlation peaks tried; the strongest alone misses pans at crf 28 where the block grid of the codec peaks at zero)
 SHORT_CLIP_SECONDS = 10.0    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; below this the per-minute rate is extrapolated from a short clip and noted)
 VFR_RATE_TOLERANCE = 0.01    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; relative difference of r_frame_rate and avg_frame_rate that marks a variable-frame-rate video)
 MAX_LISTED_EVENTS = 200   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; output size cap, the count is always exact)
 
 
-def tile_stats(prev: np.ndarray, cur: np.ndarray, tile: int, level: float) -> tuple[float, float]:
-    """(share of tiles whose mean absolute difference exceeds ``level``, mean difference of those tiles)."""
-    h, w = cur.shape
-    d = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).astype(np.float32)
-    tiles = d.reshape(h // tile, tile, w // tile, tile).mean(axis=(1, 3))
-    over = tiles > level
-    return float(over.mean()), (float(tiles[over].mean()) if over.any() else 0.0)
+def tile_means(diff: np.ndarray, tile: int) -> np.ndarray:
+    h, w = diff.shape
+    return diff.reshape(h // tile, tile, w // tile, tile).mean(axis=(1, 3)).ravel()
+
+
+def area_level(tiles: np.ndarray, area: float) -> float:
+    """The tile difference that more than ``area`` of the tiles reach: above ``level`` exactly when the share of
+    tiles above ``level`` is above ``area``."""
+    k = min(tiles.size, int(np.floor(area * tiles.size)) + 1)
+    return float(np.partition(tiles, tiles.size - k)[tiles.size - k])
 
 
 def tile_share(prev: np.ndarray, cur: np.ndarray, tile: int, level: float) -> float:
     """Share of tiles whose mean absolute difference between two grey frames exceeds ``level``."""
-    return tile_stats(prev, cur, tile, level)[0]
+    d = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).astype(np.float32)
+    return float((tile_means(d, tile) > level).mean())
 
 
-def runs_of(frames: list[int]) -> list[tuple[int, int]]:
-    """(first, last) of every run of adjacent frame numbers."""
-    out: list[list[int]] = []
-    for f in sorted(frames):
-        if out and f == out[-1][1] + 1:
-            out[-1][1] = f
-        else:
-            out.append([f, f])
-    return [(a, b) for a, b in out]
+_HANN: dict[tuple[int, int], np.ndarray] = {}
 
 
-def build_events(cut_frames: list[int], slow_frames: list[int], *, merge: int, slow: int,
-                 strength: dict[int, float] | None = None, activity: list[float] | None = None) -> list[dict]:
-    """Events from the cut frames (vs the previous frame) and the slow-change frames (vs the frame ``slow`` back).
+def _spectrum(g: np.ndarray) -> np.ndarray:
+    win = _HANN.get(g.shape)
+    if win is None:
+        win = _HANN[g.shape] = np.outer(np.hanning(g.shape[0]), np.hanning(g.shape[1])).astype(np.float32)
+    x = g.astype(np.float32)
+    return np.fft.rfft2((x - x.mean()) * win)
 
-    A cut frame is HARD when the mean difference of its changed tiles reaches ``HARD_CUT_LEVEL`` (all of them when
-    ``strength`` is not given), otherwise SOFT (one step of a fade or dissolve). Rules:
 
-    - Hard cut frames form runs (adjacent frames); a run of ``SUSTAINED_RUN_FRAMES`` or more is ``sustained`` (a pan),
-      shorter is ``cut``; a run starting within ``merge`` frames of the previous event's start joins that event.
-    - Slow-change frames within ``slow`` frames after a hard cut frame are echoes of that cut and are dropped.
-    - The remaining slow frames and all soft cut frames form runs; each run is ONE ``gradual`` event, so a fade
-      whose middle steps are above the tile level (an eased fade) is still one event.
-    - A hard cut that follows a fade closer than ``slow`` frames stays its own event: hard frames are never
-      absorbed into a gradual one.
-    - A gradual event is placed with ``activity`` (mean absolute step per frame, when given): its start is the first
-      moving frame in the ``slow`` frames before the first flagged frame, its end the last moving frame in the
-      ``slow`` frames before the last one, because a frame compared with the one ``slow`` back lags the change.
-    """
-    hard = [f for f in cut_frames if strength is None or strength.get(f, 0.0) >= HARD_CUT_LEVEL]
-    soft = [f for f in cut_frames if f not in set(hard)]
-    events: list[dict] = []
-    for a, b in runs_of(hard):
-        n = b - a + 1
-        if events and a - events[-1]["frame"] < merge:          # relative to the event START: no endless chaining
-            events[-1]["duration_frames"] = max(events[-1]["duration_frames"], b - events[-1]["frame"] + 1)
+def _shifted_level(prev: np.ndarray, cur: np.ndarray, dy: int, dx: int, tile: int, area: float) -> float:
+    """Large-area level of ``cur`` against ``prev`` moved by (dy, dx); the uncovered border counts as unchanged."""
+    h, w = cur.shape
+    d = np.zeros(cur.shape, np.float32)
+    ys, yp = (slice(dy, h), slice(0, h - dy)) if dy >= 0 else (slice(0, h + dy), slice(-dy, h))
+    xs, xp = (slice(dx, w), slice(0, w - dx)) if dx >= 0 else (slice(0, w + dx), slice(-dx, w))
+    d[ys, xs] = np.abs(cur[ys, xs].astype(np.int16) - prev[yp, xp].astype(np.int16))
+    return area_level(tile_means(d, tile), area)
+
+
+def motion_residual(prev: np.ndarray, cur: np.ndarray, f_prev: np.ndarray, f_cur: np.ndarray, *, tile: int,
+                    area: float) -> float | None:
+    """Smallest large-area level after a global shift of ``prev`` (phase correlation peaks), None when no shift
+    within ``MAX_SHIFT_SHARE`` of the size is found."""
+    r = f_cur * np.conj(f_prev)
+    mag = np.abs(r)
+    r /= mag + PHASE_REGULARISATION * float(mag.max()) + 1e-12
+    corr = np.fft.irfft2(r, s=cur.shape)
+    corr[0, 0] = -np.inf
+    h, w = cur.shape
+    best = None
+    flat = corr.ravel()
+    top = np.argpartition(flat, -SHIFT_PEAKS)[-SHIFT_PEAKS:]
+    for idx in top[np.argsort(flat[top])[::-1]]:
+        dy, dx = (int(v) for v in np.unravel_index(int(idx), corr.shape))
+        dy, dx = (dy - h if dy > h // 2 else dy), (dx - w if dx > w // 2 else dx)
+        if abs(dy) > MAX_SHIFT_SHARE * h or abs(dx) > MAX_SHIFT_SHARE * w:
             continue
-        events.append({"frame": a, "kind": "sustained" if n >= SUSTAINED_RUN_FRAMES else "cut",
-                       "duration_frames": n})
-    covered = set()
-    for f in hard:
-        covered.update(range(f, f + slow))
-    flagged = {f for f in slow_frames if f not in covered} | set(soft)
-    for a, b in runs_of(list(flagged)):
-        start, end = a, b
-        if activity is not None:
-            lo = [k for k in range(max(1, a - slow), a + 1) if k < len(activity) and activity[k] > ACTIVITY_LEVEL]
-            hi = [k for k in range(max(1, b - slow), b + 1) if k < len(activity) and activity[k] > ACTIVITY_LEVEL]
-            if lo and hi:
-                start = min(lo)
-                end = max(hi) if max(hi) >= start else b
-        events.append({"frame": start, "kind": "gradual", "duration_frames": end - start + 1})
-    return sorted(events, key=lambda e: e["frame"])
+        q = _shifted_level(prev, cur, dy, dx, tile, area)
+        best = q if best is None else min(best, q)
+    return best
+
+
+def scan(frames, *, tile: int, level: float, area: float, slow: int) -> dict:
+    """Per-frame ``step``, ``residual`` and ``window`` levels (index = frame, frame 0 holds 0) of grey frames."""
+    step, resid, window = [0.0], [0.0], [0.0]
+    max_share = max_slow = 0.0
+    history: list[np.ndarray] = []
+    spec_prev = None
+    n = 0
+    for i, g in frames:
+        n = i + 1
+        spec_cur = None
+        if history:
+            prev = history[-1]
+            t = tile_means(np.abs(g.astype(np.int16) - prev.astype(np.int16)).astype(np.float32), tile)
+            q = area_level(t, area)
+            max_share = max(max_share, float((t > level).mean()))
+            res = q
+            if q > 0:
+                spec_cur = _spectrum(g)
+                if spec_prev is None:
+                    spec_prev = _spectrum(prev)
+                m = motion_residual(prev, g, spec_prev, spec_cur, tile=tile, area=area)
+                res = q if m is None else min(q, m)
+            ref = history[-slow] if len(history) >= slow else history[0]
+            tw = tile_means(np.abs(g.astype(np.int16) - ref.astype(np.int16)).astype(np.float32), tile)
+            max_slow = max(max_slow, float((tw > level).mean()))
+            step.append(q)
+            resid.append(res)
+            window.append(area_level(tw, area))
+        spec_prev = spec_cur
+        history.append(g)
+        if len(history) > slow:
+            history.pop(0)
+    return {"frames": n, "step": step, "residual": resid, "window": window,
+            "max_area_share": max_share, "max_slow_area_share": max_slow}
+
+
+def noise_level(step, resid, *, min_samples: int) -> tuple[float | None, float]:
+    """(noise floor, activity level) from the steps that a global shift does not explain. With fewer than
+    ``min_samples`` such frames (a clip that pans all the time) the floor is not measured: None, and the activity
+    level is ``NOISE_MARGIN``."""
+    s, r = np.asarray(step[1:], float), np.asarray(resid[1:], float)
+    moving = (s > 0) & (r < MOTION_RATIO * s)
+    sample = s[~moving]
+    if sample.size < max(1, min_samples):
+        return None, NOISE_MARGIN
+    med = float(np.median(sample))
+    mad = float(np.median(np.abs(sample - med)))
+    return med, med + max(NOISE_MARGIN, NOISE_MAD_SIGMAS * 1.4826 * mad)
+
+
+def build_events(step, resid, window, *, level: float, merge: int, slow: int) -> tuple[list[dict], dict]:
+    """Events (frame, kind, duration_frames) from the per-frame levels of ``scan``, see the module text."""
+    n = len(step)
+    floor, act = noise_level(step, resid, min_samples=slow)
+    active = [i for i in range(1, n) if step[i] > act]
+    cuts = set()
+    for i in active:
+        nb = [resid[j] for j in range(max(1, i - CUT_WINDOW_FRAMES), min(n, i + CUT_WINDOW_FRAMES + 1)) if j != i]
+        if step[i] > level and resid[i] >= MOTION_RATIO * step[i] and resid[i] >= CUT_RATIO * max([act, *nb]):
+            cuts.add(i)
+    runs: list[list[int]] = []
+    for i in active:
+        if i in cuts:
+            continue
+        if runs and i - runs[-1][-1] <= GAP_FRAMES + 1 and not any(c in cuts for c in range(runs[-1][-1], i)):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    items = sorted([(c, c, None) for c in cuts] + [(r[0], r[-1], r) for r in runs])
+    events: list[dict] = []
+    for k, (s, e, run) in enumerate(items):
+        if run is None:
+            events.append({"frame": s, "kind": "cut", "duration_frames": 1})
+            continue
+        prev_end = items[k - 1][1] if k else 0
+        nxt = items[k + 1][0] if k + 1 < len(items) else n
+        if e <= s - 1 + slow:      # short run: the frame before it against frames after it
+            cand = [i for i in range(e, min(s - 1 + slow, nxt - 1, n - 1) + 1) if max(0, i - slow) >= prev_end]
+        else:                      # long run: K-frame windows inside it
+            cand = list(range(s - 1 + slow, e + 1))
+        acc = max((window[i] for i in cand), default=None)
+        peak = max(step[i] for i in run)
+        changed = acc > level if acc is not None else peak > level
+        if not changed and peak <= level:
+            continue                                   # below the tile level both ways: noise
+        moving = sum(1 for i in run if resid[i] < MOTION_RATIO * step[i]) / len(run)
+        if e == s or (not changed and e - s + 1 <= merge):
+            kind = "cut"                               # a 1-frame change or a flash that comes back
+        else:
+            kind = "sustained" if moving >= MOTION_FRACTION else "gradual"
+        events.append({"frame": s, "kind": kind, "duration_frames": e - s + 1})
+    merged: list[dict] = []
+    for ev in events:
+        last = merged[-1] if merged else None
+        if last and ev["kind"] == "cut" and last["kind"] == "cut" and ev["frame"] - last["frame"] < merge:
+            last["duration_frames"] = max(last["duration_frames"], ev["frame"] + ev["duration_frames"] - last["frame"])
+            continue
+        merged.append(ev)
+    return merged, {"noise_floor": floor, "activity_level": act}
 
 
 def rate_note(r_rate: str | None, avg_rate: str | None) -> dict | None:
@@ -162,35 +289,21 @@ def measure(source, *, fps: float, width: int, height: int, tile: int, level: fl
         notes.append({k: v for k, v in vfr.items() if k != "avg_fps"})
         fps = vfr["avg_fps"]
         merge, slow = max(1, round(merge_s * fps)), max(2, round(slow_s * fps))
-    history: list[np.ndarray] = []
-    cut_frames, slow_frames, max_share, max_slow, n = [], [], 0.0, 0.0, 0
-    strength: dict[int, float] = {}
-    activity: list[float] = [0.0]
-    for i, g in gray_frames(source, width, height, fps=fps):
-        n = i + 1
-        if history:
-            c, st = tile_stats(history[-1], g, tile, level)
-            max_share = max(max_share, c)
-            activity.append(float(np.abs(g.astype(np.int16) - history[-1].astype(np.int16)).mean()))
-            if c > area:
-                cut_frames.append(i)
-                strength[i] = st
-        if len(history) >= slow:
-            sl = tile_share(history[-slow], g, tile, level)
-            max_slow = max(max_slow, sl)
-            if sl > area:
-                slow_frames.append(i)
-        history.append(g)
-        if len(history) > slow:
-            history.pop(0)
+    st = scan(gray_frames(source, width, height, fps=fps), tile=tile, level=level, area=area, slow=slow)
+    n = st["frames"]
     if n < 2:
         raise ValueError("fewer than 2 frames: nothing to compare")
-    events = build_events(cut_frames, slow_frames, merge=merge, slow=slow, strength=strength, activity=activity)
+    events, lv = build_events(st["step"], st["residual"], st["window"], level=level, merge=merge, slow=slow)
     duration = n / fps
     starts = [e["frame"] for e in events]
     gaps_s = [(b - a) / fps for a, b in zip(starts, starts[1:])]
     iv = ({"median": float(np.median(gaps_s)), "p10": float(np.percentile(gaps_s, 10)),
            "p90": float(np.percentile(gaps_s, 90))} if gaps_s else {"median": None, "p10": None, "p90": None})
+    if lv["noise_floor"] is None:              # nearly every step is camera motion: no quiet frames to measure on
+        notes.append({"note": "noise_floor_unmeasured", "activity_level": lv["activity_level"]})
+    if lv["activity_level"] >= level:          # the noise alone reaches the tile level: gradual changes are not seen
+        notes.append({"note": "noise_above_tile_level", "activity_level": round(lv["activity_level"], 3),
+                      "tile_level": level})
     if duration < SHORT_CLIP_SECONDS:
         notes.append({"note": "short_clip", "duration_s": duration, "below_s": SHORT_CLIP_SECONDS})
     return {"frames": n, "fps": fps, "duration_s": duration,
@@ -200,7 +313,9 @@ def measure(source, *, fps: float, width: int, height: int, tile: int, level: fl
             "changes": len(events), "changes_per_minute": len(events) / (duration / 60.0),
             "by_kind": {k: sum(1 for e in events if e["kind"] == k) for k in ("cut", "sustained", "gradual")},
             "interval_s": iv, "interval_count": len(gaps_s),
-            "max_area_share": max_share, "max_slow_area_share": max_slow,
+            "max_area_share": st["max_area_share"], "max_slow_area_share": st["max_slow_area_share"],
+            "noise_floor": None if lv["noise_floor"] is None else round(lv["noise_floor"], 3),
+            "activity_level": round(lv["activity_level"], 3),
             "change_frames": starts[:MAX_LISTED_EVENTS], "events": events[:MAX_LISTED_EVENTS],
             "change_frames_truncated": len(events) > MAX_LISTED_EVENTS, "notes": notes,
             "indicator": "INFO only: an indicator, not a target"}
