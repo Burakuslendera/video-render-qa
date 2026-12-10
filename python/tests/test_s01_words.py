@@ -251,9 +251,10 @@ def test_flat_run_only_warn_does_not_point_at_a_spoken_static_window():
     assert d["flat_runs_silent"] == 1 and d["longest_flat_run_frames"] >= 30
     assert 4.0 <= d["longest_flat_run_start_s"] <= 4.1
     assert d["static_under_speech"] and d["static_silent"]  # the silent flat run is the listed cause
-    # without a static window under speech the measurement is still reported
+    # no static window at all: the minimum window is not the violation either, so it is not reported
     g2 = sg.gate_s01([1.0] * 239, spread, FPS, words=words((0.0, 1.5)))
-    assert g2["status"] == "WARN" and g2["value"] == 1.0 and g2["detail"]["window_start_s"] == 0.0
+    assert g2["status"] == "WARN" and g2["value"] is None and g2["detail"]["window_start_s"] is None
+    assert g2["detail"]["min_window_mean"] is None and 4.0 <= g2["detail"]["longest_flat_run_start_s"] <= 4.1
 
 
 def test_static_window_only_warn_does_not_report_a_flat_run_under_speech():

@@ -189,8 +189,9 @@ def _words_verdict(detail: dict, th: Thresholds, words: Sequence[WordTiming], wo
         min_mean, win_start_s = low[3], (round(low[4], 3) if low[4] is not None else None)
         detail["min_window_mean"] = round(min_mean, 4)
         detail["window_start_s"] = win_start_s
-    elif f_silent and any(x[2] for x in static_wins):
-        # the violation is a silent flat run: a static window under speech must not stand in for its location
+    elif f_silent:
+        # the violation is a silent flat run and no silent static window exists: the minimum window (a spoken static
+        # window, or a window that is not static at all) is not where the violation is, so it is not reported
         min_mean, win_start_s = None, None
         detail["min_window_mean"] = None
         detail["window_start_s"] = None
