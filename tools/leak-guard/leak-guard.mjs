@@ -17,7 +17,21 @@
 // Audit:                the same per-commit checks over every commit reachable from all local
 //   branches and tags (refs matching backup/* are reported separately as local-only), plus purged
 //   SHAs that are still reachable locally; with --remote, each purged SHA of this repo must
-//   return 404 on GitHub (checked with `gh api`).
+//   return 404 on GitHub (checked with `gh api`). When every failing commit is already reachable
+//   from refs/remotes/*, audit says so: a local fix cannot help, the history must be rewritten (#208).
+// CI (ci --base <sha|zero> --head <sha>): the pre-push per-commit checks over a range, after the push
+//   (a server-side backstop for clones that run no hooks). The range:
+//   - base present locally (ancestor or not, e.g. a force-push): base..head;
+//   - base zero, empty or not present locally (new branch, or a force-push whose old tip was not
+//     fetched): commits of head not reachable from any remote-tracking ref that does NOT already
+//     contain head (in a CI clone the pushed branch itself is a remote-tracking ref, so a plain
+//     `--not --remotes` would check nothing); when no such ref exists, the full history of head.
+//     The default branch is not used as a fallback: in a CI clone it may be the pushed ref itself.
+//   A missing private pattern file stops ci like every other mode, unless --no-private-patterns (or
+//   LEAK_GUARD_NO_PRIVATE_PATTERNS=1) is given: then ci runs without them and prints that it did.
+// Doctor:               checks this clone outside the hooks (setup/preflight scripts, `npm run doctor`):
+//   core.hooksPath must resolve to the repository's .githooks folder with the hook files in it, and
+//   the effective author and committer identities (`git var`) must be GitHub noreply addresses.
 //
 // Private patterns never live in a repository. They are read from
 //   $LEAK_GUARD_PATTERNS  or  ~/.config/leak-guard/patterns.txt
@@ -36,6 +50,8 @@
 //   node leak-guard.mjs commit-msg <message-file>
 //   node leak-guard.mjs pre-push [<remote-name> <remote-url>]   (ref list on stdin, as git sends it)
 //   node leak-guard.mjs audit [--remote]
+//   node leak-guard.mjs ci --base <sha|zero> --head <sha> [--no-private-patterns]
+//   node leak-guard.mjs doctor
 //   node leak-guard.mjs scan <file...>      (manual check, e.g. on existing files)
 
 import { execFileSync } from "node:child_process";
@@ -74,9 +90,11 @@ function loadConfig() {
   return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(p, "utf8")) };
 }
 
-function loadPrivatePatterns() {
+// allowMissing (ci mode only): a missing file returns null instead of stopping.
+function loadPrivatePatterns({ allowMissing = false } = {}) {
   const p = process.env.LEAK_GUARD_PATTERNS || join(homedir(), ".config", "leak-guard", "patterns.txt");
   if (!existsSync(p)) {
+    if (allowMissing) return null;
     console.error(`leak-guard: private pattern file not found (${p}).`);
     console.error("leak-guard: refusing to continue without it. Create it, or set LEAK_GUARD_PATTERNS.");
     process.exit(1);
@@ -262,13 +280,25 @@ function addedLines(diff) {
   return byFile;
 }
 
-function preCommit() {
+// The effective identity, as git would use it for the next commit (config and GIT_* variables).
+function identityProblems() {
   const problems = [];
   for (const v of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
-    const ident = git("var", v);
+    let ident;
+    try {
+      ident = execFileSync("git", ["var", v], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch {
+      problems.push(`${v}: no identity is configured (git var failed)`);
+      continue;
+    }
     const mail = (ident.match(/<([^>]*)>/) || [])[1] || "";
     if (!NOREPLY.test(mail)) problems.push(`${v}: e-mail is not a GitHub noreply address`);
   }
+  return problems;
+}
+
+function preCommit() {
+  const problems = identityProblems();
 
   const staged = git(...QUOTE, "diff", "--cached", ...DIFF_OPTS, "--name-only", "--diff-filter=ACMR", "-z")
     .split("\0").filter(Boolean);
@@ -386,12 +416,108 @@ function prePush(args) {
     const known = remoteSha && !ZERO.test(remoteSha) && gitOk("cat-file", "-e", `${remoteSha}^{commit}`);
     // new branch (or unknown remote sha): commits not already on any remote ref
     const range = known ? [`${remoteSha}..${localSha}`] : [localSha, "--not", "--remotes"];
-    for (const sha of revList(range)) {
-      if (seen.has(sha)) continue;
-      seen.add(sha);
-      problems.push(...checkCommit(sha, entries));
+    problems.push(...checkRange(range, entries, seen));
+  }
+  return problems;
+}
+
+// The per-commit checks over the commits of a rev-list range; shared by pre-push and ci.
+function checkRange(range, entries, seen) {
+  const problems = [];
+  for (const sha of revList(range)) {
+    if (seen.has(sha)) continue;
+    seen.add(sha);
+    problems.push(...checkCommit(sha, entries));
+  }
+  return problems;
+}
+
+const resolveCommit = (rev) => {
+  try { return git("rev-parse", "--verify", "--quiet", `${rev}^{commit}`).trim() || null; } catch { return null; }
+};
+
+// ci --base <sha|zero> --head <sha> [--no-private-patterns]: the pre-push checks over one range, after the push.
+// The range rule is described in the header comment; every run prints the rule it used and the commit count.
+function ci(args) {
+  const opt = (name) => {
+    const i = args.indexOf(name);
+    if (i >= 0) return args[i + 1] ?? "";
+    const eq = args.find((a) => a.startsWith(`${name}=`));
+    return eq === undefined ? undefined : eq.slice(name.length + 1);
+  };
+  const baseArg = (opt("--base") ?? "").trim();
+  const headArg = (opt("--head") ?? "").trim();
+  if (!headArg || headArg.startsWith("--")) {
+    console.error("usage: leak-guard.mjs ci --base <sha|zero> --head <sha> [--no-private-patterns]");
+    process.exit(2);
+  }
+
+  const allowMissing = args.includes("--no-private-patterns") || process.env.LEAK_GUARD_NO_PRIVATE_PATTERNS === "1";
+  const loaded = loadPrivatePatterns({ allowMissing });
+  if (loaded === null) {
+    console.log("leak-guard ci: private pattern file not found; private patterns were NOT checked (--no-private-patterns or LEAK_GUARD_NO_PRIVATE_PATTERNS=1).");
+  } else privateRules = loaded;
+
+  const head = resolveCommit(headArg);
+  if (!head) {
+    console.error(`leak-guard ci: head ${short(headArg)} is not a commit in this clone (fetch the full history, e.g. fetch-depth: 0).`);
+    process.exit(1);
+  }
+
+  const zero = !baseArg || baseArg.startsWith("--") || ZERO.test(baseArg) || baseArg === "zero";
+  const base = zero ? null : resolveCommit(baseArg);
+  let range;
+  let rule;
+  if (base) {
+    range = [`${base}..${head}`];
+    rule = gitOk("merge-base", "--is-ancestor", base, head)
+      ? `${short(base)}..${short(head)}`
+      : `${short(base)}..${short(head)} (base is not an ancestor of head, e.g. a force-push: commits of head not reachable from base)`;
+  } else {
+    // A remote-tracking ref that already contains head (in CI: the pushed branch itself) would hide every commit.
+    const others = git("for-each-ref", `--no-contains=${head}`, "--format=%(refname)", "refs/remotes")
+      .split("\n").map((r) => r.trim()).filter(Boolean);
+    const why = zero ? "zero or empty base (new branch)" : `base ${short(baseArg)} is not present in this clone (e.g. a force-push)`;
+    if (others.length) {
+      range = [head, "--not", ...others];
+      rule = `${why}: commits of ${short(head)} not on ${others.length} other remote-tracking ref(s)`;
+    } else {
+      range = [head];
+      rule = `${why}: no other remote-tracking ref, full history of ${short(head)}`;
     }
   }
+
+  const entries = purgedFor(loadPurged(), originRepo());
+  const seen = new Set();
+  const problems = checkRange(range, entries, seen);
+  console.log(`leak-guard ci: range ${rule}; ${seen.size} commit(s) checked.`);
+  return problems;
+}
+
+// doctor: is this clone set up so that the hooks run, with a noreply identity? Runs outside the hooks.
+const HOOK_DIR = ".githooks";
+const HOOK_FILES = ["pre-commit", "commit-msg", "pre-push"];
+
+function doctor() {
+  const problems = [];
+  const want = join(repoRoot, HOOK_DIR);
+  let configured = "";
+  try { configured = git("config", "--type=path", "--get", "core.hooksPath").trim(); } catch { /* unset */ }
+  const real = (p) => { try { return realpathSync.native(p); } catch { return null; } };
+  if (!configured) {
+    problems.push(`core.hooksPath is not set; no hook runs in this clone (run: git config core.hooksPath ${HOOK_DIR})`);
+  } else {
+    const got = real(resolve(repoRoot, configured));
+    const expected = real(want);
+    const same = got && expected && (process.platform === "win32" ? got.toLowerCase() === expected.toLowerCase() : got === expected);
+    if (!same) problems.push(`core.hooksPath does not resolve to this repository's ${HOOK_DIR} folder (run: git config core.hooksPath ${HOOK_DIR})`);
+  }
+  for (const f of HOOK_FILES) {
+    const p = join(want, f);
+    if (!existsSync(p) || !statSync(p).isFile()) problems.push(`${HOOK_DIR}/${f} is missing`);
+    else if (process.platform !== "win32" && !(statSync(p).mode & 0o111)) problems.push(`${HOOK_DIR}/${f} is not executable; git skips it`);
+  }
+  problems.push(...identityProblems());
   return problems;
 }
 
@@ -416,11 +542,27 @@ function audit(args) {
   const problems = [];
 
   const commits = normal.length ? revList(normal) : [];
-  for (const sha of commits) problems.push(...checkCommit(sha, entries));
+  const failing = [];
+  for (const sha of commits) {
+    const found = checkCommit(sha, entries);
+    if (found.length) failing.push(sha);
+    problems.push(...found);
+  }
   for (const sha of commits) {
     if (purgedHit(entries, sha)) problems.push(`${short(sha)}: purged commit is still reachable locally`);
   }
   console.log(`leak-guard audit: ${commits.length} commit(s) on ${normal.length} ref(s) checked.`);
+
+  // Commits that are already on the remote cannot be fixed by a local amend or rebase alone.
+  if (failing.length) {
+    const onRemote = new Set(revList(["--remotes"]));
+    if (failing.every((sha) => onRemote.has(sha))) {
+      afterNotes.push(
+        `Every failing commit is already on the remote (reachable from refs/remotes/*, as of the last fetch): ${failing.map(short).join(", ")}.`,
+        "A local fix will not help: removing them needs a history rewrite and a force-push. Recovery steps: see #208.",
+      );
+    }
+  }
 
   if (localOnly.length) {
     const onlyThere = revList(localOnly).filter((c) => !commits.includes(c));
@@ -449,23 +591,40 @@ function audit(args) {
   return problems;
 }
 
+const afterNotes = []; // printed after the problem list
+
 const [mode, ...rest] = process.argv.slice(2);
-privateRules = loadPrivatePatterns();
+const USAGE = "usage: leak-guard.mjs pre-commit | commit-msg <file> | pre-push | audit [--remote] | scan <file...>"
+  + " | ci --base <sha|zero> --head <sha> [--no-private-patterns] | doctor";
+// doctor never needs the private patterns (a clone without them must still be diagnosable);
+// ci loads them itself, so that only ci can run without them (--no-private-patterns).
+if (!["doctor", "ci"].includes(mode)) privateRules = loadPrivatePatterns();
 let problems;
 if (mode === "pre-commit") problems = preCommit();
 else if (mode === "commit-msg") problems = commitMsg(rest[0]);
 else if (mode === "scan") problems = scan(rest);
 else if (mode === "pre-push") problems = prePush(rest);
 else if (mode === "audit") problems = audit(rest);
-else { console.error("usage: leak-guard.mjs pre-commit | commit-msg <file> | pre-push | audit [--remote] | scan <file...>"); process.exit(2); }
+else if (mode === "ci") problems = ci(rest);
+else if (mode === "doctor") problems = doctor();
+else { console.error(USAGE); process.exit(2); }
 
+const HEADLINE = {
+  audit: "leak-guard: audit found problems.",
+  "pre-push": "leak-guard: push blocked.",
+  ci: "leak-guard ci: the range has problems (detected after the push).",
+  doctor: "leak-guard doctor: this clone is not set up for leak-guard.",
+};
 if (problems.length) {
-  console.error(mode === "audit" ? "leak-guard: audit found problems."
-    : mode === "pre-push" ? "leak-guard: push blocked." : "leak-guard: commit blocked.");
+  console.error(HEADLINE[mode] ?? "leak-guard: commit blocked.");
   for (const p of problems) console.error("  - " + p);
-  if (mode !== "audit") {
+  for (const n of afterNotes) console.error(n);
+  if (!["audit", "doctor"].includes(mode)) {
     console.error("Move private material to the maintainer's notes, or adjust leak-guard.config.json for legitimate files (allowPaths for type/size rules, scopedPatterns[].exceptPaths for scoped text rules).");
   }
+  if (mode === "ci") console.error("Commits that are already on the remote need a history rewrite; recovery steps: see #208.");
   process.exit(1);
 }
 if (mode === "audit") console.log("leak-guard audit: no problems found.");
+if (mode === "ci") console.log("leak-guard ci: no problems found.");
+if (mode === "doctor") console.log("leak-guard doctor: ok (core.hooksPath and the hook files are in place, the identity is a GitHub noreply address).");

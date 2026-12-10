@@ -98,6 +98,7 @@ format, and the Remotion component kit (with `ShaderBackdrop` and the 3D inserts
 
 ```sh
 git config core.hooksPath .githooks   # enables leak-guard
+npm run doctor                        # checks hooks path and noreply identity of this clone
 (cd python && uv sync --locked)                # measurement tools and gpu-run (Python 3.13)
 (cd modules/physanim && uv sync --locked)      # physics-animation module (needs MuJoCo; Blender for blender/)
 (cd modules/motion_archive && uv sync --locked) # motion archive (Python 3.13; git and git-lfs for sync tests)
@@ -141,8 +142,8 @@ Physics animation: [modules/physanim/README.md](modules/physanim/README.md). MuJ
 
 ## Continuous integration
 
-Workflows in `.github/workflows/`; all are path-filtered except `external-code-guard`, which runs on every pull request and
-every push to main:
+Workflows in `.github/workflows/`; all are path-filtered except `external-code-guard` and `leak-guard`, which run on every
+pull request and every push to main:
 
 | Workflow | What it runs |
 | --- | --- |
@@ -150,8 +151,9 @@ every push to main:
 | `physanim` | the `modules/physanim` tests on Python 3.11 (locked environment) |
 | `remotion-kit` | job `kit` (build, lint, typecheck, tests; no browser) and job `browser` (all kit tests with a downloaded Chrome headless shell; optional, a failure does not turn the workflow red) |
 | `external-code-guard` | the external-code guard and its tests ([docs/EXTERNAL_CODE.md](docs/EXTERNAL_CODE.md)) |
+| `leak-guard` | `leak-guard.mjs ci` over the commits of the PR or push, and the leak-guard tests (see [leak-guard](#leak-guard)) |
 
-The leak-guard tests (`npm test`), the `modules/motion_archive` tests, the mjbx Rust tests and the Blender-dependent suites
+The `modules/motion_archive` tests, the mjbx Rust tests and the Blender-dependent suites
 have no workflow; run them locally
 ([docs/TESTING.md](docs/TESTING.md)).
 
@@ -174,6 +176,71 @@ node tools/leak-guard/leak-guard.mjs audit --remote   # plus: purged SHAs must r
 reports purged SHAs that are still reachable locally. Refs under `backup/` are not scanned and are listed
 separately as local-only. With `--remote`, each purged SHA of this repo is requested through the GitHub API
 and must not be served (404; an unknown abbreviated SHA gets a 422 "No commit found", also accepted). Output names the commit, file, line and rule, never the matched text.
+
+When every failing commit is already reachable from `refs/remotes/*`, `audit` says so and names them: a local
+fix cannot remove them, only a history rewrite and a force-push can (recovery steps: #208).
+
+### Clone check (`doctor`)
+
+The hooks only run in a clone whose `core.hooksPath` points at `.githooks`; a clone without it runs no hook at all.
+`doctor` checks that outside the hooks, so it also works in a clone that is set up wrongly:
+
+```sh
+npm run doctor     # or: node tools/leak-guard/leak-guard.mjs doctor
+```
+
+It fails (exit 1, one line per problem) when `core.hooksPath` is unset or does not resolve to this repository's
+`.githooks` folder, when one of the hook files (`pre-commit`, `commit-msg`, `pre-push`) is missing (or, outside
+Windows, not executable), or when the effective author or committer identity (`git var GIT_AUTHOR_IDENT` /
+`GIT_COMMITTER_IDENT`, so config and `GIT_*` variables both count) is not a GitHub noreply address. Run it from
+setup and preflight scripts; it is not part of `npm test`, because CI runners have no hooks path. It does not need the
+private pattern file.
+
+### CI (`ci`)
+
+`ci` runs the `pre-push` per-commit checks over one range, after the push. It detects; it does not prevent, so the
+hooks stay the first line:
+
+```sh
+node tools/leak-guard/leak-guard.mjs ci --base <sha|zero> --head <sha> [--no-private-patterns]
+```
+
+- `--base` present in the clone: `base..head`, also when `base` is not an ancestor of `head` (a force-push: the
+  commits of `head` that are not reachable from the old tip).
+- `--base` zero, empty or `zero` (a new branch), or a `base` that is not in the clone (a force-push whose old tip was
+  not fetched): the commits of `head` that are not on any remote-tracking ref which does not already contain `head`.
+  In a CI clone the pushed branch is itself a remote-tracking ref, so the plain `--not --remotes` rule of `pre-push`
+  would check nothing. When no such ref exists, the full history of `head` is checked. The default branch is not used
+  as a fallback, because in a CI clone it may be the very ref that was pushed.
+- An unknown `--head` fails. Every run prints the range rule it used and the number of commits checked.
+- The private pattern file is required as in every other mode. `--no-private-patterns` (or
+  `LEAK_GUARD_NO_PRIVATE_PATTERNS=1`) lets `ci`, and only `ci`, run without it; it then prints that private patterns
+  were not checked. A pattern file that exists is always applied. The purged list is optional, as elsewhere.
+
+Job snippet (this repository's `.github/workflows/leak-guard.yml` uses it; it needs `fetch-depth: 0`):
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  leak-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<pinned sha>
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@<pinned sha>
+        with: { node-version: 20 }
+      - env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: node tools/leak-guard/leak-guard.mjs ci --base "$BASE" --head "$HEAD_SHA" --no-private-patterns
+```
+
+To check the private patterns too, write them from a secret to a file and point `LEAK_GUARD_PATTERNS` at it. As a
+server-side backstop for identities, also turn on GitHub's e-mail setting that blocks command-line pushes which
+expose a private e-mail address.
 
 Private inputs live outside the repository:
 

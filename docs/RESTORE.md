@@ -41,6 +41,7 @@ cd <repos-root>
 git clone <engine repository URL> video-render-qa
 cd video-render-qa
 git config core.hooksPath .githooks      # leak-guard and the external-code guard; never bypass them
+npm run doctor                           # fails if the hooks path or the noreply identity of this clone is wrong
 ```
 
 Clone the studio repository next to it (`<repos-root>/channel-studio`) when you work on both: the studio resolves the
