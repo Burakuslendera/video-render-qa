@@ -35,7 +35,7 @@ const MAX_CONTINUATION_LINES = 12;
  * Box shadows (soft, blurred, multi-layer), drop shadows on objects, SVG blur / drop-shadow primitives, blur filters,
  * trails, glow / bloom / chromatic aberration, CSS case mapping and animated grain are not checked at all (owner
  * decisions 2026-12-09; the rules were deleted). Determinism (no Math.random; every animation a pure function of the
- * frame) is the technical gate. Text shadow is free (owner decision: the rule was deleted; legibility is still a technical gate). The mascot / character / AI-imagery
+ * frame) is the technical gate. Text shadow is free (owner decision: the rule was deleted; a shadow is not a substitute for contrast, which the kit does not check). The mascot / character / AI-imagery
  * checks (`mascot`, `banned-asset-name`) are a fixed owner decision: they stay `style` rules (no escape in
  * `channel-strict`) but they run in every preset except `off` (also the default `technical-only`) and are errors.
  * Each rule: id, category, why, hint (how to fix it), and either `re` or `test(line)`.

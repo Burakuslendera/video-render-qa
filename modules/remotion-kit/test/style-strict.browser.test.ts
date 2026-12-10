@@ -99,7 +99,7 @@ test('default profile: channel rules are off (off-palette, soft offset, radius a
   assert.equal(r.error, null, String(r.error));
   assert.equal(r.guardLines.length, 0);
 });
-test('default profile: a data-style-exempt reason text and an allow entry with an id still work (the AI is not cut off)', { skip: browserSkip }, async () => {
+test('default profile: a data-style-exempt reason text and an allow entry with an id are accepted without findings or errors', { skip: browserSkip }, async () => {
   const r = await render(['exempt', 'blur1'], { profile: 'default', exemptValue: 'approved soft edge', allow: [{ id: 'blur1', reason: 'rack focus' }] });
   assert.equal(r.error, null, String(r.error));
   assert.equal(r.guardLines.length, 0);

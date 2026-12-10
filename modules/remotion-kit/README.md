@@ -299,7 +299,7 @@ import {Config} from '@remotion/cli/config';
 import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
 applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
-// Opt into aesthetic rules, disable specific rules, or turn lint off:
+// Pick a preset, disable specific technical rules, or turn lint off:
 // applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['math-random'] }); // only technical rules can be disabled
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
 // A channel with a fixed look: strict preset, no escapes for style rules:
@@ -315,8 +315,9 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 - `'strict'`: the same set as `technical-only` today (text shadow is free and no other aesthetic rule exists); it stays as the
   preset a channel profile forces. The mascot / character checks (`mascot`, `banned-asset-name`) run in every preset except
   `off`, including `technical-only`.
-- `'off'`: skips the lint entirely, including the mascot checks. Nothing else can turn the mascot checks off: this is the one
-  way to skip them, so it is a visible, deliberate configuration (and `channel-strict` rejects it).
+- `'off'`: skips the lint entirely, including the mascot checks (`channel-strict` rejects it). No rule id, `lint-allow` or
+  `disableLintRules` entry can turn the mascot checks off. They only see the directories in `lintDirs`: `public/` is not in
+  the default list, so add it if assets live there, and an empty or missing directory lints nothing.
 
 `disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
 `disableLintRules: ['math-random']`). Only technical rules can be disabled: `mascot` and `banned-asset-name` are fixed owner

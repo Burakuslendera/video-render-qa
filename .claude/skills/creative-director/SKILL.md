@@ -26,7 +26,8 @@ Short, do-this version. Rationale, rubric and examples: `docs/CREATIVE_DIRECTOR.
 - **Gates and taste.** Technical safeguards are gates (text floor, overflow, edge and collision, font-face glyph
   coverage when `requiredChars` is given, determinism, the data guard, flash and QA gates). Taste is not a gate: the one style check left
   (off-palette colour in a channel build) warns, it does not fail. Text shadow is available as an option: use it if the
-  scene calls for it, your call. It is not a substitute for contrast: text legibility stays a hard technical gate.
+  scene calls for it, your call. It is not a substitute for contrast. The kit does not check text contrast: check it yourself (for example with
+  `contrastRatio`), and a downstream repository may gate it.
 - **Fixed decisions of the owner:** no mascot, character or AI imagery; JetBrains Mono only; the rendering tools are
   never named or shown as a video's subject; in a 3D video the identity applies to textures only. What the kit really
   checks: source code only for the words `mascot` / `maskot` (an error in every lint profile, never disable-able);
@@ -130,8 +131,8 @@ hold: text must stay above the size floor after the zoom, the camera speed warni
 6. **Refine**: cut what does not serve the beat, re-run the audit, then Step 0 QA. Report what is still weak.
 
 Determinism is a gate: no `Math.random`; grain and every other animation are a pure function of the frame. The rest of
-the look is your taste. Only a few things are even warned about: camera speed and cursor speed over their `maxSpeed`, and (in a channel build)
-off-palette colours. Text shadow is free.
+the look is your taste. Only a few things are even warned about: camera speed and cursor speed over their `maxSpeed`, (in a channel build)
+off-palette colours, text under the size floor (`TextFloorGuard` reports by default), and the S01/S02/S03/S07 QA warnings. Text shadow is free.
 Blur, glow, bloom, box and drop shadows, corner radius, shadow offsets and spacing are not checked at all.
 
 ## Handoff: reversible surprise

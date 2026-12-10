@@ -72,7 +72,7 @@ test('channel-strict: allow is ignored for style kinds AND reported, even when n
   assert.deepEqual(kinds(clean.warnings), ['style-escape', 'style-escape'], 'merely carrying allow is reported (as a warning)');
 });
 
-test('default profile: the same allow entries suppress (the strict reading does not leak into default)', () => {
+test('default profile: allow entries are accepted and nothing is a finding (the strict reading does not leak into default)', () => {
   const r = defaultRun([div({ backgroundColor: 'rgb(1, 2, 3)' }, { id: 'hero' })], { allow: [{ id: 'hero', reason: 'soft reveal' }] });
   assert.deepEqual(r.violations, []);
   assert.deepEqual(r.warnings, []);
