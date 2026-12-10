@@ -23,10 +23,10 @@
 //   (a server-side backstop for clones that run no hooks). The range:
 //   - base present locally (ancestor or not, e.g. a force-push): base..head;
 //   - base zero, empty or not present locally (new branch, or a force-push whose old tip was not
-//     fetched): commits of head not reachable from any remote-tracking ref that does NOT already
-//     contain head (in a CI clone the pushed branch itself is a remote-tracking ref, so a plain
-//     `--not --remotes` would check nothing); when no such ref exists, the full history of head.
-//     The default branch is not used as a fallback: in a CI clone it may be the pushed ref itself.
+//     fetched): the full history of head. No remote-tracking ref is excluded: other branches may
+//     hold commits that no CI run checked (a branch pushed without a pull request), and in a CI
+//     clone the pushed branch itself is a remote-tracking ref.
+//   - a shallow clone fails: a missing base would silently shrink the range (use fetch-depth: 0).
 //   A missing private pattern file stops ci like every other mode, unless --no-private-patterns (or
 //   LEAK_GUARD_NO_PRIVATE_PATTERNS=1) is given: then ci runs without them and prints that it did.
 // Doctor:               checks this clone outside the hooks (setup/preflight scripts, `npm run doctor`):
@@ -57,7 +57,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
@@ -458,6 +458,11 @@ function ci(args) {
     console.log("leak-guard ci: private pattern file not found; private patterns were NOT checked (--no-private-patterns or LEAK_GUARD_NO_PRIVATE_PATTERNS=1).");
   } else privateRules = loaded;
 
+  if (git("rev-parse", "--is-shallow-repository").trim() === "true") {
+    console.error("leak-guard ci: this clone is shallow; the range cannot be checked reliably (fetch the full history, e.g. fetch-depth: 0).");
+    process.exit(1);
+  }
+
   const head = resolveCommit(headArg);
   if (!head) {
     console.error(`leak-guard ci: head ${short(headArg)} is not a commit in this clone (fetch the full history, e.g. fetch-depth: 0).`);
@@ -474,17 +479,11 @@ function ci(args) {
       ? `${short(base)}..${short(head)}`
       : `${short(base)}..${short(head)} (base is not an ancestor of head, e.g. a force-push: commits of head not reachable from base)`;
   } else {
-    // A remote-tracking ref that already contains head (in CI: the pushed branch itself) would hide every commit.
-    const others = git("for-each-ref", `--no-contains=${head}`, "--format=%(refname)", "refs/remotes")
-      .split("\n").map((r) => r.trim()).filter(Boolean);
+    // Nothing is excluded: another remote-tracking ref may hold commits that no CI run has checked
+    // (a branch pushed without a pull request), and in a CI clone the pushed branch is one of them.
     const why = zero ? "zero or empty base (new branch)" : `base ${short(baseArg)} is not present in this clone (e.g. a force-push)`;
-    if (others.length) {
-      range = [head, "--not", ...others];
-      rule = `${why}: commits of ${short(head)} not on ${others.length} other remote-tracking ref(s)`;
-    } else {
-      range = [head];
-      rule = `${why}: no other remote-tracking ref, full history of ${short(head)}`;
-    }
+    range = [head];
+    rule = `${why}: full history of ${short(head)}`;
   }
 
   const entries = purgedFor(loadPurged(), originRepo());
@@ -508,8 +507,12 @@ function doctor() {
     problems.push(`core.hooksPath is not set; no hook runs in this clone (run: git config core.hooksPath ${HOOK_DIR})`);
   } else {
     const got = real(resolve(repoRoot, configured));
-    const expected = real(want);
-    const same = got && expected && (process.platform === "win32" ? got.toLowerCase() === expected.toLowerCase() : got === expected);
+    // In a linked worktree an absolute path to the main checkout's .githooks also runs the hooks.
+    let mainCheckout = null;
+    try { mainCheckout = dirname(resolve(repoRoot, git("rev-parse", "--git-common-dir").trim())); } catch { /* not a repo */ }
+    const accepted = [real(want), mainCheckout && real(join(mainCheckout, HOOK_DIR))].filter(Boolean);
+    const eq = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+    const same = got && accepted.some((e) => eq(got, e));
     if (!same) problems.push(`core.hooksPath does not resolve to this repository's ${HOOK_DIR} folder (run: git config core.hooksPath ${HOOK_DIR})`);
   }
   for (const f of HOOK_FILES) {
@@ -555,11 +558,13 @@ function audit(args) {
 
   // Commits that are already on the remote cannot be fixed by a local amend or rebase alone.
   if (failing.length) {
-    const onRemote = new Set(revList(["--remotes"]));
-    if (failing.every((sha) => onRemote.has(sha))) {
+    const onRemote = new Set(revList(["--remotes=origin"]));
+    const pushed = failing.filter((sha) => onRemote.has(sha));
+    if (pushed.length) {
+      const which = pushed.length === failing.length ? "Every failing commit is" : `${pushed.length} of ${failing.length} failing commits are`;
       afterNotes.push(
-        `Every failing commit is already on the remote (reachable from refs/remotes/*, as of the last fetch): ${failing.map(short).join(", ")}.`,
-        "A local fix will not help: removing them needs a history rewrite and a force-push. Recovery steps: see #208.",
+        `${which} already on the remote (reachable from refs/remotes/origin/*, as of the last fetch): ${pushed.map(short).join(", ")}.`,
+        "A local fix will not help for those: removing them needs a history rewrite and a force-push. Recovery steps: see #208.",
       );
     }
   }

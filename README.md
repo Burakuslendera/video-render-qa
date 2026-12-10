@@ -208,10 +208,10 @@ node tools/leak-guard/leak-guard.mjs ci --base <sha|zero> --head <sha> [--no-pri
 - `--base` present in the clone: `base..head`, also when `base` is not an ancestor of `head` (a force-push: the
   commits of `head` that are not reachable from the old tip).
 - `--base` zero, empty or `zero` (a new branch), or a `base` that is not in the clone (a force-push whose old tip was
-  not fetched): the commits of `head` that are not on any remote-tracking ref which does not already contain `head`.
-  In a CI clone the pushed branch is itself a remote-tracking ref, so the plain `--not --remotes` rule of `pre-push`
-  would check nothing. When no such ref exists, the full history of `head` is checked. The default branch is not used
-  as a fallback, because in a CI clone it may be the very ref that was pushed.
+  not fetched): the full history of `head`. No remote-tracking ref is excluded: another branch may hold commits that
+  no CI run checked (a branch pushed without a pull request), and in a CI clone the pushed branch is itself a
+  remote-tracking ref, so the plain `--not --remotes` rule of `pre-push` would check nothing.
+- A shallow clone fails, because a missing base would silently shrink the range: check out with `fetch-depth: 0`.
 - An unknown `--head` fails. Every run prints the range rule it used and the number of commits checked.
 - The private pattern file is required as in every other mode. `--no-private-patterns` (or
   `LEAK_GUARD_NO_PRIVATE_PATTERNS=1`) lets `ci`, and only `ci`, run without it; it then prints that private patterns

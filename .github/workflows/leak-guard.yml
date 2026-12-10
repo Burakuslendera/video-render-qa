@@ -18,7 +18,9 @@ permissions:
 
 concurrency:
   group: leak-guard-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR runs may be cancelled: a newer PR run checks the whole base..head again, while a
+  # cancelled push run would leave the commits of that push unchecked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   commits:

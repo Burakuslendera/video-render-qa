@@ -340,23 +340,23 @@ test("ci flags a non-noreply author in base..head and never echoes the address",
   } finally { s.done(); }
 });
 
-test("ci with a zero or empty base checks the new branch even when its own remote-tracking ref exists (CI clone)", () => {
+test("ci with a zero or empty base checks the full history of the new branch, also when its own remote-tracking ref exists (CI clone)", () => {
   const s = sandbox();
   try {
-    const m = s.commit(`published ${SECRET}`); // already on main: never re-checked
+    const m = s.commit("published");
     s.git("update-ref", "refs/remotes/origin/main", m);
     s.git("checkout", "-q", "-b", "feature");
     const clean = s.commit("clean work");
     s.git("update-ref", "refs/remotes/origin/feature", clean); // actions/checkout fetches the pushed branch too
     let r = ci(s, "--base", ZEROS, "--head", clean);
     assert.equal(r.status, 0, out(r));
-    assert.match(r.stdout, /zero or empty base \(new branch\): commits of \w+ not on 1 other remote-tracking ref\(s\); 1 commit\(s\) checked/);
+    assert.match(r.stdout, /zero or empty base \(new branch\): full history of \w+; 2 commit\(s\) checked/);
     const bad = s.commit("bad", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL });
     s.git("update-ref", "refs/remotes/origin/feature", bad);
     for (const base of [ZEROS, "", "zero"]) {
       r = ci(s, "--base", base, "--head", bad);
       assert.equal(r.status, 1, `base "${base}": ${out(r)}`);
-      assert.match(r.stdout, /2 commit\(s\) checked/);
+      assert.match(r.stdout, /3 commit\(s\) checked/);
       assert.match(r.stderr, /author e-mail is not a GitHub noreply/);
       assert.ok(!out(r).includes(SECRET) && !out(r).includes("example.org"));
     }
@@ -371,8 +371,37 @@ test("ci with a zero base and no other remote-tracking ref checks the full histo
     s.git("update-ref", "refs/remotes/origin/main", head);
     const r = ci(s, "--base", ZEROS, "--head", head);
     assert.equal(r.status, 1, out(r));
-    assert.match(r.stdout, /no other remote-tracking ref, full history of \w+; 2 commit\(s\) checked/);
+    assert.match(r.stdout, /full history of \w+; 2 commit\(s\) checked/);
     assert.match(r.stderr, /committer e-mail is not a GitHub noreply/);
+  } finally { s.done(); }
+});
+
+test("ci with a missing base does not trust other remote-tracking refs: a leak on an unchecked branch is caught", () => {
+  const s = sandbox();
+  try {
+    s.commit("a");
+    const leaked = s.commit("b", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL });
+    s.git("update-ref", "refs/remotes/origin/wip", s.commit("c")); // a branch pushed without a pull request: never checked
+    const head = s.commit("d");
+    s.git("update-ref", "refs/remotes/origin/main", head); // main force-pushed onto it; the old tip was not fetched
+    const r = ci(s, "--base", "3".repeat(40), "--head", head);
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stdout, /is not present in this clone .*full history of \w+; 4 commit\(s\) checked/);
+    assert.match(r.stderr, new RegExp(`${leaked.slice(0, 10)}.*author e-mail is not a GitHub noreply`));
+  } finally { s.done(); }
+});
+
+test("ci fails in a shallow clone instead of checking a shrunken range", () => {
+  const s = sandbox();
+  try {
+    s.commit("a");
+    s.commit("b");
+    const head = s.commit("c");
+    const shallow = join(s.dir, "shallow");
+    execFileSync("git", ["clone", "-q", "--depth", "1", `file://${s.repo.replace(/\\/g, "/")}`, shallow], { env: s.env });
+    const r = spawnSync(process.execPath, [SCRIPT, "ci", "--base", ZEROS, "--head", head], { cwd: shallow, env: s.env, encoding: "utf8" });
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, /this clone is shallow/);
   } finally { s.done(); }
 });
 
@@ -393,7 +422,7 @@ test("ci handles a force-push base: not an ancestor, and not present in the clon
     r = ci(s, "--base", "1".repeat(40), "--head", newTip); // the old tip was never fetched into this clone
     assert.equal(r.status, 1, out(r));
     assert.match(r.stdout, /base 1111111111 is not present in this clone/);
-    assert.match(r.stdout, /not on 1 other remote-tracking ref\(s\); 1 commit\(s\) checked/);
+    assert.match(r.stdout, /full history of \w+; 2 commit\(s\) checked/);
     assert.match(r.stderr, /author e-mail is not a GitHub noreply/);
   } finally { s.done(); }
 });
@@ -506,6 +535,41 @@ test("doctor passes on a correctly configured clone (relative and absolute core.
   } finally { s.done(); }
 });
 
+test("doctor in a linked worktree accepts the worktree's .githooks and the main checkout's absolute path", () => {
+  const s = doctorSandbox();
+  try {
+    s.git("add", "-A");
+    s.git("commit", "-q", "-m", "hooks");
+    const wt = join(s.dir, "wt");
+    s.git("worktree", "add", "-q", wt, "-b", "side");
+    const doctorIn = (cwd) => spawnSync(process.execPath, [SCRIPT, "doctor"], { cwd, env: s.env, encoding: "utf8" });
+    s.git("config", "core.hooksPath", ".githooks");
+    let r = doctorIn(wt);
+    assert.equal(r.status, 0, out(r));
+    s.git("config", "core.hooksPath", join(s.repo, ".githooks"));
+    r = doctorIn(wt);
+    assert.equal(r.status, 0, out(r));
+    mkdirSync(join(s.dir, "elsewhere"));
+    s.git("config", "core.hooksPath", join(s.dir, "elsewhere"));
+    r = doctorIn(wt);
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, /does not resolve to this repository's \.githooks folder/);
+  } finally { s.done(); }
+});
+
+test("doctor reports a missing identity without printing anything personal", () => {
+  const s = doctorSandbox();
+  try {
+    s.git("config", "core.hooksPath", ".githooks");
+    s.git("config", "--unset", "user.email");
+    s.git("config", "--unset", "user.name");
+    const env = { ...s.env, GIT_AUTHOR_NAME: "", GIT_AUTHOR_EMAIL: "", GIT_COMMITTER_NAME: "", GIT_COMMITTER_EMAIL: "", EMAIL: "" };
+    const r = spawnSync(process.execPath, [SCRIPT, "doctor"], { cwd: s.repo, env, encoding: "utf8" });
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, /GIT_(AUTHOR|COMMITTER)_IDENT/);
+  } finally { s.done(); }
+});
+
 // ---- audit: commits already on the remote ----
 
 function withBareRemote(s) {
@@ -531,17 +595,33 @@ test("audit names failing commits that are already on the remote and points to t
   } finally { s.done(); }
 });
 
-test("audit does not claim 'already on the remote' while a failing commit is local only", () => {
+test("audit does not claim 'already on the remote' while every failing commit is local only", () => {
   const s = sandbox();
   try {
     const push = withBareRemote(s);
-    s.commit("a", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL });
+    s.commit("a");
     push();
     s.commit("b", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL }); // not pushed
     const r = s.run(["audit"]);
     assert.equal(r.status, 1, out(r));
     assert.match(r.stderr, /author e-mail is not a GitHub noreply/);
     assert.doesNotMatch(r.stderr, /already on the remote/);
+  } finally { s.done(); }
+});
+
+test("audit names the pushed subset when only some failing commits are on the remote", () => {
+  const s = sandbox();
+  try {
+    const push = withBareRemote(s);
+    const pushedBad = s.commit("a", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL });
+    push();
+    const localBad = s.commit("b", "change", { GIT_AUTHOR_EMAIL: BAD_MAIL }); // not pushed
+    const r = s.run(["audit"]);
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, new RegExp(`1 of 2 failing commits are already on the remote .*: ${pushedBad.slice(0, 10)}\\.`));
+    const note = r.stderr.split("\n").find((l) => l.includes("already on the remote")) ?? "";
+    assert.ok(!note.includes(localBad.slice(0, 10)), note);
+    assert.ok(!out(r).includes("example.org"));
   } finally { s.done(); }
 });
 
