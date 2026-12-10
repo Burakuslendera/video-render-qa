@@ -1,10 +1,11 @@
 name: leak-guard
 
 # Server-side backstop for the client hooks: a clone without core.hooksPath runs no hook at all (#207).
-# Checks the commits of the PR (base..head) or of the push (before..after) with tools/leak-guard pre-push rules:
-# noreply identities, messages and added lines against the built-in and leak-guard.config.json rules.
-# The private pattern file and the purged list stay on the maintainer's machine; an empty pattern file is used here.
-# The leak-guard tests themselves are not run here (see #207 for the CI mode and the clone check).
+# `leak-guard.mjs ci` runs the pre-push per-commit checks over the commits of the PR (base..head) or of the push
+# (before..after): noreply identities, messages and added lines against the built-in and leak-guard.config.json rules.
+# A zero `before` (new branch, manual run) and a force-push `before` are handled by ci mode (see the README).
+# The private pattern file and the purged list stay on the maintainer's machine, so the job runs with
+# --no-private-patterns, and ci prints that private patterns were not checked.
 
 on:
   pull_request:
@@ -17,7 +18,9 @@ permissions:
 
 concurrency:
   group: leak-guard-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR runs may be cancelled: a newer PR run checks the whole base..head again, while a
+  # cancelled push run would leave the commits of that push unchecked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   commits:
@@ -36,13 +39,11 @@ jobs:
         with:
           node-version: 20
 
-      - name: leak-guard over the new commits
+      - name: leak-guard ci over the new commits
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: |
-          patterns="$RUNNER_TEMP/leak-guard-patterns.txt"; : > "$patterns"
-          base="${BASE:-0000000000000000000000000000000000000000}"
-          echo "range: $base..$HEAD_SHA"
-          printf 'refs/heads/ci %s refs/heads/ci %s\n' "$HEAD_SHA" "$base" \
-            | LEAK_GUARD_PATTERNS="$patterns" node tools/leak-guard/leak-guard.mjs pre-push origin "$(git remote get-url origin)"
+        run: node tools/leak-guard/leak-guard.mjs ci --base "$BASE" --head "$HEAD_SHA" --no-private-patterns
+
+      - name: leak-guard tests
+        run: node --test tools/leak-guard/

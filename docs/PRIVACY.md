@@ -13,7 +13,8 @@ This repository is written as if it were public, even while it is private.
 
 ## leak-guard
 
-`tools/leak-guard/leak-guard.mjs` runs as `pre-commit`, `commit-msg` and `pre-push` hooks (and as an `audit` over the whole history, see the README):
+`tools/leak-guard/leak-guard.mjs` runs as `pre-commit`, `commit-msg` and `pre-push` hooks (and as an `audit` over the whole history, as `ci` over
+the commits of every PR and push to main, and as `doctor`, a check of the clone itself; see the README):
 
 ```sh
 git config core.hooksPath .githooks
@@ -25,5 +26,6 @@ limit, e-mail addresses, absolute user/drive paths, repo patterns from
 
 Private patterns are **not** stored in any repository. They are read from
 `$LEAK_GUARD_PATTERNS` or `~/.config/leak-guard/patterns.txt` (one case-insensitive regex
-per line). Without that file the hook refuses to commit. Matched text is never printed,
+per line). Without that file the hook refuses to commit (only `ci` may run without it, with
+`--no-private-patterns`, and says so). Matched text is never printed,
 only the file, line and rule.

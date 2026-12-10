@@ -13,6 +13,7 @@
   },
   "scripts": {
     "test": "node --test tools/leak-guard/",
+    "doctor": "node tools/leak-guard/leak-guard.mjs doctor",
     "test:kit": "npm --prefix modules/remotion-kit ci && npm --prefix modules/remotion-kit test"
   }
 }

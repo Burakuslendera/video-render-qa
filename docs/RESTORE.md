@@ -41,12 +41,13 @@ cd <repos-root>
 git clone <engine repository URL> video-render-qa
 cd video-render-qa
 git config core.hooksPath .githooks      # leak-guard and the external-code guard; never bypass them
+npm run doctor                           # fails if the hooks path or the noreply identity of this clone is wrong
 ```
 
 Clone the studio repository next to it (`<repos-root>/channel-studio`) when you work on both: the studio resolves the
 engine as its sibling folder. The leak-guard needs two private inputs that are not in any repository
-(`$LEAK_GUARD_PATTERNS` or `~/.config/leak-guard/patterns.txt`, and the purged-SHA list); without the pattern file it
-checks only the built-in rules. See the leak-guard section of the [README](../README.md).
+(`$LEAK_GUARD_PATTERNS` or `~/.config/leak-guard/patterns.txt`, and the purged-SHA list); without the pattern file
+every mode refuses to run (only `ci --no-private-patterns` runs without it, and says so). See the leak-guard section of the [README](../README.md).
 
 ## Install
 
