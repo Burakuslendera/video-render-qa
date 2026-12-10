@@ -2,7 +2,7 @@
   "name": "@video-render-qa/remotion-kit",
   "version": "0.1.0",
   "private": true,
-  "description": "Neutral Remotion component kit: motion, theme, screen grain, type, per-frame layout guards, 2.5D depth, ink, cursor and a WebGL shader backdrop.",
+  "description": "Neutral Remotion plumbing kit: motion, theme, screen grain, type measuring, per-frame layout guards, 2.5D eye and stage, a macOS cursor and a WebGL shader backdrop. No ready-made scene objects.",
   "license": "UNLICENSED",
   "type": "module",
   "sideEffects": false,

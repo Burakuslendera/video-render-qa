@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // CLI: node kit-lint.mjs [--profile=default|channel-strict] [--preset=technical-only|strict|off] [--disable=id1,id2] <dir|file>...
-// Exit 1 with findings or invalid arguments, 0 when clean.
-import { formatFindings, lintPaths } from './lint-banned-motion.mjs';
+// Exit 1 with error findings (technical safeguards) or invalid arguments, 0 otherwise. Taste checks are warnings and never fail.
+import { errorsOf, formatFindings, lintPaths, warningsOf } from './lint-banned-motion.mjs';
 
 const args = process.argv.slice(2);
 const targets = [];
@@ -55,8 +55,11 @@ try {
   process.exit(1);
 }
 
-if (findings.length) {
-  console.error(`banned-motion lint failed (${findings.length}):\n${formatFindings(findings)}`);
+const errors = errorsOf(findings);
+const warnings = warningsOf(findings);
+if (warnings.length) console.warn(`banned-motion lint warnings (${warnings.length}, taste checks, not failures):\n${formatFindings(warnings)}`);
+if (errors.length) {
+  console.error(`banned-motion lint failed (${errors.length}):\n${formatFindings(errors)}`);
   process.exit(1);
 }
-console.log('banned-motion lint: clean');
+console.log(warnings.length ? 'banned-motion lint: no errors' : 'banned-motion lint: clean');

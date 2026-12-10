@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cameraSpeedAt, filterProblem, gap, guardMessage, guardReportLine, insetOf, isAllowed, overlaps, printedNumber, shadowBlur, splitTopLevel, type CameraTrack } from '../src/index.js';
+import { cameraSpeedAt, gap, guardMessage, guardReportLine, insetOf, isAllowed, overlaps, printedNumber, shadowBlur, splitTopLevel, type CameraTrack } from '../src/index.js';
 
 const R = (l: number, t: number, r: number, b: number) => ({ l, t, r, b });
 
@@ -38,10 +38,6 @@ test('inset() parsing in px and percent, 1 to 4 values', () => {
 });
 
 test('K-E4: runtime style classification', () => {
-  assert.equal(filterProblem('none'), null);
-  assert.equal(filterProblem('blur(0px)'), null);
-  assert.equal(filterProblem('blur(4px)'), 'blur(4)');
-  assert.ok(filterProblem('brightness(1.2) drop-shadow(0px 0px 4px rgb(255, 0, 0))'));
   assert.deepEqual(splitTopLevel('rgba(1, 2, 3, 0.5) 0px 0px 8px 0px, rgb(0, 0, 0) 4px 4px 0px 0px'), ['rgba(1, 2, 3, 0.5) 0px 0px 8px 0px', 'rgb(0, 0, 0) 4px 4px 0px 0px']);
   assert.equal(shadowBlur('rgba(1, 2, 3, 0.5) 0px 0px 8px 0px'), 8);
   assert.equal(shadowBlur('rgb(0, 0, 0) 4px 4px 0px 0px'), 0);

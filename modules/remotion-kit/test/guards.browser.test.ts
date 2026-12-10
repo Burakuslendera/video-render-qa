@@ -72,14 +72,16 @@ test('K-E2 allowlist: {id, frameRange, reason} suppresses exactly that range; a 
 test('F5 route: a route drawn across another label fails at the first frame it reaches it; the endsAt target is exempt', { skip: browserSkip }, async () => {
   await failsAt(['route'], START.route, 'route', /route "r1" crosses label "other"/);
 });
-test('K-E4 runtime style: a blur from frame 20 and a multi-layer glow from frame 30 fail at those frames', { skip: browserSkip }, async () => {
-  await failsAt(['blur'], START.blur, 'style', /uses blur\(4/, STRICT);
-  await failsAt(['glow'], START.glow, 'style', /2-layer blurred box-shadow/, STRICT);
+test('K-E4 runtime style: a text-shadow from frame 24 is free (owner decision): no failure and no log line, even in throw mode and under the strict preset', { skip: browserSkip }, async () => {
+  const r = await renderRange('GuardFixture', 0, LAST, { cases: ['tshadow'], ...STRICT });
+  assert.equal(r.error, null, String(r.error));
+  assert.deepEqual(r.guardLines.filter((l) => l.guard === 'style'), []);
 });
 
-test('K-E4 runtime style: a text-shadow from frame 24 and an SVG blur primitive from frame 26 fail at those frames', { skip: browserSkip }, async () => {
-  await failsAt(['tshadow'], START.tshadow, 'style', /has a text-shadow/, STRICT);
-  await failsAt(['svgblur'], START.svgblur, 'style', /svg feGaussianBlur with stdDeviation 3/, STRICT);
+test('K-E4 runtime style: blur filters, soft multi-layer box shadows and SVG blur primitives are allowed (no failure, no log line)', { skip: browserSkip }, async () => {
+  const r = await renderRange('GuardFixture', 0, LAST, { cases: ['blur', 'glow', 'svgblur'], ...STRICT });
+  assert.equal(r.error, null, String(r.error));
+  assert.deepEqual(r.guardLines.filter((l) => l.guard === 'style'), []);
 });
 test('K-E2 safe insets: a label inside the composition but cut by the top inset fails at frame 32', { skip: browserSkip }, async () => {
   await failsAt(['safe'], START.safe, 'edge', /text "inset".*cut at the safe-area edge \(t/);
@@ -93,7 +95,7 @@ test('K-E1 data-fit: an element whose content outgrows its box fails at frame 44
 });
 
 test('report mode lists every violation without failing: each guard reports from its own start frame and not before', { skip: browserSkip }, async () => {
-  const cases = GUARD_FIXTURE_CASES.filter((c) => c !== 'edgeLate');
+  const cases = GUARD_FIXTURE_CASES.filter((c) => c !== 'edgeLate' && c !== 'blur' && c !== 'glow' && c !== 'svgblur');
   const r = await renderRange('GuardFixture', 0, LAST, { cases, mode: 'report' });
   assert.equal(r.error, null, String(r.error));
   const first = new Map<string, number>();
@@ -114,10 +116,6 @@ test('report mode lists every violation without failing: each guard reports from
     'edge:edge': START.edge,
     'edge:occluded': START.occluder,
     'route:route': START.route,
-    'style:filter': START.blur,
-    'style:box-shadow-glow': START.glow,
-    'style:text-shadow': START.tshadow,
-    'style:svg-blur': START.svgblur,
     'data:balance': START.balance,
     'data:sum': START.sum,
     'overflow:fit': START.fit,

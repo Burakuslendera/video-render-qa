@@ -3,7 +3,7 @@
 
 /**
  * Kit profile.
- * - `'default'`: the kit gives the AI technical freedom. Lint preset, `disableLintRules` and `lint-allow` work as configured.
+ * - `'default'`: the kit gives the AI technical freedom. Lint preset, `disableLintRules` and `lint-allow` work as configured for technical rules; the mascot checks (error severity) can be neither disabled nor allowed in any profile.
  * - `'channel-strict'`: for a channel with a fixed look. Lint preset is forced to `strict`; style rules cannot be
  *   disabled (`disableLintRules`, `--disable`) or allowed (`lint-allow`); choosing preset `technical-only` or `off`
  *   is an error. A `lint-allow` for a technical rule needs a written reason (`lint-allow: <id> -- <reason>`).

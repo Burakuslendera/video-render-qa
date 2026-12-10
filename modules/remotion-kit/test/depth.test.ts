@@ -11,13 +11,8 @@ import {
   integerRect,
   kOf,
   layerTransform,
-  occluderMat,
-  paperMat,
   proj,
-  setCasters,
-  shadowMat,
   toScreen,
-  toonMaterial,
   visibleArea,
 } from '../src/index.js';
 
@@ -72,19 +67,9 @@ test('visibleArea is zero for a rect that is off screen', () => {
   assert.equal(visibleArea(e, { x: 5000, y: 5000, w: 100, h: 100 }), 0);
 });
 
-test('X6: the stage canvas has sRGB output and no tone mapping; every helper material opts out of tone mapping', () => {
+test('X6: the stage canvas has sRGB output and no tone mapping; the Stage helper materials opt out of tone mapping', () => {
   assert.equal(STAGE_COLOR.outputColorSpace, THREE.SRGBColorSpace);
   assert.equal(STAGE_COLOR.toneMapping, THREE.NoToneMapping);
-  const mats: THREE.Material[] = [paperMat('#336699'), shadowMat('10,20,30'), shadowMat('10,20,30', '#ffffff'), occluderMat(), flatMaterial('#336699'), inkLineMaterial('#111111'), toonMaterial('#336699')];
+  const mats: THREE.Material[] = [flatMaterial('#336699'), inkLineMaterial('#111111')];
   for (const m of mats) assert.equal(m.toneMapped, false, m.type);
-});
-
-test('casters: at most four are used and the opening flag is set', () => {
-  const m = shadowMat('0,0,0');
-  const c = { x0: 0, y0: 0, x1: 10, y1: 10, z: 5 };
-  setCasters(m, 3, [c, c, c, c, c], { opening: true, alpha: 0.3 });
-  assert.equal(m.uniforms.uN.value, 4);
-  assert.equal(m.uniforms.uOpening.value, 1);
-  assert.equal(m.uniforms.uA.value, 0.3);
-  assert.equal(m.uniforms.uZ.value, 3);
 });

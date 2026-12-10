@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderScaleWarning, chamferPolygon, mulberry32, hash, periodicNoise } from '../src/index.js';
+import { renderScaleWarning, mulberry32, hash, periodicNoise } from '../src/index.js';
 
 test('X2: a render scale other than 1 warns, scale 1 does not', () => {
   assert.equal(renderScaleWarning('ScreenGrain', 1, 1), null);
@@ -8,9 +8,7 @@ test('X2: a render scale other than 1 warns, scale 1 does not', () => {
   assert.match(renderScaleWarning('ScreenGrain', 1, 2)!, /ScreenGrain/);
 });
 
-test('chamfer polygon and seeded generators', () => {
-  assert.equal(chamferPolygon(0), undefined);
-  assert.equal(chamferPolygon(34), 'polygon(0 0, calc(100% - 34px) 0, 100% 34px, 100% 100%, 0 100%)');
+test('seeded generators', () => {
   const a = mulberry32(5);
   const b = mulberry32(5);
   for (let i = 0; i < 100; i++) assert.equal(a(), b());

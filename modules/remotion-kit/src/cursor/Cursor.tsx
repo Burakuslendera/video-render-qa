@@ -80,7 +80,8 @@ export function pressAt(frame: number, clicks: number[], pr: { down: number; hol
   for (const c of clicks) {
     const d = frame - c;
     if (d < 0 || d > pr.down + pr.hold + pr.up) continue;
-    const k = d < pr.down ? m.ease('sym')(prog(d, 0, pr.down)) : d < pr.down + pr.hold ? 1 : 1 - m.ease('out')(prog(d, pr.down + pr.hold, pr.up));
+    const raw = d < pr.down ? m.ease('sym')(prog(d, 0, pr.down)) : d < pr.down + pr.hold ? 1 : 1 - m.ease('out')(prog(d, pr.down + pr.hold, pr.up));
+    const k = Math.min(1, Math.max(0, raw)); // an overshooting ease token must not push the scale above 1
     s = Math.min(s, 1 - pr.depth * k);
   }
   return s;
@@ -198,7 +199,7 @@ export const Cursor: React.FC<CursorProps> = ({ path, clicks = [], states, shape
         clicks.map((ck) => {
           const d = f - ck;
           if (d < 0 || d > RING_FRAMES) return null;
-          const u = m.ease('out')(prog(d, 0, RING_FRAMES));
+          const u = Math.min(1, Math.max(0, m.ease('out')(prog(d, 0, RING_FRAMES)))); // clamped: opacity must stay in 0..1 under overshoot tokens
           const r = (6 + 20 * u) * k;
           return <div key={ck} style={{ position: 'absolute', left: p.x - r, top: p.y - r, width: 2 * r, height: 2 * r, borderRadius: '50%', border: `1.5px solid ${ringColor ?? strokeC}`, opacity: 0.55 * (1 - u) * op, boxSizing: 'border-box' }} />;
         })}

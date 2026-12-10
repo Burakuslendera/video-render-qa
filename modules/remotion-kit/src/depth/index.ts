@@ -2,11 +2,4 @@ export { defaultEyeConfig, eyeFrom, useEye, kOf, proj, holdX, toScreen, visibleA
 export type { Eye, EyeConfig, Rect as PageRect } from './eye.js';
 export { Stage, STAGE_COLOR, eyeCamera } from './Stage.js';
 export type { StageProps } from './Stage.js';
-export { Lift } from './Lift.js';
-export { chamferShape, slabGeo, BoxP, QuadP, holedPlane, RecessWalls } from './geometry.js';
-export { LIGHT_XY, SH, paperMat, shadowMat, setCasters, occluderMat, flatMaterial, inkLineMaterial, toonMaterial } from './materials.js';
-export type { Caster } from './materials.js';
-export { Board3D, SentenceBoard3D, FrameBoard3D, CAP_Z, CARD_Z } from './Board.js';
-export type { SeatedTile } from './Board.js';
-export { CarriedTile3D } from './CarriedTile.js';
-export type { TileWorld, TileEnv } from './CarriedTile.js';
+export { flatMaterial, inkLineMaterial, QuadP } from './primitives.js';

@@ -44,7 +44,7 @@ Available now:
   object, `verify` gates, git-LFS handling, and human confirmation (terminal or user-chosen log file) for every
   recorded decision. Nothing in the archive is ever selected automatically.
 - **Remotion component kit** ([modules/remotion-kit](modules/remotion-kit/README.md)): neutral 2D/2.5D Remotion
-  components, motion instances, camera paths, strict theme schema, per-frame layout/style guards, creative-direction
+  plumbing (no ready-made scene objects; the macOS cursor is the one object), motion instances, camera paths, strict theme schema, per-frame layout/style guards, creative-direction
   helpers, and a bundler-integrated determinism/style lint. It also holds:
   - **`ShaderBackdrop`**: a full-frame procedural background drawn by a WebGL 1 fragment shader, with six modes
     (`plaster`, `grid`, `topo`, `linen`, `glass`, `risograph`), a recipe schema v1 (`schemaVersion: 1`), split clocks

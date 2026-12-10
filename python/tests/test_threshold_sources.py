@@ -94,7 +94,6 @@ NON_THRESHOLD_NAMES = frozenset({
     "MAX_HASH_BYTES",
     "LOCK_FILE_MAX_AGE_S",
     "MAX_SHUTTER_FRAMES",
-    "MIN_OPEN_FRAMES",
 })
 
 # Function parameters and argparse flags that carry a threshold token in their name but are infrastructure knobs,

@@ -2,7 +2,8 @@
 
 Neutral Remotion component kit for code-generated video: motion instances and camera paths, a strict theme
 schema with a neutral default, the screen grain, type tools, layout guards that run on every frame,
-2.5D depth, ink and a cursor. The kit holds components and mechanisms only; identity (themes, measured
+2.5D depth plumbing (eye, stage canvas), a macOS cursor and a shader backdrop. The kit is plumbing only: it ships no ready-made
+on-screen objects (see the removal note below). The kit holds components and mechanisms only; identity (themes, measured
 motion tokens, words) lives in the consuming project and is passed in as props.
 
 The Blender/mjbx 3D path of this repository is unaffected; this module is an addition.
@@ -24,14 +25,28 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
 
 - **Motion instances.** `createMotion(tokens?)` returns a frozen instance (`ease`, `prog`, `msToFrames`, `camera`,
   `parallax`, `items`). Tokens are merged over neutral defaults (CSS ease-in-out curves, round durations, drift off);
-  there is no module level table. `createMotion` rejects bezier control ordinates outside 0..1 at run time (so a JSON easing
-  array cannot overshoot); the lint flags `cubic-bezier(...)` / `Easing.bezier(...)` overshoot written in source. Measured values belong to the
+  there is no module level table. `createMotion` accepts bezier control ordinates (y) outside 0..1, so spring-like overshoot, bounce and
+  anticipation curves are allowed (x must stay in 0..1 and every number finite); an easing output can leave 0..1, so clamp it
+  where the property needs it (opacity). `tokens.curves` holds a scene's own named curves, read with `motion.curve(name)`; the
+  `cam` / `sym` / `out` tokens and the move durations are defaults, not a cage. Measured values belong to the
   consuming project. Components read the instance from `MotionProvider`/`useMotion()`.
 - **Camera path.** `compilePath(stations, steps, durationInFrames, motion)` builds a track; every segment faster than
   `camera.maxSpeed` px/frame is reported in `track.speedViolations` and as a warning.
+  Zoom is free: a move takes `zoom` (push-in above 1, pull-out below 1), `punchZoom` zooms in place, a hold can drift, and the
+  camera ease may overshoot (see Motion instances). The camera is designed per beat; nothing forces zoom 1 or pan-only moves.
+  `rot` stays reserved (roll is not implemented in the layer maths). Readability stays checked: `TextFloorGuard` measures the
+  font size after the zoom scale (layout box), so a zoom that shrinks text under the floor is reported (`TextFloorGuard` is
+  report-only by default; it fails the render only with `mode="throw"` / `guardMode="throw"`), and the `maxSpeed` warning stays.
+  The speed measure counts zoom too, with the same weight `EdgeGuard` uses (`ZOOM_SPEED_WEIGHT_PX`, 1000 px per unit of zoom per
+  frame, exported; the pan part is not scaled by zoom in `compilePath`), so a fast punch zoom reports; the report is a
+  warning, not an error. The camera zoom is clamped to a small positive minimum (`MIN_CAMERA_ZOOM`, 0.05, exported) and
+  `compilePath` warns once when an overshooting ease or a tiny zoom target needed the clamp. The clamp applies inside
+  `compilePath` only: a camera track built by hand is not clamped.
 - **World and Layer.** Depth factors come from the instance. One snap rule (`snapTranslate`) rounds layer translation only
-  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. `punchZoom` (zoom != 1) is not
-  compatible with the snap rule, which assumes zoom 1.
+  at scale exactly 1; rounding while the scale changes would add a +-0.5 px sawtooth. While the zoom changes the
+  translation stays fractional (no sawtooth). The rule does not blend between the two regimes: on the frame where the scale
+  leaves or returns to exactly 1 the translation switches between fractional and whole-pixel, so a push-in or pull-out can
+  show a jump of up to 0.5 px at its first or its settle frame. That jump is the cost of crisp text at rest.
 - **Theme.** `NotebookTheme` has a strict schema (`schema/notebook-theme.schema.json`); top level and colour modes reject
   unknown keys, scene specific values go in `extras`. `grid.fadeFloor` is required. `defaultNotebookTheme` is neutral greys and
   a system monospace stack. Validate a theme file in Node with `@video-render-qa/remotion-kit/validate`
@@ -45,7 +60,7 @@ to its path, otherwise those tests are skipped with a stated reason (everything 
   `gridAlpha` / `gridMajorAlpha` tokens stay in the theme schema for now (`grid.fadeFloor` is still required) but no kit component
   reads them; dropping them is a breaking theme change that needs the studio theme changed in the same step.
 - `ScreenGrain` is one static screen-space tile (no temporal change); never bake grain into moving layers.
-- `chamferPolygon`, seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
+- Seeded generators (`mulberry32`, `hash`, `periodicNoise`); there is no `Math.random` in the kit.
 
 ## Shader backdrop
 
@@ -106,7 +121,7 @@ export const Scene = () => (
   contract's `STATIC_DITHER` define, section 13): a fixed pattern, so the backdrop has no temporal noise of its own and
   `ScreenGrain` is the only one. `'generator'`: the shader draws its own grain, seeded by `hashU32(seed, frame)` (the
   dither follows the frame too); do not add `ScreenGrain` on top. Generator grain changes every frame, which the
-  screen-grain rule (render rules 5.2, lint `animated-grain`) avoids for the engine's own grain: use it only when that look
+  screen-grain rule (render rules 5.2) avoids for the engine's own grain: use it only when that look
   is wanted. This is a dated, additive contract change (the generator's CONTRACT.md section 13), opt-in per program;
   the generator's own standalone page, which embeds the earlier GLSL, is unaffected.
 - **Determinism.** The image is a pure function of (recipe, frame, fps, width, height): texture time
@@ -175,16 +190,12 @@ export const Scene = () => (
 
 ## Type
 
-- `Highlighter` draws one rough marker band per text line (colour, opacity and blend from the theme mode; the blend matters on dark
-  paper, where multiply cannot lighten). `revealEdgeX` drives the band from a pointer instead of a timer, so a cursor drag paints it
-  under its tip. `HighlightedText` takes the word boxes from the real layout after `document.fonts.ready` (a measurement with the
-  fallback font reads 3-6 % narrow) and holds the render until then.
 - `FitText` shrinks a single line to a box width after fonts are ready and keeps the caller's font size whenever the text fits.
 - `useFonts(families, { requiredChars })` loads the faces and then compares `requiredChars` with the `unicode-range` of the loaded
   faces of each family and weight; a gap fails the render (a subset without the locale's glyphs would fall back silently, and
   `document.fonts.check` cannot tell).
 - `upper(text, locale)` maps case in code; CSS case transforms ignore the Turkish dotted capital I and are banned by the lint.
-- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease, no overshoot); durations come from
+- `riseStyle(frame, at, motion)` is the rise entry (opacity linear, translate on the camera ease); durations come from
   the motion instance. Measuring helpers (`textWidth`, `layoutLines`, `wordRects`) use `@remotion/layout-utils`; call them only after
   fonts are ready.
 
@@ -213,40 +224,24 @@ the guard's `mode` prop, the input prop `guardMode` (for a whole render), then t
 | `DataGuard` | `data-bal-*`, `data-col-*`, `data-sum` | printed numbers that disagree with the drawn geometry |
 | `EdgeGuard` | `data-label`, `data-card`, `data-edge` | text cut by the safe-area edge, text under a declared occluder; `holdOnly` skips and lists camera-moving frames; `allow` entries `{id, frameRange, reason}` suppress exactly that range |
 | `RouteGuard` | `data-route`, `data-route-drawn`, `data-ends-at` | the drawn part of a route crossing a label other than its target |
-| `StyleGuard` | computed styles, `data-style-exempt` | blur or drop-shadow filters, text shadows, multi-layer blurred box-shadows, SVG blur primitives. Default profile: `data-style-exempt="<reason text>"` (optionally with `data-style-exempt-kinds`) and `allow` entries `{id, kinds?, frameRange?, reason}` exempt intentional effects; a bare kind list or an empty/`"true"`/`"*"` value warns because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: no escapes (`data-style-exempt` and `allow` are ignored and reported), a single blurred box-shadow layer fails, and the channel tokens are enforced (`palette`, `shadowOffsets`, `allowRadius`/`chamfer`, `spacingGrid` as a warning); only the typed `exceptions` list may excuse a finding |
+| `StyleGuard` | computed styles, `data-style-exempt` | In the default profile it finds nothing (text shadow is free, owner decision). In `channel-strict` it WARNS (never fails a render) about off-palette colours. Text shadow, blur filters, glow, soft or drop shadows, SVG blur, corner radius, shadow offsets and spacing are not checked. Default profile: nothing is left for `data-style-exempt` or `allow` to silence, so they are never needed; a bare kind list or an empty/`"true"`/`"*"` value still warns (`style-escape`) because the reason is missing, and the last three exempt nothing. `profile="channel-strict"`: `data-style-exempt` and `allow` are ignored and reported as `style-escape` warnings (the findings they would hide only warn), a missing or invalid `palette` is a hard `style-config` violation, and only the typed `exceptions` list silences a warning (its removed kinds, e.g. `border-radius`, `spacing-grid` or `text-shadow`, are accepted as no-ops). The deprecated props `shadowOffsets`, `allowRadius`, `chamfer` and `spacingGrid` are accepted and ignored |
 
 Limits: the guards read DOM boxes and text only; WebGL canvas content is invisible to them, and a clip-path other than `inset()`
 is not interpreted.
 
-## Depth, ink and cursor
+## Depth plumbing and cursor
 
-**Depth (paper depth).** The page is the ground plane z = 0; raised sheets and recesses are real slabs drawn by small
-three.js canvases. `eyeFrom` / `useEye` build the eye from the world camera with the same `layerTransform` and
-`snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no 1920x1080 constant), so 3D
-anchors and DOM anchors of one world point agree at any size and during a zoom. `<Lift z>` prints DOM content on a
-surface at height z with the same projection.
+**Depth plumbing.** The page is the ground plane z = 0. `eyeFrom` / `useEye` build the eye from the world camera with the
+same `layerTransform` and `snapTranslate` rule as `<World>` and the composition size from `useVideoConfig()` (no
+1920x1080 constant), so 3D anchors and DOM anchors of one world point agree at any size and during a zoom. The kit draws
+no 3D objects of its own; a scene that needs one builds it in its own folder on top of `Stage`.
 
 - `Stage` is one canvas for a page rect (or in screen space with `screen`). It is created with `flat` (no tone
   mapping), `outputColorSpace = SRGBColorSpace` and `toneMapping = NoToneMapping` (`STAGE_COLOR`), so a theme colour on
   an unlit or shader surface equals the theme colour in the frame (X6). Canvas sizes are rounded out to integers
-  (T20). `onGlContext(gl, renderer)` runs once per canvas. The kit materials (`paperMat`, `shadowMat`,
-  `occluderMat`, `flatMaterial`, `inkLineMaterial`, `toonMaterial`) set `toneMapped = false`.
+  (T20). `onGlContext(gl, renderer)` runs once per canvas. `flatMaterial`, `inkLineMaterial` (both `toneMapped = false`) and `QuadP` (a flat page-rect quad) are the only helpers kept; a scene's own materials should set `toneMapped = false` too.
   A browser test reads the rendered pixels back and checks exact token colours.
-- `Board3D`, `SentenceBoard3D`, `FrameBoard3D` (a board with an opening) and `CarriedTile3D` take their colours from the
-  theme mode. `CarriedTile3D` requires `text` (the text colour): it never guesses one from the word.
 - The 3D type exports `PageRect` for the page rectangle (`Rect` is the guards' rectangle).
-
-**Ink.** `buildRoute(points, cornerRadius)` gives an orthogonal route with rounded corners. `InkRoute` draws it by
-trim path with the theme stroke and ink colour. With `head="arrow"` (or `InkArrow`, which is that with no origin dot)
-the stem and the head are ONE element with ONE opacity (`opacity` prop): `arrowParts` computes both from one
-arc length, the stem ends `len * 0.4` inside the head, so there is no gap and no poking cap on straight or rounded
-routes (K-E3). `targetVisibleFrom` is the frame at which the thing the arrow points at appears: up to that frame there
-is no head (the stem runs to the tip on its own), then the head opens over `theme.arrow.openFrames` with the same
-eased progress as the caret; the stem end follows the opening head, so the two never disagree about the tip. Build the
-route from the target's current position and pass `s` and `targetVisibleFrom`; do not draw a separate line and a
-separate head (the `ArrowSlide` fixture shows that pattern failing). `Caret` and `Underbrace` are trim-path marks; a
-caret opens, eased, over `theme.arrow.openFrames` (at least 6 frames, 9 by default: K-S7c). `Sheet` and `Slot` are the
-flat DOM paper and recess (`Slot`'s lower edge line is the mode's `edgeLight`).
 
 **Cursor.** Frame-pure pointer with a shape registry (`shapes`, `theme.cursor.shapes`; built-in neutral `arrow`),
 optional hand artwork (`hands`, states open / grab / point), colours from the theme (`fill`, `stroke`, `handFill`,
@@ -266,10 +261,9 @@ with `PROVENANCE.md`. It is not imported by the kit sources: consumers import it
 review it before any public release, or delete the folder (the built-in arrow remains).
 
 **Defect classes and where they are checked.** Edge clip, occluder and hidden word are guard cases
-(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Head/stem split and early arrow: `test/ink.test.ts` (geometry) and `test/ink.browser.test.ts` (the `ArrowSlide`
-fixture rendered as a frame sequence: old two-part pattern vs `InkArrow`). Fist ratio: `test/depth.browser.test.ts`
+(`test/guards.browser.test.ts`: `edge`, `occluder`, `collision`). Fist ratio: `test/depth.browser.test.ts`
 (drawn bounding boxes of `HandSizes`) and `test/cursor.test.ts`. Cursor jump: `test/cursor.test.ts` and the browser
-warning test. Hard caret: `test/ink.test.ts` and the `CaretProbe` render.
+warning test.
 `CursorSheet` (`test/compositions/DepthProbes.tsx`) is the synthetic cursor sheet.
 
 ## Creative Director & Anti-Slop helpers
@@ -305,8 +299,8 @@ import {Config} from '@remotion/cli/config';
 import {applyStyleKitConfig} from '@video-render-qa/remotion-kit/config';
 
 applyStyleKitConfig(Config); // concurrency 1 + technical-only lint during bundling
-// Opt into aesthetic rules, disable specific rules, or turn lint off:
-// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['spring'] });
+// Pick a preset, disable specific technical rules, or turn lint off:
+// applyStyleKitConfig(Config, { lintPreset: 'strict', disableLintRules: ['math-random'] }); // only technical rules can be disabled
 // applyStyleKitConfig(Config, { lintPreset: 'off' });
 // A channel with a fixed look: strict preset, no escapes for style rules:
 // applyStyleKitConfig(Config, { profile: 'channel-strict' });
@@ -316,14 +310,19 @@ The lint runs over `src`, `style` and `scenes` (override with `lintDirs`) when t
 `npx remotion render` and `npx remotion still` fail before the first frame when a matching pattern is present.
 `lintPreset` controls which rules are active:
 
-- `'technical-only'` (default): runs technical and determinism rules only (`animated-grain`, `math-random`,
-  `text-transform-case`, `asset-without-meta`, `will-change-transform`, `transform-3d`). Aesthetic rules are opt-in.
-- `'strict'`: enables all aesthetic rules (spring, overshoot, blur, shadows, glow, mascot) in addition to
-  technical rules.
-- `'off'`: skips the lint entirely.
+- `'technical-only'` (default): runs technical and determinism rules only (`math-random`,
+  `asset-without-meta`, `will-change-transform`, `transform-3d`) plus the mascot checks. No aesthetic rule is left to opt into.
+- `'strict'`: the same set as `technical-only` today (text shadow is free and no other aesthetic rule exists); it stays as the
+  preset a channel profile forces. The mascot / character checks (`mascot`, `banned-asset-name`) run in every preset except
+  `off`, including `technical-only`.
+- `'off'`: skips the lint entirely, including the mascot checks (`channel-strict` rejects it). No rule id, `lint-allow` or
+  `disableLintRules` entry can turn the mascot checks off. They only see the directories in `lintDirs`: `public/` is not in
+  the default list, so add it if assets live there, and an empty or missing directory lints nothing.
 
 `disableLintRules` accepts an array of rule ids to suppress on top of the chosen preset (for example
-`disableLintRules: ['math-random']`). An unknown rule id (in `disableLintRules`, `--disable` or `lint-allow`) is an error,
+`disableLintRules: ['math-random']`). Only technical rules can be disabled: `mascot` and `banned-asset-name` are fixed owner
+decisions (error severity), so naming them in `disableLintRules` / `--disable` is itself an error in every profile, and a
+`lint-allow` for them is a `lint-allow-forbidden` error that grants nothing. An unknown rule id (in `disableLintRules`, `--disable` or `lint-allow`) is an error,
 never a silent no-op. A `--concurrency` other than 1 on the command line always fails the
 bundle, even when `lintPreset: 'off'`.
 
@@ -333,49 +332,64 @@ read the preset the same way, so the lint and the runtime `StyleGuard` agree.
 
 `profile` selects the kit profile:
 
-- `'default'` (default): the preset, `disableLintRules` and `lint-allow` work as configured.
+- `'default'` (default): the preset, `disableLintRules` and `lint-allow` work as configured for technical rules (the mascot checks accept neither, see above).
 - `'channel-strict'`: for a channel with a fixed look. The preset is forced to `strict` (leave `lintPreset` unset or `'strict'`;
   `'technical-only'` or `'off'` is an error). Style rules cannot be disabled (`disableLintRules`, `--disable`) or allowed
-  (`lint-allow`). A `lint-allow` for a technical rule is accepted only with a written reason:
+  (`lint-allow`); that holds for the mascot checks in every profile (see above). A `lint-allow` for a technical rule is accepted only with a written reason:
   `lint-allow: <rule-id> -- <reason>`. The runtime `StyleGuard` then runs strict (`throw`) and, with `profile="channel-strict"`
   on the guard, enforces the channel style tokens (see Guards).
 
 Standalone CLI: `node tools/kit-lint.mjs [--preset=technical-only|strict|off] [--disable=<rule-id,...>] <dir|file>...`
-(exit 1 with findings). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
+(exit 1 with error findings; warnings are printed and exit 0). Per-line exception: an inline `lint-allow: <rule-id>` comment on the same line. In the default
 profile it is justified in review; under `channel-strict` the rules above apply (style rule: finding
-`lint-allow-forbidden`; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
+`lint-allow-forbidden`, an error; technical rule without a reason: `lint-allow-needs-reason`; unknown id: `lint-allow-unknown-id`).
 
-## Banned-motion rules
+## Lint rules
 
-- **Technical / determinism (default `technical-only` preset):** animated grain (`animated-grain`, grain
-  must be static in screen space), `Math.random` (`math-random`, breaks determinism; use the seeded
-  generator), CSS `text-transform` upper/lower case (`text-transform-case`, locale-wrong for some
-  languages; use `upper(text, locale)`), raster images without a sidecar `.json` (`asset-without-meta`,
-  source and license), `will-change: transform` (`will-change-transform`) and 3D transform functions
-  (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
-  raster is reused across frames so a frame depends on the render start frame (#137).
-- **Aesthetic (opt-in `strict` preset):** spring, elastic/back/bounce easing, overshoot (key, or a
-  `cubic-bezier(...)` / `Easing.bezier(...)` ordinate outside 0..1), motion blur, trail, CSS blur filters,
-  drop-shadow, text-shadow, SVG blur primitives, multi-layer blurred box-shadow (glow), bloom/chromatic
-  aberration, mascot or character imagery (also as asset file names).
+Technical safeguards and the fixed owner decisions are errors and fail the CLI, the bundle and tests. No lint rule is a
+warning any more (text shadow, the last one, was removed); the warning machinery (`severityOf`, `errorsOf`, `warningsOf`)
+stays for future taste checks.
+
+- **Errors (technical / determinism, default `technical-only` preset):** `Math.random` (`math-random`, breaks
+  determinism; use the seeded generator or Remotion `random`), raster images without a sidecar `.json`
+  (`asset-without-meta`, source and license), `will-change: transform` (`will-change-transform`) and 3D transform
+  functions (`transform-3d`: `translate3d`, `translateZ`, `perspective`, ...) which make a composited layer whose
+  raster is reused across frames so a frame depends on the render start frame (#137), and a bad lint configuration.
+  Grain and every other animation are allowed as long as they are a pure function of the frame.
+- **Errors that are not technical (every preset except `off`, fixed owner decision):** the mascot / character / AI-imagery checks
+  (`mascot` in source, `banned-asset-name` for asset file names). Real coverage: source code is checked only for the words
+  `mascot` / `maskot` (case-insensitive); `character`, `karakter` and AI-generation tags (`ai-gen`) are checked only in image
+  asset file names (`.png`, `.jpg`, `.webp`, `.svg`). The kit does not recognise a mascot by its look, and it does not enforce
+  the channel font (JetBrains Mono): that is a channel decision checked elsewhere or by review. No mascot, character or AI imagery is a fixed decision, not a
+  taste check, so these findings fail the CLI, the bundle and tests like the technical ones; no profile allows an escape
+  (`disableLintRules`, `--disable`, `lint-allow`) for them.
+- **Not checked at all (rules deleted 2026-12-09 and later):** text shadow (free, owner decision), spring, elastic/back/bounce easing, overshoot and motion blur;
+  trails, CSS blur filters and blur functions, SVG blur primitives, drop shadows and soft or multi-layer box shadows,
+  bloom, glow and chromatic aberration, CSS upper/lower case transforms, and animated-grain names.
+  The removed ids (`spring`, `easing-elastic-back-bounce`, `overshoot`, `bezier-overshoot`, `motion-blur`, `trail`,
+  `filter-blur`, `filter-blur-fn`, `drop-shadow`, `svg-blur`, `box-shadow-glow`, `animated-grain`, `bloom-glow-ca`,
+  `text-transform-case`, `text-shadow`; exported as `REMOVED_RULE_IDS`) are still accepted as no-op aliases: a `// lint-allow: spring`
+  comment, `disableLintRules: ['spring']` or `--disable=spring` from an older project does not fail and does not report.
+  Only an id that never existed is `lint-allow-unknown-id` / an "Unknown lint rule id" error. In the runtime `StyleGuard`,
+  the seven removed kinds (`filter`, `box-shadow-glow`, `svg-blur`, `box-shadow-blur`, `shadow-offset`, `border-radius`,
+  `spacing-grid`) and `text-shadow` (eight in all; exported as `REMOVED_STYLE_KINDS`) still parse in a bare `data-style-exempt`
+  kind list and are accepted as no-op typed exceptions and `allow` kinds.
 
 ## Blind spots
 
 | What | Why it is not caught | What covers it |
 |---|---|---|
-| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); it throws only under the strict preset and reports otherwise (see Guards) |
+| Styles built at runtime from variables | the lint is static | the runtime style guard (per frame, computed styles); in `channel-strict` it warns about off-palette colours and never fails a render for them (see Guards) |
 | `renderMedia()` or `renderStill()` called from your own script | the API does not read `remotion.config.ts` | pass `concurrency: 1` yourself and call the lint first; studio render scripts do |
 | A render started with a different config file (`--config`) | the helper only protects configs that call it | review of the command line |
 | Pixel effects produced by a shader or an image asset | not visible in source text | visual review of the affected frames |
 | A lint-allow comment in the default profile | by design; unknown ids are errors, but a valid id silences that line | review; `channel-strict` forbids it for style rules and requires a reason for technical rules |
 | Style values split over several lines (`boxShadow: '0 0 8px red,' + ' 0 0 16px blue'`) | the lint reads one line at a time | the runtime style guard |
-| `Math['random']()`, `const {elastic} = Easing`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
-| Overshoot in a JSON easing array (`"out": [0.3, 1.6, 0.6, 1]`) | arrays have no function name to match | `createMotion` rejects control ordinates outside 0..1 at run time |
+| `Math['random']()`, `'blur(' + r + 'px)'` | string or alias tricks are invisible to a line regex | the runtime style guard; review |
 | A `@font-face` without `unicode-range` | `useFonts` counts it as covering every code point, so a hand-written subset file without a range passes the glyph coverage check and still falls back | declare `unicode-range` on subset faces; review of the font files |
 | Colour format in a theme (`paper: "banana"`), a typo key in motion tokens (`camera.maxspeed`), an unknown ease token | the schema checks structure, not colour syntax or key spelling; `createMotion` checks only easing control points | the first render that uses the value fails or ignores it; review |
 | Raster captures (screenshots) | guards see DOM boxes, not pixels in an image | capture metadata and protected regions (guards) |
-| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D and `Lift` anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
-| `FrameBoard3D` with more than 4 tile shadows | the shadow shader has 4 caster slots; further casters are dropped without a message | review of the frame; keep at most 4 tiles on a board |
+| A scene whose foreground layer uses a parallax factor other than 1 (`motion.parallax.fg`) | `eyeFrom` takes the foreground layer transform at depth factor 1, so 3D anchors split from the DOM layer | keep `parallax.fg` at 1 (the neutral default and the lab value), or compute the eye from the motion instance |
 | A composited layer made another way: a `will-change` or 3D transform built at runtime, a stylesheet class, an element the browser composites by itself (3D canvas, video) next to per-frame changing content | the lint reads source lines; the runtime style guard does not check `will-change` or 3D transforms | `test/startframe.browser.test.ts` covers the kit Layer only; hash a range of the scene from two start frames against the serial render before a range-split render (render rules 4.1) |
 | Frame-0 capture at the wrong canvas size | the per-frame hold in `Stage` (released once the canvas has its requested size) could not be shown to be needed (see the decisions below) | `StageBare` byte-identity test of frame 0 |
 
@@ -405,3 +419,13 @@ profile it is justified in review; under `channel-strict` the rules above apply 
 ## 3D inserts
 
 `Insert3D` places a Blender clip with alpha (a PNG sequence) in a scene frame by frame; `insert_export.py` writes the clip and its manifest under a pinned colour and determinism contract, and `insert-check` verifies it. `MjbxBody` puts a recorded physics clip, exported as glTF, into a `Stage` and poses it by frame number (a body or insert made from a recording shows the range-clamped pose of the mjbx import, not the recording: see the caveat in the 3D inserts doc). `test/compositions/Bridge2D3D.tsx` shows both between 2D scenes, and `mask-diff` checks a placed insert against the 2D layer. See [docs/3D_INSERTS.md](docs/3D_INSERTS.md).
+
+## Removed 2026-12-09
+
+The ready-made object components were removed so scenes design their own objects from the video's subject: the `ink/`
+folder (`Sheet`, `Slot`, `InkRoute`, `InkArrow`, `buildRoute`, `Caret`, `Underbrace` and the arrow/open-progress helpers),
+`Board3D`, `SentenceBoard3D`, `FrameBoard3D`, `CarriedTile3D`, `Lift` and their geometry and material helpers (`chamferShape`,
+`slabGeo`, `BoxP`, `holedPlane`, `RecessWalls`, `paperMat`, `shadowMat`, `setCasters`, `occluderMat`, `toonMaterial`), `Highlighter`, `MarkerUnderline`, `HighlightedText`, `roughPolygon`, `revealWidth` and
+`chamferPolygon`. Kept on purpose: the macOS cursor, `Stage` / `STAGE_COLOR` / `eyeCamera` / the eye and the three Stage helpers `flatMaterial`, `inkLineMaterial`, `QuadP` (scene canvases; the 3D bridge is independent),
+`ScreenGrain` (the shader backdrop's default `grain.source: 'engine'` is documented as relying on it), and the theme schema
+(token names are unchanged).
