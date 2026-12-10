@@ -8,6 +8,7 @@ import wave
 
 import numpy as np
 import pytest
+from hypothesis import given, settings, strategies as st
 
 import synth_voice as sv
 from render_qa import gates as G
@@ -248,6 +249,44 @@ def test_snap_never_reorders_or_introduces_an_overlap():
     assert new[0][0] < new[1][0] and all(n[0] < n[1] for n in new)
 
 
+def test_snap_fix_up_never_yields_an_inverted_word():
+    edges = {"rise": [1.00], "fall": [1.10]}
+    new = V.snap_words(_words([(1.05, 1.15), (1.15, 1.25)]), edges, TH, 8.0)
+    assert all(s_ <= e_ for s_, e_ in new) and new[0][0] <= new[1][0] and new[0][1] <= new[1][0]
+
+
+def test_abutting_words_inside_one_phrase_keep_their_inner_boundaries():
+    # one activity run 0.3-1.0 s holds three words that touch each other; the run edges are 0.1 s away from the input
+    edges = V.activity_edges(aud(BASE), TH)
+    ws = [(0.4, 0.6), (0.6, 0.8), (0.8, 0.9)]
+    new = V.snap_words(_words(ws), edges, TH, sv.DUR)
+    assert abs(new[0][0] - 0.3) < 0.01 and abs(new[2][1] - 1.0) < 0.01       # outer edges snap to the run
+    assert new[0][1] == 0.6 and new[1] == (0.6, 0.8) and new[2][0] == 0.8   # inner boundaries stay where they were
+    ws = [(0.35, 0.45), (0.45, 1.05)]   # the second start is within the window of the run start: undone, no overlap
+    new = V.snap_words(_words(ws), edges, TH, sv.DUR)
+    assert new[0][1] <= new[1][0] and all(a_ < b_ for a_, b_ in new)
+
+
+@settings(max_examples=150, deadline=None)
+@given(st.lists(st.tuples(st.floats(0.0, 7.0), st.floats(0.0, 1.0)), min_size=1, max_size=8),
+       st.lists(st.floats(0.0, 8.0), max_size=8), st.lists(st.floats(0.0, 8.0), max_size=8))
+def test_snap_invariants_hold_for_any_words_and_edges(spans, rises, falls):
+    ws = sorted((s_, s_ + d) for s_, d in spans)
+    words = [WordTiming(s_, e_, "w") for s_, e_ in ws]
+    edges = {"rise": sorted(rises), "fall": sorted(falls)}
+    new = V.snap_words(words, edges, TH, 8.0)
+    assert len(new) == len(ws)
+    for (a_, b_), (s_, e_) in zip(new, ws):
+        assert a_ <= b_ and 0.0 <= a_ and b_ <= 8.0 + 1e-9
+        assert (a_, b_) == (s_, e_) or b_ - a_ >= TH.snap_min_word_ms / 1000.0 - 1e-9
+    for i in range(len(ws) - 1):
+        assert new[i][0] <= new[i + 1][0]                                    # start order kept
+        if ws[i][1] <= ws[i + 1][0]:
+            assert new[i][1] <= new[i + 1][0] + 1e-12                       # no new overlap
+    from render_qa.word_timings import load_word_timings
+    load_word_timings({"words": [{"start_s": a_, "end_s": b_, "word": "w"} for a_, b_ in new]})  # the output file loads
+
+
 def test_an_envelope_without_pauses_is_not_snapped():
     flat = sv.speech(words=[(0.0, 7.99)], seed=3)  # speech all the way: no pause to snap to
     edges = V.activity_edges(aud(flat), TH)
@@ -267,8 +306,7 @@ def test_word_snap_gate_and_corrected_file_keep_text_out_of_the_report(tmp_path)
     fixed = json.loads(out.read_text(encoding="utf-8"))
     assert fixed["schema"] == "word-timings/1" and [w["word"] for w in fixed["words"]] == [f"SECRETWORD{i}" for i in range(8)]
     assert max(abs(w["start_s"] - s) for w, (s, e) in zip(fixed["words"], sv.WORDS)) < 0.025
-    exact = V.run(wav, json.dumps(0) and None, None)  # no words: no VA05
-    assert "VA05" not in {x["id"] for x in exact["gates"]}
+    assert "VA05" not in {x["id"] for x in V.run(wav)["gates"]}  # no words: no VA05
     with pytest.raises(ValueError, match="--words"):
         V.run(wav, None, out)
 
@@ -282,6 +320,15 @@ def test_alignment_finds_a_whole_file_offset_and_the_edited_region():
     assert abs(off - 0.037) < 0.001 and score > TH.align_min_score + 0.2
     ranges = V.changed_ranges(a1, a2, off, TH)
     assert len(ranges) == 1 and abs(ranges[0]["start_s"] - edit[0]) <= 0.1 and abs(ranges[0]["end_s"] - edit[1]) <= 0.1
+
+
+def test_a_negative_offset_is_found_with_the_right_sign():
+    v1 = sv.zero_gap(BASE, 1.5, 40)
+    a1 = aud(v1)
+    cut = aud(v1[int(0.037 * SR):])    # the new file starts 37 ms into the old one: it is earlier
+    off, score = V.align_offset(a1, cut, TH)
+    assert abs(off + 0.037) < 0.001 and score > 0.9
+    assert V.changed_ranges(a1, cut, off, TH) == []     # the 37 ms of the old file that the new one lacks is below 100 ms
 
 
 def test_offset_only_and_gain_change_and_unrelated_files():
@@ -421,15 +468,19 @@ def test_stereo_clip_keeps_both_channels(tmp_path):
 def test_report_only_statuses_and_the_warn_flag(tmp_path):
     clean = V.run(sv.write_wav(tmp_path / "c.wav", BASE))
     assert {g["status"] for g in clean["gates"]} == {"PASS"} and G.exit_code(clean) == 0
+    assert [g["id"] for g in clean["gates"]] == ["VA00", "VA01", "VA02", "VA03", "VA04"]
+    assert clean["gates"][0]["detail"]["sample_rate"] == SR and clean["gates"][0]["value"] == 8.0
     wav = sv.write_wav(tmp_path / "z.wav", sv.hard_clip(sv.level_step(sv.pop(sv.zero_gap(BASE, 1.5, 40), 2.28), 4.15, -6.0),
                                                         7.4, 0.15, 16.0))
     info = V.run(wav)
-    assert {g["id"]: g["status"] for g in info["gates"]} == {"VA01": "INFO", "VA02": "INFO", "VA03": "INFO", "VA04": "INFO"}
-    assert G.validation_errors(info) == []
+    assert {g["id"]: g["status"] for g in info["gates"]} == {"VA00": "PASS", "VA01": "INFO", "VA02": "INFO",
+                                                              "VA03": "INFO", "VA04": "INFO"}
+    assert G.validation_errors(info) == [] and G.overall(info) == "PASS" and G.exit_code(info) == 0
     out = tmp_path / "info.json"
-    assert V.main(["--audio", str(wav), "-o", str(out)]) == 0   # all four INFO: gates.overall would say NOTM, the CLI exits 0
+    assert V.main(["--audio", str(wav), "-o", str(out)]) == 0   # every detector gate INFO: VA00 keeps overall PASS
     warn = V.run(wav, warn=True)
-    assert {g["status"] for g in warn["gates"]} == {"WARN"} and G.exit_code(warn) == 0
+    assert {g["id"]: g["status"] for g in warn["gates"]}["VA03"] == "WARN" and G.exit_code(warn) == 0
+    assert {g["status"] for g in warn["gates"] if g["id"] != "VA00"} == {"WARN"} and G.overall(warn) == "WARN"
     for doc in (clean, info, warn):
         assert all(g["status"] not in ("FAIL", "NOTM") for g in doc["gates"])
 

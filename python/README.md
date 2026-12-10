@@ -66,7 +66,7 @@ uv run --locked screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --s
 ## voice-cut-audit
 
 `voice-cut-audit --audio mix.wav [--words words.json [--words-out fixed.json]] [--previous old.wav|old.json] [--clips-dir clips --max-clips 20] [--warn] [-o result.json]`
-ranks places where an ear should listen; it decides nothing. Gates `VA01`-`VA06` (see docs/GATE_RESULT.md): no
+ranks places where an ear should listen; it decides nothing. Gates `VA00`-`VA06` (see docs/GATE_RESULT.md; `VA00` is the always-`PASS` "audio analysed" row): no
 candidate is `PASS`, candidates are `INFO` (`WARN` with `--warn`), nothing is `FAIL`, and the exit code is 0 whenever
 the audit ran (2 for unusable input such as a 32-bit float WAV, which the stdlib `wave` module cannot read; 3 for a
 missing file). Every default is a provisional `S` threshold with its measured margin in docs/THRESHOLDS.md section 5.

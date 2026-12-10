@@ -2,6 +2,7 @@
 
 The tool ranks candidates and writes short clips so that an ear can decide; it never FAILs. Gate ids (namespace ``VA``):
 
+  VA00  audio analysed       always PASS: sample rate, channels, duration, peak
   VA01  digital zero         runs of exact-zero samples (|x| < 1 LSB, all channels) inside speech-level audio
   VA02  level jump           permanent step of the 400 ms RMS level (all pieces of the 2 s before vs the 2 s after)
   VA03  clipping             runs of >= 3 consecutive samples at the file's peak magnitude, near full scale
@@ -12,9 +13,10 @@ The tool ranks candidates and writes short clips so that an ear can decide; it n
 Integrated loudness and true peak are not measured here: ``final-mux`` FM03 does that on the encoded deliverable.
 Only the sample-clipping count is new.
 
-Without candidates a gate is PASS; with candidates it is INFO (WARN only with ``--warn``). Nothing is FAIL, and the
-CLI exits 0 whenever the audit ran (``gates.overall`` of a document whose every gate is INFO reads NOTM, so the
-exit code is not derived from it). Exit 2: unusable input; 3: unreadable or missing file; 4: internal error.
+Without candidates a gate is PASS; with candidates it is INFO (WARN only with ``--warn``). Nothing is FAIL. ``VA00``
+("audio analysed") is always PASS: ``gates.overall`` ignores INFO, so without it a document whose every gate carries
+candidates would read NOTM to other tools. The CLI exits 0 whenever the audit ran; 2: unusable input; 3: unreadable
+or missing file; 4: internal error.
 Insufficient data (a file shorter than the analysis spans) is INFO with ``detail.reason``, not NOTM, so that a short
 clip never turns a report-only run into exit 1.
 
@@ -47,12 +49,12 @@ from .word_timings import WordTiming, WordTimingsError, load_word_timings
 
 TOOL = "render_qa.voice_cut_audit"
 TOOL_VERSION = "0.1.0"
-LESSON = "RQ-12"
+LESSON = None  # no lesson id is registered for the audio audit yet
 CLIP_SECONDS = 3.0  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; listening clip length centred on the candidate)
 EPS_DB = -120.0     # threshold-source: M (numeric floor of a dB conversion, below any 24-bit level; not a detector bound)
 KINDS = ("digital_zero", "level_jump", "clipping", "plosive")
 GATE_OF = {"digital_zero": "VA01", "level_jump": "VA02", "clipping": "VA03", "plosive": "VA04"}
-GATE_NAME = {"VA01": "digital-zero runs in speech", "VA02": "permanent level jump", "VA03": "sample clipping",
+GATE_NAME = {"VA00": "audio analysed", "VA01": "digital-zero runs in speech", "VA02": "permanent level jump", "VA03": "sample clipping",
              "VA04": "plosive burst (85-385 Hz)", "VA05": "word-timing snap", "VA06": "changed ranges"}
 CLIP_PREFIX = {"digital_zero": "zero", "level_jump": "jump", "clipping": "clip", "plosive": "plosive"}
 
@@ -90,8 +92,13 @@ class Thresholds:
     plosive_min_ms: float = 10.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; shortest burst, shorter is a click)
     plosive_max_ms: float = 50.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; longest burst, longer is voiced speech and not a pop)
     plosive_band_fraction: float = 0.5  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; share of the frame energy inside the band, a pop is low-frequency dominated)
+    plosive_min_active: int = 5         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; speech frames needed in the median window, else the reference is the floor)
     plosive_floor_dbfs: float = -50.0   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a frame whose mean-square level is below this is not speech and a band level below it is never a burst)
+    edge_guard_ms: float = 20.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a zero run that starts or ends this close to a file edge is not inside speech)
     # --- VA05 word snap
+    snap_frame_ms: float = 10.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope frame of the word snap)
+    snap_hop_ms: float = 5.0            # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope hop of the word snap, sets the edge resolution)
+    snap_moved_ms: float = 0.05         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; an edge that moved by more than this counts as moved)
     snap_window_s: float = 0.2          # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a word edge moves to an envelope edge at most this far)
     snap_gap_close_ms: float = 60.0     # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; inactive gaps shorter than this inside a word are closed, syllable dips)
     snap_min_active_ms: float = 40.0    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; shorter active runs are blips, not words)
@@ -101,12 +108,19 @@ class Thresholds:
     snap_report_ms: float = 40.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a word edge moved by more than this is reported as a finding)
     # --- VA06 changed ranges
     align_max_offset_s: float = 2.0     # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; largest start offset between the two files searched)
+    align_coarse_hz: float = 200.0      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope rate of the coarse alignment)
+    align_coarse_smooth_ms: float = 20.0  # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope smoothing of the coarse alignment)
+    align_fine_hz: float = 1000.0       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope rate of the refinement, sets the offset resolution to about 1 ms)
+    align_fine_smooth_ms: float = 8.0   # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope smoothing of the refinement, longer than a pitch period)
+    align_refine_ms: float = 15.0       # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; the refinement searches this far around the coarse lag)
     align_min_score: float = 0.5        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; normalised envelope correlation needed to trust the alignment)
     diff_frame_ms: float = 20.0         # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; envelope frame of the comparison)
     diff_db: float = 3.0                # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; level difference of a frame that counts as changed)
     diff_merge_ms: float = 100.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; changed frames closer than this are one range)
     diff_min_ms: float = 50.0           # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; shortest changed range reported, unless a frame differs by diff_strong_db)
     diff_strong_db: float = 12.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a range shorter than diff_min_ms is kept when a frame differs by this much, a 20 ms digital-zero edit reads 100 dB)
+    diff_unmatched_ms: float = 100.0    # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; material present in only one file (head or tail) is a changed range when longer than this)
+    report_match_ms: float = 100.0      # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; with a previous report, a candidate of the same kind this close to an old one is not new)
     diff_margin_ms: float = 50.0        # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; a candidate within this of a changed range counts as overlapping it)
     # --- reporting
     max_candidates: int = 200           # threshold-source: S (provisional, agent-set 2026-12-10, pending owner label; candidates stored per gate, the rest is counted)
@@ -219,6 +233,7 @@ def digital_zero(a: Audio, th: Thresholds) -> tuple[list[dict], dict]:
     z = np.all(np.abs(a.x) < a.lsb, axis=1)
     min_n = max(1, int(round(th.min_zero_ms * a.sr / 1000.0)))
     flank = max(1, int(round(th.flank_ms * a.sr / 1000.0)))
+    guard = int(round(th.edge_guard_ms * a.sr / 1000.0))
     x2 = a.mono ** 2
     out: list[dict] = []
     runs_seen = 0
@@ -226,7 +241,7 @@ def digital_zero(a: Audio, th: Thresholds) -> tuple[list[dict], dict]:
         if e - s < min_n:
             continue
         runs_seen += 1
-        if s < flank // 5 or e > a.n - flank // 5:  # at the very start or end: not inside speech
+        if s < guard or e > a.n - guard:  # at the very start or end: not inside speech
             continue
         before = _db(_window_power(x2, s - flank, s))
         after = _db(_window_power(x2, e, e + flank))
@@ -367,9 +382,9 @@ def _band(a: Audio, th: Thresholds) -> np.ndarray:
     return signal.sosfiltfilt(sos, a.mono)
 
 
-def _active_median(values: np.ndarray, active: np.ndarray, size: int, fallback: float) -> np.ndarray:
+def _active_median(values: np.ndarray, active: np.ndarray, size: int, fallback: float, min_active: int) -> np.ndarray:
     """Sliding median of ``values`` over the ``active`` frames only (centred window of ``size`` frames); where fewer
-    than 5 frames of the window are active the result is ``fallback``."""
+    than ``min_active`` frames of the window are active the result is ``fallback``."""
     half = size // 2
     v = np.where(active, values, np.nan)
     padded = np.concatenate([np.full(half, np.nan), v, np.full(half, np.nan)])
@@ -380,7 +395,7 @@ def _active_median(values: np.ndarray, active: np.ndarray, size: int, fallback: 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # an all-NaN window: handled by the count below
             med = np.nanmedian(w, axis=1)
-        out[i0:i0 + 2048] = np.where(np.sum(~np.isnan(w), axis=1) >= 5, med, fallback)
+        out[i0:i0 + 2048] = np.where(np.sum(~np.isnan(w), axis=1) >= min_active, med, fallback)
     return out
 
 
@@ -395,7 +410,8 @@ def plosive_frames(a: Audio, th: Thresholds) -> dict:
         return {"frame": frame, "hop": hop, "band_db": band, "excess_db": band, "fraction": band}
     band_db = _db(band)
     size = max(3, 2 * int(round(th.plosive_median_s * a.sr / hop)) + 1)
-    med = _active_median(band_db, _db(total) >= th.plosive_floor_dbfs, size, th.plosive_floor_dbfs)
+    med = _active_median(band_db, _db(total) >= th.plosive_floor_dbfs, size, th.plosive_floor_dbfs,
+                         th.plosive_min_active)
     frac = np.where(total > 1e-30, band / np.maximum(total, 1e-30), 0.0)
     return {"frame": frame, "hop": hop, "band_db": band_db, "median_db": med, "excess_db": band_db - med,
             "fraction": frac}
@@ -427,9 +443,9 @@ def plosives(a: Audio, th: Thresholds) -> tuple[list[dict], dict]:
 # ------------------------------------------------------------------------------------------------ VA05 word snap
 
 def activity_edges(a: Audio, th: Thresholds) -> dict:
-    """Rising and falling edges of the speech activity of the dB envelope (10 ms frames, 5 ms hop)."""
-    frame = max(2, int(round(0.010 * a.sr)))
-    hop = max(1, int(round(0.005 * a.sr)))
+    """Rising and falling edges of the speech activity of the dB envelope (``snap_frame_ms`` frames, ``snap_hop_ms`` hop)."""
+    frame = max(2, int(round(th.snap_frame_ms * a.sr / 1000.0)))
+    hop = max(1, int(round(th.snap_hop_ms * a.sr / 1000.0)))
     p = _frame_power(a.mono, frame, hop)
     if len(p) < 4:
         return {"reason": "audio shorter than the envelope frame", "rise": [], "fall": []}
@@ -467,8 +483,10 @@ def _nearest(t: float, edges: Sequence[float], window: float) -> float | None:
 
 
 def snap_words(words: Sequence[WordTiming], edges: dict, th: Thresholds, duration_s: float) -> list[tuple[float, float]]:
-    """New (start, end) of every word (input order = start order). Edges move to the nearest rise / fall within
-    the snap window; words never reorder and never start to overlap where they did not."""
+    """New (start, end) of every word (``words`` sorted by start). Each edge moves to the nearest rise (start) or
+    fall (end) within the snap window. A final invariant pass undoes any snap that would break one of: a word keeps at
+    least ``snap_min_word_ms``; starts stay in order; two words that did not overlap on input do not overlap after.
+    Undoing moves the edges back to their input values, so the pass ends after at most one undo per edge."""
     n = len(words)
     starts = [w.start_s for w in words]
     ends = [w.end_s for w in words]
@@ -477,20 +495,26 @@ def snap_words(words: Sequence[WordTiming], edges: dict, th: Thresholds, duratio
         r = _nearest(starts[i], edges["rise"], th.snap_window_s)
         f = _nearest(ends[i], edges["fall"], th.snap_window_s)
         if r is not None:
-            ns[i] = r
+            ns[i] = min(max(0.0, r), duration_s)
         if f is not None:
-            ne[i] = f
+            ne[i] = min(max(0.0, f), duration_s)
     min_len = th.snap_min_word_ms / 1000.0
-    for i in range(n):
-        ns[i] = min(max(0.0, ns[i]), duration_s)
-        ne[i] = min(max(ne[i], 0.0), duration_s) if ne[i] != ends[i] else ne[i]
-        if ne[i] - ns[i] < min_len:
-            ns[i], ne[i] = starts[i], ends[i]  # the snap would collapse the word: keep it as given
-    for i in range(1, n):
-        if ends[i - 1] <= starts[i] and ne[i - 1] > ns[i]:  # was clear before, would overlap now
-            ne[i - 1] = max(ns[i], ns[i - 1] + min_len) if ns[i] - ns[i - 1] >= min_len else ends[i - 1]
-            if ne[i - 1] > ns[i]:
-                ns[i] = ne[i - 1] if ne[i - 1] < ne[i] else starts[i]
+    for _ in range(4 * n + 4):
+        fixed = False
+        for i in range(n):
+            moved = (ns[i], ne[i]) != (starts[i], ends[i])
+            if moved and ne[i] - ns[i] < min_len:
+                ns[i], ne[i] = starts[i], ends[i]
+                fixed = True
+        for i in range(n - 1):
+            if ns[i] > ns[i + 1]:
+                ns[i], ns[i + 1] = starts[i], starts[i + 1]
+                fixed = True
+            if ends[i] <= starts[i + 1] and ne[i] > ns[i + 1]:
+                ne[i], ns[i + 1] = ends[i], starts[i + 1]
+                fixed = True
+        if not fixed:
+            break
     return list(zip(ns, ne))
 
 
@@ -521,21 +545,22 @@ def _xcorr_lag(a: np.ndarray, b: np.ndarray, max_lag: int) -> tuple[int, float]:
 
 def align_offset(old: Audio, new: Audio, th: Thresholds) -> tuple[float, float]:
     """Offset in seconds such that ``new[t] ~ old[t - offset]`` and the normalised correlation score.
-    Coarse on a 200 Hz envelope, refined on a 1 kHz envelope within +-15 ms of the coarse lag."""
-    ea, ra = _env_series(old, 200.0, 20.0)
-    eb, rb = _env_series(new, 200.0, 20.0)
+    Coarse on a ``align_coarse_hz`` envelope, refined on a ``align_fine_hz`` envelope within ``align_refine_ms`` of the coarse lag."""
+    ea, ra = _env_series(old, th.align_coarse_hz, th.align_coarse_smooth_ms)
+    eb, rb = _env_series(new, th.align_coarse_hz, th.align_coarse_smooth_ms)
     lag, score = _xcorr_lag(ea, eb, int(round(th.align_max_offset_s * ra)))
     coarse = lag / ra
-    fa, rfa = _env_series(old, 1000.0, 8.0)
-    fb, rfb = _env_series(new, 1000.0, 8.0)
+    fa, rfa = _env_series(old, th.align_fine_hz, th.align_fine_smooth_ms)
+    fb, rfb = _env_series(new, th.align_fine_hz, th.align_fine_smooth_ms)
     centre = int(round(coarse * rfa))
     best, best_s = centre, -2.0
     na = fa - fa.mean()
     nbv = fb - fb.mean()
-    for l in range(centre - 15, centre + 16):
+    reach = int(round(th.align_refine_ms * rfa / 1000.0))
+    for l in range(centre - reach, centre + reach + 1):
         i0, j0 = max(0, -l), max(0, l)  # fb[j] vs fa[j - l]
         m = min(len(fa) - i0, len(fb) - j0)
-        if m < 50:
+        if m < 50:  # fewer than 50 envelope frames overlap: no meaningful correlation
             continue
         x, y = na[i0:i0 + m], nbv[j0:j0 + m]
         d = float(np.sqrt(np.sum(x * x) * np.sum(y * y)))
@@ -580,11 +605,11 @@ def changed_ranges(old: Audio, new: Audio, offset_s: float, th: Thresholds) -> l
         if dur * 1000.0 >= th.diff_min_ms or float(d[s:e].max()) >= th.diff_strong_db:
             out.append({"start_s": round(s * hop / new.sr, 3), "end_s": round(((e - 1) * hop + frame) / new.sr, 3),
                         "max_diff_db": round(float(d[s:e].max()), 1)})
-    # material that exists in only one of the files (a head or tail longer than 0.1 s)
-    if dst0 / new.sr > 0.1:
+    # material that exists in only one of the files (a head or tail longer than ``diff_unmatched_ms``)
+    if dst0 / new.sr > th.diff_unmatched_ms / 1000.0:
         out.insert(0, {"start_s": 0.0, "end_s": round(dst0 / new.sr, 3), "max_diff_db": None})
     tail_start = (dst0 + max(m, 0)) / new.sr
-    if new.duration - tail_start > 0.1:
+    if new.duration - tail_start > th.diff_unmatched_ms / 1000.0:
         out.append({"start_s": round(tail_start, 3), "end_s": round(new.duration, 3), "max_diff_db": None})
     return out
 
@@ -656,9 +681,14 @@ def run(audio: str | Path, words: str | Path | Sequence[WordTiming] | None = Non
         word_list = load_word_timings(words)
     elif words is not None:
         word_list = load_word_timings(list(words)) if not all(isinstance(w, WordTiming) for w in words) else list(words)
+    if word_list is not None:
+        word_list.sort(key=lambda w: (w.start_s, w.end_s))
     a = read_wav(audio)
 
-    gates: list[dict] = []
+    gates: list[dict] = [G.make_gate(
+        "VA00", "audio analysed", G.PASS, round(a.duration, 3), "WAV read and analysed", LESSON,
+        {"sample_rate": a.sr, "channels": int(a.x.shape[1]), "bits": a.bits, "duration_s": round(a.duration, 3),
+         "peak_dbfs": round(float(20.0 * math.log10(max(float(np.max(np.abs(a.x))), 1e-12))), 2)})]
     all_cands: list[dict] = []
     details: dict[str, dict] = {}
     for kind, fn in (("digital_zero", digital_zero), ("level_jump", level_jumps), ("clipping", clipping),
@@ -683,7 +713,7 @@ def run(audio: str | Path, words: str | Path | Sequence[WordTiming] | None = Non
             if aligned:
                 ranges = changed_ranges(old, a, offset, th)
                 va06["changed_range_count"] = len(ranges)
-                va06["changed_ranges"] = ranges[:100]
+                va06["changed_ranges"] = ranges[:th.max_candidates]
             else:
                 va06["reason"] = (f"alignment score {score:.2f} is below {th.align_min_score:g}: the files do not "
                                   "look like versions of each other; candidates are not filtered")
@@ -694,7 +724,7 @@ def run(audio: str | Path, words: str | Path | Sequence[WordTiming] | None = Non
             for kind in KINDS:
                 new_c = details[kind]["_cands"]
                 old_c = [c for c in prev if c["kind"] == kind]
-                details[kind]["_cands"] = [c for c in new_c if not any(abs(c["start_s"] - o["start_s"]) <= 0.1
+                details[kind]["_cands"] = [c for c in new_c if not any(abs(c["start_s"] - o["start_s"]) <= th.report_match_ms / 1000.0
                                                                          for o in old_c)]
             va06["changed_range_count"] = None
 
@@ -727,11 +757,10 @@ def run(audio: str | Path, words: str | Path | Sequence[WordTiming] | None = Non
 
     # listening clips
     if clips_dir is not None and max_clips > 0:
-        written = _write_clips(a, clips_dir, clip_pool, max_clips)
+        _write_clips(a, clips_dir, clip_pool, max_clips)
         for g in gates:
             if g["id"] in GATE_OF.values():
                 g["detail"]["clips_written"] = sum(1 for c in g["detail"]["candidates"] if c.get("clip"))
-        _ = written
     return G.make_result(TOOL, TOOL_VERSION, gates, inputs)
 
 
@@ -759,7 +788,7 @@ def _va05(a: Audio, words: Sequence[WordTiming], words_out: str | Path | None, t
     for i, (w, (s, e)) in enumerate(zip(words, new)):
         shifts.append({"index": i, "start_shift_ms": round((s - w.start_s) * 1000.0, 1),
                        "end_shift_ms": round((e - w.end_s) * 1000.0, 1)})
-    moved = [x for x in shifts if abs(x["start_shift_ms"]) > 0.05 or abs(x["end_shift_ms"]) > 0.05]
+    moved = [x for x in shifts if abs(x["start_shift_ms"]) > th.snap_moved_ms or abs(x["end_shift_ms"]) > th.snap_moved_ms]
     big = [x for x in shifts if max(abs(x["start_shift_ms"]), abs(x["end_shift_ms"])) > th.snap_report_ms]
     allshift = [abs(v) for x in shifts for v in (x["start_shift_ms"], x["end_shift_ms"])]
     detail.update({"words_moved": len(moved), "words_over_report_threshold": len(big),
@@ -767,7 +796,7 @@ def _va05(a: Audio, words: Sequence[WordTiming], words_out: str | Path | None, t
                    "activity_threshold_db": edges["threshold_db"],
                    "median_abs_shift_ms": round(float(np.median(allshift)), 1) if allshift else None,
                    "max_abs_shift_ms": round(float(max(allshift)), 1) if allshift else None,
-                   "shifts": moved[:200], "shifts_not_listed": max(0, len(moved) - 200)})
+                   "shifts": moved[:th.max_candidates], "shifts_not_listed": max(0, len(moved) - th.max_candidates)})
     if words_out is not None:
         doc = {"schema": "word-timings/1",
                "words": [{"start_s": round(s, 4), "end_s": round(e, 4), "word": w.word}
@@ -831,7 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return G.EXIT_IO
     else:
         print(G.dumps(doc))
-    return G.EXIT_OK  # report-only: an audit that ran is exit 0 even when every gate is INFO (G.exit_code would say NOTM)
+    return G.exit_code(doc)  # VA00 is always PASS, so INFO-only candidate gates still read PASS overall: exit 0
 
 
 if __name__ == "__main__":
