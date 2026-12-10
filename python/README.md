@@ -20,6 +20,7 @@ Measurement tools for code-generated video. Every tool writes the same JSON enve
 | `mask-diff` | checks a placed Blender insert against the 2D layer rendered without it: exactly equal on the transparent mask, outside the insert rectangle and outside its frames; opaque and edge pixels within a level of the straight-alpha composite |
 | `screen-gates` | screen content gates S01 (blank or static), S02 (ball and players in frame), S03 (ball radius in px), S05 (tone mapping vs render log), S07 (cut jump); S02/S03 read a camera dump, see docs/CAMERA_DUMP.md; supports `--intended <json>` (`intended-events/1`) for S01 `hold` and S02 `offscreen`/`cutaway`; `--words <json>` (`word-timings/1`) makes S01 flag a static window only when it is also silent; style-threshold violations (S01, S02, S03, S07) are `WARN` (exit 0) unless `--strict-style` makes them `FAIL`, see "Style thresholds and WARN" below |
 | `final-mux` | final-deliverable mux gates FM01-FM04: encoded frame count (`--expected-frames` / `--segments`), A/V duration alignment (`--max-av-diff-frames`), integrated loudness (`--target-lufs`, default -14 LUFS, a common streaming-platform convention and not the EBU R128 broadcast target of -23 LUFS) and true peak (`--max-true-peak`, default -1 dBTP as in EBU R128; `--lufs-tol`), and optional `INFO`-only freeze/duplicate summary (`--freeze-info`). Without `--expected-frames` or `--segments`, FM01 is `NOTM` and the run exits 1; a loudness measurement that cannot be made (no audio stream, ffmpeg failure) is FM03 `NOTM` with the reason in `detail.error`. See "final-mux" below |
+| `voice-cut-audit` | report-only audit of a narration or mix WAV (`--audio`, stdlib `wave`, 8/16/24/32-bit integer PCM): candidates for digital-zero runs inside speech (VA01), permanent level jumps at joins (VA02), clipped-sample runs (VA03) and 85-385 Hz plosive bursts (VA04), each with a 3 s listening clip (`--clips-dir`, `--max-clips`); `--words <json>` (`word-timings/1`) adds VA05 and `--words-out` writes the envelope-snapped timings; `--previous <old.wav or old report>` keeps only candidates in changed ranges (VA06, aligned by cross-correlation). Candidates are `INFO` (`WARN` with `--warn`), never `FAIL`; exit 0 when the audit ran. LUFS and true peak stay with `final-mux`. See "voice-cut-audit" below |
 | `provenance` | `record` / `check` of `run.json`: input and output hashes, tool versions, git state; stops when the recorded MuJoCo version differs (see ../docs/PROVENANCE.md) |
 | `head-angle-error` | crowd head direction vs. the (delayed) direction to the ball |
 | `summary` | collects envelopes into one Markdown table |
@@ -61,6 +62,26 @@ uv run --locked screen-gates --video clip.mp4 --dump cam.json --only S02,S03 --s
   delivery. The -1 dBTP ceiling is the EBU R128 / ITU-R BS.1770 value.
 - FM03 is `NOTM` when the clip has no audio stream or ffmpeg cannot measure it; `detail.error` holds the reason
   (`no audio stream` or the tail of the ffmpeg error text).
+
+## voice-cut-audit
+
+`voice-cut-audit --audio mix.wav [--words words.json [--words-out fixed.json]] [--previous old.wav|old.json] [--clips-dir clips --max-clips 20] [--warn] [-o result.json]`
+ranks places where an ear should listen; it decides nothing. Gates `VA01`-`VA06` (see docs/GATE_RESULT.md): no
+candidate is `PASS`, candidates are `INFO` (`WARN` with `--warn`), nothing is `FAIL`, and the exit code is 0 whenever
+the audit ran (2 for unusable input such as a 32-bit float WAV, which the stdlib `wave` module cannot read; 3 for a
+missing file). Every default is a provisional `S` threshold with its measured margin in docs/THRESHOLDS.md section 5.
+
+- Candidates carry `id` (`zero-001`, `jump-002`, `clip-001`, `plosive-003`), `start_s`, `end_s`, `value`, `unit`, a
+  `rank` within the kind (largest first) and, when a clip was written, `clip`. The clips are 16-bit PCM WAVs of 3 s
+  centred on the candidate and named by the id only; `--max-clips` takes the highest ranks across the kinds.
+- `--words` reads the same `word-timings/1` file as `screen-gates --words`. VA05 moves each word edge to the nearest
+  rise or fall of the energy envelope within +-200 ms, never reorders words or creates an overlap, and reports only
+  shifts (no word text); `--words-out` writes the corrected file with the original text.
+- `--previous` takes the earlier WAV (same sample rate; aligned on a 200 Hz envelope, refined on a 1 kHz envelope;
+  `detail.offset_ms` is how far the new file is later) or the earlier report JSON (candidates are compared as they
+  are, no offset is measured). Only candidates overlapping a changed range are listed, with the unfiltered count in
+  `detail.candidates_before_filter`. When the alignment score is below 0.5 nothing is filtered and VA06 says so.
+- Not repeated: integrated loudness and true peak (`final-mux` FM03). Added: the sample-clipping count only.
 
 ## Flicker, shimmer and frame difference
 

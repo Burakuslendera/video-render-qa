@@ -385,3 +385,32 @@ def test_screen_gates_missing_words_file_does_not_print_the_path(tmp_path, capsy
     assert rc == 3 and "io error" in err
     assert str(tmp_path) not in err and "private_dir_xyz" not in err
     assert_no_leak(err, tmp_path)
+
+
+# ---------------------------------------------------------------- voice-cut-audit
+
+def test_voice_cut_audit_stores_names_only_and_never_word_text(account, tmp_path):
+    import synth_voice as sv
+    src = tmp_path / "work" / account / "mix_a.wav"
+    src.parent.mkdir(parents=True)
+    sv.write_wav(src, sv.zero_gap(sv.cached_speech(), 2.45, 20))
+    old = sv.write_wav(tmp_path / "work" / account / "mix_old.wav", sv.cached_speech())
+    words = tmp_path / "work" / "w.json"
+    words.write_text(json.dumps([{"start_s": s + 0.1, "end_s": e + 0.1, "word": f"TEXT{account}{i}"}
+                                 for i, (s, e) in enumerate(sv.WORDS)]), encoding="utf-8")
+    out, clips, fixed = tmp_path / "res" / "va.json", tmp_path / "res" / "clips", tmp_path / "res" / "fixed.json"
+    run_cli("render_qa.voice_cut_audit", "--audio", src, "--words", words, "--words-out", fixed, "--previous", old,
+            "--clips-dir", clips, "-o", out, ok=(0,))
+    z = load(out)
+    assert z["inputs"].keys() == {"mix_a.wav", "w.json", "mix_old.wav"}
+    assert_no_leak(z, tmp_path, extra=(account,))
+    assert sorted(p.name for p in clips.iterdir()) == ["zero-001.wav"]
+    assert "TEXT" not in json.dumps(z)   # word text lives only in the corrected words file
+
+
+def test_voice_cut_audit_errors_are_scrubbed(account, tmp_path):
+    bad = tmp_path / account / "broken.wav"
+    bad.parent.mkdir()
+    bad.write_bytes(b"RIFF" + bytes(8))
+    p = run_cli("render_qa.voice_cut_audit", "--audio", bad, ok=(2,))
+    assert_no_leak({"stderr": p.stderr}, tmp_path, extra=(account,))

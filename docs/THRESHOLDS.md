@@ -94,3 +94,40 @@ Provisional `[T]` thresholds tagged `S` are promoted to `M` only through a froze
    - Update the constant's inline/header comment from `S (provisional, agent-set ..., pending owner label; ...)` to `M (calibrated on <manifest-id> <sha256-prefix>: good max <X>, bad min <Y>)`.
    - Update the inventory table in `docs/THRESHOLDS.md`.
    - Add or update unit tests to pin the calibrated constant and verify no regression on synthetic boundary cases.
+
+## 5. `voice-cut-audit` (`render_qa.voice_cut_audit`, gates `VA01`-`VA06`)
+
+The tool is report-only: a candidate is `INFO` (`WARN` only with `--warn`), never `FAIL`, so every number below is an
+`S` default (`Thresholds` dataclass, tags in `python/src/render_qa/voice_cut_audit.py`) except the plosive band edges
+and the dB floor. Each value was chosen on a synthetic scenario matrix with known ground truth (48 kHz speech-like
+signal: 100-4000 Hz noise plus a 140 Hz harmonic voiced part, 3-6 Hz syllable modulation, 0.3 s pauses; the numbers
+are those of `python/tests/test_voice_cut_audit.py`). They have not been calibrated on real narration; promote them
+through section 4 once a labelled set exists. Integrated loudness and true peak are not repeated here: `final-mux`
+FM03 measures them on the encoded deliverable.
+
+| Gate | Constant | Default | Tag | Measured margin on the synthetic matrix |
+| --- | --- | --- | --- | --- |
+| VA01 | `min_zero_ms` | 2 ms | S | 1.5 ms run not reported, 3/20/200 ms reported; a -100 dBFS room tone has no 2 ms run of exact zeros |
+| VA01 | `flank_ms`, `speech_floor_dbfs` | 100 ms, -45 dBFS | S | speech flanks read -19.6 to -21.3 dBFS, a -75 dBFS pause is far below |
+| VA02 | `jump_window_s`, `jump_hop_s` | 0.4 s, 0.1 s | S | momentary-loudness window; the step position resolves to about 0.1-0.3 s (a join inside a 0.3 s pause cannot be placed more precisely) |
+| VA02 | `jump_persist_s`, `jump_parts` | 2 s, 4 pieces | S | a +12 dB word of 0.7 s reads 0 dB, a 2.1 s elevated stretch reads 8.5 dB |
+| VA02 | `jump_db` | 3 dB (gap of the closest pieces) | S | +-6 dB join reads 4.3-4.5 dB, +3 dB join 1.5 dB, clean speech 0.0 dB over 48 seeds/levels |
+| VA02 | `jump_gate_dbfs` | -60 dBFS | S | level windows below this are pauses and stay out of the medians |
+| VA03 | `clip_run`, `clip_lsb` | 3 samples, 1 LSB (16 bit) | S | a hard clip gives 50-170 runs; a -0.1 dBFS look-ahead limiter and 40 seeds of clean speech normalised to -0.2 dBFS give none |
+| VA03 | `clip_near_fs_dbfs` | -1 dBFS | S | a file clipped and then attenuated by 10 dB is not reported (documented limit) |
+| VA03 | `clip_merge_ms` | 50 ms | S | runs closer than this are one candidate |
+| VA04 | `plosive_lo_hz`, `plosive_hi_hz` | 85, 385 Hz | M | the plosive "pop" band named in the issue |
+| VA04 | `plosive_frame_ms`, `plosive_hop_ms`, `plosive_median_s` | 10 ms, 5 ms, 0.5 s | S | the reference is the median of the speech frames (frames below `plosive_floor_dbfs` left out), so a vowel after a pause is not a burst |
+| VA04 | `plosive_burst_db` | 12 dB | S | 30 ms 150 Hz burst reads 15-16 dB, clean speech 5.5-6.2 dB over 48 seeds/levels, a 5 ms click 7.7 dB |
+| VA04 | `plosive_min_ms`, `plosive_max_ms`, `plosive_band_fraction`, `plosive_floor_dbfs` | 10 ms, 50 ms, 0.5, -50 dB | S | burst run 20-25 ms; a 150 ms burst is longer than 50 ms; a 100 ms Hann burst sits exactly at the 50 ms edge and is reported |
+| VA05 | `snap_window_s` | 0.2 s | S | words shifted by +150 ms and -120 ms land within 2.5 ms of the truth; +250 ms is out of reach and left alone |
+| VA05 | `snap_gap_close_ms`, `snap_min_active_ms`, `snap_activity_frac`, `snap_min_range_db`, `snap_min_word_ms`, `snap_report_ms` | 60 ms, 40 ms, 0.5, 12 dB, 20 ms, 40 ms | S | syllable dips (about 9 dB, 40-60 ms) are closed; an envelope with less than 12 dB spread between its 10th and 90th percentile has no pauses and is not snapped |
+| VA06 | `align_max_offset_s`, `align_min_score` | 2 s, 0.5 | S | a 37 ms offset is found to 0.0 ms on a 200 Hz / 1 kHz envelope pair (score 0.79-0.99), an unrelated recording scores 0.28 |
+| VA06 | `diff_frame_ms`, `diff_db`, `diff_merge_ms`, `diff_min_ms`, `diff_strong_db`, `diff_margin_ms` | 20 ms, 3 dB, 100 ms, 50 ms, 12 dB, 50 ms | S | a +4 dB gain change from 5 s on is one range 5-8 s; a 20 ms digital-zero edit is kept although shorter than 50 ms (it differs by 100 dB, more than 12 dB), a single +4 dB frame is not; a re-take with the same level and timing within 3 dB is not seen (envelope comparison only) |
+| all | `max_candidates` (per gate), `--max-clips`, `CLIP_SECONDS` | 200, 20, 3 s | S | reporting caps and the clip length |
+
+Known limits, all report-only: the digital-zero check needs every channel to be zero; the level step cannot be
+placed more exactly than the pauses allow and is not reported within 2.3 s of either end of the file; clipping is only
+reported when the channel peak is at or above -1 dBFS; a plosive is found by band energy only (a thump from a hard
+cut is reported as well); changed ranges compare short-time level envelopes, not waveforms.
+
