@@ -103,6 +103,14 @@ Contents: [1 Speed and memory](#1-speed-and-memory) | [2 Hangs and failures](#2-
   worth a new pass.
 - Do not fill a hold with shaking or aimless zoom. Split the action into two or three steps that mean something.
 
+### 3.6 Parts built in parallel drift apart at their joint
+- Symptom: a sheet changed its place and size in one frame at the joint between two parts. Each part alone was clean.
+- Cause: **M**. Both authors started from the same accepted still, then the first one corrected its last pose and the second
+  one kept the old pose.
+- Rule: the last frame of a part is the contract for the next one. When it changes, the next part starts from the new frame.
+- Detect: compare the last frame of every part with the first frame of the next part before encoding. Of 6 joints in one
+  batch, 5 matched and 1 did not.
+
 ## 4. Checks before delivery
 
 1. The frame count equals the plan, for every part and for the joined film.
