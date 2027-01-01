@@ -20,10 +20,11 @@ Contents: [1 Speed and memory](#1-speed-and-memory) | [2 Hangs and failures](#2-
   per second for the same scenes.
 - Detect: read the per-core load, not the total load, before tuning anything else.
 
-### 1.2 Free memory decides the speed, not the other program
+### 1.2 Check free memory before blaming the other program
 - Symptom: the render was about 40 times slower while another heavy program was open, and that program was blamed.
-- Cause: **M**. Too many parallel jobs had left 1.3 to 1.9 GB free. With 6 to 7 GB free and the same program still open,
-  half-scale speed went from 2.4 to 14.5 frames per second.
+- Cause: **M** for a factor of about 6: too many parallel jobs had left 1.3 to 1.9 GB free, and with 6 to 7 GB free and the
+  same program still open, half-scale speed went from 2.4 to 14.5 frames per second. **I** for the rest: only one render
+  slot was allowed while that program was open. The share of the program itself was not measured.
 - Rule: gate every new job on free memory (4 GB was enough here) and cap the number of jobs. Do not start a job that only
   waits for a render slot: it holds memory and does nothing.
 - Detect: log free memory next to the frame rate.
