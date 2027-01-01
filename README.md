@@ -116,7 +116,8 @@ The pre-commit hook also runs the external-code guard with any Python >= 3.9 (se
 pick one); a commit is blocked when no interpreter is found.
 
 Rendering rules for Remotion scenes (serial native-1080p profile, process and determinism rules, how to measure):
-[docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md). Setting up a fresh machine: [docs/RESTORE.md](docs/RESTORE.md).
+[docs/REMOTION_RENDER_RULES.md](docs/REMOTION_RENDER_RULES.md). Long canvas films drawn without
+Remotion: [docs/CANVAS_RENDER_RULES.md](docs/CANVAS_RENDER_RULES.md). Setting up a fresh machine: [docs/RESTORE.md](docs/RESTORE.md).
 
 Measurement tools: [python/README.md](python/README.md). Remotion component kit:
 [modules/remotion-kit/README.md](modules/remotion-kit/README.md). Creative direction:
