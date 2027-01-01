@@ -64,6 +64,13 @@ Contents: [1 Speed and memory](#1-speed-and-memory) | [2 Hangs and failures](#2-
 - Cause: **M**. A new queue script still read the previous queue file.
 - Rule: a job takes a lock by name before it starts; a second start of the same name is refused.
 
+### 2.5 A stream-copy join can shift the picture against the sound
+- Symptom: in the joined film the picture starts 21 ms (1.3 frames at 60 fps) after the sound, while every part is exact.
+- Cause: **M**. AAC priming gives the first part a container start of -1024 samples. The concat demuxer adds that amount to
+  the video time stamps (1280 ticks at 1/60000); the sound was decoded and encoded again and does not carry it.
+- Rule: reset the video time stamps when joining (`setts=pts=PTS-STARTPTS`).
+- Detect: the first video time stamp of the joined file is 0, and all steps between time stamps are one frame.
+
 ## 3. Motion defects
 
 ### 3.1 Half-rate previews hide real defects
@@ -107,7 +114,7 @@ Contents: [1 Speed and memory](#1-speed-and-memory) | [2 Hangs and failures](#2-
 
 ## 5. Orchestration
 
-- **One build and at most one fix per part.** In one batch of 13 parts, 8 passed without a fix and 5 needed one. Earlier
+- **One build and at most one fix per part.** In one batch of 13 parts, 8 passed without a fix, 4 needed one and 1 took two small ones. Earlier
   work with open-ended rounds took 3 to 8 rounds per part.
 - **Define the heavy defects in advance** (wrong number or word, freeze, flicker, one-frame pop, broken drawing, unreadable
   main text). Only these reopen a part; everything else goes to a list with its time stamp.
